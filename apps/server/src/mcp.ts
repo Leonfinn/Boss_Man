@@ -93,6 +93,7 @@ import { buildPaServer } from "./mcp-pa.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
 import { traceCalls } from "./mcp-trace.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
+import { offerByAudience, PROFILE_TOOLS, TOOL_AUDIENCE, toolRefusal, type ToolCaller } from "./mcp-audience.js";
 import { registerBoard, registerListMyWork, registerNotes, registerRequestNote, registerRoadmap } from "./mcp-board.js";
 import { registerDecisionTools } from "./mcp-decisions.js";
 import { registerMergeLineExport } from "./mcp-merge-line.js";
@@ -100,7 +101,7 @@ import { registerSecurityAlert } from "./mcp-security-alert.js";
 import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import type { fundingService } from "./services/funding.js";
-import { registerFiguresReading } from "./mcp-figures.js";
+import { holdsBranchTicket, registerFiguresReading } from "./mcp-figures.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
@@ -241,7 +242,7 @@ export type Services = {
  * actions. Nothing that changes a ticket's state, risk, priority or work is ever registered, so
  * the Scrum Master can't close, cancel or re-rate a ticket however it is asked to.
  */
-const SCRUM_MASTER_TOOLS: ReadonlySet<string> = new Set(["tickets", "wiki", "whats_new", "list_my_work", "board", "ticket_reply", "open_attachment", "watchdog"]);
+const SCRUM_MASTER_TOOLS: ReadonlySet<string> = PROFILE_TOOLS.scrumMaster;
 
 /** Registers only the named tools on this server; the wiki among them is read-only. */
 const FEATURE_PAGE = 60;
@@ -271,9 +272,10 @@ function restrictTo(server: McpServer, only: ReadonlySet<string>) {
   }) as never;
 }
 
-function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, only?: ReadonlySet<string>, retroAgent = false, withServerStatus = true) {
+function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, only?: ReadonlySet<string>, retroAgent = false, withServerStatus = true, who: ToolCaller = null) {
   // BOS-2731: an agent's text for the wiki, tickets, replies and cards is refused if it holds a secret. Wrapped first so every registrar below is covered.
-  const server = guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" }));
+  // BOS-3722: then the caller's tool table (mcp-audience.ts): what it may not use is not listed, and a call to it gets the table's refusal.
+  const server = offerByAudience(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), who);
   if (only) restrictTo(server, only);
   if (only === SCRUM_MASTER_TOOLS) {
     registerBoard(server, db, scope);
@@ -503,7 +505,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         holdsMerge: z.boolean().optional(),
         triedFirst: z.string().max(1000),
         ownerMustDo: z.boolean().optional(),
-        steps: z.array(z.string().min(1).max(500)).max(12).optional().describe(`The owner's steps, one per item. ${HOST_TOKEN_HELP} A vague host step (".env" with no path, "restart the add-on" with no command or Settings → path) is refused (R17). A step on someone else's website (a URL not on this server, or a vendor console such as Cloudflare or GitHub) must say where its clicks came from (R19): "seen: <ticket image id>" for a screenshot under 30 days old, or "not seen: <doc URL>, <YYYY-MM-DD>"; a card with a not-seen step must also offer the option "My screen looks different (I'll attach a screenshot)". Such a card opens with a checkpoint step naming something concrete the owner will see ('You should see "holidayhours" listed'), and offers that option as the stop. For 30 days after a site's docs didn't match the owner's screen, a not-seen step for that site is refused: ask the owner for one screenshot of their starting page first and use seen:.`),
+        steps: z.array(z.string().min(1).max(500)).max(12).optional().describe(`The owner's steps, one per item. ${HOST_TOKEN_HELP} A vague host step (".env" with no path, "restart the add-on" with no command or Settings → path) is refused (R17). A step on someone else's website (a URL not on this server, or a vendor console such as Cloudflare or GitHub) must say where its clicks came from (R19): "seen: <ticket image id>" for a screenshot under 30 days old, or "not seen: <doc URL>, <YYYY-MM-DD>"; a card with a not-seen step must also offer the option "My screen looks different (I'll attach a screenshot)". Such a card opens with a checkpoint step naming something concrete the owner will see ('You should see "holidayhours" listed'), and offers that option as the stop. For 30 days after a site's docs didn't match the owner's screen, a not-seen step for that site is refused: ask the owner for one screenshot of their starting page first and use seen:. A step naming a button, link or field on an outside site, or citing a screenshot, must also quote the exact words seen on the page or image with that date (R19d); if nobody on our side can open the page, say so on the card's first line, make step 1 ask the owner for a screenshot of the first screen, and leave out steps for later screens until then.`),
         stillNeeded: z.string().max(500).optional(),
         // R38: a card that asks the owner to put something live (publish, deploy, release, go live, production).
         goLive: z.boolean().optional().describe("Set true when the card asks the owner to put something live (publish, deploy, release, go live, production). With blocksTicketId it is refused while that ticket's before-merge checks are unreported or a page clause lacks its cited screenshot. Needs rollback. Not for Boss Man's own server deploy cards."),
@@ -1010,7 +1012,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (input.action === "cost") {
         // BOS-3313: the per-turn cost data was readable only through the owner-only route, so neither the CEO nor
         // its Data & Analytics agent could show it. Same read, same readers as history, and the run must be ours.
-        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read a run's cost records.");
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail(toolRefusal("runs", null, input)!);
         if (!input.runId) return fail("Give the runId.");
         try {
           const data = await runs.costEvents(input.runId);
@@ -1031,7 +1033,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         return text(JSON.stringify({ runId: input.runId, outcome: run.outcome, ended: run.endedAt != null, calls }));
       }
       if (input.action === "history" || input.action === "wakes" || input.action === "repeat_watch") {
-        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read finished runs.");
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail(toolRefusal("runs", null, input)!);
         const to = input.to ? new Date(input.to) : new Date();
         const from = input.from ? new Date(input.from) : new Date(to.getTime() - 7 * 86_400_000);
         if (Number.isNaN(to.getTime()) || Number.isNaN(from.getTime())) return fail("from and to must be dates, such as 2026-11-01 or 2026-11-01T00:00:00Z.");
@@ -1075,7 +1077,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           return { ...r, costMicros: costOf.get(r.id) ?? 0, ticket: number == null ? null : t.ref, origin: number == null ? origin : null, seconds: r.endedAt ? Math.round((r.endedAt.getTime() - r.startedAt.getTime()) / 1000) : null };
         })));
       }
-      if (me?.role !== "ceo") return fail("Only your company's CEO can steer runs.");
+      if (me?.role !== "ceo") return fail(toolRefusal("runs", null, input)!);
       try {
         if (input.action === "list") return text(JSON.stringify(await runs.active(scope.companyId)));
         if (!input.runId) return fail("Give the runId.");
@@ -1104,7 +1106,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ action, text: body }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only your company's CEO can change the standing rules.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.standing_rules!.refusal);
       if (action === "read") {
         const r = await getStandingRules(db, scope.companyId);
         return text(r.text ? `Standing rules (last changed by ${r.by ?? "someone"}):\n\n${r.text}` : "No standing rules are set.");
@@ -1393,7 +1395,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ summary }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo" || !scope.agentId) return fail("Only your company's CEO writes chapter handoffs.");
+      if (me?.role !== "ceo" || !scope.agentId) return fail(TOOL_AUDIENCE.handoff!.refusal);
       const c = await chapters.writeHandoff(scope.agentId, summary);
       if (!c) return fail("You have no open chapter to hand off from.");
       return text(`Handoff saved for chapter ${c.number + 1}.`);
@@ -1411,7 +1413,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ answerId, verdict, note }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only your company's CEO marks the PA's answers.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.pa_verdict!.refusal);
       return (await pa.verdict(scope.companyId, answerId, verdict, note)) ? text(`Marked ${verdict}.`) : fail("No PA answer with that id in your company.");
     },
   );
@@ -1423,7 +1425,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       "server_status",
       {
         description:
-          "A read-only view of the server, for when you or the owner need to know what is actually running. With no section it returns a short summary (under 8,000 characters), so it fits in chat: stack and stackWhy, runLimits (with because), mergeChecks, mergeTrainOn, one line per merge-train seat and its phase, the landing turns, the count of open faults, and every section's name and size with how to read it. Pass section=<name> to read one section whole (and offset=<chars> if a long one is cut); with no section you never get the whole block, which is too big for chat. Say Boss Man is up only when stack says healthy: one server answering is not enough. stack is healthy, degraded or down, and stackWhy gives the reasons (for example a failed or partial last deploy, which stays degraded until a later deploy result replaces it). Sections: colours (both blue/green servers), database (when it last started), server (role, live commit, uptime, this process's memory), deploy (the live commit and when it went live, the last result and message), stalls (freezes over 1 s with memory, GC and requests in flight), slowOwnerRoutes (owner page loads over 5 s, and lastDay: every owner screen over the last 24 h), runLimits (the all-companies and per-company run limits in force, with how many work runs each has going; limit is the number in force and saved the owner's saved number; when allCompanies or background is lower than saved, because says why (a server update's hold), since since when and until the latest it lifts, and mergeChecks.paused says new merge checks wait for the same hold, so never ask the owner whether they meant a lower number; a waiting wake held 'at a concurrency limit: all companies' waits for the first, 'this company' for the second, and 'this agent is busy' for the agent's own run), mergeFailures (failed merge attempts in the last hour, a count per reason), mergeEstimates (the banner's last-one-expected time against what really landed), mergeChecks (how many merges run a check (running) and how many wait on GitHub CI (waitingForGithub); GitHub waits use no machine, so they are beside the running figure and a line waiting on GitHub is not idle), mergeTrain (per project, the seats, who is seated with each seat's phase (waiting for GitHub CI since 14:05 UTC, ciSince, ciRunning), who waits, tickets held to land alone, and since when a seat stood empty or nothing landed), landingTurns (empty while the merge train runs, because the train uses no landing turn: read mergeTrain seats then; otherwise the holder, its cap and phase, and the line), checks (the check queue and whether main is red), wakes, runs, errors (secrets redacted), permissions, syntheticUsage (the plan's quota), claudeQuota (each Claude subscription's newest stored quota reports), planShares (how far, in points, the split of each subscription's week between companies is from the plan's own meter, per full week kept, and how many times the normal rise counts as outside use), addons (ntfy, Tailscale and Penpot: not_set_up, taken_down, stopped, needs_login, running or unknown; only 'running' means it is up, 'taken_down' means it was set up before and stopped on purpose; for ntfy, running means only that ntfy accepted the last push, not that the phone got it: say a push reached the phone only when ntfy.phone.confirmedAt is later than the push, or the owner says so; ntfy.phoneType is the owner's phone (android, iphone, both or unknown): when unknown, ask the owner), hostFacts, holdRecords (the last 5 update holds and their banner's exact words), updateWaits, maintenance, faults (the stuck-work ledger: each open fault and 7 days of tallies), faults open count, releaseWindows, staging, ownerSetup, eventWatches, cpuReserve, netguardAllow, migration, runner, workspaceDisk (the runner's last stored workspace disk report: workspacesGb is the figure on the Workspaces line of Settings → Runner, with when it was read and the runner's whole-folder sizes; reported false when none has arrived). It changes nothing and shows no other company's tickets, runs or errors.",
+          "A read-only view of the server, for when you or the owner need to know what is actually running. With no section it returns a short summary (under 8,000 characters), so it fits in chat: stack and stackWhy, runLimits (with because), mergeChecks, mergeTrainOn, one line per merge-train seat and its phase, the landing turns, the count of open faults, and every section's name and size with how to read it. Pass section=<name> to read one section whole (and offset=<chars> if a long one is cut); with no section you never get the whole block, which is too big for chat. Say Boss Man is up only when stack says healthy: one server answering is not enough. stack is healthy, degraded or down, and stackWhy gives the reasons (for example a failed or partial last deploy, which stays degraded until a later deploy result replaces it). Sections: colours (both blue/green servers), database (when it last started), server (role, live commit, uptime, this process's memory), deploy (the live commit and when it went live, the last result and message), stalls (freezes over 1 s with memory, GC and requests in flight), slowOwnerRoutes (owner page loads over 5 s, and lastDay: every owner screen over the last 24 h), runLimits (the all-companies and per-company run limits in force, with how many work runs each has going; limit is the number in force and saved the owner's saved number; when allCompanies or background is lower than saved, because says why (a server update's hold), since since when and until the latest it lifts, and mergeChecks.paused says new merge checks wait for the same hold, so never ask the owner whether they meant a lower number; a waiting wake held 'at a concurrency limit: all companies' waits for the first, 'this company' for the second, and 'this agent is busy' for the agent's own run), mergeFailures (failed merge attempts in the last hour, a count per reason), mergeEstimates (the banner's last-one-expected time against what really landed), mergeChecks (how many merges run a check (running) and how many wait on GitHub CI (waitingForGithub); GitHub waits use no machine, so they are beside the running figure and a line waiting on GitHub is not idle), mergeTrain (per project, the seats, who is seated with each seat's phase (waiting for GitHub CI since 14:05 UTC, ciSince, ciRunning), who waits, tickets held to land alone, and since when a seat stood empty or nothing landed), landingTurns (empty while the merge train runs, because the train uses no landing turn: read mergeTrain seats then; otherwise the holder, its cap and phase, and the line), checks (the check queue and whether main is red), wakes, runs, errors (secrets redacted), permissions, syntheticUsage (the plan's quota), claudeQuota (each Claude subscription's newest stored quota reports), planShares (how far, in points, the split of each subscription's week between companies is from the plan's own meter, per full week kept, and how many times the normal rise counts as outside use), addons (ntfy, Tailscale and Penpot: not_set_up, taken_down, stopped, needs_login, running or unknown; only 'running' means it is up, 'taken_down' means it was set up before and stopped on purpose; for ntfy, running means only that ntfy accepted the last push, not that the phone got it: say a push reached the phone only when ntfy.phone.confirmedAt is later than the push, or the owner says so; ntfy.phoneType is the owner's phone (android, iphone, both or unknown): when unknown, ask the owner), hostFacts, holdRecords (the last 5 update holds and their banner's exact words), updateWaits, maintenance, faults (the stuck-work ledger: each open fault and 7 days of tallies), faults open count, releaseWindows, staging, ownerSetup, eventWatches, cpuReserve, netguardAllow, migration, runner, workspaceDisk (the runner's last stored workspace disk report: workspacesGb is the figure on the Workspaces line of Settings → Runner, with when it was read and the runner's whole-folder sizes; reported false when none has arrived), diskCard (the Server health disk card's last stored figures: every line's name, size, ceiling when it has one and what is inside it (the folders' splits), used and total, and when the oldest stored folder report was read (null when unknown); reported false when no report has been stored yet; the same service and reports the card reads). It changes nothing and shows no other company's tickets, runs or errors.",
         inputSchema: { section: z.string().max(60).optional(), offset: z.number().int().min(0).optional() },
       },
       async ({ section, offset }) => {
@@ -1886,16 +1888,16 @@ const NUDGE_INPUT = { agent: z.string().min(1), ticketId: z.string().uuid().opti
 /** Run tools the owner chat replaces with its own version (BOS-224). */
 const CHAT_SKIP: ReadonlySet<string> = new Set(["create_ticket", "nudge"]);
 /** The run tools a non-CEO agent's owner chat adds (BOS-1300): replying on a ticket, booking and clearing its own checks, and attaching a picture. */
-const CHAT_WORKER_RUN_TOOLS: ReadonlySet<string> = new Set(["ticket_reply", "schedule_check", "clear_check", "attach_image"]);
+const CHAT_WORKER_RUN_TOOLS: ReadonlySet<string> = PROFILE_TOOLS.chatWorker;
 
 /**
  * The owner chat's tools (v1.1): the board, plus the CEO's own run tools (BOS-224). Tickets it
  * makes are the owner's, not an agent's, and go through the same checks as the board's own forms.
  */
-function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, withRunTools: boolean, workerTools = false) {
+function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, withRunTools: boolean, workerTools = false, who: ToolCaller = null) {
   const { work, planning, feedback, notes, wiki, skills, skillProposals, review, agents: team, images, ticketChat } = services;
-  // Wrapped before any tool registers, or the registrars below keep the plain one (BOS-758).
-  const server = traceCalls(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), db, scope.runId, scope.companyId);
+  // Wrapped before any tool registers, or the registrars below keep the plain one (BOS-758). BOS-3722: the caller's tool table last, so it is the outer wrapper.
+  const server = offerByAudience(traceCalls(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), db, scope.runId, scope.companyId), who);
   // BOS-1300: an ordinary agent's chat also gets the ticket tools its runs have for its own tickets: reply, and book or clear a check.
   // Each of those already limits itself to the caller's company and (checks, moves) to the caller's own tickets.
   if (workerTools) {
@@ -2078,20 +2080,22 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     // Stateless: a fresh server and transport per request.
     const [run] = await db.select({ purpose: runsTable.purpose }).from(runsTable).where(eq(runsTable.id, scope.runId));
     // A PA gets its read-only server whatever woke it (R87).
-    const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+    const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role, template: agents.template, companyId: agents.companyId }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+    // BOS-3722: who is calling, for the tool table (an agent id from another company is no CEO here).
+    const who: ToolCaller = me && me.companyId === scope.companyId ? { role: me.role, template: me.template ?? null, holdsBranchTicket: await holdsBranchTicket(db, scope.companyId, scope.agentId!) } : null;
     // The Scrum Master gets its restricted server for its own runs (BOS-58); the owner's chat with it keeps the chat tools.
     const retroAgent = !!scope.agentId && run?.purpose !== "chat" && me?.duty !== "assistant" && (await services.retro.isRetroAgent(scope.companyId, scope.agentId));
     // The server view is the CEO's alone (BOS-224). In chat, only the CEO also gets its run tools:
     // another agent's chat stays board-only, so it can't outgrow its run's restrictions (BOS-58).
-    const ceo = me?.role === "ceo";
+    const ceo = who?.role === "ceo";
     const server =
       me?.duty === "assistant"
         ? buildPaServer(db, services, scope, { registerSharedTools, registerViewImage, registerBoard, registerListMyWork })
         : run?.purpose === "chat"
-          ? buildChatServer(db, services, scope, hooks, ceo, me ? runCapabilities(me, true).chatTools === "worker" : false)
+          ? buildChatServer(db, services, scope, hooks, ceo, me ? runCapabilities(me, true).chatTools === "worker" : false, who)
           : me?.duty === SCRUM_MASTER_DUTY
-            ? buildServer(db, services, scope, hooks, SCRUM_MASTER_TOOLS, retroAgent, false)
-            : buildServer(db, services, scope, hooks, undefined, retroAgent, ceo);
+            ? buildServer(db, services, scope, hooks, SCRUM_MASTER_TOOLS, retroAgent, false, who)
+            : buildServer(db, services, scope, hooks, undefined, retroAgent, ceo, who);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.hijack();
     reply.raw.on("close", () => {

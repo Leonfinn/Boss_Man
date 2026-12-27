@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import type { UpdaterError } from "../src/config.js";
 import { ALLOWED_CALLS, assertSafeCreate, assertSafeServerCreate, demux, dockerClient, type ServerKind } from "../src/docker.js";
 import { packInstallerSpec } from "../src/pack.js";
-import { colourSpec, migrateSpec, updaterSpec, type SwapReady } from "../src/spec.js";
+import { colourSpec, migrateSpec, updaterSpec, UPDATER_TMPFS, type SwapReady } from "../src/spec.js";
 import { swapConfig } from "./fake-daemon.js";
 import { fakeTransport, framed, sha, testConfig } from "./helpers.js";
 
@@ -183,6 +183,7 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
     ["capabilities kept", (s) => ({ ...s, HostConfig: { ...s.HostConfig, CapDrop: [] } })],
     ["a device", (s) => ({ ...s, HostConfig: { ...s.HostConfig, Devices: [{ PathOnHost: "/dev/sda" }] } })],
     ["no restart policy", (s) => ({ ...s, HostConfig: { ...s.HostConfig, RestartPolicy: undefined } })],
+    ["a temporary folder, even the updater's own", (s) => ({ ...s, HostConfig: { ...s.HostConfig, Tmpfs: { ...UPDATER_TMPFS } } })],
   ])("a colour refuses %s", (_n, mutate) => {
     expect(() => assertSafeServerCreate(mutate(colour()), allow("colour"))).toThrowError(/refused an unsafe step/);
   });
@@ -193,6 +194,25 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
     expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: [...u.HostConfig.Binds, "/etc:/e"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
     expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, CapAdd: ["SETUID", "SETGID", "NET_ADMIN"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
     expect(() => assertSafeServerCreate({ ...u, User: "1000:1000" }, allow("updater"))).toThrowError(/refused an unsafe step/);
+  });
+
+  test("BOS-4805: the next updater keeps its read-only disk and has one temporary folder of 16 MB", () => {
+    const h = updaterSpec(sw, image, "0.2.0", sha("7")).HostConfig;
+    expect(h.ReadonlyRootfs).toBe(true);
+    expect(h.Tmpfs).toEqual({ "/tmp": "size=16m,mode=1777" });
+  });
+
+  test.each<[string, Record<string, unknown>]>([
+    ["a disk it can write to", { ReadonlyRootfs: false }],
+    ["a disk nobody said is read-only", { ReadonlyRootfs: undefined }],
+    ["a temporary folder with no size limit", { Tmpfs: { "/tmp": "" } }],
+    ["a bigger temporary folder", { Tmpfs: { "/tmp": "size=1g,mode=1777" } }],
+    ["a temporary folder somewhere else", { Tmpfs: { "/etc": UPDATER_TMPFS["/tmp"] } }],
+    ["a second temporary folder", { Tmpfs: { ...UPDATER_TMPFS, "/etc": UPDATER_TMPFS["/tmp"] } }],
+    ["no temporary folder where the field is there", { Tmpfs: null }],
+  ])("BOS-4805: the next updater refuses %s", (_n, over) => {
+    const u = updaterSpec(sw, image, "0.2.0", sha("7"));
+    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, ...over } }, allow("updater"))).toThrowError(/refused an unsafe step/);
   });
 
   test("a network that is not the install's is refused before anything is sent", async () => {

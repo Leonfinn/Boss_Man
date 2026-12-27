@@ -266,6 +266,8 @@ export const runners = pgTable("runners", {
     folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+    /** BOS-4721: when the folder sizes were read (a report without folders keeps them, so diskCheckedAt may be newer); absent on rows saved before this was kept. */
+    foldersReadAt?: string;
   }>(),
   /**
    * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
@@ -2456,6 +2458,8 @@ export const wikiPages = pgTable(
     body: text("body").notNull(),
     /** The ticket the page was first written for, if any. */
     ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    /** Owner-approved lessons for every project in the company (BOS-3462). Owner-set only, like a brief's Lessons. */
+    companyLessons: jsonb("company_lessons").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
     /** Who last changed it: an agent, or the owner when null. */
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdAt: createdAt(),

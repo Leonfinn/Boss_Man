@@ -1835,6 +1835,13 @@
       "when": 1798224488821,
       "tag": "0280_opposite_flatman",
       "breakpoints": true
+    },
+    {
+      "idx": 281,
+      "version": "7",
+      "when": 1798224488822,
+      "tag": "0281_company_lessons",
+      "breakpoints": true
     }
   ]
 }

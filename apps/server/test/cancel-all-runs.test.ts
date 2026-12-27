@@ -96,7 +96,8 @@ describe("ending all running runs (BOS-837)", () => {
       // The agent's only door is MCP, and it has no way to end every run.
       const tools = (await agent.listTools()).tools.map((t) => t.name);
       expect(tools).not.toContain("cancel_all_runs");
-      expect(tools).toContain("runs");
+      // BOS-3722: runs is for the CEO and the Data & Analytics agent, so a worker is not offered it; a call to it is still refused.
+      expect(tools).not.toContain("runs");
       const res = await agent.callTool({ name: "runs", arguments: { action: "list" } });
       expect((res as { isError?: boolean }).isError).toBe(true);
     } finally {

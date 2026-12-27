@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { isAgentProcessOomError, type RunnerEvent } from "@boss-man/shared";
+import { realProc } from "../src/program-check.js";
 import { RunMemGuard, type OomKillReport } from "../src/run-mem-guard.js";
 import { SessionManager } from "../src/session-manager.js";
 
@@ -186,7 +187,7 @@ describe("a harness that runs under an ACP adapter (BOS-4036)", () => {
   const MB = 1024 ** 2;
 
   /** Runs the stand-in adapter with a real harness child, SIGKILLs the harness once it is at work, and returns what the run ended with. */
-  async function killedHarness(o: { agentKind: "claude" | "codex" | "opencode";onDeath: "error" | "exit"; oomRises: boolean }) {
+  async function killedHarness(o: { agentKind: "claude" | "codex" | "opencode"; onDeath: "error" | "exit"; oomRises: boolean; hardened?: boolean }) {
     let done!: (e: Extract<RunnerEvent, { type: "run.ended" }>) => void;
     const ended = new Promise<Extract<RunnerEvent, { type: "run.ended" }>>((r) => (done = r));
     let oomCount = 4;
@@ -196,7 +197,12 @@ describe("a harness that runs under an ACP adapter (BOS-4036)", () => {
       mcpUrl: "http://127.0.0.1:9/mcp",
       baseEnv: { PATH: process.env.PATH },
       adapterBins: { [o.agentKind]: fakeAdapter },
-      resolveEnv: async () => ({ FAKE_HARNESS_MB: String(HARNESS_MB), FAKE_ON_DEATH: o.onDeath, ...(o.agentKind === "codex" ? { FAKE_LAUNCHER: "1" } : {}) }),
+      resolveEnv: async () => ({ FAKE_HARNESS_MB: String(HARNESS_MB), FAKE_ON_DEATH: o.onDeath, ...(o.agentKind === "codex" && !o.hardened ? { FAKE_LAUNCHER: "1" } : {}), ...(o.hardened && o.agentKind === "claude" ? { CLAUDE_CODE_EXECUTABLE: process.execPath } : {}) }),
+      // BOS-4449: a hardened runner's launch (the stand-in's harness is this Node). The start-up check is program-check.test.ts's
+      // subject, so here every environment reads as refused, as a protected program's does.
+      ...(o.hardened
+        ? { programLaunch: { privateNode: process.execPath, opencode: process.execPath, codex: process.execPath }, programCheck: { proc: { ...realProc, environ: () => ({ state: "refused" as const }) } } }
+        : { programLaunch: null }),
       memory: {
         peekPeak: (id) => guard.peekPeak(id),
         takePeak: (id, p) => guard.takePeak(id, p),
@@ -231,12 +237,15 @@ describe("a harness that runs under an ACP adapter (BOS-4036)", () => {
   }
 
   it.each([
-    ["claude", "error"],
-    ["claude", "exit"],
-    ["codex", "error"],
-    ["codex", "exit"],
-  ] as const)("%s: counts the harness as the agent, and says it was killed for memory when its adapter ends on %s", async (agentKind, onDeath) => {
-    const { end, oomReports } = await killedHarness({ agentKind, onDeath, oomRises: true });
+    ["claude", "error", ""],
+    ["claude", "exit", ""],
+    ["codex", "error", ""],
+    ["codex", "exit", ""],
+    // BOS-4449: there Codex's adapter starts the Codex program itself, with no launcher between them.
+    ["codex", "error", " on a hardened runner"],
+    ["claude", "error", " on a hardened runner"],
+  ] as const)("%s: counts the harness as the agent, and says it was killed for memory when its adapter ends on %s%s", async (agentKind, onDeath, where) => {
+    const { end, oomReports } = await killedHarness({ agentKind, onDeath, oomRises: true, hardened: where !== "" });
     // The harness's own memory is the agent's; only the tool it started (a bare Node) counts as a child program.
     expect(end.memory!.agentPeakBytes).toBeGreaterThan(HARNESS_MB * MB);
     expect(end.memory!.childrenPeakBytes).toBeGreaterThan(0);
