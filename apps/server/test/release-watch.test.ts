@@ -2,6 +2,8 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { settings } from "../src/db/schema.js";
 import { buildNtfyRouteReader, compareVersions, COMPOSE_LOG_CAP_COMMAND, releaseWatchService, summarize } from "../src/services/release-watch.js";
+import { hostFactsService } from "../src/services/host-facts.js";
+import { dataHealthService } from "../src/services/data-health.js";
 import type { NotifyInput } from "../src/services/notifications.js";
 
 let close: (() => Promise<void>) | undefined;
@@ -170,6 +172,7 @@ describe("install through the updater", () => {
     const wokeCeo: Array<{ note: string; reason: string }> = [];
     let alertRouteStatus = 200;
     let ntfyRoute: { url: string; topic: string; token: string | null } | null = null;
+    let updaterDown = opts.updaterDown ?? false;
     const svc = releaseWatchService(db, {
       env,
       readKey: () => "the-key\n",
@@ -180,7 +183,7 @@ describe("install through the updater", () => {
         calls.push({ url: u, method: init?.method ?? "GET", auth: headers.get("authorization"), body: init?.body ? JSON.parse(String(init.body)) : undefined });
         if (u.startsWith("https://api.github.com/")) return new Response(JSON.stringify([rel("v0.1.0-beta.3")]), { status: 200 });
         if (u.includes("/releases/download/")) return new Response(JSON.stringify(opts.releaseJson ?? { images: [{ name: "boss-man-launcher", digest: `sha256:${"1".repeat(64)}` }, { name: "boss-man-server", digest: SERVER_DIGEST }] }), { status: opts.releaseStatus ?? 200 });
-        if (opts.updaterDown) throw new Error("ECONNREFUSED");
+        if (updaterDown) throw new Error("ECONNREFUSED");
         if (u.endsWith("/status")) return new Response(JSON.stringify(status), { status: 200 });
         if (u.endsWith("/move")) return new Response(JSON.stringify(opts.moveStatus === 409 ? { error: "busy" } : opts.moveStatus === 400 ? { error: "bad_request", message: "version is not a release number." } : { accepted: true }), { status: opts.moveStatus ?? 202 });
         if (u.endsWith("/ack")) return new Response(JSON.stringify(status), { status: 200 });
@@ -193,11 +196,13 @@ describe("install through the updater", () => {
       wakeCeo: async (note, reason) => void wokeCeo.push({ note, reason }),
     });
     return {
+      db,
       svc,
       calls,
       sentNotes,
       wokeCeo,
       setStatus: (s: Record<string, unknown>) => void (status = s),
+      setUpdaterDown: (down: boolean) => void (updaterDown = down),
       setAlertRouteStatus: (s: number) => void (alertRouteStatus = s),
       setNtfyRoute: (r: { url: string; topic: string; token: string | null } | null) => void (ntfyRoute = r),
     };
@@ -496,5 +501,56 @@ describe("install through the updater", () => {
     });
     expect(await t.svc.syncLogCapNotice()).toBe(true);
     expect(t.sentNotes).toHaveLength(3);
+  });
+
+  it("BOS-4655: parses per-container readings from updater /status, feeds hostFacts and dataHealth, and keeps the last reading if the updater briefly drops", async () => {
+    const MB = 1024 ** 2;
+    const GB = 1024 ** 3;
+    const AT = "2026-12-27T07:05:00.000Z";
+    const t = await linkedSetup();
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      containers: {
+        install: "boss-man",
+        checkedAt: AT,
+        containers: {
+          "boss-man-server-blue": { memoryBytes: 800 * MB, memoryLimitBytes: 2 * GB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, logBytes: 12345, service: "server-blue", install: "boss-man" },
+          "boss-man-db-1": { memoryBytes: 250 * MB, logDriver: "json-file", logLimited: false, project: "boss-man", service: "db", install: "boss-man" },
+          "boss-man-runner-acme": { memoryBytes: 2 * GB, memoryLimitBytes: 6 * GB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, install: "boss-man", launcher: true },
+          "boss-man-proxy-1": { memoryBytes: 70 * MB, memoryLimitBytes: 256 * MB, logDriver: "local", logLimited: true, project: "boss-man", service: "proxy", install: "boss-man" },
+        },
+      },
+    });
+
+    const parsed = await t.svc.containerReadings();
+    expect(parsed).not.toBeNull();
+    // Any stray logBytes field is stripped by the parser.
+    expect("logBytes" in parsed!.containers["boss-man-server-blue"]!).toBe(false);
+
+    const hostFacts = hostFactsService({ db: t.db, imageContainers: () => t.svc.containerReadings() });
+    const synced = await hostFacts.sync();
+    expect(synced.facts["container.boss-man-server-blue.memoryBytes"]?.value).toBe(String(800 * MB));
+    expect(synced.facts["container.boss-man-server-blue.memoryLimitBytes"]?.value).toBe(String(2 * GB));
+    expect(synced.facts["container.boss-man-server-blue.logLimitBytes"]?.value).toBe(String(10 * MB));
+    expect(synced.facts["container.boss-man-runner-acme.memoryBytes"]?.value).toBe(String(2 * GB));
+    expect(Object.keys(synced.facts).filter((k) => k.endsWith(".logBytes"))).toEqual([]);
+
+    const health = await dataHealthService(t.db, {
+      statfs: () => ({ bavail: 50 * 1024 ** 2, blocks: 100 * 1024 ** 2, bsize: 1024 }),
+      containers: () => hostFacts.containers(),
+      imageInstall: () => true,
+    }).read();
+    expect(health.memoryMissing).toBeNull();
+    expect(health.memory?.totalBytes).toBe(800 * MB + 250 * MB + 2 * GB + 70 * MB);
+    expect(health.memory?.noLogLimit).toEqual(["boss-man-db-1"]);
+    expect(health.memory?.logSizeNotMeasured).toBe(true);
+
+    // If the updater briefly restarts (connection refused), containerReadings keeps the last good snapshot.
+    t.setUpdaterDown(true);
+    const cached = await t.svc.containerReadings();
+    expect(cached).toEqual(parsed);
   });
 });

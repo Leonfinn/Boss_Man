@@ -495,6 +495,28 @@ describe("memory by container part (BOS-4108)", () => {
     const measured = await setup({ containers: async () => [{ name: "bm-server-1", part: "server", memoryBytes: 1 * MB, memoryLimitBytes: null, logBytes: 0, logLimitBytes: 10 * MB }] });
     expect((await measured.svc.read()).memoryMissing).toBeNull();
   });
+
+  it("reports memory by part on an image install, names uncapped logs even with logBytes null, and flags logSizeNotMeasured (BOS-4655)", async () => {
+    const readings: ContainerReading[] = [
+      { name: "boss-man-server-blue", part: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: null, logLimitBytes: 10 * MB, logLimited: true },
+      { name: "boss-man-db-1", part: "database", memoryBytes: 300 * MB, memoryLimitBytes: null, logBytes: null, logLimitBytes: null, logLimited: false },
+      { name: "boss-man-runner-acme", part: "runner", memoryBytes: 2 * GB, memoryLimitBytes: 6 * GB, logBytes: null, logLimitBytes: 10 * MB, logLimited: true },
+      { name: "boss-man-proxy-1", part: "other", memoryBytes: 80 * MB, memoryLimitBytes: 256 * MB, logBytes: null, logLimitBytes: null, logLimited: true },
+      { name: "boss-man-updater", part: "other", memoryBytes: 60 * MB, memoryLimitBytes: 256 * MB, logBytes: null, logLimitBytes: 10 * MB, logLimited: true },
+    ];
+    const { svc } = await setup({ containers: async () => readings, imageInstall: () => true });
+    const h = await svc.read();
+    expect(h.memoryMissing).toBeNull();
+    expect(h.memory).not.toBeNull();
+    expect(h.memory!.totalBytes).toBe(900 * MB + 300 * MB + 2 * GB + 80 * MB + 60 * MB);
+    expect(h.memory!.noLogLimit).toEqual(["boss-man-db-1"]);
+    expect(h.memory!.logSizeNotMeasured).toBe(true);
+    const by = Object.fromEntries(h.memory!.parts.map((p) => [p.key, p]));
+    expect(by.server).toMatchObject({ label: "Server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB });
+    expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB, memoryLimitBytes: null });
+    expect(by["runner:boss-man-runner-acme"]).toMatchObject({ label: "Runner boss-man-runner-acme", memoryBytes: 2 * GB, memoryLimitBytes: 6 * GB });
+    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 140 * MB, memoryLimitBytes: 512 * MB });
+  });
 });
 
 describe("where the used space goes (BOS-3455)", () => {

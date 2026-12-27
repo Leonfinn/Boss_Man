@@ -71,7 +71,7 @@ import { selfDeployService } from "./services/self-deploy.js";
 import { buildNtfyRouteReader, releaseWatchService } from "./services/release-watch.js";
 import { deployWaitService } from "./services/deploy-wait.js";
 import { readUpdateChain } from "./services/update-chain.js";
-import { hostFactsService, OWNER_FACTS } from "./services/host-facts.js";
+import { hostFactsService, OWNER_FACTS, type ImageContainersReport } from "./services/host-facts.js";
 import { gitTokenActionsProbe } from "./services/owner-record.js";
 import { netguardAllowReport } from "./services/netguard-allow.js";
 import { deviceProfilesService } from "./services/device-profiles.js";
@@ -549,7 +549,9 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   // What each host says about itself (BOS-427), for the owner-card lint's R6 and the hand-apply cards' host line.
-  const hostFacts = hostFactsService({ dir: opts.deployerDir, db, now: opts.now, log: (m) => app.log.warn(m) });
+  // BOS-4655: on an image install (no host.json), falls back to the updater's per-container memory and log-limit readings.
+  let imageContainersLate: (() => Promise<ImageContainersReport | null>) | null = null;
+  const hostFacts = hostFactsService({ dir: opts.deployerDir, db, now: opts.now, imageContainers: () => (imageContainersLate ? imageContainersLate() : Promise.resolve(null)), log: (m) => app.log.warn(m) });
   // BOS-2336: Boss Man's own owner cards (raiseOwnerTodo) are checked against this host's reported facts before they go out.
   setOwnerTodoFacts(() => ownerSetupFacts(hostFacts));
   const deviceProfiles = deviceProfilesService(db);
@@ -2104,7 +2106,11 @@ export async function buildApp(opts: AppOptions) {
       if (!ceo) return;
       await scheduler.notify(ceo.id, { reason, note });
     },
+    onContainers: async () => {
+      await hostFacts.sync();
+    },
   });
+  imageContainersLate = () => releaseWatch.containerReadings();
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-4235: about 15 minutes after the owner presses "Done" on a go-live setup card whose step names a fact Boss Man can read

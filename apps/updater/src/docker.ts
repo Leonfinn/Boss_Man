@@ -37,6 +37,8 @@ export const ALLOWED_CALLS: readonly Allowed[] = [
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/exec$`), what: "create the fixed pg_dump command in the database container" },
   { method: "POST", pattern: /^\/exec\/[0-9a-f]{64}\/start$/, what: "run that command" },
   { method: "GET", pattern: /^\/exec\/[0-9a-f]{64}\/json$/, what: "read that command's exit code" },
+  // BOS-4655: one-shot memory usage reading for containers of this install (checked by ours() first).
+  { method: "GET", pattern: new RegExp(`^/containers/${ID}/stats\\?stream=false&one-shot=true$`), what: "read one container's memory usage once (BOS-4655)" },
 ];
 
 export class DockerError extends Error {
@@ -148,11 +150,23 @@ export type ContainerInfo = {
   Created?: string;
   RestartCount?: number;
   Config: { Labels: Record<string, string> | null; Image?: string; Env?: string[] | null };
-  HostConfig?: { LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
+  HostConfig?: { Memory?: number; LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
   State: { Status?: string; Running?: boolean; ExitCode?: number; OOMKilled?: boolean; StartedAt?: string; FinishedAt?: string; Health?: { Status?: string } };
   NetworkSettings?: { Networks?: Record<string, { Aliases?: string[] | null }> };
 };
 export type ImageInfo = { Id: string; Architecture?: string; RepoDigests?: string[] };
+/** BOS-4655: the memory fields Docker returns for GET /containers/{id}/stats?stream=false&one-shot=true. */
+export type ContainerStats = {
+  memory_stats?: {
+    usage?: number;
+    limit?: number;
+    stats?: {
+      inactive_file?: number;
+      total_inactive_file?: number;
+      cache?: number;
+    };
+  };
+};
 
 export type DockerOptions = { installLabel: string; volume: string; network: string; /** Networks the swap may attach containers to. */ networks?: string[]; /** Named volumes a colour may mount. */ volumes?: string[]; socketBind?: string; /** Named volumes only the launcher may mount (BOS-1227): its data, key folder and the updater's state folder. */ launcherVolumes?: string[] };
 
@@ -225,6 +239,26 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
         if (info) out.push(info);
       }
       return out;
+    },
+    /** BOS-4655: every container carrying this install's label (compose services, colours, launcher, runners, guards, updater). */
+    async listOurs(): Promise<ContainerInfo[]> {
+      const filters = encodeURIComponent(JSON.stringify({ label: [`${labelKey}=${labelValue}`] }));
+      const r = await call("GET", `/containers/json?all=1&filters=${filters}`);
+      const rows = r.status === 200 ? (json<{ Id: string }[]>(r) ?? []) : fail(r, "Listing the containers failed");
+      const out: ContainerInfo[] = [];
+      for (const row of rows) {
+        const info = await inspectOurs(row.Id);
+        if (info) out.push(info);
+      }
+      return out;
+    },
+    /** BOS-4655: one-shot stats reading of a container of this install (never streams, never touches another install). */
+    async stats(id: string): Promise<ContainerStats | null> {
+      await ours(id);
+      const r = await call("GET", `/containers/${encodeURIComponent(id)}/stats?stream=false&one-shot=true`);
+      if (r.status === 404) return null;
+      if (r.status !== 200) fail(r, "Reading the container's memory usage failed");
+      return json<ContainerStats>(r);
     },
     async stop(id: string, graceSeconds: number) {
       await ours(id);

@@ -44,6 +44,7 @@ test("the allow-list is exactly these calls (941a)", () => {
     "POST create the fixed pg_dump command in the database container",
     "POST run that command",
     "GET read that command's exit code",
+    "GET read one container's memory usage once (BOS-4655)",
   ]);
 });
 
@@ -52,7 +53,7 @@ describe("calls outside the list never reach the socket", () => {
   const docker = dockerClient(transport, opts);
   test("every kind of reach the swap or an attacker would want is refused by the guard itself", async () => {
     // The guard function is not exposed: only these named methods exist, each of which goes through it.
-    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stop", "tagImage", "wait"]);
+    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "listOurs", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stats", "stop", "tagImage", "wait"]);
     for (const [m, p] of [
       ["POST", "/containers/abc/kill"],
       ["POST", "/containers/abc/kill?signal=SIGKILL"],
@@ -73,6 +74,9 @@ describe("calls outside the list never reach the socket", () => {
       ["POST", "/commit"],
       ["POST", "/containers/abc/restart"],
       ["POST", "/containers/abc/pause"],
+      ["GET", "/containers/abc/stats"],
+      ["GET", "/containers/abc/stats?stream=true"],
+      ["GET", "/containers/abc/stats?stream=false"],
     ] as const) {
       const ok = ALLOWED_CALLS.some((a) => a.method === m && a.pattern.test(p));
       expect(ok, `${m} ${p}`).toBe(false);
@@ -82,10 +86,10 @@ describe("calls outside the list never reach the socket", () => {
 });
 
 describe("the label check", () => {
-  test("a container without this install's label is refused for start, remove, logs and wait; nothing is sent after the inspect", async () => {
+  test("a container without this install's label is refused for start, remove, logs, stats and wait; nothing is sent after the inspect", async () => {
     const { calls, transport } = fakeTransport(() => ({ json: theirs }));
     const docker = dockerClient(transport, opts);
-    for (const fn of [() => docker.start("zzz"), () => docker.remove("zzz"), () => docker.logs("zzz"), () => docker.wait("zzz", 1, 1)]) {
+    for (const fn of [() => docker.start("zzz"), () => docker.remove("zzz"), () => docker.logs("zzz"), () => docker.stats("zzz"), () => docker.wait("zzz", 1, 1)]) {
       expect((await refuse(fn())).code).toBe("docker_refused");
     }
     expect(calls.every((c) => c.method === "GET" && c.path === "/containers/zzz/json")).toBe(true);

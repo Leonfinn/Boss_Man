@@ -13,6 +13,7 @@ import { healSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./s
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
 import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, updatedMessage, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import type { UpdaterContainerReadings } from "./container-readings.js";
 import type { ComposeLogCaps } from "./log-caps.js";
 import type { Watchman } from "./watch.js";
 
@@ -35,6 +36,10 @@ export type MoveDeps = {
   logCaps?: () => ComposeLogCaps | null;
   /** BOS-4126: refreshes the cached compose log-cap snapshot after moves. */
   refreshLogCaps?: () => Promise<void>;
+  /** BOS-4655: read-only cached per-container memory and log-limit snapshot for GET /status. */
+  containerReadings?: () => UpdaterContainerReadings | null;
+  /** BOS-4655: refreshes the cached per-container readings snapshot after moves. */
+  refreshContainerReadings?: () => Promise<void>;
 };
 
 /** The release the install runs now: the live colour's label once a swap has run, else what was last recorded, else the setting. */
@@ -135,6 +140,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
     state.fail(err);
   } finally {
     await deps.refreshLogCaps?.().catch(() => undefined);
+    await deps.refreshContainerReadings?.().catch(() => undefined);
   }
 }
 
