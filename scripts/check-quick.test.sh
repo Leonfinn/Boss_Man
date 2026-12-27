@@ -919,8 +919,16 @@ case "${COMPOSE_STUB:-}" in
 esac
 S
 chmod +x "$repo/scripts/check-compose.sh"
+# BOS-4867: script tests read changed files outside the packages too, so a branch that changes no scripts/*.mjs still runs
+# the scripts/*.test.mjs files that name a changed file by its repo path on a code line: a comment-only mention or a file
+# inside a package stays out, and a scripts/*.mjs change still runs them all. The real ci-no-bail test and workflow are here.
+mkdir -p "$repo/.github/workflows"
+cp "$here/../.github/workflows/ci.yml" "$repo/.github/workflows/ci.yml"
+cp "$here/ci-no-bail.test.mjs" "$repo/scripts/"
+printf '%s\n' '// .github/workflows/ci.yml only in a comment' >"$repo/scripts/comment-workflow.test.mjs"
+printf '%s\n' 'import { readFileSync } from "node:fs"; readFileSync(new URL("../apps/server/src/q.ts", import.meta.url), "utf8");' >"$repo/scripts/reads-package.test.mjs"
 # The stub belongs to the base, as the real script does: commit it on main and move origin/main with it.
-g checkout -q main; g add -A; g commit -q -m "stub check-compose"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q main; g add -A; g commit -q -m "stub check-compose and script tests"; g update-ref refs/remotes/origin/main HEAD
 g checkout -q -B compose origin/main; commit docker-compose.yml
 run 0 "compose: valid files" env
 logged "check-compose" "compose: validator runs for docker-compose.yml"
@@ -931,8 +939,18 @@ run 0 "compose: tools missing" env COMPOSE_STUB=missing
 grep -q "^SKIP  compose and workflow validation" "$t/out" || fail "compose: no SKIP line: $(cat "$t/out")"
 g checkout -q -B wf origin/main; commit .github/workflows/ci.yml
 run 0 "workflow" env; logged "check-compose" "workflow change runs the validator"
+logged "node --test scripts/ci-no-bail.test.mjs" "a hand run runs the script test naming the changed workflow"
+grep -q "^PASS  script tests (1: scripts/ci-no-bail.test.mjs)" "$t/out" || fail "workflow script test PASS line: $(cat "$t/out")"
+notlogged "comment-workflow.test.mjs" "a script test naming the changed workflow only in a comment stays out"
+notlogged "reads-package.test.mjs" "a script test naming a file inside a package stays out"
+run 0 "workflow in a queued check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+logged "node --test scripts/ci-no-bail.test.mjs" "a queued check runs the script test naming the changed workflow"
+g checkout -q -B scriptmjs origin/main; commit scripts/helper.mjs
+run 0 "script mjs change" env
+logged "node --test scripts/ci-no-bail.test.mjs scripts/comment-workflow.test.mjs scripts/reads-package.test.mjs" "a scripts/*.mjs change still runs every script test"
 g checkout -q -B depl origin/main; commit deploy/truenas.yml
 run 0 "deploy yml" env; logged "check-compose" "deploy/*.yml change runs the validator"
+notlogged "node --test" "a change no script test names runs no script tests"
 g checkout -q -B nocompose origin/main; commit apps/web/src/q2.ts
 run 0 "no compose change" env; notlogged "check-compose" "unrelated change must not run the validator"
 
