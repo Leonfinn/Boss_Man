@@ -1,5 +1,5 @@
 {
-  "id": "e31e4ea8-b861-4710-8cf4-23a1960b050d",
+  "id": "3834a192-d59f-406a-ad44-014cfa6805ef",
   "prevId": "25689e62-dc85-4948-87aa-4c2d42046d14",
   "version": "7",
   "dialect": "postgresql",
@@ -1801,6 +1801,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "merge_base": {
+          "name": "merge_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "merge_base_tree": {
+          "name": "merge_base_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "state": {
           "name": "state",
@@ -9608,6 +9620,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "main_state_tree": {
+          "name": "main_state_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "ticket_cost_cap_micros": {
           "name": "ticket_cost_cap_micros",
           "type": "bigint",
@@ -10626,12 +10644,6 @@
         "read_head": {
           "name": "read_head",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "read_omitted": {
-          "name": "read_omitted",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

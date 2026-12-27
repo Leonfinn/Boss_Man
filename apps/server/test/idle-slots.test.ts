@@ -7,7 +7,7 @@ import type { RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { signedInOwner } from "./helpers/owner-session.js";
-import { agents, deploys, deployTargets, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, companies, deploys, deployTargets, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { HELD_AGENT } from "../src/services/fair-share.js";
 import type { Limits } from "../src/services/scheduler.js";
 import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOTHING_STARTABLE_REASON, URGENT_IDLE_REASON } from "../src/services/scheduler.js";
@@ -406,6 +406,61 @@ describe("free run slots offer idle agents their next ticket (BOS-615)", () => {
     expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(3);
     const [latest] = (await c.wakesOf(IDLE_AGENTS_REASON)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     expect(latest!.note).toContain("Held behind Zippy");
+  });
+
+  it("does not repeat while the check-queue start limit holds every waiting ticket and agents go idle or busy (BOS-4594)", async () => {
+    const c = (ctx = await setup());
+    const { ann, inReview } = await team(c);
+    const rex = await c.hire("Rex");
+    // Rex owes a review of Ann's ticket, so he is not idle yet.
+    const [annReview] = await c.db.insert(reviewRequests).values({ ticketId: inReview, kind: "code", reviewerAgentId: rex.id, round: 1 }).returning();
+    // The quick-check queue is at its limit (1 queued), so no ordinary new start can open (the 27 Dec shape).
+    await c.db.update(companies).set({ holdStartsQuickChecksQueued: 1 }).where(eq(companies.id, c.company.id));
+    const queued = await c.db
+      .insert(checkJobs)
+      .values({ companyId: c.company.id, projectId: c.project.id, ticketId: inReview, kind: "pre_review", scope: "quick", state: "queued", commit: "a".repeat(40), tree: "a".repeat(40) })
+      .returning({ id: checkJobs.id });
+    await c.working("Unassigned work", ann.id, 0, { systemState: "ready", assigneeAgentId: null });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    // Agents go busy (Rex owes a review again) and idle (he finishes it) several times: the lists are the same and
+    // no new start can open, so no second prompt goes out within the 2-hour floor.
+    for (let i = 0; i < 3; i++) {
+      await c.db.update(reviewRequests).set({ status: i % 2 === 0 ? "changes_requested" : "pending", decidedAt: null }).where(eq(reviewRequests.id, annReview!.id));
+      expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+      await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.id, annReview!.id));
+      expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    }
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    // New unassigned work that can start is still worth telling the CEO about at once.
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    await c.working("Another unassigned", ann.id, 0, { systemState: "ready", assigneeAgentId: null });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(2);
+    // Starts open again (the quick-check queue clears): ask afresh while an agent is idle.
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    await c.db.update(checkJobs).set({ state: "done" }).where(eq(checkJobs.id, queued[0]!.id));
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(3);
+  });
+
+  it("does not repeat when the only unassigned work is parked on purpose and only the idle set changes (BOS-4594)", async () => {
+    const c = (ctx = await setup());
+    const { ann, inReview } = await team(c);
+    const rex = await c.hire("Rex");
+    const [annReview] = await c.db.insert(reviewRequests).values({ ticketId: inReview, kind: "code", reviewerAgentId: rex.id, round: 1 }).returning();
+    const parked = await c.working("Parked unassigned", ann.id, 0, { systemState: "ready", assigneeAgentId: null, stateNote: "Parked until next week" });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    // Rex finishes his review and is idle too; the only unassigned ticket is still parked, so no fresh prompt.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.id, annReview!.id));
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    // Unpark it: now an idle agent could take it, so the CEO is asked at once.
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
+    await c.db.update(tickets).set({ stateNote: null }).where(eq(tickets.id, parked));
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(2);
   });
 
   it("is not asked when no unassigned work waits, even with an idle agent and a free slot (BOS-3248)", async () => {

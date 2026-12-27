@@ -5,8 +5,9 @@
 //
 // Everything here comes from records Boss Man already keeps:
 //   - server switches: one "takeover" merge_line row per company each time a server takes charge (merge-line.ts)
-//   - merge attempts restarted by a switch: the "attempt" rows the resume-after-a-switch pass writes, whose `by`
-//     begins with RESTARTED_ATTEMPT_PREFIX (sweeps.ts resumeMergesOnPromotion, DR-026)
+//   - merge checks restarted by a switch: a ticket whose merge check was running when a takeover happened and which
+//     had to run a different job afterwards. A merge only waiting for a place in the merge queue at the switch, and a
+//     check that carried on (reused, same jobId), are not counted: neither lost a check. BOS-4868.
 //   - update holds: one update_holds row per hold, kept after the hold itself is gone (update-hold-history.ts); the
 //     minutes a day held new starts is the UNION of the intervals of holds that belong to an update: runner updates
 //     ("update"), the build of a new image ("building", even when the build fails), and wrap-ups tied to a server or
@@ -27,8 +28,8 @@ export const UPDATE_IMPACT_SHOW_DAYS = 14;
 export const UPDATE_IMPACT_KEEP_DAYS = 30;
 /** A server's row for one company's daily figures lives under this key, followed by the company id. */
 export const UPDATE_IMPACT_KEY = "update_impact_days:";
-/** The `by` the resume-after-a-switch pass writes on an `attempt` row (BOS-1399/DR-026). */
-export const RESTARTED_ATTEMPT_PREFIX = "Boss Man (the server restarted";
+/** Bump when the counting rule changes so days stored under an older rule are recounted at once (BOS-4868). */
+export const UPDATE_IMPACT_RULE_VERSION = 2;
 /** Stored rows are recomputed at most this often when read, so today's figures stay current without a write per poll. */
 export const REFRESH_EVERY_MS = 5 * 60_000;
 /** The event text update-hold-history.ts records when a hold released new work at its hard cap; counting stops there. */
@@ -46,11 +47,13 @@ export type UpdateImpactDay = {
   runnerUpdates: number;
   /** Minutes new run starts were held by an update hold, overlapping holds counted once. */
   heldMinutes: number;
-  /** Merge attempts the resume-after-a-switch pass restarted. */
+  /** Merge checks running when a server switch took over that had to be run again. */
   restartedMerges: number;
 };
 
-type Stored = { refreshedAt: string; days: UpdateImpactDay[] };
+type Stored = { refreshedAt: string; ruleVersion?: number; days: UpdateImpactDay[] };
+type LineDetail = { event?: unknown; passed?: unknown; jobId?: unknown; reused?: unknown };
+type LineRow = { at: Date; detail: LineDetail };
 type HoldInterval = { start: number; end: number };
 type HoldRow = { startedAt: Date; endedAt: Date | null; kind: string; reason: string; events: { at: string; text: string }[] };
 
@@ -130,6 +133,58 @@ function isDay(v: unknown): v is UpdateImpactDay {
   return typeof d.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.day) && ["serverUpdates", "runnerUpdates", "heldMinutes", "restartedMerges"].every((k) => typeof d[k] === "number" && Number.isFinite(d[k]));
 }
 
+/**
+ * BOS-4868: whether this ticket's merge check was running at the takeover and had to be run again before the next
+ * takeover. Only merge-line events matter: check_started means a check was running; check_queued, attempt, restacked,
+ * an ended attempt or a finished check ends that state. A check_queued/check_started carrying the job already running
+ * (reused: true or the same jobId) is the check carrying on, not ending it, and its check_started is backdated to the
+ * job's original start (merge-rounds.ts, started(job)), so it may sort before the reused row. After the takeover, only
+ * a check_queued/check_started for a different job than the one running at the takeover means it had to run again; a
+ * reused or same-job row means it carried on, so the switch is not to blame for anything that happens later either.
+ * `rerun` is written after the re-run has ended (merge-rounds.ts), so it is ignored in both loops: the re-run's own
+ * check_queued, check_started and check_ended rows already give the state.
+ */
+export function mergeCheckRestarted(events: LineRow[], takeoverAt: number, nextTakeoverAt: number | null): boolean {
+  const at = (r: LineRow) => r.at.getTime();
+  let running = false;
+  let runningJobId: string | null = null;
+  for (const r of events) {
+    if (at(r) >= takeoverAt) break;
+    const event = r.detail.event;
+    if (event === "check_started") {
+      running = true;
+      runningJobId = typeof r.detail.jobId === "string" ? r.detail.jobId : null;
+    } else if (event === "check_queued") {
+      const carriedOn = r.detail.reused === true || (runningJobId !== null && r.detail.jobId === runningJobId);
+      if (!carriedOn) {
+        running = false;
+        runningJobId = null;
+      }
+    } else if (event === "check_ended" || event === "merged" || event === "left" || event === "attempt_failed" || event === "restacked" || event === "attempt") {
+      running = false;
+      runningJobId = null;
+    }
+  }
+  if (!running) return false;
+  for (const r of events) {
+    const t = at(r);
+    if (t <= takeoverAt) continue;
+    if (nextTakeoverAt !== null && t >= nextTakeoverAt) break;
+    const event = r.detail.event;
+    if (event === "check_queued" || event === "check_started") {
+      if (r.detail.reused === true) return false;
+      if (runningJobId !== null && r.detail.jobId === runningJobId) return false;
+      return true;
+    }
+    if (event === "check_ended") {
+      if (r.detail.passed === true || r.detail.passed === false) return false;
+      continue;
+    }
+    if (event === "merged" || event === "left" || event === "attempt_failed") return false;
+  }
+  return false;
+}
+
 export function updateImpactService(db: Db, now: () => Date = () => new Date()) {
   function keyFor(companyId: string) {
     return `${UPDATE_IMPACT_KEY}${companyId}`;
@@ -140,7 +195,7 @@ export function updateImpactService(db: Db, now: () => Date = () => new Date()) 
     const v = row?.value as Partial<Stored> | undefined;
     if (!v || !Array.isArray(v.days)) return null;
     const days = v.days.filter(isDay).slice().sort((a, b) => a.day.localeCompare(b.day));
-    return { refreshedAt: typeof v.refreshedAt === "string" ? v.refreshedAt : "", days };
+    return { refreshedAt: typeof v.refreshedAt === "string" ? v.refreshedAt : "", ruleVersion: typeof v.ruleVersion === "number" ? v.ruleVersion : 0, days };
   }
 
   async function writeStored(companyId: string, days: UpdateImpactDay[]): Promise<UpdateImpactDay[]> {
@@ -151,7 +206,7 @@ export function updateImpactService(db: Db, now: () => Date = () => new Date()) 
       .filter((d) => d.day >= cutoff && d.day <= today)
       .sort((a, b) => a.day.localeCompare(b.day))
       .slice(-UPDATE_IMPACT_KEEP_DAYS);
-    const value: Stored = { refreshedAt: now().toISOString(), days: kept };
+    const value: Stored = { refreshedAt: now().toISOString(), ruleVersion: UPDATE_IMPACT_RULE_VERSION, days: kept };
     await db.insert(settings).values({ key: keyFor(companyId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
     return kept;
   }
@@ -163,17 +218,42 @@ export function updateImpactService(db: Db, now: () => Date = () => new Date()) 
     const byDay = new Map<string, UpdateImpactDay>();
     for (let d = fromDay; d <= toDay; d = addDays(d, 1)) byDay.set(d, blank(d));
 
-    // Server switches and the merges a switch restarted: merge_line rows of this company.
+    // Server switches and the merge checks a switch interrupted: merge_line rows of this company. One day of rows
+    // after the window is read too, so a check started again after midnight still belongs to the switch before it.
+    const tailEnd = new Date(to.getTime() + DAY_MS);
     const rows = await db
-      .select({ at: activity.at, detail: activity.detail })
+      .select({ ticketId: activity.ticketId, at: activity.at, detail: activity.detail })
       .from(activity)
-      .where(and(eq(activity.companyId, companyId), eq(activity.kind, "merge_line"), gte(activity.at, from), lt(activity.at, to)));
+      .where(and(eq(activity.companyId, companyId), eq(activity.kind, "merge_line"), gte(activity.at, from), lt(activity.at, tailEnd)));
+    const takeoverTimes: number[] = [];
+    const byTicket = new Map<string, LineRow[]>();
     for (const r of rows) {
-      const d = byDay.get(dayKey(r.at));
-      if (!d) continue;
-      const e = r.detail as { event?: unknown; by?: unknown };
-      if (e.event === "takeover") d.serverUpdates++;
-      else if (e.event === "attempt" && typeof e.by === "string" && e.by.startsWith(RESTARTED_ATTEMPT_PREFIX)) d.restartedMerges++;
+      const e = r.detail as LineDetail;
+      if (e.event === "takeover") {
+        takeoverTimes.push(r.at.getTime());
+        if (r.at >= from && r.at < to) {
+          const d = byDay.get(dayKey(r.at));
+          if (d) d.serverUpdates++;
+        }
+        continue;
+      }
+      if (!r.ticketId) continue;
+      const list = byTicket.get(r.ticketId);
+      if (list) list.push({ at: r.at, detail: e });
+      else byTicket.set(r.ticketId, [{ at: r.at, detail: e }]);
+    }
+    takeoverTimes.sort((a, b) => a - b);
+    for (let i = 0; i < takeoverTimes.length; i++) {
+      const T = takeoverTimes[i]!;
+      if (T < from.getTime() || T >= to.getTime()) continue;
+      const next = i + 1 < takeoverTimes.length ? takeoverTimes[i + 1]! : null;
+      let restarted = 0;
+      for (const events of byTicket.values()) {
+        events.sort((a, b) => a.at.getTime() - b.at.getTime());
+        if (mergeCheckRestarted(events, T, next)) restarted++;
+      }
+      const d = byDay.get(dayKey(new Date(T)));
+      if (d) d.restartedMerges += restarted;
     }
 
     // Update holds are server-wide: one row per hold, kept after the hold's settings row is gone. A hold that began
@@ -218,8 +298,12 @@ export function updateImpactService(db: Db, now: () => Date = () => new Date()) 
   async function recent(companyId: string, days = UPDATE_IMPACT_SHOW_DAYS): Promise<UpdateImpactDay[]> {
     const today = dayKey(now());
     let stored = await readStored(companyId);
-    const stale = !stored || !stored.refreshedAt || now().getTime() - Date.parse(stored.refreshedAt) > REFRESH_EVERY_MS;
-    if (stale) stored = { refreshedAt: now().toISOString(), days: await refresh(companyId) };
+    const stale =
+      !stored ||
+      stored.ruleVersion !== UPDATE_IMPACT_RULE_VERSION ||
+      !stored.refreshedAt ||
+      now().getTime() - Date.parse(stored.refreshedAt) > REFRESH_EVERY_MS;
+    if (stale) stored = { refreshedAt: now().toISOString(), ruleVersion: UPDATE_IMPACT_RULE_VERSION, days: await refresh(companyId) };
     const byDay = new Map((stored?.days ?? []).map((d) => [d.day, d]));
     const out: UpdateImpactDay[] = [];
     for (let i = days - 1; i >= 0; i--) {

@@ -1,7 +1,7 @@
 // Boss Man's v1 data model (docs/02-architecture.md). Every company-owned row carries
 // company_id; cross-company links exist only through engagements.
 import { sql } from "drizzle-orm";
-import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type ChatgptSaved, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -266,6 +266,8 @@ export const runners = pgTable("runners", {
     folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+    /** BOS-4721: when the folder sizes were read (a report without folders keeps them, so diskCheckedAt may be newer); absent on rows saved before this was kept. */
+    foldersReadAt?: string;
   }>(),
   /**
    * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
@@ -286,6 +288,10 @@ export const runners = pgTable("runners", {
   agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
   /** BOS-4616: why this runner is not starting Google's agy at all, whatever its sign-in; null while it does. The sign-in state above keeps its last real answer. */
   agyStopReason: text("agy_stop_reason"),
+  /** BOS-4885: what this runner last said about its ChatGPT sign-in; null until it says anything. The login itself is only ever on the runner. */
+  chatgptSignin: jsonb("chatgpt_signin").$type<ChatgptSaved>(),
+  /** BOS-4885: the account the owner signed this runner in for. */
+  chatgptFundingSourceId: uuid("chatgpt_funding_source_id").references((): AnyPgColumn => fundingSources.id, { onDelete: "set null" }),
   createdAt: createdAt(),
 });
 
@@ -386,6 +392,8 @@ export const projects = pgTable("projects", {
   mainStateSince: timestamp("main_state_since", { withTimezone: true }),
   /** The commit on the default branch that the gate last found red (or green). */
   mainStateCommit: text("main_state_commit"),
+  /** BOS-4943: the git tree of mainStateCommit when known from a non-carried merge or main check; null otherwise. */
+  mainStateTree: text("main_state_tree"),
   /** Default spend ceiling per ticket across all its runs (R53). */
   ticketCostCapMicros: micros("ticket_cost_cap_micros"),
   /** Starred projects show under Projects in the sidebar. */
@@ -832,6 +840,10 @@ export const ticketDependencies = pgTable(
     untilReason: text("until_reason"),
     /** BOS-3480: when the waiting ticket's assignee was woken once, at the blocker's merge, to confirm an "until done" link. */
     doneConfirmWokenAt: timestamp("done_confirm_woken_at", { withTimezone: true }),
+    /** BOS-4383: who made the link: "manual" (a person or agent), "overlap_hold" / "remerge_hold" (Boss Man's own ordering holds), or null when the maker is unknown (made before this column and no hold record claims it, or an older server's link kept when unsure). Hold links from before the column are stamped by the attribution sweep step (attributeLegacyHoldLinks) from their hold record. */
+    origin: text("origin"),
+    /** BOS-4383: when the link was made; null on links that predate this column. */
+    createdAt: timestamp("created_at", { withTimezone: true }),
   },
   (t) => [
     check(
@@ -1090,8 +1102,8 @@ export const fundingSources = pgTable("funding_sources", {
   signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
-   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
-   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   * time (the reset the provider gave), or, when it gave none, until the next probe (30 minutes, then doubling up to
+   * 12 hours, BOS-4630). After it passes, the held wakes start spread out. Null: never used up, or a clean run since ended the hold.
    */
   usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
   /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
@@ -1689,6 +1701,10 @@ export const checkJobs = pgTable(
     scope: text("scope").notNull().default("full"),
     commit: text("commit").notNull(),
     tree: text("tree").notNull(),
+    /** BOS-4943: the merge-queue base commit (prep.targetSha, HEAD^1 of the prepared merge commit) for merge jobs built by prepare(); null for pre-review jobs, lifted pre-review jobs, and older rows. */
+    mergeBase: text("merge_base"),
+    /** BOS-4943: the git tree of mergeBase when stacked on a merge-queue member (train.treeOf(base)); null on main (where main's commit SHA is already stable) or for un-narrowed jobs, so restart rebuilds of identical code still reuse the job. */
+    mergeBaseTree: text("merge_base_tree"),
     state: text("state").notNull().default("queued"),
     /** 0 urgent, 1 normal (see check-gate.ts checkPriority); lower goes first within a kind. */
     priority: integer("priority").notNull().default(1),
@@ -2642,6 +2658,8 @@ export const activity = pgTable(
     index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
     // BOS-4289: undelivered nudges and chain-cut wakes, read by every sweep pass (alertUndeliveredQuestions) and per-run prompts.
     index("activity_undelivered_message").on(t.companyId, t.at).where(sql`${t.kind} = 'undelivered_message'`),
+    // BOS-4383: attributeLegacyHoldLinks reads a ticket's hold and dependency rows to stamp old links without a maker.
+    index("activity_hold_links").on(t.ticketId, t.at).where(sql`${t.kind} in ('overlap_hold', 'dependency')`),
   ],
 );
 
