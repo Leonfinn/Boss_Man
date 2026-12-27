@@ -292,6 +292,36 @@ describe("merge train landings (BOS-1366)", () => {
     expect(c.git.seen.filter((s) => s.phase === "finish").every((s) => !!s.expectBase)).toBe(true);
   });
 
+  it("records each merge-queue base on check_jobs and updates it when a ticket ahead drops out and the copy behind rebuilds on a new base (BOS-4943)", async () => {
+    const c = await setup();
+    const mainStart = c.git.main;
+    const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
+    await approveInOrder(c, [a, b, d]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 3)).toBe(true);
+
+    const initial = await c.db.select().from(checkJobs).orderBy(asc(checkJobs.queuedAt));
+    const jobA = initial.find((j) => j.ticketId === a)!;
+    const jobB = initial.find((j) => j.ticketId === b)!;
+    const jobC1 = initial.find((j) => j.ticketId === d)!;
+    // Each stacked merge job records its exact merge-queue base (main for A, A's prepared commit for B, B's prepared commit for C).
+    expect(jobA.mergeBase).toBe(mainStart);
+    expect(jobB.mergeBase).toBe(jobA.commit);
+    expect(jobC1.mergeBase).toBe(jobB.commit);
+
+    // B fails its check and drops out of the merge queue; C must restack onto A and its new check job must record A's commit as mergeBase.
+    const stop = c.runJobs((has, who) => who === "B" || (who === "C" && has.includes("B")));
+    expect(await c.outcome(b)).toBe("verify_failed");
+    expect([await c.outcome(a), await c.outcome(d)]).toEqual(["merged", "merged"]);
+    stop();
+
+    const cJobs = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, d)).orderBy(asc(checkJobs.enqueuedAt));
+    const cPassed = cJobs.find((j) => j.state === "passed")!;
+    expect(cPassed).toBeDefined();
+    expect(cPassed.commit).not.toBe(jobC1.commit);
+    expect(cPassed.mergeBase).toBe(jobA.commit);
+    expect(cPassed.mergeBase).not.toBe(jobB.commit);
+  });
+
   it("the unproven cap (BOS-3859): C gets no seat and no check while A and B are both unproven, then is checked on A and B and lands in order", async () => {
     const c = await setup({ unprovenCap: 2 });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];

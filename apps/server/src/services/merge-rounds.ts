@@ -391,7 +391,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const uncompiled = o.oom ? null : await unansweredCompileFailure(prep.tree, command);
         const { job, reused } = uncompiled
           ? { job: uncompiled, reused: "failed" as const }
-          : await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
+          : await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, mergeBase: prep.targetSha || null, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // A recorded result ran before this attempt, so only its queued and ended rows are written, now.
         const recorded = reused === "passed" || reused === "failed";
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
@@ -510,7 +510,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const fresh = await prepare(undefined, { commit: prep.commit, tree: prep.tree }).catch(() => null);
             if (fresh?.status === "branch_moved") return fresh;
             if (fresh?.status === "prepared" && fresh.tree !== cur.tree && fresh.carry?.ok === false) {
-              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree });
+              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree, mergeBase: fresh.targetSha || null });
               // null: a runner claimed the job meanwhile, so it runs on the old tree and finish decides, as before.
               if (moved) {
                 ref.prep = fresh;
@@ -524,7 +524,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             // BOS-1413: a commit made while the check waited for a slot: the queued job is dropped and nothing is merged.
             if (fresh?.status === "branch_moved") return fresh;
             if (fresh?.status === "prepared" && fresh.tree !== cur.tree) {
-              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree });
+              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree, mergeBase: fresh.targetSha || null });
               // null: a runner claimed the job meanwhile, so it runs on the old tree and "finish" decides.
               if (moved) {
                 prep = fresh;

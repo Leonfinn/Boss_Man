@@ -656,4 +656,35 @@ describe("check queue", () => {
     expect(await s.q.failedJobs(OTHER_RUNNER, ticketId)).toEqual([]);
     await s.close();
   });
+
+  // BOS-4943: mergeBase is stored only for merge jobs created from prepare(), never for pre_review jobs or lifted pre_review jobs.
+  it("stores mergeBase only on merge jobs and leaves it null on pre_review and lifted pre_review jobs (BOS-4943)", async () => {
+    const s = await setup();
+    const baseSha = "a".repeat(40);
+    const mergeJob = (await s.req({ tree: "mb1", kind: "merge", mergeBase: baseSha })).job;
+    expect(mergeJob.mergeBase).toBe(baseSha);
+
+    const preJob = (await s.req({ tree: "mb2", kind: "pre_review", scope: "quick", mergeBase: baseSha })).job;
+    expect(preJob.mergeBase).toBeNull();
+
+    // A queued full pre_review job lifted to merge keeps its own branch commit, so mergeBase must stay null.
+    const tId = await s.ticket();
+    const queuedPre = (await s.req({ ticketId: tId, tree: "mb3", kind: "pre_review", scope: "full" })).job;
+    expect(queuedPre.mergeBase).toBeNull();
+    const lifted = await s.q.enqueue({
+      companyId: s.companyId,
+      projectId: s.projectId,
+      ticketId: tId,
+      kind: "merge",
+      scope: "full",
+      commit: queuedPre.commit,
+      tree: "mb3",
+      mergeBase: baseSha,
+    });
+    expect(lifted.reused).toBe("live");
+    expect(lifted.job.id).toBe(queuedPre.id);
+    expect(lifted.job.kind).toBe("merge");
+    expect(lifted.job.mergeBase).toBeNull();
+    await s.close();
+  });
 });

@@ -107,6 +107,8 @@ export type EnqueueInput = {
   scope?: CheckScope;
   commit: string;
   tree: string;
+  /** BOS-4943: the merge-queue base commit (`prep.targetSha`) for merge jobs built by `prepare()`; ignored for pre-review jobs and never set when lifting a queued pre-review job. */
+  mergeBase?: string | null;
   command?: string | null;
   priority?: number;
   fixesMain?: boolean;
@@ -306,6 +308,8 @@ export function checkQueue(db: Db) {
       // merge reuses as "live", never having been scanned with the owner's list. No row means it was claimed: fall through and
       // queue a fresh merge job, which the gate dispatches with the list.
       if (input.kind === "merge" && live.kind !== "merge" && live.state === "queued") {
+        // BOS-4943: leave mergeBase null on a lifted pre-review job — its commit is still the ticket's own branch commit
+        // (which may be a merge of origin/main), not a merge-queue commit built by prepare().
         const [lifted] = await db
           .update(checkJobs)
           .set({ kind: "merge", fixesMain: live.fixesMain || !!input.fixesMain })
@@ -343,6 +347,7 @@ export function checkQueue(db: Db) {
         scope,
         commit: input.commit,
         tree: input.tree,
+        mergeBase: input.kind === "merge" ? (input.mergeBase ?? null) : null,
         command: input.command ?? null,
         priority: input.priority ?? 1,
         fixesMain: input.fixesMain ?? false,
@@ -360,8 +365,12 @@ export function checkQueue(db: Db) {
    * guarded on state = 'queued': a job a runner has claimed is never changed under it (null then). The place in line (queuedAt)
    * stays. Nothing here pushes; "finish" still needs the tree to equal the checked one.
    */
-  async function retarget(jobId: string, to: { commit: string; tree: string }): Promise<CheckJob | null> {
-    const [row] = await db.update(checkJobs).set({ commit: to.commit, tree: to.tree }).where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge"))).returning();
+  async function retarget(jobId: string, to: { commit: string; tree: string; mergeBase?: string | null }): Promise<CheckJob | null> {
+    const [row] = await db
+      .update(checkJobs)
+      .set({ commit: to.commit, tree: to.tree, mergeBase: to.mergeBase ?? null })
+      .where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
+      .returning();
     return row ?? null;
   }
 
