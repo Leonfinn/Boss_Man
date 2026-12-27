@@ -2,7 +2,7 @@
 // one Node process with --disable-sigusr1 --import tsx and ignores SIGUSR1 without opening Node's debugger
 // or exiting. Also exercises scripts/image-tests.sh's sigusr1_watch detection against real signalled Nodes.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,10 +15,41 @@ const repoRoot = path.resolve(runnerDir, "../..");
 const fixtureRel = "test/fixtures/sigusr1-entry.ts";
 const started: ChildProcess[] = [];
 
-afterEach(() => {
-  for (const c of started.splice(0)) {
-    if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+/** Kills the whole process group of a detached child (so tsx's inner Node never leaks). */
+function killProcessGroup(c: ChildProcess): void {
+  if (c.pid) {
+    try {
+      process.kill(-c.pid, "SIGKILL");
+      return;
+    } catch (e: unknown) {
+      if ((e as NodeJS.ErrnoException).code === "ESRCH") return;
+    }
   }
+  if (c.exitCode === null && c.signalCode === null) {
+    try {
+      c.kill("SIGKILL");
+    } catch {
+      // already exited
+    }
+  }
+}
+
+afterEach(async () => {
+  const list = started.splice(0);
+  for (const c of list) killProcessGroup(c);
+  await Promise.all(
+    list.map((c) =>
+      c.exitCode !== null || c.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 2_000);
+            c.once("exit", () => {
+              clearTimeout(t);
+              resolve();
+            });
+          }),
+    ),
+  );
 });
 
 /** Reads the top-level exec-form JSON CMD array from apps/runner/Dockerfile (ignoring indented HEALTHCHECK CMD). */
@@ -29,9 +60,9 @@ function readDockerfileCmd(): string[] {
   return JSON.parse(lines[0]!.trim().slice("CMD ".length)) as string[];
 }
 
-/** Spawns a runner command from apps/runner (the image's WORKDIR) with piped stdio. */
+/** Spawns a runner command from apps/runner (the image's WORKDIR) in its own process group. */
 function spawnEntry(bin: string, args: string[], env: NodeJS.ProcessEnv = process.env) {
-  const child = spawn(bin, args, { cwd: runnerDir, env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(bin, args, { cwd: runnerDir, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   started.push(child);
   let stdout = "";
   let stderr = "";
@@ -84,7 +115,7 @@ describe("runner entry points start with --disable-sigusr1 and ignore SIGUSR1 (B
     await control.waitUntil(() => /Debugger listening/.test(control.stderr()), "control Debugger listening line");
     expect(control.stderr()).toMatch(/Debugger listening/);
     const baseline = Date.now() - t0;
-    control.child.kill("SIGKILL");
+    killProcessGroup(control.child);
 
     // Protected: the current Dockerfile CMD (["node", "--disable-sigusr1", "--import", "tsx", "src/main.ts"]),
     // pointed at the same fixture entry. (The exact CMD array is pinned by the next test so this one always
@@ -133,6 +164,9 @@ describe("runner entry points start with --disable-sigusr1 and ignore SIGUSR1 (B
     const imageTests = readFileSync(path.join(repoRoot, "scripts/image-tests.sh"), "utf8");
     expect(imageTests).toContain(`node ${flagsStr} src/canary-main.ts`);
     expect(imageTests).toContain(`node ${flagsStr} src/fence-probe-main.ts`);
+    expect(imageTests).toContain(`docker exec "$c" bash -c 'kill -USR1 "$1"' _ "$pid"`);
+    expect(imageTests).toContain(`docker exec "$c" bash -c 'kill -0 "$1"' _ "$pid"`);
+    expect(imageTests).not.toMatch(/docker exec "\$c" kill\b/);
 
     for (const file of ["src/main.ts", "src/claude-pack-main.ts", "src/canary-main.ts", "src/fence-probe-main.ts"]) {
       const src = readFileSync(path.join(runnerDir, file), "utf8");
@@ -152,12 +186,13 @@ describe("runner entry points start with --disable-sigusr1 and ignore SIGUSR1 (B
         const kerr = path.join(work, `kerr-${Math.random().toString(36).slice(2)}.txt`);
         const script = [
           "set -euo pipefail",
+          "set -m",
           'source "$1"',
           'log="$2"; kerr="$3"; shift 3',
           ': >"$log"',
           '"$@" >"$log" 2>&1 &',
           "pid=$!",
-          'cleanup_p() { kill -KILL "$pid" 2>"$kerr" || true; wait "$pid" 2>"$kerr" || true; }',
+          'cleanup_p() { set +m; kill -KILL -- -"$pid" 2>"$kerr" || kill -KILL "$pid" 2>"$kerr" || true; wait "$pid" 2>"$kerr" || true; }',
           "trap cleanup_p EXIT",
           "i=0",
           'while ((i++ < 150)); do grep -qF ready "$log" && break; sleep 0.1; done',
@@ -194,6 +229,64 @@ describe("runner entry points start with --disable-sigusr1 and ignore SIGUSR1 (B
       const stopped = runWatch(["node", "--inspect-port=0", "-e", 'process.on("SIGUSR1", () => process.exit(1)); process.stdout.write("ready\\n"); setInterval(() => {}, 60_000);']);
       expect(stopped.status).toBe(1);
       expect(stopped.stderr).toContain("SIGUSR1 stopped the process");
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it("test_sigusr1 in-container bash commands work with only plain-image coreutils (no procps kill/ps on PATH)", async () => {
+    const imageTests = readFileSync(path.join(repoRoot, "scripts/image-tests.sh"), "utf8");
+    const fnBody = imageTests.match(/^test_sigusr1\(\) \{[\s\S]*?^\}/m)?.[0];
+    expect(fnBody).toBeDefined();
+    const execCount = fnBody!.match(/docker exec "\$c"/g)?.length ?? 0;
+    const snippets = [...fnBody!.matchAll(/docker exec "\$c" bash -c '([^']+)'/g)].map((m) => m[1]!);
+    expect(execCount).toBe(4);
+    expect(snippets).toHaveLength(execCount);
+
+    const work = mkdtempSync(path.join(tmpdir(), "bm-sigusr1-plain-"));
+    try {
+      const minBin = path.join(work, "bin");
+      mkdirSync(minBin);
+      const resolveBin = (name: string) => {
+        const p = ["/usr/bin/" + name, "/bin/" + name].find((c) => existsSync(c));
+        if (!p) throw new Error(`missing ${name}`);
+        return p;
+      };
+      symlinkSync(resolveBin("cat"), path.join(minBin, "cat"));
+      symlinkSync(resolveBin("tr"), path.join(minBin, "tr"));
+
+      const marker = `plain-image-${Math.random().toString(36).slice(2)}`;
+      const p = spawnEntry("node", ["--inspect-port=0", ...RUNNER_NODE_FLAGS, fixtureRel, marker]);
+      await p.waitUntil(() => p.stdout().includes("ready\n"), "plain-image ready line");
+
+      const bashBin = resolveBin("bash");
+      const plainEnv = { PATH: minBin };
+      const runInPlain = (script: string, args: string[] = []) =>
+        spawnSync(bashBin, ["-c", script, "_", ...args], { env: plainEnv, encoding: "utf8" });
+
+      // Confirm kill is strictly the bash builtin (no external kill binary on PATH).
+      const killType = runInPlain("type -t kill; ! type -P kill");
+      expect(killType.status).toBe(0);
+      expect(killType.stdout.trim()).toBe("builtin");
+
+      // Execute all four verbatim docker-exec snippets from test_sigusr1 against the running Node.
+      const discover = runInPlain(snippets[0]!.replace("src/main.ts", marker));
+      expect(discover.status).toBe(0);
+      expect(discover.stdout.trim()).toBe(String(p.child.pid));
+
+      const cmdline = runInPlain(snippets[1]!, [String(p.child.pid)]);
+      expect(cmdline.status).toBe(0);
+      expect(` ${cmdline.stdout} `).toContain(" --disable-sigusr1 ");
+
+      const sendSig = runInPlain(snippets[2]!, [String(p.child.pid)]);
+      expect(sendSig.status).toBe(0);
+
+      p.child.stdin!.write("ping\n");
+      await p.waitUntil(() => p.stdout().includes("pong\n"), "pong after plain-image SIGUSR1");
+      expect(p.stderr()).not.toMatch(/Debugger listening/);
+
+      const alive = runInPlain(snippets[3]!, [String(p.child.pid)]);
+      expect(alive.status).toBe(0);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

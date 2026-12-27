@@ -105,6 +105,9 @@ test_sigusr1() {
     sleep 0.2
   done
   [[ -n "$ready" ]] || fail "the runner did not reach its main loop within 45s: $(tail -10 <<<"$logs")"
+  # Note for docker exec commands here: they can only use what the plain runner image has.
+  # The plain runner image has no kill or ps (procps) unless add-ons are built, so use bash
+  # builtins (e.g. `bash -c 'kill …'`) and /proc + coreutils (cat, tr) rather than external procps binaries.
   # Find every Node process running src/main.ts inside the container and signal it as uid 1000 (the same
   # user as an agent's command). Must be exactly one Node process (no tsx CLI wrapper) started with --disable-sigusr1.
   pids_out="$(docker exec "$c" bash -c '
@@ -116,7 +119,7 @@ test_sigusr1() {
       cmd="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
       case "$cmd" in *"src/main.ts"*) found+=("$pid");; esac
     done
-    ((${#found[@]})) && printf "%s\n" "${found[@]}"
+    if ((${#found[@]})); then printf "%s\n" "${found[@]}"; fi
   ')" || fail "could not inspect runner processes inside $c"
   local -a pids=()
   while IFS= read -r line; do [[ -n "$line" ]] && pids+=("$line"); done <<<"$pids_out"
@@ -128,12 +131,12 @@ test_sigusr1() {
     *" --disable-sigusr1 "*) ;;
     *) fail "runner pid $pid was not started with --disable-sigusr1: $cmdline" ;;
   esac
-  docker exec "$c" kill -USR1 "$pid" || fail "could not send SIGUSR1 to runner pid $pid"
+  docker exec "$c" bash -c 'kill -USR1 "$1"' _ "$pid" || fail "could not send SIGUSR1 to runner pid $pid"
   sigusr1_container_logs() { docker logs "$c" 2>&1; }
   sigusr1_container_alive() { [[ "$(docker inspect --format '{{.State.Running}}' "$c")" == true ]]; }
   sigusr1_watch sigusr1_container_logs sigusr1_container_alive 30 \
     || fail "runner SIGUSR1 check failed; logs:"$'\n'"$(docker logs "$c" 2>&1 | tail -15)"
-  docker exec "$c" kill -0 "$pid" || fail "runner pid $pid is no longer running after SIGUSR1"
+  docker exec "$c" bash -c 'kill -0 "$1"' _ "$pid" || fail "runner pid $pid is no longer running after SIGUSR1"
   say "sigusr1 ok (runner pid $pid ignored SIGUSR1, no debugger opened, stayed up)"
 }
 

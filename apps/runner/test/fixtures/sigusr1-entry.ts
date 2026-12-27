@@ -1,6 +1,6 @@
 // Fixture entry point for apps/runner/test/sigusr1-start.test.ts (BOS-4628):
 // imports sigusr1.ts first (just like main.ts, claude-pack-main.ts and canary-main.ts),
-// announces "ready", then answers "ping" lines on stdin with "pong" until stdin closes.
+// announces "ready", then answers "ping" lines on stdin with "pong" until told "quit" or killed.
 import "../../src/sigusr1.js";
 import { createInterface } from "node:readline";
 
