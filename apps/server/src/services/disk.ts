@@ -8,7 +8,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
 import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { closeClearedCard } from "./card-validity.js";
-import { dataHealthService, scratchNames, type BackupsReport, type DockerDf } from "./data-health.js";
+import { dataHealthService, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
  * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
@@ -29,6 +29,17 @@ const DISK_TOTAL_PREFIX = "runner_disk_total:";
 function sameDisk(a: number | null | undefined, b: number | null | undefined): boolean {
   if (!a || !b || a <= 0 || b <= 0) return false;
   return Math.abs(a - b) / Math.max(a, b) <= SAME_DISK_TOLERANCE;
+}
+
+/** BOS-4911: resolve scratch folder owners only within one company, so a disk alert card can never leak another company's tickets or agents. */
+async function companyScratchNames(db: Db, ids: string[], companyId: string): Promise<Map<string, { name: string; isTicket: boolean }>> {
+  if (!ids.length) return new Map();
+  const titled = await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, companyId)));
+  const people = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(inArray(agents.id, ids), eq(agents.companyId, companyId)));
+  return new Map<string, { name: string; isTicket: boolean }>([
+    ...titled.map((t): [string, { name: string; isTicket: boolean }] => [t.id, { name: t.title, isTicket: true }]),
+    ...people.map((a): [string, { name: string; isTicket: boolean }] => [a.id, { name: `${a.name}'s runs with no ticket`, isTicket: false }]),
+  ]);
 }
 
 type OpencodePruneFailureStep = "reclaim" | "remove" | "unknown";
@@ -191,7 +202,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 : (await db.select({ name: companies.name, cap: companies.diskCapBytes }).from(companies).where(eq(companies.id, target.companyId)))[0];
             if (targetCompany) {
               const biggest = [...target.scratch].filter((s) => s.bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 2);
-              const named = await scratchNames(db, biggest.map((b) => b.ticketId), target.companyId);
+              const named = await companyScratchNames(db, biggest.map((b) => b.ticketId), target.companyId);
               const names = biggest.map((b) => {
                 const who = named.get(b.ticketId);
                 return `${who?.isTicket ? `"${who.name}"` : (who?.name ?? b.ticketId)} (${gb(b.bytes)})`;
