@@ -153,6 +153,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/Notifications.tsx": "Notifications",
   // The "Other places to send alerts" card on the Notifications page (BOS-2199).
   "components/AlertDestinations.tsx": "Notifications",
+  // Signing in with ChatGPT, on an OpenAI subscription's card (BOS-4885).
+  "components/ChatgptAccount.tsx": "Funding",
   "pages/Plan.tsx": "Plan",
   // The Search page (BOS-2378); its first field is the Open tickets only tick box (BOS-2477).
   "pages/Search.tsx": "Search",
