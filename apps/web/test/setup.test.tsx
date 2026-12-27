@@ -498,8 +498,17 @@ describe("the What pays for the CEO picker sets a fitting program and model (BOS
       const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
       await waitFor(() => expect(select.options.length).toBe(sources.length + 1));
       fireEvent.change(select, { target: { value: sourceId } });
-      await waitFor(() => expect(writes).toHaveLength(1));
-      expect(writes[0]).toEqual({ fundingSourceId: sourceId, ...want });
+      const picked = sources.find((s) => s.id === sourceId)!;
+      if (picked.kind !== "subscription") {
+        // BOS-4861: an unset CEO picking a pay-as-you-go account confirms first, then saves with confirmFunding.
+        expect(writes).toHaveLength(0);
+        fireEvent.click(await screen.findByRole("button", { name: `Confirm and use ${picked.name}` }));
+        await waitFor(() => expect(writes).toHaveLength(1));
+        expect(writes[0]).toEqual({ fundingSourceId: sourceId, ...want, confirmFunding: true });
+      } else {
+        await waitFor(() => expect(writes).toHaveLength(1));
+        expect(writes[0]).toEqual({ fundingSourceId: sourceId, ...want });
+      }
       cleanup();
     }
     // Back to Claude from a Codex CEO on an OpenAI account: the program changes to Claude Code and the old model is cleared.
@@ -573,13 +582,34 @@ describe("the What pays for the CEO picker confirms a move to pay as you go and 
         if (init?.method === "PATCH") {
           const body = JSON.parse(String(init.body)) as Record<string, unknown>;
           writes.push(body);
-          if (patch) return patch(body, writes.length);
-        }
-        return { ok: true };
-      },
-    });
-    render(<Setup companies={[{ ...company, agents: [ceo] }]} go={() => {}} onChanged={() => {}} />);
+              if (patch) return patch(body, writes.length);
+            }
+            return { ok: true };
+          },
+        });
+    return render(<Setup companies={[{ ...company, agents: [ceo] }]} go={() => {}} onChanged={() => {}} />);
   }
+
+  it("asks again before pay as you go after the owner picks Not set (plan, then Not set, then a pay-as-you-go account)", async () => {
+    const writes: Array<Record<string, unknown>> = [];
+    const view = renderPicker([plan, payg], ceoWith({ fundingSourceId: "plan" }), writes);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(3));
+    // Picking "Not set" clears the CEO's account at once, so the picker no longer sees the plan.
+    fireEvent.change(select, { target: { value: "" } });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({ fundingSourceId: null });
+    view.rerender(<Setup companies={[{ ...company, agents: [ceoWith({ fundingSourceId: null })] }]} go={() => {}} onChanged={() => {}} />);
+    // Picking a pay-as-you-go account must still ask, with no plan name to show and no write.
+    fireEvent.change(select, { target: { value: "payg" } });
+    const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
+    expect(confirm.textContent).toContain("charged per use");
+    expect(confirm.textContent).not.toContain("null");
+    expect(writes).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Leave the CEO's account as it is" }));
+    expect(writes).toHaveLength(1);
+    expect(select.value).toBe("");
+  });
 
   it("asks in plain words before moving from a plan to pay as you go; Leave keeps the plan and Confirm saves with confirmFunding", async () => {
     const writes: Array<Record<string, unknown>> = [];
@@ -604,14 +634,17 @@ describe("the What pays for the CEO picker confirms a move to pay as you go and 
   });
 
   it("shows the same confirmation when the server answers 409 confirm_payg, and only then sends confirmFunding", async () => {
+    // The client's list is behind: it thinks the CEO is already on a pay-as-you-go account, so it sends without
+    // asking, and the server (which knows the plan) answers 409 with the plain-words confirmation instead.
+    const stalePayg = { id: "stale-plan", name: "Claude Max", kind: "api_payg", provider: "anthropic", loginEnvs: ["ANTHROPIC_API_KEY"] };
     const writes: Array<Record<string, unknown>> = [];
-    renderPicker([payg], ceoWith({ fundingSourceId: "gone-plan" }), writes, (body, n) =>
+    renderPicker([stalePayg, payg], ceoWith({ fundingSourceId: "stale-plan" }), writes, (body, n) =>
       n === 1
         ? new Response(JSON.stringify({ error: "confirm_payg", message: "This moves the agent from the plan Claude Max to Anthropic API key, which is paid for per use. Save again to confirm.", from: "Claude Max", to: "Anthropic API key" }), { status: 409, headers: { "content-type": "application/json" } })
         : { ok: true },
     );
     const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
-    await waitFor(() => expect(select.options.length).toBe(2));
+    await waitFor(() => expect(select.options.length).toBe(3));
     fireEvent.change(select, { target: { value: "payg" } });
     const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
     expect(writes).toHaveLength(1);
@@ -629,16 +662,20 @@ describe("the What pays for the CEO picker confirms a move to pay as you go and 
     const gatewaySelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
     await waitFor(() => expect(gatewaySelect.options.length).toBe(3));
     fireEvent.change(gatewaySelect, { target: { value: "gw" } });
+    expect(gatewayWrites).toHaveLength(0);
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm and use OpenRouter gateway" }));
     await waitFor(() => expect(gatewayWrites).toHaveLength(1));
-    expect(gatewayWrites[0]).toEqual({ fundingSourceId: "gw", agentKind: "claude", model: "claude-opus-4-5" });
+    expect(gatewayWrites[0]).toEqual({ fundingSourceId: "gw", agentKind: "claude", model: "claude-opus-4-5", confirmFunding: true });
     cleanup();
     const keyWrites: Array<Record<string, unknown>> = [];
     renderPicker([gateway, routerKey], ceoWith({ fundingSourceId: null }), keyWrites);
     const keySelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
     await waitFor(() => expect(keySelect.options.length).toBe(3));
     fireEvent.change(keySelect, { target: { value: "rk" } });
+    expect(keyWrites).toHaveLength(0);
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm and use OpenRouter key" }));
     await waitFor(() => expect(keyWrites).toHaveLength(1));
-    expect(keyWrites[0]).toEqual({ fundingSourceId: "rk", agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" });
+    expect(keyWrites[0]).toEqual({ fundingSourceId: "rk", agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4", confirmFunding: true });
   });
 });
 

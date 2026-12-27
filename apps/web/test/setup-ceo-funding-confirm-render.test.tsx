@@ -53,14 +53,15 @@ afterAll(async () => {
 });
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-const pageHtml = (toName: string, fromName: string) => {
+const pageHtml = (toName: string, fromName: string | null) => {
   const confirm = renderToStaticMarkup(<PaygConfirm toName={toName} fromName={fromName} onConfirm={() => undefined} onLeave={() => undefined} />);
-  return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main class="main"><section class="card" style="max-width:720px;display:flex;flex-direction:column;gap:14px"><div class="field" style="max-width:420px"><label for="pick">The CEO runs on</label><select id="pick"><option>${fromName}</option><option selected>${toName}</option></select>${confirm}</div></section></main></div></body></html>`;
+  return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main class="main"><section class="card" style="max-width:720px;display:flex;flex-direction:column;gap:14px"><div class="field" style="max-width:420px"><label for="pick">The CEO runs on</label><select id="pick"><option>${fromName ?? "Not set"}</option><option selected>${toName}</option></select>${confirm}</div></section></main></div></body></html>`;
 };
 
-// A normal name and a stated long free-text fixture: a 60-character unbreakable name plus a long sentence.
-const cases = [
+// Normal names, no plan name to show (after "Not set", BOS-4861 review), and a stated long free-text fixture.
+const cases: Array<{ name: string; toName: string; fromName: string | null }> = [
   { name: "default", toName: "Anthropic API key", fromName: "Claude Max" },
+  { name: "no-plan", toName: "Anthropic API key", fromName: null },
   { name: "long", toName: `Paid per use account ${"x".repeat(60)} Ltd.`, fromName: "Claude Max plan shared across the whole team with a long descriptive name" },
 ];
 
@@ -102,8 +103,10 @@ for (const engine of ["chromium", "webkit"] as const) {
             });
             expect(m.text).toContain("charged per use");
             expect(m.text).toContain("you pay for each use");
-            expect(m.text).toContain(`from ${c.fromName} to ${c.toName}`);
-            expect(m.buttons).toEqual([`Confirm and use ${c.toName}`, `Leave the CEO on ${c.fromName}`]);
+            const leaveLabel = c.fromName ? `Leave the CEO on ${c.fromName}` : "Leave the CEO's account as it is";
+            if (c.fromName) expect(m.text).toContain(`from ${c.fromName} to ${c.toName}`);
+            else expect(m.text).toContain(`Confirm to use ${c.toName} for the CEO, or leave the CEO's account as it is.`);
+            expect(m.buttons).toEqual([`Confirm and use ${c.toName}`, leaveLabel]);
             expect(m.buttons).toHaveLength(2);
             // The block and both choices stay inside the field and the page, and no button is cut off.
             for (const b of m.buttonBoxes) {
@@ -116,7 +119,7 @@ for (const engine of ["chromium", "webkit"] as const) {
             expect(m.scrolls).toBe(false);
             // The text also stays inside the card's padding, not just its border (BOS-3552; docs/28).
             expect(await page.evaluate(contentEdgeProblems, { boxSelector: ".card" })).toEqual([]);
-            if (scratch && c.name === "default") await page.screenshot({ path: path.join(scratch, `setup-ceo-funding-confirm-${engine}-${d.width}.png`), fullPage: true });
+            if (scratch && (c.name === "default" || c.name === "no-plan")) await page.screenshot({ path: path.join(scratch, `setup-ceo-funding-confirm-${c.name}-${engine}-${d.width}.png`), fullPage: true });
           }
         } finally {
           await page.close();

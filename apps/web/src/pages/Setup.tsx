@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, movesToPayAsYouGo, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, ApiError, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -657,18 +657,21 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
  * BOS-4861: the one confirmation shown before a move from a plan to a pay-as-you-go account, in plain words with one
  * way to confirm and one way to leave things as they are. Also drawn by the browser render test.
  */
-export function PaygConfirm({ toName, fromName, onConfirm, onLeave }: { toName: string; fromName: string; onConfirm: () => void; onLeave: () => void }) {
+export function PaygConfirm({ toName, fromName, onConfirm, onLeave }: { toName: string; fromName: string | null; onConfirm: () => void; onLeave: () => void }) {
   return (
     <div className="banner" role="group" aria-label="Confirm moving to pay as you go" data-testid="setup-ceo-funding-confirm" style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8, overflowWrap: "anywhere" }}>
       <p style={{ margin: 0 }}>
-        <strong>{toName}</strong> is charged per use: you pay for each use, not a fixed monthly plan. Confirm to move the CEO from {fromName} to {toName}, or leave the CEO on {fromName}.
+        <strong>{toName}</strong> is charged per use: you pay for each use, not a fixed monthly plan.{" "}
+        {fromName
+          ? `Confirm to move the CEO from ${fromName} to ${toName}, or leave the CEO on ${fromName}.`
+          : `Confirm to use ${toName} for the CEO, or leave the CEO's account as it is.`}
       </p>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <button type="button" className="btn primary" onClick={onConfirm}>
           Confirm and use {toName}
         </button>
         <button type="button" className="btn" onClick={onLeave}>
-          Leave the CEO on {fromName}
+          {fromName ? `Leave the CEO on ${fromName}` : "Leave the CEO's account as it is"}
         </button>
       </div>
     </div>
@@ -683,7 +686,7 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
   const sources = usePoll((signal) => api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState<{ fundingSourceId: string; body: Record<string, unknown>; fromName: string; toName: string } | null>(null);
+  const [pending, setPending] = useState<{ fundingSourceId: string; body: Record<string, unknown>; fromName: string | null; toName: string } | null>(null);
   const sourceList = Array.isArray(sources.data) ? sources.data : [];
   const fundingNode = <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />;
   const hintNode =
@@ -714,7 +717,7 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
         if (err instanceof ApiError && err.status === 409 && err.code === "confirm_payg") {
           const before = sourceList.find((s) => s.id === ceo.fundingSourceId) ?? null;
           const picked = sourceList.find((s) => s.id === fundingSourceId) ?? null;
-          setPending({ fundingSourceId, body, fromName: before?.name ?? "its current plan", toName: picked?.name ?? "this account" });
+          setPending({ fundingSourceId, body, fromName: before?.name ?? null, toName: picked?.name ?? "this account" });
           setError(null);
           return;
         }
@@ -739,10 +742,12 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
             return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
           })();
     const before = sourceList.find((s) => s.id === ceo.fundingSourceId) ?? null;
-    // BOS-4861: never move the CEO from a plan to pay-as-you-go without the owner's confirmation.
-    if (movesToPayAsYouGo(before, picked)) {
+    // BOS-4861: never move the CEO to pay-as-you-go without the owner's confirmation, unless the CEO is already on
+    // a pay-as-you-go account. Asking whenever it is not pay-as-you-go also covers "Not set", where the plan the
+    // CEO came off is no longer visible in the picker.
+    if (picked.kind !== "subscription" && !(before && before.kind !== "subscription")) {
       setError(null);
-      setPending({ fundingSourceId: picked.id, body, fromName: before!.name, toName: picked.name });
+      setPending({ fundingSourceId: picked.id, body, fromName: before?.name ?? null, toName: picked.name });
       return;
     }
     setPending(null);
