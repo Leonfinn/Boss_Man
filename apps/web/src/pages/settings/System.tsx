@@ -451,7 +451,7 @@ export function MemoryByPart({ memory, missing, staleSince }: { memory: ServerHe
   return (
     <li data-testid="health-memory">
       Memory in use by part ({readNote}; {memGb(memory.totalBytes)} in all{missingMemory.length ? ", partial" : ""}):{" "}
-      {parts.map((p) => `${p.label} ${memGb(p.memoryBytes)}${p.memoryLimitBytes !== null ? ` of ${memGb(p.memoryLimitBytes)} allowed` : ""}`).join(" · ")}
+      {parts.map((p) => `${p.label} ${memGb(p.memoryBytes)}${p.memoryLimitBytes !== null ? ` of ${memGb(p.memoryLimitBytes)} allowed` : ""}`).join(" · ")}.
       {missingMemory.length ? (
         <span className="error" data-testid="health-memory-partial"> Memory was not read for {missingMemory.join(", ")}, so the total leaves them out.</span>
       ) : null}

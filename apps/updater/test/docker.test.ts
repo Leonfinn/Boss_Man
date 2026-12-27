@@ -1,11 +1,13 @@
 // Design test 12 (part): the Docker client's allow-list. The list below is the whole of what the updater may ask Docker.
 // Adding a call to src/docker.ts without adding it here fails the first test: a new reach is a decision, not an accident.
+import http from "node:http";
+import path from "node:path";
 import { describe, expect, test } from "vitest";
 import type { UpdaterError } from "../src/config.js";
-import { ALLOWED_CALLS, assertSafeCreate, assertSafeServerCreate, demux, dockerClient, type ServerKind } from "../src/docker.js";
+import { ALLOWED_CALLS, assertSafeCreate, assertSafeServerCreate, demux, dockerClient, socketTransport, type ServerKind } from "../src/docker.js";
 import { packInstallerSpec } from "../src/pack.js";
 import { colourSpec, migrateSpec, updaterSpec, UPDATER_TMPFS, type SwapReady } from "../src/spec.js";
-import { swapConfig } from "./fake-daemon.js";
+import { swapConfig, tmpDir } from "./fake-daemon.js";
 import { fakeTransport, framed, sha, testConfig } from "./helpers.js";
 
 const cfg = testConfig();
@@ -251,5 +253,92 @@ describe("BOS-2925: the tag call is pinned to this release's image names and the
     expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-runner")}&tag=latest`)).toBe(false);
     expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-runner")}&tag=current&force=1`)).toBe(false);
     expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-other")}&tag=current`)).toBe(false);
+  });
+});
+
+describe("BOS-4655: socketTransport timeouts (idle default vs per-call total limit)", () => {
+  test("a slow image pull that keeps sending progress past the default timeout finishes cleanly", async () => {
+    const dir = tmpDir("socket-slow-pull");
+    const sock = path.join(dir, "docker.sock");
+    let chunksSent = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.startsWith("/images/create?fromImage=")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        const timer = setInterval(() => {
+          chunksSent++;
+          res.write(`${JSON.stringify({ status: "Downloading", chunk: chunksSent })}\n`);
+          if (chunksSent >= 12) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 40);
+        res.on("close", () => clearInterval(timer));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      // Default idle timeout is 200 ms, while the pull streams for ~480 ms (one progress line every 40 ms).
+      const docker = dockerClient(socketTransport(sock, 200), opts);
+      await docker.pull(`ghcr.io/example/boss-man-server@${sha("a")}`);
+      expect(chunksSent).toBe(12);
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  test("a completely silent call still times out at the default idle limit", async () => {
+    const dir = tmpDir("socket-idle");
+    const sock = path.join(dir, "docker.sock");
+    const srv = http.createServer((_req, _res) => {
+      // Never responds.
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const transport = socketTransport(sock, 120);
+      await expect(transport("GET", "/info", undefined)).rejects.toThrow(/Docker did not answer GET \/info/);
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  test("a trickling /stats call with a per-call timeoutMs still ends at its own total limit", async () => {
+    const dir = tmpDir("socket-trickle-stats");
+    const sock = path.join(dir, "docker.sock");
+    let resolveClosed: () => void = () => undefined;
+    const closed = new Promise<void>((r) => (resolveClosed = r));
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/containers/abc/json") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(ours));
+        return;
+      }
+      if (req.url === "/containers/abc/stats?stream=false&one-shot=true") {
+        res.writeHead(200, { "content-type": "application/json" });
+        const timer = setInterval(() => {
+          res.write(" ");
+        }, 25);
+        req.on("close", () => {
+          clearInterval(timer);
+          resolveClosed();
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const docker = dockerClient(socketTransport(sock, 60_000), opts);
+      await expect(docker.stats("abc", { timeoutMs: 120 })).rejects.toThrow(/Docker did not answer GET \/containers\/abc\/stats/);
+      await closed;
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

@@ -57,13 +57,15 @@ export type Transport = (method: string, path: string, body: unknown, opts?: { t
 export function socketTransport(socketPath: string, timeoutMs = 60_000): Transport {
   return (method, path, body, callOpts) =>
     new Promise((resolve, reject) => {
-      const limitMs = Math.max(1, callOpts?.timeoutMs ?? timeoutMs);
+      const hardTimeoutMs = callOpts?.timeoutMs !== undefined ? Math.max(1, callOpts.timeoutMs) : undefined;
+      const limitMs = hardTimeoutMs ?? Math.max(1, timeoutMs);
       const payload = body === undefined ? undefined : JSON.stringify(body);
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const done = (fn: () => void) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         fn();
       };
       const req = http.request(
@@ -75,8 +77,13 @@ export function socketTransport(socketPath: string, timeoutMs = 60_000): Transpo
           res.on("error", (err) => done(() => reject(err)));
         },
       );
-      const timer = setTimeout(() => req.destroy(new Error(`Docker did not answer ${method} ${path}`)), limitMs);
-      timer.unref();
+      // Only enforce a hard total-duration cap when the caller asks for one (such as one-shot /stats reads).
+      // Other calls (notably streaming image pulls) rely on the socket inactivity timeout above so long downloads
+      // that keep sending progress are never cut off at 60 s.
+      if (hardTimeoutMs !== undefined) {
+        timer = setTimeout(() => req.destroy(new Error(`Docker did not answer ${method} ${path}`)), hardTimeoutMs);
+        timer.unref();
+      }
       req.on("timeout", () => req.destroy(new Error(`Docker did not answer ${method} ${path}`)));
       req.on("error", (err) => done(() => reject(err)));
       if (payload) req.write(payload);
