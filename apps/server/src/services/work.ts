@@ -15,7 +15,8 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}), ...(recurSchedule ? { recurSchedule: recurSchedule as RecurSchedule, recurNextAt: recurNextAt?.toISOString() ?? null, recurPaused } : {}) };
 }
-import { addsUsabilityCriterion, boardWatchEnd, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { watchEndsFor } from "./watch-end.js";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -633,6 +634,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const reviewStage = t.systemState !== "review" || waitingOnOwner ? null : beingChecked.has(t.id) ? ("checking" as const) : heldBeforeReview.has(t.id) ? ("held_before_review" as const) : hold ? ("held" as const) : passed.has(t.id) || withPr.has(t.id) || merging.has(t.id) ? ("merging" as const) : ("awaiting_review" as const);
         return { waitingDecisionId, askedId, waitingOnOwner, hold, reviewStage };
       };
+      const watchingEnds = await watchEndsFor(db, rows.map((r) => r.t));
       const cards = rows.map(({ t, milestoneTarget }) => {
         const { waitingDecisionId, askedId, waitingOnOwner, hold, reviewStage } = laneSignals(t);
         return {
@@ -698,8 +700,12 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
-        // BOS-3119 / BOS-3949: also on a split-out check ticket, shared with the tickets MCP tool (boardWatchEnd) so Board and agents can't disagree.
-        watchEndsAt: boardWatchEnd(t, t.checksTicketId ? byId.get(t.checksTicketId) : undefined).endsAt?.toISOString() ?? null,
+        // BOS-3119 / BOS-3949 / BOS-4626: also on a split-out check ticket, from the same look-up the tickets MCP tool uses.
+        watchEndsAt: watchingEnds.get(t.id)?.endsAt?.toISOString() ?? null,
+        // BOS-4626: true when the date fell back to a default (no agent date and no criteria rule); the Board marks that.
+        ...(watchingEnds.get(t.id)?.endsAt && !watchingEnds.get(t.id)!.explicit ? { watchEndDefault: true } : {}),
+        // BOS-4626: when the watch began (go-live or merge), so the Board counts days from the real start.
+        ...((t.liveAt ?? t.mergedAt) ? { watchStartedAt: (t.liveAt ?? t.mergedAt)!.toISOString() } : {}),
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
@@ -865,9 +871,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           }
         }
       }
+      const monitorOutside = input.waitFor ? null : input.outside?.trim() || null;
       const [row] = await db
         .update(tickets)
-        .set({ monitorAt: input.at, monitorNote: note, ...(input.maxChecks ? { monitorMax: input.maxChecks } : {}), ...(!input.by && !t.monitorAt ? { monitorAttempts: 0 } : {}) })
+        .set({ monitorAt: input.at, monitorNote: note, monitorOutside, ...(input.maxChecks ? { monitorMax: input.maxChecks } : {}), ...(!input.by && !t.monitorAt ? { monitorAttempts: 0 } : {}) })
         .where(eq(tickets.id, ticketId))
         .returning();
       const [who] = input.by ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.by.agentId)) : [];
@@ -889,7 +896,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // BOS-3450: an event wait is the check too (its deadline passing clears monitorAt but leaves it open), so clearing ends it.
       const endedWait = await closeWaits(db, ticketId, "cleared by the agent", now());
       if (!t.monitorAt && !endedWait) return t;
-      const [row] = await db.update(tickets).set({ monitorAt: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
+      const [row] = await db.update(tickets).set({ monitorAt: null, monitorOutside: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
       await record(db, { companyId: t.companyId, agentId: by?.agentId, ticketId, kind: "monitor", summary: "Cleared the scheduled check", at: now() });
       return row!;
     },
@@ -1100,7 +1107,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "assigned", agentId: patch.byAgentId ?? undefined, summary: `Assigned to ${to?.name ?? "nobody"}`, at: now() });
         // BOS-2309: a check the old assignee booked was their plan, not the new assignee's: drop it, and the new assignee books their own.
         if (updated!.monitorAt) {
-          await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+          await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "monitor", summary: "Cleared the scheduled check: the ticket was reassigned", at: now() });
         }
       }

@@ -11,7 +11,8 @@ import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_
 import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
 import { isMainRerun } from "./main-rerun.js";
 import type { CheckBundleStore } from "./check-bundles.js";
-import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type SlotMachine } from "./check-queue.js";
+import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type SlotMachine } from "./check-queue.js";
+import { CANCELLED, lastLineLeft } from "./merge-line.js";
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
@@ -445,9 +446,9 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     return job;
   }
 
-  /** BOS-1757: the message recorded on a merge check whose ticket is no longer in review. */
+  /** BOS-1757 / BOS-4110: the messages recorded on an orphaned merge check whose ticket left review or whose merge was stopped. */
   const NEWER_COMMIT_TEXT = "A newer commit of this ticket was queued for checking, so this running merge check was stopped.";
-  const LEFT_REVIEW_TEXT ="The ticket left review, so its merge check was stopped.";
+  const LEFT_REVIEW_TEXT = "The ticket left review, so its merge check was stopped.";
 
   return {
     pump,
@@ -594,15 +595,26 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         forgetCode(job.id, true);
         await ended(job);
       }
-      // BOS-1757: a merge check (queued or running) whose ticket is no longer in review can't merge: sent back, GitHub bounce,
-      // cancelled, or moved by hand. The landing that waited on it normally stops it itself; this catches the rest (a landing
-      // lost to a restart, a CI stop that left the job running). Its slot frees at once and the next check starts.
-      const orphans = await db
-        .select({ id: checkJobs.id })
+      // BOS-1757 / BOS-4110: a merge check (queued or running) lives only while a landing owns it. Cancel any merge job
+      // whose ticket is no longer in review, or whose merge-line rows say it left with no approval or attempt since (any `to`:
+      // a stopped merge whose ticket stayed in review, or a ticket that went out and came back). The landing or cancel_merge
+      // normally stops it itself; this catches the rest (a landing lost to a restart, a race during cancel, a CI stop that
+      // left the job running). Its slot frees at once.
+      const openMerge = await db
+        .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, systemState: tickets.systemState })
         .from(checkJobs)
         .innerJoin(tickets, eq(tickets.id, checkJobs.ticketId))
-        .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]), ne(tickets.systemState, "review")));
-      for (const o of orphans) await cancelJob(o.id, LEFT_REVIEW_TEXT).catch(() => null);
+        .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+      for (const o of openMerge) {
+        if (o.systemState !== "review") {
+          await cancelJob(o.id, LEFT_REVIEW_TEXT).catch(() => null);
+          continue;
+        }
+        const left = await lastLineLeft(db, o.ticketId); // read just before the cancel, so a fresh attempt written meanwhile keeps its check
+        if (left) {
+          await cancelJob(o.id, left.to === CANCELLED ? MERGE_CANCELLED_CHECK_TEXT : LEFT_REVIEW_TEXT).catch(() => null);
+        }
+      }
       // BOS-1757: a running merge check for an older commit is stale once the same ticket has a later check queued or running
       // for a different commit (the branch moved on). The queue only drops queued jobs; stop the running one and free the slot.
       const liveMerge = await db

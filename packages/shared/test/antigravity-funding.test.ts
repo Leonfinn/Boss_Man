@@ -36,13 +36,20 @@ describe("Google subscription and the Antigravity harness", () => {
     expect(fundingComboError("api_payg", "google")).toMatch(/only be added as a subscription/);
   });
 
-  it("puts a model in the Gemini group or the partner group", () => {
-    expect(antigravityModelGroup("gemini-3-pro")).toBe("gemini");
+  it("puts Gemini and Claude/GPT models in their own group and returns null for unknown or unset models (fail safe)", () => {
+    expect(antigravityModelGroup("gemini-4-neon")).toBe("gemini");
+    expect(antigravityModelGroup("gemini-pro-orchestrator-argon")).toBe("gemini");
     expect(antigravityModelGroup("Gemini 3 Flash")).toBe("gemini");
-    expect(antigravityModelGroup("claude-sonnet-4-5")).toBe("partner");
+    expect(antigravityModelGroup("claude-opus-5-5")).toBe("partner");
+    expect(antigravityModelGroup("claude-sonnet-5-5")).toBe("partner");
     expect(antigravityModelGroup("gpt-oss-120b")).toBe("partner");
-    // agy's own default is a Gemini model.
-    expect(antigravityModelGroup(null)).toBe("gemini");
+    expect(antigravityModelGroup("gpt-5")).toBe("partner");
+    // Unknown or unset models have no known group so the scheduler holds them against every group's limits.
+    expect(antigravityModelGroup("mistral-large")).toBeNull();
+    expect(antigravityModelGroup("llama-4-scout")).toBeNull();
+    expect(antigravityModelGroup("")).toBeNull();
+    expect(antigravityModelGroup(null)).toBeNull();
+    expect(antigravityModelGroup(undefined)).toBeNull();
   });
 
   it("lists a Google connect row that saves no secret and is signed in to on Settings → Funding", () => {
@@ -56,11 +63,22 @@ describe("Google subscription and the Antigravity harness", () => {
 });
 
 describe("Antigravity protocol messages", () => {
-  it("accepts a reading with windows and refuses a left fraction over 1", () => {
-    const ok = { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [{ group: "gemini", window: "weekly", remainingFraction: 0.9, resetsAt: null }], readAt: "2026-12-03T18:00:00Z" };
+  it("accepts readings with known or future groups and refuses invalid group names or fractions over 1", () => {
+    const ok = {
+      type: "runner.antigravity",
+      version: "1.5.23",
+      signedIn: true,
+      windows: [
+        { group: "gemini", window: "weekly", remainingFraction: 0.9, resetsAt: null },
+        { group: "partner", window: "five_hour", remainingFraction: 1, resetsAt: null },
+        { group: "mistral_models", window: "weekly", remainingFraction: 0.75, resetsAt: "2026-12-15T11:36:49Z" },
+      ],
+      readAt: "2026-12-03T18:00:00Z",
+    };
     expect(RunnerEvent.safeParse(ok).success).toBe(true);
     expect(RunnerEvent.safeParse({ ...ok, signedIn: "unknown", windows: [], error: "x" }).success).toBe(true);
     expect(RunnerEvent.safeParse({ ...ok, windows: [{ ...ok.windows[0], remainingFraction: 1.2 }] }).success).toBe(false);
+    expect(RunnerEvent.safeParse({ ...ok, windows: [{ ...ok.windows[0], group: "Bad Group!" }] }).success).toBe(false);
   });
 
   it("carries the one-time code only on the sign-in code request", () => {
