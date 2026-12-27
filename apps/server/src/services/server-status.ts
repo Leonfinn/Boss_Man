@@ -290,7 +290,7 @@ const gib = (bytes: number) => Math.round((bytes / GIB) * 10) / 10;
  * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch + package store,
  * as the runner's hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
  * from an older runner). `scratch` is each ticket's kept-scratch size stored in runners.diskScratch (BOS-4051): its total, folder count and the folders
- * over the per-ticket ceiling; reported false when the runner has not stored any. `reported: false` when no report has arrived.
+ * over the per-ticket ceiling; reported false only when nothing has been stored (null), never for a stored empty list. `reported: false` when no report has arrived.
  */
 export function workspaceDiskView(
   runner: {
@@ -313,7 +313,7 @@ export function workspaceDiskView(
     workspacesGb: gib(runner.diskUsedBytes),
     readAt: runner.diskCheckedAt.toISOString(),
     ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
-    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. The stored per-ticket figure is kept scratch (see scratch); ticket working-copy sizes are counted only in workspacesGb.",
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. The stored per-ticket figure is kept scratch (see scratch); ticket working-copy sizes are counted only in workspacesGb and are not stored per ticket.",
     folders: f
       ? {
           note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not shown here.",
@@ -322,7 +322,7 @@ export function workspaceDiskView(
         }
       : null,
     scratch:
-      scratch && scratch.length
+      scratch
         ? {
             reported: true as const,
             totalBytes: scratchTotalBytes,

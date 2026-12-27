@@ -93,10 +93,15 @@ describe("server_status workspaceDisk section", () => {
     expect(scratch).not.toHaveProperty("totalBytes");
   });
 
+  it("gives a real 0 when the runner reported an empty kept-scratch list", async () => {
+    const { status } = await setup({ used: 10 * GIB, checkedAt: NOW, scratch: [] });
+    expect(status.workspaceDisk).toMatchObject({ scratch: { reported: true, totalBytes: 0, totalGb: 0, folderCount: 0, overCeiling: [] } });
+  });
+
   it("its note no longer says per-ticket sizes are not stored by the server", async () => {
     const { status } = await setup({ used: 10 * GIB, checkedAt: NOW });
     expect(status.workspaceDisk.note).not.toMatch(/per-ticket sizes are not stored/i);
-    expect(status.workspaceDisk.note).not.toMatch(/not stored/i);
+    expect(status.workspaceDisk.note).toContain("not stored per ticket");
     expect(status.workspaceDisk.note).toContain("kept scratch");
   });
 
