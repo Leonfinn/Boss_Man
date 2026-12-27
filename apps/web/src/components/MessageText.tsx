@@ -52,17 +52,24 @@ export function MessageText({ text, wikiCompanyId, ctx = {}, mark = (w) => w }: 
 export const visibleParts = (text: string) => piecesOf(text).flatMap((p) => linkPieces(p.text, {}).flatMap((x) => (x.kind === "text" || x.kind === "link" ? [x.text] : [])));
 
 /** One line for a thread list's preview: a fenced block reads as its command, never its ``` or language tag, and links show their words. */
-export const previewText = (text: string) => linkWords(piecesOf(text).map((p) => p.text).join(" ")).replace(/\s+/g, " ").trim();
+export const previewText = (text: string) =>
+  piecesOf(text)
+    .map((p) => (p.type === "command" ? p.text : linkWords(p.text)))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
 
 /** The same text for a feed preview, keeping its lines: fences become their command, and links show their words, never raw Markdown. */
 export const plainText = (text: string) =>
   piecesOf(text)
     .map((p) =>
-      linkWords(
-        linkPieces(p.text, {})
-          .map((x) => (x.kind === "image" ? x.alt : x.text))
-          .join(""),
-      ),
+      p.type === "command"
+        ? p.text
+        : linkWords(
+            linkPieces(p.text, {})
+              .map((x) => (x.kind === "image" ? x.alt : x.text))
+              .join(""),
+          ),
     )
     .join("\n")
     .trim();

@@ -223,6 +223,27 @@ describe("plan", () => {
     expect((await c.req("GET", `/api/companies/${c.company.id}/open-tickets`)).json()).toHaveLength(4);
   });
 
+  it("BOS-4167: a decision node on the Dependencies screen shows a page link's words, not raw Markdown", async () => {
+    const c = await setup();
+    const waiting = await c.ticket("Waits on a page-naming card");
+    const [d] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        question: "Read [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where) and answer.",
+        options: ["Yes"],
+        recommendedOption: "Yes",
+        context: { type: "question" },
+      })
+      .returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerDecisionId: d!.id });
+    const plan = (await c.req("GET", `/api/companies/${c.company.id}/plan`)).json();
+    const node = plan.nodes.find((n: { id: string }) => n.id === d!.id);
+    expect(node.title).toBe("Read Where the 253 GB goes and answer.");
+    expect(node.title).not.toContain("](#/wiki/");
+  });
+
   it("BOS-4167: the ticket page's open-card refs resolve a standalone ticket number, not one inside a wiki page address", async () => {
     const c = await setup();
     const done = await c.ticket("Where the 253 GB goes");

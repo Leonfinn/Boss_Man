@@ -22,4 +22,13 @@ describe("linkWords", () => {
     );
     expect(linkWords("![shot](/api/ticket-images/abc) and [file](/api/ticket-images/def)")).toBe("shot and file");
   });
+
+  it("leaves shell double brackets, including inside inline code and fenced blocks", () => {
+    const lines = ["if [[ -f /etc/app.env ]]; then", "[[ $x == 1 ]]", "grep '[[:space:]]'"];
+    for (const line of lines) {
+      expect(linkWords(line), line).toBe(line);
+      expect(linkWords(`Run \`${line}\` now.`), line).toBe(`Run \`${line}\` now.`);
+      expect(linkWords("```sh\n" + line + "\n```"), line).toBe("```sh\n" + line + "\n```");
+    }
+  });
 });
