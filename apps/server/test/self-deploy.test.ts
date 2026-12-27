@@ -4547,6 +4547,36 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     expect(await runnerOpen()).toHaveLength(0);
   });
 
+  // BOS-4751: the deploy card's "then update runners" queued a runner update that could not start because a merged
+  // scripts/update-runner.sh change was newer than the live server commit. Work must not be held for it and the owner
+  // must be told once, with the same reason the Updates panel shows.
+  it("with a merged update-runner.sh change newer than the live server: no wrap-up hold, and one plain notice with the ticket the panel names", async () => {
+    const { c, d } = await approved();
+    const [co] = await c.db.select().from(companies);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Earlier merge", number: 1700, mergeCommit: B, mergedAt: new Date("2026-11-10T16:50:00Z") });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Fix update-runner.sh", number: 1701, mergeCommit: C, mergedAt: new Date("2026-11-10T16:55:00Z"), touchesRunnerUpdate: true });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: B, new: B } }).onConflictDoUpdate({ target: settings.key, set: { value: { old: B, new: B } } });
+    await c.status({ id: d.id, target: "server", result: "deployed", from_commit: A, to_commit: B, ended: "2026-11-10T17:01:00Z", runner_changed: "true" });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const q = (await c.selfDeploy.overview()).runnerQueue!;
+    expect(q.blocked).toContain("BOS-1701 to go live");
+    expect(q.why).toBe(q.blocked);
+    const notices = async () => (await c.db.select().from(notifications)).filter((n) => n.title === "Runner update is waiting");
+    expect(await notices()).toHaveLength(1);
+    const body = (await notices())[0]!.body;
+    expect(body).toContain("BOS-1701 to go live");
+    expect(body).toContain("You don't need to do anything for the runner update");
+    await c.maintenance.step();
+    expect((await c.req("GET", "/api/maintenance")).json()).toMatchObject({ on: false });
+    vi.setSystemTime(new Date("2026-11-10T17:17:00Z"));
+    await hostTicks(c, "2026-11-10T17:17:00Z");
+    await c.selfDeploy.sync();
+    expect(await notices()).toHaveLength(1);
+  });
+
   it("is cancelled, with the reason, when the deploy is switched back", async () => {
     const { c, d } = await approved();
     await c.status({ id: d.id, target: "server", result: "rolled_back", message: "Switched back.", from_commit: B, to_commit: A, ended: "2026-11-10T17:02:00Z" });

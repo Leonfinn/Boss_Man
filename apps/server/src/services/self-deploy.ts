@@ -969,7 +969,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return { refusal: null, note: unsure ? `Boss Man couldn't confirm that ${unsure.ref}, a fix to the runner update itself, is live (${unsure.reason}), so the update went ahead anyway.` : null };
   }
 
-  async function runnerBlocker(a: Available | null): Promise<string | null> {
+  async function runnerBlocker(a: Available | null, opts: { ignoreTrial?: boolean } = {}): Promise<string | null> {
     // BOS-2554 (DR-076 A): a failed runner update holds every runner offer, automatic or queued, until it is diagnosed.
     // The owner's own press still raises its card (askAnyway), headed Held, and is answered with this reason.
     const held = await heldFor(db, "runner_update", a?.deployed);
@@ -985,7 +985,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (runnerCardHold(await getHold(db).catch(() => null))) return "a runner update is already waiting for runs to finish, so the runners can't be updated again until it has swapped them.";
     // BOS-1086: a server update waiting for the owner's answer does NOT block the runners. They are only ever built
     // from the version the server runs now (BOS-947), so a deploy still waiting is not in the image either way.
-    const trial = await trialState(a);
+    const trial = opts.ignoreTrial ? null : await trialState(a);
     if (trial) return `the server update is still in its ${trialWords(soakSeconds(a))} trial, so the runners can't be updated yet. Runners can be updated from ${clock(trial.endsAt)}.`;
     const wait = deployWait(s);
     if (wait && Date.parse(wait.until) > Date.now()) return `the host is still in a wait before it will take another update, so the runners can't be updated until ${clock(wait.until)}.`;
@@ -1363,8 +1363,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   async function runnerQueueState(a: Available | null, trial: Awaited<ReturnType<typeof trialState>>) {
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!due?.pressed) return null;
-    const why = trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : ((await runnerBlocker(a)) ?? "nothing: it starts on the next pass");
-    return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why };
+    // A lasting blocker (a fix to the runner update not live, a failed runner update's hold, a server update waiting)
+    // stops the queued update from starting once the trial ends, so it is named even while the trial still runs.
+    const blocked = await runnerBlocker(a, { ignoreTrial: true });
+    const why = blocked ?? (trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : "nothing: it starts on the next pass");
+    return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why, blocked };
   }
   /**
    * BOS-3238: THE one answer to "is an approved server update on its way?", read by the poll (no new card) and by the
@@ -1445,6 +1448,22 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
   /** BOS-1086: set by "Deploy, then update runners after the trial"; becomes a queued press when the deploy lands. */
   const RUNNERS_AFTER = "self_deploy_runners_after";
+  /** BOS-4751: the press and reason the owner was last told about a queued runner update that cannot start. */
+  const RUNNER_QUEUE_NOTICE = "self_deploy_runner_queue_notice";
+  const queueBlockedWords = (why: string) => `${why[0]!.toUpperCase()}${why.slice(1)} You don't need to do anything for the runner update: it starts by itself as soon as that is done.`;
+  /** Tells the owner once per press and blocker that the queued runner update is waiting, with the reason and that nothing is needed. */
+  async function noteRunnerQueueBlocked(due: RunnerDue, why: string) {
+    const key = `${due.pressed ?? due.after}:${why}`;
+    if ((await getSetting<{ key?: string }>(RUNNER_QUEUE_NOTICE))?.key === key) return;
+    await putSetting(RUNNER_QUEUE_NOTICE, { key });
+    await deps.notify({
+      companyId: null,
+      level: "note",
+      title: "Runner update is waiting",
+      body: `The runner update you queued is waiting. ${queueBlockedWords(why)}`,
+      link: "#/settings/updates",
+    });
+  }
 
   /** Whether the live runner image was built from `commit` or a merge after it (BOS-764). False when the image's commit isn't recorded. */
   async function imageHas(commit: string | null | undefined) {
@@ -1649,7 +1668,16 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!due) return;
     const stillHeld = await trialState(a);
-    if (stillHeld) return;
+    if (stillHeld) {
+      // BOS-4751: the server is live and the runner update is queued, but something lasting will stop it at the trial's
+      // end (a change to the runner update path not live yet, a failed update's hold). Say so once now, and never hold
+      // work for it (maintenance.ts reads the same blocker).
+      if (due.pressed) {
+        const blocked = await runnerBlocker(a, { ignoreTrial: true });
+        if (blocked) await noteRunnerQueueBlocked(due, blocked);
+      }
+      return;
+    }
     // BOS-3240: the trial banner shows the one answer (BOS-1648), so the card at the trial's end follows that answer
     // too, not the offer worked out at the switch from the deployer's range alone. That offer missed runners already
     // behind from an older change whose own offer was dropped: the banner said "needed" and no card came. Trusted only
@@ -1707,6 +1735,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // is running or waiting for the host, or the host's wait). Until then the press is KEPT, never lost: this used to
     // clear the hold first, so a block at the trial's end threw the press away.
     if (due.pressed) {
+      const blocker = await runnerBlocker(a);
+      if (blocker) await noteRunnerQueueBlocked(due, blocker);
       if (await runnerBlocker(a)) return;
       await closeRunnerCardsForQueuedUpdate(due.commit);
       await writeRequest(randomUUID(), "runner", due.commit);
@@ -3167,7 +3197,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const wish = queue ? null : await getSetting<{ commit: string }>(RUNNERS_AFTER);
       const s = await status();
       return {
-        runnerQueued: queue ? { pressedAt: queue.pressedAt, startsAt: queue.startsAt, why: queue.why } : wish ? { pressedAt: null, startsAt: null, why: "the server update to go in and finish its trial" } : null,
+        runnerQueued: queue
+          ? { pressedAt: queue.pressedAt, startsAt: queue.startsAt, why: queue.why, blocker: queue.blocked }
+          : wish
+            ? { pressedAt: null, startsAt: null, why: "the server update to go in and finish its trial", blocker: null }
+            : null,
         runnerUnderWay: (await pendingRunnerRequest()) || (s?.result === "running" && s.target === "runner"),
         last: s ? { id: s.id, target: s.target, result: s.result, ended: s.ended || s.started } : null,
         queueCancelled: await getSetting<{ at: string; why: string }>(QUEUE_CANCELLED),

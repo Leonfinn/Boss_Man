@@ -665,7 +665,13 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   async function endWrap(e: WrapEnd) {
     const w = wrapUpEndWords(e, fmtTime(now()));
     const why = { in: "update live", failed: "update failed", cancelled: "update cancelled", "gave-up": "update gave up", standalone: "nothing was waiting for it" }[e.how];
-    await end(w.title, "note", w.body, undefined, e.how === "cancelled" ? `Wrap-up lifted (${why}): ${w.title}.` : `Wrap-up lifted (${why}): ${w.title}. ${w.body}`);
+    const blocker = e.how === "gave-up" ? e.why?.trim().replace(/\.$/, "") : null;
+    const lift = blocker
+      ? `Wrap-up lifted (${why}): ${blocker}. ${w.title}. ${w.body}`
+      : e.how === "cancelled"
+        ? `Wrap-up lifted (${why}): ${w.title}.`
+        : `Wrap-up lifted (${why}): ${w.title}. ${w.body}`;
+    await end(w.title, "note", w.body, undefined, lift);
   }
 
   /** The one question at a deadline. The key names the deadline, so "Keep waiting" earns a new one at the next. */
@@ -1226,7 +1232,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         await noteWrapBanner(h);
         if (h.auto) {
           // BOS-2786: Boss Man's own wrap-up gives up when its runner update is still only queued well after the trial.
-          if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN)) return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end` });
+          if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN))
+            return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end`, why: h.tie?.runner?.blocker ?? null });
           // From its tellAt, every running agent not told yet is asked to finish (once each; runs that passed the hold never).
           if (t.getTime() >= Date.parse(h.auto.tellAt)) await tell(h.ownerPressedAt ? WRAP_UP_ASKED : WRAP_UP_AUTO, h, "wrapTold");
         }

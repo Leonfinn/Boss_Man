@@ -656,7 +656,7 @@ function WaitingChanges({ commits }: { commits: { subject?: string }[] | undefin
  * host's frozen text and never disagree with the BLUE/GREEN rows (the trial comes from the same colour probe).
  * Pure, so a layout test can render it on its own.
  */
-export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHolds, wrapNamesRunner, pressBlocked, runnerUpdate }: { /** BOS-3240: the server's answer to "is a runner update needed?" (null: no runner, so nothing to say about one). */ runnerUpdate?: SelfDeployView["runnerUpdate"]; trial?: { endsAt: string } | null; wait?: { until: string; target?: string } | null; now: number; queue?: { startsAt: string | null; why: string } | null; cancelled?: { why: string } | null; held?: { commit: string } | null; failureHolds?: { subject: string; words: string; notNow?: boolean }[]; /** BOS-2672: the wrap-up line above already names the runner update and its time, so it isn't said twice. */ wrapNamesRunner?: boolean; /** BOS-2701: the button can't take a press now, so the trial line doesn't invite one. */ pressBlocked?: boolean }) {
+export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHolds, wrapNamesRunner, pressBlocked, runnerUpdate }: { /** BOS-3240: the server's answer to "is a runner update needed?" (null: no runner, so nothing to say about one). */ runnerUpdate?: SelfDeployView["runnerUpdate"]; trial?: { endsAt: string } | null; wait?: { until: string; target?: string } | null; now: number; queue?: { startsAt: string | null; why: string; blocked?: string | null } | null; cancelled?: { why: string } | null; held?: { commit: string } | null; failureHolds?: { subject: string; words: string; notNow?: boolean }[]; /** BOS-2672: the wrap-up line above already names the runner update and its time, so it isn't said twice. */ wrapNamesRunner?: boolean; /** BOS-2701: the button can't take a press now, so the trial line doesn't invite one. */ pressBlocked?: boolean }) {
   const trialOver = wrapNamesRunner || (trial ? Date.parse(trial.endsAt) <= now : false);
   if (wrapNamesRunner) queue = null;
   const waitOver = wait ? Date.parse(wait.until) <= now : false;
@@ -665,7 +665,9 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
   const bothWait = holds.filter((h) => h.notNow !== false).length > 1;
   const answer = trialRunnerLine(runnerUpdate ?? null, !!pressBlocked);
   const trialLine = queue
-    ? "The runner update is queued; it starts by itself when the trial ends."
+    ? queue.blocked
+      ? null
+      : "The runner update is queued; it starts by itself when the trial ends."
     : pressBlocked
       ? [answer, "Nothing new starts meanwhile; fewer merge checks run and fewer runs start."].filter(Boolean).join(" ")
       : answer;
@@ -693,7 +695,12 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
           {trialLine}
         </p>
       )}
-      {queue && !(trial && !trialOver) && (
+      {queue?.blocked && (
+        <p className="error" role="status" data-testid="runner-queue-blocked" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
+          The runner update is queued and waiting. {queue.blocked[0]!.toUpperCase() + queue.blocked.slice(1)} You don't need to do anything for the runner update: it starts by itself as soon as that is done.
+        </p>
+      )}
+      {queue && !queue.blocked && !(trial && !trialOver) && (
         <p className="muted" role="status" data-testid="runner-queue" style={{ fontSize: 14 }}>
           The runner update is queued. It is waiting for {queue.why.replace(/\.$/, "")}, and starts by itself as soon as that is over.
         </p>

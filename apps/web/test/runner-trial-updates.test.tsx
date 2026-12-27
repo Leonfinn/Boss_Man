@@ -188,6 +188,18 @@ describe("Settings → Updates says what holds the runner update (BOS-1086)", ()
     expect(screen.getByTestId("runner-queue").textContent).toContain("waiting for a server update is running now");
   });
 
+  // BOS-4751: a queued runner update that something lasting blocks cannot start when the trial ends. The panel names the
+  // blocker (with the ticket that must go live first) and says nothing needs pressing, even while the trial is running.
+  it("shows a lasting blocker during the trial instead of the trial countdown, with no action needed", () => {
+    const blocked = "waiting for BOS-1717 to go live: it fixes the runner update itself, so the runners can't be updated yet.";
+    render(<TrialLines trial={{ endsAt: "2026-11-10T17:04:00Z" }} wait={null} now={now} queue={{ startsAt: "2026-11-10T17:04:00Z", why: blocked, blocked }} />);
+    const line = screen.getByTestId("runner-queue-blocked");
+    expect(line.textContent).toContain("Waiting for BOS-1717 to go live");
+    expect(line.textContent).toContain("You don't need to do anything for the runner update");
+    expect(screen.queryByTestId("runner-trial")).toBeNull();
+    expect(screen.queryByTestId("runner-queue")).toBeNull();
+  });
+
   it("shows a deploy held behind the runner update and a cancelled queue with its reason", () => {
     render(<TrialLines trial={null} wait={null} now={now} held={{ commit: "cccccccc1234" }} cancelled={{ why: "The server update was switched back, so the runner update you queued was cancelled." }} />);
     expect(screen.getByTestId("deploy-held").textContent).toContain("waits for the runner update to finish");

@@ -283,6 +283,17 @@ describe("autoWrapDue and autoWrapStuck (BOS-2786)", () => {
     expect(autoWrapDue(onTrial(T("10:14").toISOString()), T("10:00"), { offFor: T("10:05").toISOString(), leadMin: 10 })).toBeNull();
   });
 
+  it("a lasting blocker stops Boss Man's wrap-up: work is not held for an update that cannot start (BOS-4751)", () => {
+    const c = chain({
+      wait: wait("window", { windowUntil: T("10:14").toISOString() }),
+      trialEndsAt: T("10:14").toISOString(),
+      runnerQueued: { ...queued(T("10:14").toISOString()), blocker: "waiting for BOS-7 to go live: it fixes the runner update itself, so the runners can't be updated yet." },
+    });
+    expect(autoWrapDue(c, T("10:00"), LEAD)).toBeNull();
+    const r = stepTie({}, c, T("10:00"), OPTS);
+    expect(r.tie.runner).toMatchObject({ stage: "queued", blocker: "waiting for BOS-7 to go live: it fixes the runner update itself, so the runners can't be updated yet." });
+  });
+
   it("gives up only while the press is still queued past the trial's end plus the grace", () => {
     const auto = { queuedAt: null, startsAt: T("10:14").toISOString(), tellAt: T("10:04").toISOString() };
     const tie: WrapTie = { runner: { queuedAt: null, stage: "queued", startsAt: T("10:14").toISOString(), why: null, joinedAt: T("10:00").toISOString() } };
