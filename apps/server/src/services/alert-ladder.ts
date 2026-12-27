@@ -737,7 +737,7 @@ export function alertLadder(
       if ((d.context as { type?: string }).type === "stale_blocker") throw new WatchdogError(409, "Stale-blocker alerts are the CEO's alone and never go to the owner. Answer Chase, Reassign, Drop dependency or Leave it, or withdraw the card.");
       if (ladder.rung === "owner") throw new WatchdogError(409, "It's already with the owner.");
       // The card's own options are buttons the owner sees, so R7 accepts "press <option>" (BOS-421).
-      const ask = checkAsk({ ...input, options: d.options as string[], byCeo: true, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
+      const ask = checkAsk({ ...input, cardQuestion: d.question, options: d.options as string[], byCeo: true, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Every permission card that reaches the owner carries the CEO's advice (BOS-233 item 2): what it's
       // needed for and what wouldn't get done if the owner denies it. Start from any advice the CEO already

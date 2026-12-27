@@ -165,7 +165,7 @@ const bg = createBackground(
     { name: "stuck ledger", everyMs: Number(env.BOSSMAN_STUCK_LEDGER_MS ?? 60_000), run: async () => { await ledger.pass(); } },
     // Main's GitHub CI (BOS-1072): one ticket per distinct failing step, later runs added to it, a note when green again. Quiet where there is no GitHub CI. // leader-only
     { name: "main CI watch", everyMs: Number(env.BOSSMAN_MAIN_CI_MS ?? 10 * 60_000), run: async () => { await mainCi.run(); } },
-    // The release window (BOS-3211): opens when main's docs-check record changes, closes when the next Release run ends (or 36 h); workflow-file merges wait in it. // leader-only
+    // The release window (BOS-3211): opens when main's docs-check record changes, closes when a Release run releases or is refused (or 36 h); skipped green runs leave it open; workflow-file merges wait in it. // leader-only
     { name: "release window", everyMs: Number(env.BOSSMAN_RELEASE_WINDOW_MS ?? 2 * 60_000), run: async () => { await releaseWindow.run(); } },
     // A release's install-result.json on the public releases list wakes the Release Manager once (BOS-4228), so the install guide is republished within the hour with no deploy near it. // leader-only
     { name: "release result watch", everyMs: Number(env.BOSSMAN_RELEASE_RESULT_MS ?? 10 * 60_000), run: async () => { await releaseResultWatch.run(); } },

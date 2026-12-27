@@ -18,7 +18,7 @@ import { stoppedChecksNote } from "./services/merge-land.js";
 import { checkQueue } from "./services/check-queue.js";
 import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
-import { diffFilesHeading, pageDiff, staleBaseWarning } from "./services/review-diff-page.js";
+import { diffFilesHeading, pageDiff, staleBaseWarning, uncommittedWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
 import { activeRows, latestRows } from "./services/review-kinds.js";
@@ -294,11 +294,12 @@ export function registerDecisionTools(
             const ask = checkAsk({ triedFirst: input.triedFirst ?? "", question: input.question, why: input.openingWhy, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, lintOverride: input.lintOverride, byCeo: true, hosts: await hostFacts.hosts(), serverHost: await hostFacts.serverHost(), ...(input.newHost ? { newHost: input.newHost } : {}), hostValues: await hostFacts.valuesFor(input.steps, input.question, input.options, input.triedFirst), addons: input.steps?.length ? await addons?.() : undefined, setsUp: input.setsUp, proof: input.proof, ...(input.steps?.length && selfDeployCards ? { selfDeploy: await selfDeployCards() } : {}), ...(input.steps?.length ? { projects: await projectNames(db, scope.companyId) } : {}), ...(await seenImageDates(db, scope.companyId, input.steps).then((images) => (images ? { images } : {}))), ...(await screenMismatchSites(db, scope.companyId, input.steps, await hostFacts.serverHost()).then((mismatchedSites) => (mismatchedSites ? { mismatchedSites } : {}))), ...(await openWorkflowReds(db, scope.companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
             if (ask.error) return fail(ask.error);
             if (input.urgent && (input.urgentWhy?.trim().length ?? 0) < 10) return fail("An urgent reissue needs urgentWhy: one short sentence (10 to 200 characters) on what the owner must act on now (it is shown on their phone list).");
+            // BOS-4666: pass the caller's steps through unchanged: [] clears old steps, undefined keeps them.
             const reissueSteps = ask.steps ?? input.steps;
             // BOS-1660: the owner reads the question, options and triedFirst with host tokens filled; a recommendation or verdict names its option's new text.
             const filledAs = new Map(input.options.map((o, i) => [o, ask.options?.[i] ?? o]));
             const verdicts = input.optionVerdicts ? Object.fromEntries(Object.entries(input.optionVerdicts).map(([k, v]) => [filledAs.get(k) ?? k, v])) : undefined;
-            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), steps: reissueSteps?.length ? reissueSteps : undefined, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
+            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), steps: reissueSteps, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
           } else if (input.outcome === "advice") {
             const [card] = await db.select({ kind: decisionsTable.kind, context: decisionsTable.context }).from(decisionsTable).where(and(eq(decisionsTable.id, input.id), eq(decisionsTable.companyId, scope.companyId)));
             const permission = !!card && card.kind === "permission" && (card.context as { type?: string }).type === "permission";
@@ -313,7 +314,10 @@ export function registerDecisionTools(
             if (r) await notes.notify({ companyId: scope.companyId, agentId: scope.agentId, level: "note", title: "The CEO settled a decision for you", body: input.summary.trim(), link: "#/decisions" });
           }
           if (!r) return fail("The owner answered it first, so there's nothing more to do.");
-          return text(r.outcome === "reissue" ? ("inPlace" in r && r.inPlace ? `Rewritten in place: decision ${r.id} keeps its id and options, with your new question, what was tried and the steps.` : `Reissued as decision ${r.id}. The original is closed and what it blocked now waits on the new one.`) : r.outcome === "advice" ? "Advice saved on the card. The owner sees it and still decides; they have been told." : "Handled. The owner has been told.");
+          const keptSteps = r.outcome === "reissue" && "oldStepsOnCard" in r && r.oldStepsOnCard?.length
+            ? ` The old steps are still on the card: ${r.oldStepsOnCard.map((s) => `"${s}"`).join("; ")}. Pass steps: [] to remove them.`
+            : "";
+          return text(r.outcome === "reissue" ? ("inPlace" in r && r.inPlace ? `Rewritten in place: decision ${r.id} keeps its id and options, with your new question, what was tried and the steps.${keptSteps}` : `Reissued as decision ${r.id}. The original is closed and what it blocked now waits on the new one.`) : r.outcome === "advice" ? "Advice saved on the card. The owner sees it and still decides; they have been told." : "Handled. The owner has been told.");
         } catch (err) {
           if (err instanceof AnswerError) return fail(err.message);
           throw err;
@@ -493,7 +497,7 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.

@@ -3,7 +3,7 @@
 // compare equal, and isRunnerOnlyStep recognises a step that only asks for a runner rebuild. None of the three
 // touches the database, the network or the clock.
 import { describe, expect, it } from "vitest";
-import { isRunnerOnlyStep, splitSteps, stepKey } from "../src/services/runner-image.js";
+import { isRunnerOnlyStep, namesRunnerUpdate, RUNNER_UPDATE_STEP, splitSteps, stepKey } from "../src/services/runner-image.js";
 
 const BUILD = "Build and update runners";
 const REBUILD = "Rebuild the runners: Settings → Server and runner → Updates → Build and update runners";
@@ -74,6 +74,18 @@ describe("isRunnerOnlyStep", () => {
 
   it("accepts the longer rebuild sentence", () => {
     expect(isRunnerOnlyStep(REBUILD)).toBe(true);
+  });
+
+  it("accepts the full button path (BOS-4666)", () => {
+    expect(RUNNER_UPDATE_STEP).toBe("Settings → Server and runner → Updates → Build and update runners");
+    expect(isRunnerOnlyStep(RUNNER_UPDATE_STEP)).toBe(true);
+    expect(isRunnerOnlyStep(`  ${RUNNER_UPDATE_STEP.replace(/ /g, "\t")} `)).toBe(true);
+  });
+
+  it("recognises an unlisted wording that names the button (BOS-4666)", () => {
+    expect(namesRunnerUpdate("Open Settings → Server and runner → Updates and press Build and update runners.")).toBe(true);
+    expect(namesRunnerUpdate(RUNNER_UPDATE_STEP)).toBe(true);
+    expect(namesRunnerUpdate("Settings → Funding → Add funding source")).toBe(false);
   });
 
   it("accepts whitespace variants of both", () => {

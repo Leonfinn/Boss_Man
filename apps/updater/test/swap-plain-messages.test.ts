@@ -3,7 +3,7 @@
 // must be there; the whole set is checked for "standby", "leads", "step down", a number of ours, a path of ours and a raw error
 // code, and each message must end with a step or "Nothing is needed from you". Pure calls only: no Docker, network or disk.
 import { describe, expect, it } from "vitest";
-import { PLAIN_MESSAGES } from "../src/swap.js";
+import { PLAIN_MESSAGES, updatedMessage } from "../src/swap.js";
 
 const BANNED_WORDS = /\b(standby|leads|step down)\b/i;
 const OUR_NUMBER = /\b(?:BOS|DR)-\d+/;
@@ -62,5 +62,26 @@ describe("the nine updater messages (BOS-3767)", () => {
 
   it("the U14 backup-not-named message also ends with a step", () => {
     expect(PLAIN_MESSAGES.backupNotNamed).toMatch(/try Install again later\.$/i);
+  });
+});
+
+// BOS-4811: after the 15-minute watch the update message must not promise the previous version is "ready to go back to".
+describe("the message after the 15-minute watch (BOS-4811)", () => {
+  for (const stopped of [true, false]) {
+    it(`${stopped ? "stopped" : "not stopped"}: says the watch is over, there is no switch back, and points to restoring a backup`, () => {
+      const text = updatedMessage("0.1.0-beta.7", stopped);
+      expect(text).toContain("Updated to 0.1.0-beta.7.");
+      expect(text).not.toMatch(/ready to go back to/i);
+      expect(text).not.toMatch(BANNED_WORDS);
+      expect(text).toContain("15-minute watch");
+      expect(text).toMatch(/there is no switch back in the app/i);
+      expect(text).toContain("restoring a backup, which loses everything recorded since");
+      expect(text).toContain('see "Go back to an earlier version" in "Updating and backups"');
+    });
+  }
+
+  it("the old copy is named as kept stopped until the next update removes it only when it stopped", () => {
+    expect(updatedMessage("0.1.0-beta.7", true)).toContain("previous version is kept stopped until the next update removes it");
+    expect(updatedMessage("0.1.0-beta.7", false)).toMatch(/previous version could not be stopped; it no longer serves and the next update will remove it/);
   });
 });
