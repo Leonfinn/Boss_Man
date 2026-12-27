@@ -12,7 +12,12 @@ import type { SandboxReport } from "@boss-man/shared";
 import { addonList, installedAddons } from "./addons.js";
 
 export const FENCE_HELPER = fileURLToPath(new URL("./fence/landlock.pl", import.meta.url));
-/** The runner's install (/home/node/app in the image): the adapters live in its node_modules. */
+/**
+ * The Perl that runs the fence helper, by its fixed path (Jane, BOS-4449 round 1). It starts with the run's logins in its
+ * environment, and the image's PATH starts with a folder the agents' own user owns, so `perl` found on PATH could be a fake.
+ */
+export const FENCE_PERL = "/usr/bin/perl";
+/** The runner's install (/usr/local/lib/bossman/app in the image, root-owned since BOS-4449): the adapters live in its node_modules. */
 export const APP_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 
 export type FenceLevel = SandboxReport["level"];
@@ -20,7 +25,7 @@ export type LandlockProbe = { abi: number; errno: string | null };
 
 /** The kernel's Landlock ABI, asked through the helper (AppArmor hides /sys/kernel/security/lsm in containers). */
 export function probeLandlock(): LandlockProbe {
-  const r = spawnSync("perl", [FENCE_HELPER, "--probe"], { encoding: "utf8", timeout: 10_000 });
+  const r = spawnSync(FENCE_PERL, [FENCE_HELPER, "--probe"], { encoding: "utf8", timeout: 10_000 });
   try {
     const p = JSON.parse(r.stdout) as { abi?: unknown; errno?: unknown };
     return { abi: typeof p.abi === "number" && p.abi > 0 ? p.abi : 0, errno: typeof p.errno === "string" ? p.errno : null };
@@ -102,7 +107,7 @@ export function fencedCommand(rules: FenceRules, bin: string, args: string[]): {
     ...rules.roFiles.flatMap((p) => ["--rofile", p]),
     ...rules.rwFiles.flatMap((p) => ["--rwfile", p]),
   ];
-  return { bin: "perl", args: [FENCE_HELPER, ...flags, "--", bin, ...args] };
+  return { bin: FENCE_PERL, args: [FENCE_HELPER, ...flags, "--", bin, ...args] };
 }
 
 /**

@@ -15,7 +15,8 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}), ...(recurSchedule ? { recurSchedule: recurSchedule as RecurSchedule, recurNextAt: recurNextAt?.toISOString() ?? null, recurPaused } : {}) };
 }
-import { addsUsabilityCriterion, boardWatchEnd, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { watchEndsFor } from "./watch-end.js";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -25,7 +26,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, LINK_ORIGIN_MANUAL, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -633,6 +634,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const reviewStage = t.systemState !== "review" || waitingOnOwner ? null : beingChecked.has(t.id) ? ("checking" as const) : heldBeforeReview.has(t.id) ? ("held_before_review" as const) : hold ? ("held" as const) : passed.has(t.id) || withPr.has(t.id) || merging.has(t.id) ? ("merging" as const) : ("awaiting_review" as const);
         return { waitingDecisionId, askedId, waitingOnOwner, hold, reviewStage };
       };
+      const watchingEnds = await watchEndsFor(db, rows.map((r) => r.t));
       const cards = rows.map(({ t, milestoneTarget }) => {
         const { waitingDecisionId, askedId, waitingOnOwner, hold, reviewStage } = laneSignals(t);
         return {
@@ -698,8 +700,12 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
-        // BOS-3119 / BOS-3949: also on a split-out check ticket, shared with the tickets MCP tool (boardWatchEnd) so Board and agents can't disagree.
-        watchEndsAt: boardWatchEnd(t, t.checksTicketId ? byId.get(t.checksTicketId) : undefined).endsAt?.toISOString() ?? null,
+        // BOS-3119 / BOS-3949 / BOS-4626: also on a split-out check ticket, from the same look-up the tickets MCP tool uses.
+        watchEndsAt: watchingEnds.get(t.id)?.endsAt?.toISOString() ?? null,
+        // BOS-4626: true when the date fell back to a default (no agent date and no criteria rule); the Board marks that.
+        ...(watchingEnds.get(t.id)?.endsAt && !watchingEnds.get(t.id)!.explicit ? { watchEndDefault: true } : {}),
+        // BOS-4626: when the watch began (go-live or merge), so the Board counts days from the real start.
+        ...((t.liveAt ?? t.mergedAt) ? { watchStartedAt: (t.liveAt ?? t.mergedAt)!.toISOString() } : {}),
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
@@ -1169,9 +1175,15 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const [same] = await db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, blocker.ticketId)));
         if (same) {
           const until = blocker.until ?? same.until;
-          if (until === same.until && (until !== "done" || !untilReason || untilReason === same.untilReason)) return same;
+          // BOS-4383: a link a person or agent asks for becomes theirs, so a same-files hold cleanup never removes it.
+          const takeOwnership = same.origin !== LINK_ORIGIN_MANUAL;
+          if (!takeOwnership && until === same.until && (until !== "done" || !untilReason || untilReason === same.untilReason)) return same;
           // BOS-3480: back to merged drops the reason; a fresh "until done" starts its own once-only wake.
-          const [changed] = await db.update(ticketDependencies).set({ until, untilReason: until === "done" ? (untilReason ?? same.untilReason) : null, ...(until !== same.until ? { doneConfirmWokenAt: null } : {}) }).where(eq(ticketDependencies.id, same.id)).returning();
+          const [changed] = await db
+            .update(ticketDependencies)
+            .set({ until, untilReason: until === "done" ? (untilReason ?? same.untilReason) : null, ...(until !== same.until ? { doneConfirmWokenAt: null } : {}), ...(takeOwnership ? { origin: LINK_ORIGIN_MANUAL } : {}) })
+            .where(eq(ticketDependencies.id, same.id))
+            .returning();
           await record(db, { companyId: t.companyId, ticketId, kind: "dependency", summary: `Waits on ticket ${blocker.ticketId} until it is ${until}`, at: now() });
           return changed!;
         }

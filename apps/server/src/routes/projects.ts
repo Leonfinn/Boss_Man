@@ -383,6 +383,7 @@ export function projectRoutes(
       if (r.error === "no_purpose") return reply.code(409).send({ error: "no_purpose", message: "Pick the company's purpose first, then the starter team shows here." });
       if (r.error === "nothing_ticked") return reply.code(400).send({ error: "nothing_ticked", message: "Tick at least one role to hire." });
       if (r.error === "unknown_roles") return reply.code(400).send({ error: "unknown_roles", message: `These roles are not part of this purpose's starter team: ${r.unknown?.join(", ")}.` });
+      if (r.error === "ceo_mismatch") return reply.code(409).send({ error: "ceo_mismatch", message: r.message });
       return reply.code(409).send({ error: "no_model", message: "Set what pays for the CEO first, so the starter team can run on the same account." });
     }
     return r;
@@ -425,7 +426,7 @@ export function projectRoutes(
     return { ok: true, skipped };
   });
 
-  // BOS-2814: what keeps this company's agents from starting (a Claude account, who pays for the CEO, a running workspace).
+  // BOS-2814: what keeps this company's agents from starting (a working account, who pays for the CEO, a running workspace).
   owner.get("/api/companies/:id/start-block", async (req, reply) => (await setup.startBlock(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
 
   // Is the company's git token good for this repo (R58, R56)? One read of the repo, with its permissions.

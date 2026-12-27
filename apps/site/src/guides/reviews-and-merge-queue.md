@@ -29,9 +29,11 @@ A plan must compare at least two designs, except for one-line fixes, tasks that 
 
 Before an agent can ask for review, it must report pass or fail against each Done when line. The reviewer reads the change, the line-by-line diff and the Done when results. Then it approves or sends the ticket back with comments.
 
-If a finished ticket clashes with approved work in the merge queue, its reviews wait until that work merges. Boss Man tries the merge to find out: changing the same file is not enough on its own. The board marks the ticket **Held** and names the file (see [Held in review](/guides/board-and-decisions#held-in-review)).
+From 0.1.0-beta.8, an agent also can't ask for review while files in its copy of the work aren't saved to the ticket's branch. If such files turn up later, the **Changes** view on the ticket page names them, because they would not be merged.
 
-If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome.
+A finished ticket that changes the same files as approved work in the merge queue may have to wait until that work merges before its reviews open. The board marks it **Held** and names the other ticket (see [Held in review](/guides/board-and-decisions#held-in-review)).
+
+If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome. From 0.1.0-beta.8, a lesson can be kept for every project in the company instead of only this one.
 
 ## When reviews go round in circles
 
@@ -79,7 +81,7 @@ Each row in Waiting to merge has one state word:
 | **Held** | It waits on something else, such as another ticket, a card or the host. |
 | **Waiting** | It waits for its turn. |
 
-The row then says what is happening and who is acting. If a card holds the work, the row names the card and who raised it, with a link to open it.
+The row then says what is happening and who is acting. From 0.1.0-beta.8, a row that is waiting for a place in the merge queue also says why, for example "Why: every place in the merge queue is taken." If a card holds the work, the row names the card and who raised it, with a link to open it.
 
 Work from background agents (slow, low-priority jobs; an agent counts as one when its job title includes "Background", such as a Background Developer) lets newer everyday work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings → Server and runner → Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
 
@@ -168,11 +170,13 @@ For high and critical work, a card asks whether to merge after the reviewer appr
 
 Some Done when lines can only be checked on the running system, such as "the web page answers". When you write the ticket, or later on the ticket page, tick those lines under **On a real host (checked after merge)**. The ticket page then marks them "on a real host, checked after merge". Reviewers skip these lines, so they never hold up a review.
 
-After the merge, the ticket stays open until each of these checks has a pass or fail:
+After the merge, the ticket stays open while these checks are made:
 
 1. If the change is not live yet, the ticket waits in **Watching**, not in Blocked. A change to tests, the `docs/` folder, top-level notes such as `README.md`, or GitHub's own automatic checks only counts as live as soon as it merges, so it never waits for a server update. The ticket page says what it waits for, such as "waiting for go-live: the server update". A ticket in Watching does not take one of the agent's in-progress places.
 2. When the change is live, Boss Man moves the ticket to **In progress** and wakes the agent to make the checks.
 3. The agent reports pass or fail for each one, then closes the ticket. It cannot close it before then.
+
+Some checks wait for something that may never happen, so a check has an end date. The board shows it on the ticket's card once the change is live. If nothing has been reported by then, Boss Man closes the check as not observed, which is not a fail. From 0.1.0-beta.8, this includes checks that need a real reading, such as a measured figure: the agent is reminded once and has 12 more hours first. In older releases those could stay open.
 
 If a check fails on the live system, Boss Man opens a follow-up ticket for it, assigned to the same agent.
 

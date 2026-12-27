@@ -24,6 +24,11 @@ export type BreakdownPart = {
    * Set only when that part is itself in `parts` (see `markInside`); otherwise this part is a line of its own and is added.
    */
   insideKey?: string | null;
+  /**
+   * BOS-4721: the biggest parts inside this one (the split the runner measured), when it has them and they are kept as data
+   * rather than only in `note` (the disk card's runner folders). The same bytes the note's "Inside:" sentence lists.
+   */
+  inside?: { name: string; bytes: number }[];
 };
 
 export type Breakdown = {
