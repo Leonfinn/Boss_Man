@@ -409,7 +409,7 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
           </p>
         </>
       )}
-      <OwnerWords ids={["points", "no-size", "pace"]} />
+      <OwnerWords ids={["points", "no-size", "pace", "estimated"]} />
       <details className="rm-rules">
         <summary>How the status is worked out</summary>
         <ul>
