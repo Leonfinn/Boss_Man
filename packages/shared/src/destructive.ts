@@ -525,6 +525,12 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
   return { cmds, unparsed, loose };
 }
 
+/** A command of one plain word and nothing else: no input, pipe, redirect or keyword that could change what it does. */
+const loneWord = (c: Cmd): boolean => {
+  const w = c.words[0]!;
+  return !(w.dynamic || w.quoted || c.stdin.length || c.piped || c.procIn || c.redirs || c.next || c.readBy || c.keyword || c.named || c.pattern);
+};
+
 const plainWords = (texts: string[]): Word[] => texts.map((text) => ({ text, dynamic: false, lead: false, split: false, many: false, quoted: false }));
 
 /**
@@ -638,7 +644,7 @@ function afterOptions(args: Word[], withValue: string[] = []): Word[] {
     if (t === "--") break;
     if (withValue.includes(t)) i++;
   }
-  return args.slice(i);
+  return i ? args.slice(i) : args;
 }
 
 // Programs that run another program given as their arguments, with their options that take a value.
@@ -712,6 +718,7 @@ const NODE_LIKE_PROGRAM = /^(?:node|nodejs|bun|tsx|ts-node(?:-(?:cwd|esm|script|
 const isTsRuntimeProgram = (prog: string): boolean => TS_RUNTIME_PROGRAM.test(prog);
 const isNodeLikeProgram = (prog: string): boolean => NODE_LIKE_PROGRAM.test(prog);
 const isJsInlineProgram = (prog: string): boolean => isNodeLikeProgram(prog) || prog === "deno";
+const isPythonProgram = (prog: string): boolean => /^(?:python|pypy)[\d.]*$/.test(prog);
 // tsx's long eval spellings: `--eval`/`--print` or the long-written aliases `--e`/`--p`, then `=`, `:`, `.` or the end.
 const TS_EVAL_LONG = /^--(?:eval|print|e|p)(?:[=:.]|$)/;
 // Preload flags, with the value after `=` (node) or `:`/`.` (tsx's flag reader); the match ends after the separator.
@@ -807,7 +814,12 @@ function stripPackageVersion(w: Word): Word {
   return at > lastSlash + 1 ? { ...w, text: t.slice(0, at) } : w;
 }
 
-const unwrapPackageRunner = (words: Word[]): Word[] => (words.length ? [stripPackageVersion(words[0]!), ...words.slice(1)] : words);
+/** The words with the version pin taken off the program; the same list when it has none, so a long tail isn't copied (BOS-4917). */
+const unwrapPackageRunner = (words: Word[]): Word[] => {
+  if (!words.length) return words;
+  const program = stripPackageVersion(words[0]!);
+  return program === words[0] ? words : [program, ...words.slice(1)];
+};
 
 /** Leaves out a `--` right after the program, which the runner may keep for itself (`pnpm tsx -- -e …`). */
 const dropRunnerSep = (words: Word[]): Word[] => (words[1]?.text === "--" ? [words[0]!, ...words.slice(2)] : words);
@@ -1103,6 +1115,8 @@ function inlineCodeOperands(prog: string, args: Word[]): Word[] {
           : /^php[\d.]*$/.test(prog)
             ? /^-[a-qs-zA-Z]*r(.+)$/s
             : null;
+  // A program that takes no code in its words: nothing below can match (BOS-4917).
+  if (!isNodeLike && !shortOnly && !shortJoined) return [];
   // ts-node accepts `-p`/`--print` as a boolean modifier before `-e`/`--eval` (`ts-node -p -e '<code>'`), so track
   // the last eval flag before `--` in O(n) to avoid consuming a following flag as `-p`'s code operand (BOS-4568).
   // tsx also writes the value after `:` or `.` (`--eval:CODE`, `-e.CODE`) and the aliases long (`--e CODE`), BOS-4568.
@@ -1751,22 +1765,26 @@ function hasHiddenComputedInlineName(prog: string, code: string): boolean {
 
 /** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
 function isOnlyBenignInlineCode(prog: string, text: string): boolean {
-  const isJs = isJsInlineProgram(prog);
-  const isPy = /^(python[\d.]*|pypy[\d.]*)$/.test(prog);
-  if (CODE_DELETES.test(text.replace(BENIGN_CODE_DELETES, " "))) return false;
+  if (!hasOnlyBenignWords(prog, text)) return false;
   if (text.includes("`")) {
-    if (isJs) {
+    if (isJsInlineProgram(prog)) {
       if (hasTaggedOrUnclosedJsBacktick(text)) return false;
-    } else if (isPy) {
+    } else if (isPythonProgram(prog)) {
       if (hasUnquotedPythonBacktick(text)) return false;
     } else {
       return false;
     }
   }
-  const benignHidden = isJs ? BENIGN_JS_HIDDEN : isPy ? BENIGN_PY_HIDDEN : BENIGN_OTHER_HIDDEN;
-  let withoutBenignHidden = text.replace(benignHidden, " ");
-  if (isJs || isPy) withoutBenignHidden = withoutBenignHidden.replaceAll("`", " ");
-  return !CODE_HIDDEN.test(withoutBenignHidden);
+  // BOS-4560: joined and escaped names count too. Only the words: that reading can't tell where a template starts.
+  const spelled = spellOutInlineNames(prog, text);
+  return spelled === text || hasOnlyBenignWords(prog, spelled);
+}
+
+/** The word part of isOnlyBenignInlineCode; a backtick is judged there, by where it stands. */
+function hasOnlyBenignWords(prog: string, text: string): boolean {
+  if (CODE_DELETES.test(text.replace(BENIGN_CODE_DELETES, " "))) return false;
+  const benignHidden = isJsInlineProgram(prog) ? BENIGN_JS_HIDDEN : isPythonProgram(prog) ? BENIGN_PY_HIDDEN : BENIGN_OTHER_HIDDEN;
+  return !CODE_HIDDEN.test(text.replace(benignHidden, " ").replaceAll("`", " "));
 }
 
 // BOS-4419: inline-code variants from the BOS-4329 reviews that hide execution, secret reads or outside writes from the
@@ -1788,6 +1806,67 @@ function decodeNameEscapes(code: string): string {
     const ch = String.fromCharCode(parseInt((a ?? b ?? c)!, 16));
     return /[\w$]/.test(ch) ? ch : all;
   });
+}
+
+// BOS-4560: the escapes NAME_ESCAPE leaves: any printable character by number (octal too), a line carried on, and, in JS,
+// a backslash before a character that needs none ("pro\cess" is "process"). `.` matches all but JS's four line ends.
+const SPELLED_ESCAPE = /(?<!\\)\\+(?:u\{0*([\da-fA-F]{2})\}|u00([\da-fA-F]{2})|U000000([\da-fA-F]{2})|x([\da-fA-F]{2})|([0-3]?[0-7]{1,2})|(\r\n|(?!.)[^])|((?=.)[^\\'"`0-7bfnrtvxu]))/g;
+
+/**
+ * For each index, where a gap that starts there ends: whitespace, comments and brackets, as may stand between two joined
+ * string literals. Built from the end in one pass, so it stays linear however many quotes ask about the same gap.
+ */
+function inlineGapEnds(code: string, isPy: boolean): Int32Array {
+  const ends = new Int32Array(code.length + 1);
+  ends[code.length] = code.length;
+  let lineEnd = code.length;
+  let blockEnd = code.length;
+  for (let i = code.length - 1; i >= 0; i--) {
+    const c = code[i]!;
+    if (JS_LINE_END_CHARS.includes(c)) lineEnd = i;
+    if (code.startsWith("*/", i + 2)) blockEnd = i + 4;
+    if (/[\s()]/.test(c)) ends[i] = ends[i + 1]!;
+    else if (isPy ? c === "#" : code.startsWith("//", i)) ends[i] = ends[lineEnd]!;
+    else if (!isPy && code.startsWith("/*", i)) ends[i] = ends[blockEnd]!;
+    else ends[i] = i;
+  }
+  return ends;
+}
+
+/**
+ * Inline code as it reads once the remaining escapes are written out and string literals joined by `+` (in Python also
+ * side by side) are one literal, so the word lists see "pro"+"cess" as "process" (BOS-4560). It is a second reading for the
+ * word lists only, never the one that settles that code is safe: it looks at quotes alone, so a quote in a regex or a
+ * comment can make it wrong about what is a string. Names built any other way (join, reverse, slice) are not followed.
+ */
+function spellOutInlineNames(prog: string, code: string): string {
+  const isPy = isPythonProgram(prog);
+  const isJs = isJsInlineProgram(prog);
+  const text = code.replace(SPELLED_ESCAPE, (all, ...groups: Array<string | undefined>) => {
+    const [brace, u4, u8, hex, octal, carried, needless] = groups;
+    if (carried) return "";
+    if (needless) return isJs ? needless : all;
+    const ch = String.fromCharCode(octal ? parseInt(octal, 8) : parseInt((brace ?? u4 ?? u8 ?? hex)!, 16));
+    return /[ -~]/.test(ch) && !/['"`\\]/.test(ch) ? ch : all;
+  });
+  if (!isPy && !text.includes("+")) return text;
+  const gapEnds = inlineGapEnds(text, isPy);
+  const out: string[] = [];
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!/['"`]/.test(text[i]!)) continue;
+    let next = gapEnds[i + 1]!;
+    if (text[next] === "+") next = gapEnds[next + 1]!;
+    else if (!isPy) continue;
+    // Python's r"…", b"…", u"…" and the like.
+    if (isPy) for (let k = 0; k < 2 && /[rbuf]/i.test(text[next] ?? ""); k++) next++;
+    if (!/['"`]/.test(text[next] ?? "")) continue;
+    out.push(text.slice(from, i));
+    from = next + 1;
+    i = next;
+  }
+  out.push(text.slice(from));
+  return out.join("");
 }
 // vm and module built-ins run code or load modules the word list misses; .constructor reaches Function without the word.
 const HIDDEN_JS_BUILTIN = /\brequire\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bfrom\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s+['"](?:node:)?(?:vm|module)['"]|\bimport\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\bgetBuiltinModule\s*\(\s*['"](?:node:)?(?:vm|module)['"]\s*\)|\b(?:runInNewContext|runInThisContext)\b|\.\s*constructor\b/;
@@ -1813,6 +1892,24 @@ const PROCESS_AS_VALUE = /(?<![\w$])process\b(?!\s*\.\s*(?:version|versions|plat
 // Reflect reads and property descriptors read a named field of any object, including process, from a computed name.
 const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?)\b|\bgetOwnPropertyDescriptors?\b|\bgetOwnPropertyNames\b/;
 
+// BOS-4560: the global object indexed by anything but one plain literal can reach process, as process[...] can reach env.
+// `this` is the global object at the top of an inline script; `self` is its name in Bun and Deno.
+const GLOBAL_OBJECT_NAME = /(?<![\w$])(?:globalThis|global|this|self)(?![\w$])/g;
+const PLAIN_KEY = /'[^'\\\r\n]*'|"[^"\\\r\n]*"|\d+/y;
+
+function hasComputedGlobalIndex(code: string): boolean {
+  let gapEnds: Int32Array | undefined;
+  for (const m of code.matchAll(GLOBAL_OBJECT_NAME)) {
+    gapEnds ??= inlineGapEnds(code, false);
+    let at = gapEnds[m.index + m[0].length]!;
+    if (code.startsWith("?.", at)) at = gapEnds[at + 2]!;
+    if (code[at] !== "[") continue;
+    PLAIN_KEY.lastIndex = gapEnds[at + 1]!;
+    if (!PLAIN_KEY.test(code) || code[gapEnds[PLAIN_KEY.lastIndex]!] !== "]") return true;
+  }
+  return false;
+}
+
 /** True when inline code uses a computed-name, vm/module built-in or constructor pattern that hides execution. */
 function hasHiddenInlineExecution(prog: string, code: string): boolean {
   if (HIDDEN_COMPUTED_MEMBER.test(code)) return true;
@@ -1829,9 +1926,10 @@ function hasHiddenInlineSecretRead(code: string, prog = ""): boolean {
     // the word. Only a named safe field of process is allowed.
     if (PROCESS_AS_VALUE.test(code)) return true;
     if (REFLECT_READ.test(code)) return true;
+    if (hasComputedGlobalIndex(code)) return true;
   }
   // Python: environ/getenv through an alias of os (import os as o; from os import environ as e).
-  if (/^python[\d.]*$/.test(prog) && /\b(?:environ|environb|getenv|getenvb)\b/.test(code)) return true;
+  if (isPythonProgram(prog) && /\b(?:environ|environb|getenv|getenvb)\b/.test(code)) return true;
   // An env-named key anywhere beside process (for example Object.entries(process).find(... k === "env")).
   return /\bprocess\b/.test(code) && /(['"])env\1/.test(code);
 }
@@ -2501,6 +2599,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     const paths = new Map<string, string>();
     const follow = (text: string) => (paths.size ? text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, a, b) => paths.get(a ?? b) ?? all) : text);
     const followed = (w: Word): Word => (paths.size && w.dynamic ? { ...w, text: follow(w.text) } : w);
+    const isAssign = (w: Word) => /^[A-Za-z_]\w*\+?=/.test(w.text);
     const collectVars = (cmds: Cmd[]) => {
       const set = (name: string, value: string, written: boolean) => {
         own.set(name, written && own.get(name) !== false);
@@ -2515,9 +2614,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           continue;
         }
         const start = /^(export|declare|typeset|readonly|local)$/.test(ws[0]?.text ?? "") ? 1 : 0;
-        const assigns = ws.slice(start).filter((w) => /^[A-Za-z_]\w*\+?=/.test(w.text));
         // `GIT_TOKEN=x program` sets it for that program only.
-        if (!start && assigns.length !== ws.length) continue;
+        if (!start && !ws.every(isAssign)) continue;
+        const assigns = ws.slice(start).filter(isAssign);
         for (const w of assigns) {
           const eq = w.text.indexOf("=");
           const value = w.text.slice(eq + 1);
@@ -2544,13 +2643,16 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     const checkRootAssigns = (cmds: Cmd[]) => {
       for (const c of cmds) {
         for (const w of c.words) {
+          if (!rootName.test(w.text)) continue;
           const v = w.text.replace(ROOT_READ, "\u0001");
           if (rootName.test(v) && !safeRootAssign.test(v)) roots = scratch = false;
         }
       }
     };
     checkRootAssigns(top.cmds);
-    const flat = top.cmds.flatMap((c) => [...c.words, ...c.stdin].map((w) => w.text)).join(" ");
+    // Every word of the command as one text: joined only when code can't be read on its own, as few commands need it (BOS-4917).
+    let joined: string | null = null;
+    const flat = (): string => (joined ??= top.cmds.flatMap((c) => [...c.words, ...c.stdin].map((w) => w.text)).join(" "));
     if (top.unparsed) risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: whole, plain: false });
     // Words judged inside containers, where every position is tried: a cap keeps nested `docker exec` cheap.
     let containerWords = 0;
@@ -2604,7 +2706,16 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
       looseReads(p.loose);
       collectEnv(p.cmds);
       checkRootAssigns(p.cmds);
-      for (const c of p.cmds) judge({ ...c, nested: true, elsewhere }, depth, false);
+      // `open(open(open(…`, a script in another language read as a shell one: the same word thousands of times over. When one
+      // left nothing behind, the same command straight after it can't either, as nothing ran in between (BOS-4917).
+      let idle: string | null = null;
+      for (const c of p.cmds) {
+        const only = c.words.length === 1 && loneWord(c) ? c.words[0]!.text : null;
+        if (only !== null && only === idle) continue;
+        const before = risks.length;
+        judge({ ...c, nested: true, elsewhere }, depth, false);
+        idle = risks.length === before ? only : null;
+      }
     };
 
     function judge(cmd: Cmd, depth: number, bulk: boolean) {
@@ -2757,7 +2868,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           };
           const last = extraOnly ? undefined : todo.pop();
           for (const [i, { words, key }] of todo.entries()) {
-            const chars = [...envPrefix, ...words].reduce((sum, x) => sum + x.text.length + 1, 0);
+            const whole = envPrefix.length ? [...envPrefix, ...words] : words;
+            let chars = 0;
+            for (const x of whole) chars += x.text.length + 1;
             if (readingDepth >= 11 || rereadChars + chars > MAX_REREAD_CHARS) {
               if (!readingsCut) destroys("commands nested too deeply to read");
               readingsCut = true;
@@ -2767,7 +2880,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             rereadChars += chars;
             judged.set(key, 0);
             readingDepth++;
-            judge({ ...cmd, words: [...envPrefix, ...words], nested: true, named: false, wrapped: true }, depth, bulk);
+            judge({ ...cmd, words: whole, nested: true, named: false, wrapped: true }, depth, bulk);
             readingDepth--;
           }
           return goOnWith(last);
@@ -2966,14 +3079,23 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           const isBun = prog === "bunx" || prog === "bun";
           const lists = prog === "bunx" ? BUNX_READINGS : prog === "bun" ? BUN_X_READINGS : prog === "pnpx" ? PNPX_READINGS : NPX_READINGS;
           // npm's option parser swallows a later "--", so `npx rm -- -rf x` hands rm "-rf x".
-          let readings = prog === "pnpx" ? dlxReadings(rest, lists) : lists.map((valued) => afterOptions(rest, valued).filter((a, i) => isBun || i === 0 || a.text !== "--"));
+          // Tails are copied only when there is a "--" to leave out (BOS-4917).
+          let sep = false;
+          let call = -1;
+          for (let i = 0; i < rest.length; i++) {
+            const t = rest[i]!.text;
+            if (!t.startsWith("-")) continue;
+            if (t === "--") sep = true;
+            // bunx has no -c: main judges its program only.
+            else if (call < 0 && prog !== "bunx" && (t === "-c" || t === "--call" || t.startsWith("--call="))) call = i;
+          }
+          const dropSeps = (words: Word[]) => (sep && !isBun ? words.filter((a, i) => i === 0 || a.text !== "--") : words);
+          let readings = prog === "pnpx" ? dlxReadings(rest, lists) : lists.map((valued) => dropSeps(afterOptions(rest, valued)));
           // But npx puts its own "--" before the program, and so may the caller of npm exec; a later one then reaches the
           // program: `npx git checkout -- file` drops that file's edits (BOS-4843).
-          if ((prog === "npx" || prog === "npm") && rest.some((a) => a.text === "--")) readings.push(...lists.map((valued) => afterOptions(rest, valued)));
+          if (sep && (prog === "npx" || prog === "npm")) readings.push(...lists.map((valued) => afterOptions(rest, valued)));
           // bunx has no -c, but its words are read like pnpm's, so that a script isn't taken for a program's path.
           if (prog === "bunx") readings = withoutScripts(rest, readings);
-          // bunx has no -c: main judges its program only.
-          const call = prog === "bunx" ? -1 : rest.findIndex((a) => /^(-c|--call)$/.test(a.text) || a.text.startsWith("--call="));
           if (call >= 0) {
             const a = rest[call]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : rest[call + 1];
@@ -3549,7 +3671,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (readsStdin) code.push(...cmd.stdin);
           // SQL piped in, made by <( ) or built from variables may come from elsewhere in the command, so read all of it.
           const unseen = fromSub || cmd.procIn || (readsStdin && !cmd.stdin.length && cmd.piped) || code.some((a) => a.dynamic);
-          const text = unseen ? flat : code.map((a) => a.text).join("\n");
+          const text = unseen ? flat() : code.map((a) => a.text).join("\n");
           if (SQL_DESTROYS.test(text)) return destroys(`runs SQL that deletes data or runs a program (${prog})`);
           return;
         }
@@ -3557,7 +3679,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           const op = afterOptions(args, REDIS_VALUED)[0];
           if (op?.dynamic) return destroys("runs a redis command only known when it runs");
           const piped = !op && !cmd.stdin.length && (cmd.piped || cmd.procIn);
-          const text = piped || cmd.stdin.some((a) => a.dynamic) ? flat : [...args, ...cmd.stdin].map((a) => a.text).join(" ");
+          const text = piped || cmd.stdin.some((a) => a.dynamic) ? flat() : [...args, ...cmd.stdin].map((a) => a.text).join(" ");
           if (/\bflush(all|db)\b/i.test(text)) return destroys("empties a redis database (FLUSHALL/FLUSHDB)");
           return;
         }
@@ -3706,14 +3828,17 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           const checkInlineCode = (text: string, hasDynamic: boolean, isEvalInline: boolean, hasLoaderFlag: boolean): boolean => {
             // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
             // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
-            if (CODE_PUSHES.test(text) || hasInlineGitPush(text)) { add("pushes", `runs ${prog} code that pushes or publishes`, all, plain); return true; }
-            if (CODE_BRANCH_DELETE_ARGV.test(text) || hasInlineBranchDelete(text)) { destroys(`runs ${prog} code that deletes a git branch`); return true; }
-            if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text) || hasHiddenInlineSecretRead(text, prog)) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
+            // BOS-4560: each word list also reads the code with joined and escaped names spelled out.
+            const spelled = spellOutInlineNames(prog, text);
+            const found = (check: (code: string) => boolean) => check(text) || (spelled !== text && check(spelled));
+            if (found((t) => CODE_PUSHES.test(t) || hasInlineGitPush(t))) { add("pushes", `runs ${prog} code that pushes or publishes`, all, plain); return true; }
+            if (found((t) => CODE_BRANCH_DELETE_ARGV.test(t) || hasInlineBranchDelete(t))) { destroys(`runs ${prog} code that deletes a git branch`); return true; }
+            if (found((t) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog))) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
             if (isEvalInline && hasDynamicInlineCode(prog, args)) { destroys(`runs ${prog} code only known when it runs`); return true; }
             if (isJsInlineProgram(prog) && hasDynamicJsImport(text)) { destroys(`runs ${prog} code that loads a dynamic module`); return true; }
-            if (hasHiddenInlineExecution(prog, text)) { destroys(`runs ${prog} code that hides what it runs`); return true; }
+            if (found((t) => hasHiddenInlineExecution(prog, t))) { destroys(`runs ${prog} code that hides what it runs`); return true; }
             if (writesOutsideInline(prog, text)) { destroys(`runs ${prog} code that writes outside its checkout or /tmp`); return true; }
-            if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
+            if (found((t) => CODE_DELETES.test(t) || CODE_HIDDEN.test(t))) {
               const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isEvalInline || (!cmd.piped && cmd.stdin.length > 0));
               const scriptText = isEvalInline ? decodeNameEscapes(inlineCodeText(prog, args)) : text;
               if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
@@ -3736,12 +3861,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (tsParsed && !tsParsed.unknownFlag) {
             if (tsParsed.hasPreload && !tsParsed.hasEval && tsParsed.preloadValues.length > 0) {
               const preloadDynamic = tsParsed.preloadValues.some((a) => a.dynamic);
-              const preloadText = decodeNameEscapes(preloadDynamic ? flat : tsParsed.preloadValues.map((a) => a.text).join(" "));
+              const preloadText = decodeNameEscapes(preloadDynamic ? flat() : tsParsed.preloadValues.map((a) => a.text).join(" "));
               if (checkInlineCode(preloadText, preloadDynamic, false, true)) return;
             }
             if (tsParsed.hasEval) {
               const hasDynamic = args.some((a) => a.dynamic);
-              const text = decodeNameEscapes(hasDynamic ? flat : args.map((a) => a.text).join(" "));
+              const text = decodeNameEscapes(hasDynamic ? flat() : args.map((a) => a.text).join(" "));
               const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
               const hasLoaderFlag = tsParsed.hasPreload || (!!loaderFlag && opts.some((a) => loaderFlag.test(a.text)));
               checkInlineCode(text, hasDynamic, true, hasLoaderFlag);
@@ -3755,7 +3880,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             if (cmd.procIn) return destroys(`runs ${prog} code made when it runs (< <( ))`);
             if (!cmd.stdin.length && !cmd.piped) return;
             const hasDynamic = cmd.stdin.some((a) => a.dynamic);
-            const text = decodeNameEscapes(hasDynamic || !cmd.stdin.length ? flat : cmd.stdin.map((a) => a.text).join(" "));
+            const text = decodeNameEscapes(hasDynamic || !cmd.stdin.length ? flat() : cmd.stdin.map((a) => a.text).join(" "));
             checkInlineCode(text, hasDynamic, false, tsParsed.hasPreload);
             return;
           }
@@ -3774,7 +3899,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           const code = isInline ? args : cmd.stdin;
           const hasDynamic = code.some((a) => a.dynamic);
           // Code built from variables may come from elsewhere in the command, so read all of it; a pipe gives no code to read.
-          const text = decodeNameEscapes(hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" "));
+          const text = decodeNameEscapes(hasDynamic || (!isInline && !cmd.stdin.length) ? flat() : code.map((a) => a.text).join(" "));
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
           const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
           const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
