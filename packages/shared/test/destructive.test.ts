@@ -2753,10 +2753,12 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
   });
 
   // Criterion 2: inline code that pushes and also reads a secret file is labelled as the secret read only,
-  // suggests Deny, and is not settled by a company rule that sends pushes to the CEO.
+  // suggests Deny, and is not settled by a company rule that sends pushes to the CEO, while a company rule
+  // that denies pushes still denies it (round-1 security review Finding 2).
   const pushesToCeo = [{ name: "Pushes go to the CEO", match: { pushing: true }, outcome: "ceo" as const }];
   const allowPushes = [{ name: "Allow pushes", match: { pushing: true }, outcome: "allow" as const }];
   const allowAll = [{ name: "Allow all commands", match: { kinds: ["execute"] }, outcome: "allow" as const }];
+  const denyPushes = [{ name: "Deny pushes", match: { pushing: true }, outcome: "deny" as const }];
   it.each([
     `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "push", "origin", "HEAD"])'`,
     `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "pu"+"sh", "origin", "HEAD"])'`,
@@ -2781,6 +2783,25 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     });
     expect(evaluatePermission(exec(c), allowPushes).outcome, c).toBe("owner");
     expect(evaluatePermission(exec(c), allowAll).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), denyPushes), c).toMatchObject({
+      outcome: "deny",
+      rule: "Deny pushes",
+    });
+  });
+
+  // Round-1 security review Finding 2: a company push-deny rule still denies pushes paired with unrelated deletes.
+  it.each([
+    `rm -rf /srv/a; X=1 foo git push origin main`,
+    `rm -rf /srv/a; bash -c "$(echo git push origin main)"`,
+    `rm -rf /srv/a && ssh host git push origin main`,
+    `rm -rf /srv/a; make -C x "git push"`,
+    `git push -f origin x && rm -rf /srv/a`,
+    `npm publish; rm -rf /srv/a`,
+  ])("keeps company push-deny rule denying %j alongside unrelated destructive parts", (c) => {
+    expect(evaluatePermission(exec(c), denyPushes), c).toMatchObject({
+      outcome: "deny",
+      rule: "Deny pushes",
+    });
   });
 
   // Criterion 3: ordinary pushes keep today's label and suggested answer; BOS-4560 harmless rows still get no card.
@@ -2823,7 +2844,7 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     `node -e 'const {["foo"]:p} = globalThis; console.log(p)'`,
     `node -e 'const s = this + "x"; console.log(s[i])'`,
     `node -e 'const x = self([1,2]); console.log(x[i])'`,
-    `node -e 'console.log(Object.values(globalThis), Object.values(globalThis)[i])'`,
+    `node -e 'console.log(Object.values(globalThis))'`,
   ])("gives no card when global/self is a property or function call in %j (Criterion 4)", (c) => {
     expect(commandRisks(c), c).toEqual([]);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
@@ -2838,6 +2859,32 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     `node -e 'console.log(globalThis.self[i])'`,
     `node -e 'console.log((globalThis).global[k])'`,
     `node -e 'console.log(globalThis?.global[k])'`,
+    // Round-1 code & security review regressions (Rex Must Fix 1, Jane Finding 1a/1b/1c):
+    // forms carded on main plus Object() alias and destructuring forms.
+    `node -e 'let k="pro"; k+="cess"; Object(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; new Object(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (x=>x)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.assign(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.create(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.freeze(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.values(globalThis)[i]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.values(globalThis)[i][k]'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const g=Object(globalThis); g[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const {[k]:p}=Object(globalThis)'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); console.log(typeof globalThis[k]); ""'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test("");\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[/*]/.test("");\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[/*]/.test(""); console.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[//]/.test(""); console.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/\`/.test(""); console.log(typeof globalThis[k]); \`\`'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- \`\nconsole.log(typeof globalThis[k])//\`'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- /*\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; const a={function:1}; a.function\nglobalThis[k]'`,
+    // Tokeniser resilience for aliases after control-header regexes and HTML comments.
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); const g=globalThis; g[k]; ""'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- /*\nconst g=globalThis; g[k]'`,
   ])("still routes computed index on real global object %j to the owner (Criterion 4)", (c) => {
     expect(commandRisks(c), c).toEqual([
       expect.objectContaining({ kind: "destroys", why: expect.stringMatching(/reads secrets or environment values/) }),
@@ -2853,6 +2900,7 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     ["repeated unclosed python \\N{", `python3 -c '"${"\\N{".repeat(33_000)}"'`],
     ["repeated python \\N{LATIN SMALL LETTER A}", `python3 -c '"${"\\N{LATIN SMALL LETTER A}".repeat(4_000)}"'`],
     ["repeated c.global[k]", `node -e '${"c.global[k];".repeat(8_300)}'`],
+    ["repeated if(1)/ unclosed regex", `node -e 'globalThis;${"if(1)/".repeat(16_000)}'`],
   ] as const)("keeps BOS-4875 scanners linear on 100,000-character input (%s)", (label, cmd) => {
     const start = process.cpuUsage();
     commandRisks(cmd);

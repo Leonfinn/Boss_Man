@@ -116,6 +116,14 @@ export function isUncheckedInlineRisk(r: Risk): boolean {
   return r.kind === "destroys" && r.why.startsWith(UNCHECKED_INLINE_WHY_PREFIX) && r.why.endsWith(UNCHECKED_INLINE_WHY_SUFFIX);
 }
 
+/** Suffix of `Risk.why` for inline interpreter code that reads secrets or environment values (BOS-4875). */
+export const INLINE_SECRET_READ_WHY_SUFFIX = " code that reads secrets or environment values";
+
+/** True when a risk is an inline interpreter secret/environment read (BOS-4875). */
+export function isInlineSecretReadRisk(r: Risk): boolean {
+  return r.kind === "destroys" && r.why.startsWith("runs ") && r.why.endsWith(INLINE_SECRET_READ_WHY_SUFFIX);
+}
+
 type Word = {
   text: string;
   /** Holds an unquoted or double-quoted expansion ($, backticks), a brace expansion or a glob: the shell decides its value. */
@@ -1408,7 +1416,7 @@ function jsLineEndAt(code: string, state: JsRegexState, at: number): number {
  * scanners (BOS-4525 review). `state` remembers failed scans per line, so a line of unclosed slashes is read once in total
  * however many scanners or write calls ask (BOS-4525 round 3: a fresh state per write call made the judge quadratic).
  */
-function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState): number {
+function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState, allowAfterCloseParen = false): number {
   if (code[at + 1] === "/" || code[at + 1] === "*") return -1;
   const known = state.ends.get(at);
   if (known !== undefined) return known;
@@ -1428,7 +1436,7 @@ function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState): numbe
       while (w > 0 && b - w <= 10 && /[\w$]/.test(code[w - 1]!)) w--;
       if (w > 0 && /[\w$.]/.test(code[w - 1]!)) return -1;
       if (!JS_REGEX_AFTER_WORD.test(code.slice(w, b))) return -1;
-    } else if (!JS_REGEX_AFTER.has(p)) {
+    } else if (!(allowAfterCloseParen && p === ")") && !JS_REGEX_AFTER.has(p)) {
       return -1;
     }
   }
@@ -1862,7 +1870,7 @@ function decodePythonUnicodeName(raw: string): string | null {
  * For each index, where a gap that starts there ends: whitespace, comments and brackets, as may stand between two joined
  * string literals. Built from the end in one pass, so it stays linear however many quotes ask about the same gap.
  */
-function inlineGapEnds(code: string, isPy: boolean): Int32Array {
+function inlineGapEnds(code: string, isPy: boolean, skipOpenParen = true): Int32Array {
   const ends = new Int32Array(code.length + 1);
   ends[code.length] = code.length;
   let lineEnd = code.length;
@@ -1871,7 +1879,7 @@ function inlineGapEnds(code: string, isPy: boolean): Int32Array {
     const c = code[i]!;
     if (JS_LINE_END_CHARS.includes(c)) lineEnd = i;
     if (code.startsWith("*/", i + 2)) blockEnd = i + 4;
-    if (/[\s()]/.test(c)) ends[i] = ends[i + 1]!;
+    if (c === "(" ? skipOpenParen : /[\s)]/.test(c)) ends[i] = ends[i + 1]!;
     else if (isPy ? c === "#" : code.startsWith("//", i)) ends[i] = ends[lineEnd]!;
     else if (!isPy && code.startsWith("/*", i)) ends[i] = ends[blockEnd]!;
     else ends[i] = i;
@@ -1944,18 +1952,45 @@ const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?
 // is its name in Bun and Deno. Accessing `.global`/`.self` on a non-global receiver (`c.global[k]`, `c.self[i]`) or
 // calling `self([1,2])` as a function is left alone.
 const GLOBAL_OBJECT_NAME = /(?<![\w$])(?:globalThis|global|this|self)(?![\w$])/;
+const GLOBAL_OBJECT_NAME_G = /(?<![\w$])(?:globalThis|global|this|self)(?![\w$])/g;
+const PLAIN_KEY = /'[^'\\\r\n]*'|"[^"\\\r\n]*"|\d+/y;
 const GLOBAL_ROOTS = ["globalThis", "global", "this", "self"] as const;
 const GLOBAL_SELF_PROPS = new Set(["globalThis", "global", "self"]);
+const JS_CTRL_HEADER = new Set(["if", "while", "for", "with"]);
+const JS_GLOBAL_WRAPPER_METHODS = new Set(["assign", "create", "freeze", "seal", "preventExtensions"]);
 const JS_PAREN_NOT_CALL = new Set(["return", "typeof", "void", "delete", "throw", "case", "in", "of", "yield", "await", "new", "if", "while", "for", "with", "else", "do", "eval"]);
 const JS_ALIAS_RHS_END = new Set([";", ",", ")", "}", "]", "=", "||", "??"]);
 const JS_ALIAS_RHS_NON_END_IDS = new Set(["in", "instanceof", "of"]);
 
 type JsTok = { kind: "id" | "plain" | "lit" | "p"; text: string };
 
+/**
+ * Main's raw-text computed-global check (BOS-4560), kept beside the token check below so the tokeniser can never be
+ * weaker than main (BOS-4875 reviews). Narrowed only for Criterion 4: skip a global name that follows `.` / `?.`
+ * (not `...`, handled by the token check when the receiver is global) and do not skip `(` after the name (`self([1,2])`).
+ */
+function hasRawComputedGlobalIndex(code: string): boolean {
+  let gapEnds: Int32Array | undefined;
+  for (const m of code.matchAll(GLOBAL_OBJECT_NAME_G)) {
+    let prev = m.index;
+    while (prev > 0 && /\s/.test(code[prev - 1]!)) prev--;
+    if (prev > 0 && code[prev - 1] === "." && !(prev >= 3 && code[prev - 2] === "." && code[prev - 3] === ".")) continue;
+    gapEnds ??= inlineGapEnds(code, false, false);
+    let at = gapEnds[m.index + m[0].length]!;
+    if (code.startsWith("?.", at)) at = gapEnds[at + 2]!;
+    if (code[at] !== "[") continue;
+    PLAIN_KEY.lastIndex = gapEnds[at + 1]!;
+    if (!PLAIN_KEY.test(code) || code[gapEnds[PLAIN_KEY.lastIndex]!] !== "]") return true;
+  }
+  return false;
+}
+
 /** Single linear JS tokeniser for global-alias, computed-index and computed-destructuring checks (BOS-4875). */
 function tokenizeJsForGlobal(code: string): JsTok[] {
   const toks: JsTok[] = [];
   const tplBraces: number[] = [];
+  const parenIsCtrl: boolean[] = [];
+  let justClosedCtrlParen = false;
   let inTemplate = false;
   let noSingleUntil = -1;
   let noDoubleUntil = -1;
@@ -1968,12 +2003,14 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
         inTemplate = false;
         tplBraces.push(0);
         toks.push({ kind: "p", text: "${" });
+        justClosedCtrlParen = false;
         i++;
         continue;
       }
       if (c === "`") {
         inTemplate = false;
         toks.push({ kind: "lit", text: "" });
+        justClosedCtrlParen = false;
       }
       continue;
     }
@@ -1989,15 +2026,31 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       i = end + 1;
       continue;
     }
+    if (c === "<" && code.startsWith("<!--", i)) {
+      i += 4;
+      while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+      continue;
+    }
+    if (c === "-" && code.startsWith("-->", i)) {
+      let b = i - 1;
+      while (b >= 0 && (code[b] === " " || code[b] === "\t")) b--;
+      if (b < 0 || JS_LINE_END.test(code[b]!)) {
+        i += 3;
+        while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+        continue;
+      }
+    }
     if (c === "/") {
-      const end = jsRegexLiteralEnd(code, i, regexState);
+      const end = jsRegexLiteralEnd(code, i, regexState, justClosedCtrlParen);
       if (end > 0) {
         toks.push({ kind: "lit", text: "" });
+        justClosedCtrlParen = false;
         i = end - 1;
         continue;
       }
     }
     if (c === "'" || c === '"') {
+      justClosedCtrlParen = false;
       const limit = c === "'" ? noSingleUntil : noDoubleUntil;
       if (i >= limit) {
         const end = inlineLiteralEnd(code, i);
@@ -2015,6 +2068,7 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       continue;
     }
     if (c === "`") {
+      justClosedCtrlParen = false;
       inTemplate = true;
       continue;
     }
@@ -2022,9 +2076,11 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       if (c === "{") {
         tplBraces[tplBraces.length - 1]!++;
         toks.push({ kind: "p", text: "{" });
+        justClosedCtrlParen = false;
         continue;
       }
       if (c === "}") {
+        justClosedCtrlParen = false;
         if (tplBraces[tplBraces.length - 1] === 0) {
           tplBraces.pop();
           inTemplate = true;
@@ -2037,6 +2093,7 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       }
     }
     if (c >= "0" && c <= "9") {
+      justClosedCtrlParen = false;
       let j = i + 1;
       while (j < code.length && code[j]! >= "0" && code[j]! <= "9") j++;
       if (j < code.length && (code[j] === "." || /[\w$]/.test(code[j]!))) {
@@ -2049,12 +2106,27 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       continue;
     }
     if (/[A-Za-z_$]/.test(c)) {
+      justClosedCtrlParen = false;
       let j = i + 1;
       while (j < code.length && /[\w$]/.test(code[j]!)) j++;
       toks.push({ kind: "id", text: code.slice(i, j) });
       i = j - 1;
       continue;
     }
+    if (c === "(") {
+      const prev = toks[toks.length - 1];
+      const prev2 = toks[toks.length - 2];
+      parenIsCtrl.push(prev?.kind === "id" && JS_CTRL_HEADER.has(prev.text) && prev2?.text !== "." && prev2?.text !== "?.");
+      justClosedCtrlParen = false;
+      toks.push({ kind: "p", text: "(" });
+      continue;
+    }
+    if (c === ")") {
+      justClosedCtrlParen = parenIsCtrl.pop() ?? false;
+      toks.push({ kind: "p", text: ")" });
+      continue;
+    }
+    justClosedCtrlParen = false;
     const two = code.slice(i, i + 2);
     const three = code.slice(i, i + 3);
     if (three === "===" || three === "!==" || three === "..." || three === "**=" || three === "&&=" || three === "||=" || three === "??=" || three === "<<=" || three === ">>=") {
@@ -2076,13 +2148,26 @@ function isAliasRhsEnd(tok: JsTok | undefined): boolean {
   return !tok || JS_ALIAS_RHS_END.has(tok.text) || (tok.kind === "id" && !JS_ALIAS_RHS_NON_END_IDS.has(tok.text));
 }
 
-/** Parses `(((base).global...).self)` for alias edges; returns null if a non-self property or trailing operator/call follows. */
+/** If `toks[j]` opens a grouping `(` or an identity wrapper (`[new] Object[.<method>](`), returns the index after `(`, else -1. */
+function peelGlobalWrapperOpen(toks: JsTok[], j: number): number {
+  if (toks[j]?.text === "(") return j + 1;
+  let k = j;
+  if (toks[k]?.kind === "id" && toks[k]!.text === "new") k++;
+  if (toks[k]?.kind !== "id" || toks[k]!.text !== "Object") return -1;
+  k++;
+  if ((toks[k]?.text === "." || toks[k]?.text === "?.") && toks[k + 1]?.kind === "id" && JS_GLOBAL_WRAPPER_METHODS.has(toks[k + 1]!.text)) k += 2;
+  return toks[k]?.text === "(" ? k + 1 : -1;
+}
+
+/** Parses `(((base).global...).self)` (including identity wrappers like `Object(...)`) for alias edges; returns null otherwise. */
 function readGlobalAliasRhs(toks: JsTok[], start: number): { base: string; end: number } | null {
   let j = start;
   let open = 0;
-  while (j < toks.length && toks[j]!.text === "(") {
+  for (;;) {
+    const afterOpen = peelGlobalWrapperOpen(toks, j);
+    if (afterOpen < 0) break;
     open++;
-    j++;
+    j = afterOpen;
     if (toks[j]?.kind === "plain" && toks[j + 1]?.text === ",") j += 2;
   }
   if (toks[j]?.kind !== "id") return null;
@@ -2107,6 +2192,7 @@ function readGlobalAliasRhs(toks: JsTok[], start: number): { base: string; end: 
 
 function hasComputedGlobalIndex(code: string): boolean {
   if (!GLOBAL_OBJECT_NAME.test(code)) return false;
+  if (hasRawComputedGlobalIndex(code)) return true;
   const toks = tokenizeJsForGlobal(code);
 
   // Pass 1: collect alias edges `rhsBase -> lhsName` (assignments, destructuring of global self-props, single-element array destructuring)
@@ -2161,26 +2247,37 @@ function hasComputedGlobalIndex(code: string): boolean {
 
   // Pass 2: mark every token index that ends a global-object expression, and flag computed indexing `[...]`.
   const isGlobal = new Uint8Array(toks.length);
-  const parenIsCall: boolean[] = [];
+  const parenKind: Array<"group" | "ctrl" | "call"> = [];
+  let prevClosedCtrl = false;
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
     if (t.text === "(") {
       const prev = toks[i - 1];
-      const isFlag = prev?.kind === "id" && i >= 2 && toks[i - 2]?.text === "-";
-      const isCall = !isFlag && !!prev && ((prev.kind === "id" && !JS_PAREN_NOT_CALL.has(prev.text)) || prev.text === ")" || prev.text === "]");
-      parenIsCall.push(isCall);
+      const prev2 = toks[i - 2];
+      const isCtrl = prev?.kind === "id" && JS_CTRL_HEADER.has(prev.text) && prev2?.text !== "." && prev2?.text !== "?.";
+      const isObjectWrap =
+        (prev?.kind === "id" && prev.text === "Object" && prev2?.text !== "." && prev2?.text !== "?.") ||
+        (prev?.kind === "id" && JS_GLOBAL_WRAPPER_METHODS.has(prev.text) && (prev2?.text === "." || prev2?.text === "?.") && toks[i - 3]?.kind === "id" && toks[i - 3]!.text === "Object" && toks[i - 4]?.text !== "." && toks[i - 4]?.text !== "?.");
+      const isFlag = prev?.kind === "id" && i >= 2 && prev2?.text === "-";
+      const isCall = !isCtrl && !isObjectWrap && !isFlag && !!prev && ((prev.kind === "id" && !JS_PAREN_NOT_CALL.has(prev.text)) || (prev.text === ")" && !prevClosedCtrl) || prev.text === "]");
+      parenKind.push(isCtrl ? "ctrl" : isCall ? "call" : "group");
+      prevClosedCtrl = false;
       continue;
     }
     if (t.text === ")") {
-      const isCall = parenIsCall.pop() ?? false;
-      if (!isCall && i > 0 && isGlobal[i - 1]) isGlobal[i] = 1;
+      const kind = parenKind.pop() ?? "group";
+      prevClosedCtrl = kind === "ctrl";
+      if (kind === "group" && i > 0 && isGlobal[i - 1]) isGlobal[i] = 1;
     } else if (t.kind === "id" && globalNames.has(t.text)) {
+      prevClosedCtrl = false;
       const prev = toks[i - 1]?.text;
       if (prev === "." || prev === "?.") {
         if (i >= 2 && isGlobal[i - 2]) isGlobal[i] = 1;
-      } else if (prev !== "function") {
+      } else if (!(prev === "function" && toks[i - 2]?.text !== "." && toks[i - 2]?.text !== "?.")) {
         isGlobal[i] = 1;
       }
+    } else {
+      prevClosedCtrl = false;
     }
     if (isGlobal[i]) {
       let next = i + 1;
@@ -2192,7 +2289,7 @@ function hasComputedGlobalIndex(code: string): boolean {
     }
   }
 
-  // Pass 3: flag computed-key destructuring `{ [k]: p } = <global>` (including aliases, parens and nested patterns).
+  // Pass 3: flag computed-key destructuring `{ [k]: p } = <global>` (including aliases, parens, Object wrappers and nested patterns).
   const braceStack: Array<{ hasComputedKey: boolean }> = [];
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
@@ -2211,9 +2308,11 @@ function hasComputedGlobalIndex(code: string): boolean {
       if (toks[i + 1]?.text === "=") {
         let j = i + 2;
         let open = 0;
-        while (j < toks.length && toks[j]!.text === "(") {
+        for (;;) {
+          const afterOpen = peelGlobalWrapperOpen(toks, j);
+          if (afterOpen < 0) break;
           open++;
-          j++;
+          j = afterOpen;
           if (toks[j]?.kind === "plain" && toks[j + 1]?.text === ",") j += 2;
         }
         if (toks[j]?.kind === "id") {
@@ -2904,6 +3003,12 @@ export function commandRisks(command: string | string[]): Risk[] {
   return readCommand(command).risks;
 }
 
+/** Command risks plus whether an inline secret-read risk also carries a push (for company push-deny rules, BOS-4875). */
+export function readCommandRisks(command: string | string[]): { risks: Risk[]; hiddenPush: boolean } {
+  const { risks, hiddenPush } = readCommand(command);
+  return { risks, hiddenPush };
+}
+
 /**
  * True when a shell command puts environment values on show (BOS-4569, env-print.ts): `env`, `printenv GIT_TOKEN`, `export -p`,
  * `cat /proc/self/environ`. False for a command Boss Man can't read: that one goes to a card already.
@@ -2917,10 +3022,11 @@ export function charactersReread(command: string | string[]): number {
   return readCommand(command).rereadChars;
 }
 
-function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: boolean; rereadChars: number } {
+function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: boolean; rereadChars: number; hiddenPush: boolean } {
   const risks: Risk[] = [];
   let rereadChars = 0;
   let printsEnv = false;
+  let hiddenPush = false;
   let unread = false;
   try {
     const whole = typeof command === "string" ? command : command.join(" ");
@@ -4110,7 +4216,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             const found = (check: (code: string) => boolean) => check(text) || (spelled !== text && check(spelled));
             // BOS-4875: check secret/env reads before pushes so inline code that both pushes and reads a secret file is
             // labelled as the secret read only (suggesting Deny and staying off a "pushes go to the CEO" route).
-            if (found((t) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog))) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
+            // Still note when it also pushes so company push-deny rules deny it rather than opening an owner card.
+            if (found((t) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog))) {
+              destroys(`runs ${prog}${INLINE_SECRET_READ_WHY_SUFFIX}`);
+              if (found((t) => CODE_PUSHES.test(t) || hasInlineGitPush(t))) hiddenPush = true;
+              return true;
+            }
             if (found((t) => CODE_PUSHES.test(t) || hasInlineGitPush(t))) { add("pushes", `runs ${prog} code that pushes or publishes`, all, plain); return true; }
             if (found((t) => CODE_BRANCH_DELETE_ARGV.test(t) || hasInlineBranchDelete(t))) { destroys(`runs ${prog} code that deletes a git branch`); return true; }
             if (isEvalInline && hasDynamicInlineCode(prog, args)) { destroys(`runs ${prog} code only known when it runs`); return true; }
@@ -4190,5 +4301,5 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     unread = true;
     risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false });
   }
-  return { risks, printsEnv: printsEnv && !unread, rereadChars };
+  return { risks, printsEnv: printsEnv && !unread, rereadChars, hiddenPush };
 }

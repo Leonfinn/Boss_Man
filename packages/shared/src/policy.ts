@@ -3,7 +3,7 @@
 // "ceo" and "owner" outcomes become decision-queue rows; the agent waits for the answer.
 
 import { z } from "zod";
-import { commandRisks, DESTRUCTIVE, isUncheckedInlineRisk, matchesDestructive, matchesNonDeleteDestructive, printsEnvironment, PUSHING, type Risk } from "./destructive.js";
+import { commandRisks, DESTRUCTIVE, isInlineSecretReadRisk, matchesDestructive, matchesNonDeleteDestructive, printsEnvironment, PUSHING, readCommandRisks, type Risk } from "./destructive.js";
 import { ENV_PRINT_RULE } from "./env-print.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
 import { isBenignInlineOnly } from "./inline-code.js";
@@ -262,12 +262,20 @@ function shellOf(info: PermissionInfo): string | string[] | null {
 }
 
 /** Per-request memo used inside decidePermission so commandRisks/dataText aren't recomputed for every rule (BOS-4567). */
-type MatchCache = { risks?: Risk[]; data?: string; destructive?: boolean; pushing?: boolean };
+type MatchCache = { risks?: Risk[]; hiddenPush?: boolean; data?: string; destructive?: boolean; pushing?: boolean; pushingForDeny?: boolean };
 
-const cachedRisks = (info: PermissionInfo, cache?: MatchCache): Risk[] => {
-  if (!cache) return risksOf(info);
-  return (cache.risks ??= risksOf(info));
+const cachedAnalysis = (info: PermissionInfo, cache?: MatchCache): { risks: Risk[]; hiddenPush: boolean } => {
+  if (cache?.risks !== undefined && cache.hiddenPush !== undefined) return { risks: cache.risks, hiddenPush: cache.hiddenPush };
+  const cmd = shellOf(info);
+  const res = cmd ? readCommandRisks(cmd) : { risks: [], hiddenPush: false };
+  if (cache) {
+    cache.risks = res.risks;
+    cache.hiddenPush = res.hiddenPush;
+  }
+  return res;
 };
+
+const cachedRisks = (info: PermissionInfo, cache?: MatchCache): Risk[] => cachedAnalysis(info, cache).risks;
 
 const cachedDataText = (info: PermissionInfo, cache?: MatchCache): string => {
   const compute = () => {
@@ -285,12 +293,20 @@ const checkDestructive = (info: PermissionInfo, cache?: MatchCache): boolean => 
   return v;
 };
 
-const checkPushing = (info: PermissionInfo, cache?: MatchCache): boolean => {
+const checkPushing = (info: PermissionInfo, cache?: MatchCache, forDeny = false): boolean => {
+  if (forDeny) {
+    if (cache?.pushingForDeny !== undefined) return cache.pushingForDeny;
+    const { risks, hiddenPush } = cachedAnalysis(info, cache);
+    const v = risks.some((r) => r.kind === "pushes") || hiddenPush || PUSHING_RE.test(cachedDataText(info, cache));
+    if (cache) cache.pushingForDeny = v;
+    return v;
+  }
   if (cache?.pushing !== undefined) return cache.pushing;
-  const risks = cachedRisks(info, cache);
-  // BOS-4875: when commandRisks already labels the command as owner-tier destructive only (e.g. inline code that pushes
-  // and also reads a secret file), don't let the plain text fallback re-label it as a push for a "pushes go to the CEO" rule.
-  const v = risks.some((r) => r.kind === "pushes") || (!risks.some((r) => r.kind === "destroys" && !isUncheckedInlineRisk(r)) && PUSHING_RE.test(cachedDataText(info, cache)));
+  const { risks } = cachedAnalysis(info, cache);
+  // BOS-4875: when commandRisks labels inline code as a secret read (which may also push), keep it off push-routing
+  // rules (e.g. "pushes go to the CEO") by not letting the plain text fallback re-label it as a push. Company deny
+  // rules pass forDeny=true above so they still deny it, and unrelated destructive risks keep the text fallback.
+  const v = risks.some((r) => r.kind === "pushes") || (!risks.some(isInlineSecretReadRisk) && PUSHING_RE.test(cachedDataText(info, cache)));
   if (cache) cache.pushing = v;
   return v;
 };
@@ -306,7 +322,7 @@ function safeRegex(pattern: string): RegExp | null {
   }
 }
 
-export function matches(rule: PolicyMatch, info: PermissionInfo, cache?: MatchCache): boolean {
+export function matches(rule: PolicyMatch, info: PermissionInfo, cache?: MatchCache, forDeny = false): boolean {
   // OpenCode asks about some shell commands (e.g. outside its folder) with kind "other"; a command is still a command.
   const kind = (!info.kind || info.kind === "other") && commandOf(info.rawInput) ? "execute" : info.kind;
   if (rule.agentIds && !(info.agentId && rule.agentIds.includes(info.agentId))) return false;
@@ -316,9 +332,9 @@ export function matches(rule: PolicyMatch, info: PermissionInfo, cache?: MatchCa
     const re = safeRegex(rule.commandPattern);
     if (!cmd || !re || !re.test(cmd)) return false;
   }
-  if (rule.safeOnly && (checkDestructive(info, cache) || checkPushing(info, cache))) return false;
+  if (rule.safeOnly && (checkDestructive(info, cache) || checkPushing(info, cache, forDeny))) return false;
   if (rule.destructive && !checkDestructive(info, cache)) return false;
-  if (rule.pushing && !checkPushing(info, cache)) return false;
+  if (rule.pushing && !checkPushing(info, cache, forDeny)) return false;
   if (rule.scratchOnly) {
     // Paths are checked as written, so the note (scratchOnly in explain.ts) vouches only for
     // programs that can't follow a symlink at their target: rm/rmdir/unlink/mkdir of one plain
@@ -525,7 +541,7 @@ export function decidePermission(info: PermissionInfo, rules: PolicyRuleSpec[], 
   // Row 3: the built-in guard that catches this request, if any.
   const guard = BUILTIN_GUARDS.find((r) => matches(r.match, info, cache));
   // Row 4: company deny rules.
-  const deny = rules.find((r) => r.outcome === "deny" && matches(r.match, info, cache));
+  const deny = rules.find((r) => r.outcome === "deny" && matches(r.match, info, cache, true));
   if (deny) return { outcome: "deny", rule: deny.name, row: 4 };
   // Rows 5 and 7 share the owner's order: the first company allow or routing rule that matches decides, so "ask me for ^x__delete" above "allow ^x__" still asks. A guarded request is lifted only by the owner's /tmp-only switch, which checks every path itself.
   const isRoute = (r: PolicyRuleSpec) => r.outcome === "ceo" || r.outcome === "owner";
