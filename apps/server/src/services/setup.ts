@@ -63,7 +63,9 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // BOS-4861: judge by the login this account really gives the company (its secret's grants, or a keyless
       // account's grants for its provider), never another granted login standing in for the CEO's own account.
       const logins = accountLoginEnvs(source, grants).filter((e) => RUN_CREDENTIALS.includes(e));
-      return { ok: logins.length > 0 && harnessReadsAccount(source.provider, source.kind, agent.agentKind, logins) };
+      // BOS-4861 review: the account must also give a login this program really reads, or a plan CEO on
+      // OPENCODE_CONFIG_CONTENT alone (or a key granted under a name its program doesn't read) wrongly counts ready.
+      return { ok: logins.length > 0 && harnessReadsLogin(agent.agentKind, logins) && harnessReadsAccount(source.provider, source.kind, agent.agentKind, logins) };
     }
     // No account linked yet: the checklist counts any granted login this agent's program reads.
     if (!agent?.agentKind) return { ok: envs.length > 0 };

@@ -507,10 +507,12 @@ describe("the setup wizard (R56)", () => {
   it("BOS-4861: a company's funding sources carry their real login env names, and a gateway-login OpenRouter account keeps a Claude Code CEO starting on a login it reads", async () => {
     const c = (ctx = await setup());
     const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Gateway Picker Co" })).json() as { company: { id: string }; ceo: { id: string } };
-    const { secret: gatewaySecret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter gateway", kind: "generic", value: "sk-or-example-key" })).json() as { secret: { id: string } };
-    await c.req("POST", `/api/secrets/${gatewaySecret.id}/grants`, { companyId: company.id, envName: "ANTHROPIC_BASE_URL" });
-    await c.req("POST", `/api/secrets/${gatewaySecret.id}/grants`, { companyId: company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
-    const gateway = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter gateway", kind: "api_payg", provider: "openrouter", secretId: gatewaySecret.id })).json() as { id: string };
+    // Real use (Funding.tsx): the base URL and the auth token are two secrets, and the funding source points at the token.
+    const { secret: gatewayBaseSecret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter gateway URL", kind: "generic", value: "https://openrouter.ai/api" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${gatewayBaseSecret.id}/grants`, { companyId: company.id, envName: "ANTHROPIC_BASE_URL" });
+    const { secret: gatewayTokenSecret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter gateway token", kind: "generic", value: "sk-or-example-key" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${gatewayTokenSecret.id}/grants`, { companyId: company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const gateway = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter gateway", kind: "api_payg", provider: "openrouter", secretId: gatewayTokenSecret.id })).json() as { id: string };
     const { secret: keySecret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter key", kind: "generic", value: "sk-or-example-key-2" })).json() as { secret: { id: string } };
     await c.req("POST", `/api/secrets/${keySecret.id}/grants`, { companyId: company.id, envName: "OPENROUTER_API_KEY" });
     const key = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter key", kind: "api_payg", provider: "openrouter", secretId: keySecret.id })).json() as { id: string };
@@ -518,7 +520,7 @@ describe("the setup wizard (R56)", () => {
     const listed = (await c.req("GET", `/api/companies/${company.id}/funding-sources`)).json() as Array<{ id: string; provider: string; kind: string; loginEnvs: string[] }>;
     const gotGateway = listed.find((s) => s.id === gateway.id)!;
     const gotKey = listed.find((s) => s.id === key.id)!;
-    expect(gotGateway.loginEnvs.sort()).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
+    expect(gotGateway.loginEnvs).toEqual(["ANTHROPIC_AUTH_TOKEN"]);
     expect(gotKey.loginEnvs).toEqual(["OPENROUTER_API_KEY"]);
 
     // The picker keeps a Claude Code CEO on Claude Code for the gateway login, and an API key still moves it to OpenCode.
@@ -536,6 +538,47 @@ describe("the setup wizard (R56)", () => {
     expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
     const block = (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }> };
     expect(block.items.some((i) => i.id === "claude")).toBe(false);
+  });
+
+  it("BOS-4861 review: a plan CEO with no login its program reads is not a working account", async () => {
+    const c = (ctx = await setup());
+    const done = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    const blocked = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/start-block`)).json() as { items: Array<{ id: string }> }).items.some((i) => i.id === "claude");
+
+    // A keyless Claude plan with only a local-Ollama config granted gives Claude Code no login it can read.
+    const keylessCo = (await c.req("POST", "/api/companies", { name: "Keyless Plan Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: ollamaConfig } = (await c.req("POST", "/api/secrets", { name: "Local Ollama config", kind: "generic", value: "{}" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${ollamaConfig.id}/grants`, { companyId: keylessCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    const keylessPlan = (await c.req("POST", "/api/funding-sources", { name: "Keyless Claude plan", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${keylessCo.ceo.id}`, { fundingSourceId: keylessPlan.id })).statusCode).toBe(200);
+    expect(await done(keylessCo.company.id)).toBe(false);
+    expect(await blocked(keylessCo.company.id)).toBe(true);
+
+    // A keyed Claude plan whose secret is granted under a name Claude Code does not read gives it no login either.
+    const wrongEnvCo = (await c.req("POST", "/api/companies", { name: "Wrong Env Plan Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: routerKey } = (await c.req("POST", "/api/secrets", { name: "Router key", kind: "generic", value: "sk-or-example-key" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${routerKey.id}/grants`, { companyId: wrongEnvCo.company.id, envName: "OPENROUTER_API_KEY" });
+    const wrongEnvPlan = (await c.req("POST", "/api/funding-sources", { name: "Wrong env Claude plan", kind: "subscription", provider: "anthropic", secretId: routerKey.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${wrongEnvCo.ceo.id}`, { fundingSourceId: wrongEnvPlan.id })).statusCode).toBe(200);
+    expect(await done(wrongEnvCo.company.id)).toBe(false);
+    expect(await blocked(wrongEnvCo.company.id)).toBe(true);
+
+    // A Codex CEO on a keyless ChatGPT plan with only the local-Ollama config granted is blocked too.
+    const codexCo = (await c.req("POST", "/api/companies", { name: "Codex Keyless Plan Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: codexConfig } = (await c.req("POST", "/api/secrets", { name: "Codex local Ollama config", kind: "generic", value: "{}" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${codexConfig.id}/grants`, { companyId: codexCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    const codexPlan = (await c.req("POST", "/api/funding-sources", { name: "Keyless ChatGPT plan", kind: "subscription", provider: "openai" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${codexCo.ceo.id}`, { fundingSourceId: codexPlan.id })).statusCode).toBe(200);
+    expect(await done(codexCo.company.id)).toBe(false);
+    expect(await blocked(codexCo.company.id)).toBe(true);
+
+    // Granted under CLAUDE_CODE_OAUTH_TOKEN, the same kind of plan is a working account for Claude Code.
+    const { secret: token } = (await c.req("POST", "/api/secrets", { name: "Plan token", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${token.id}/grants`, { companyId: wrongEnvCo.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const goodPlan = (await c.req("POST", "/api/funding-sources", { name: "Token Claude plan", kind: "subscription", provider: "anthropic", secretId: token.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${wrongEnvCo.ceo.id}`, { fundingSourceId: goodPlan.id })).statusCode).toBe(200);
+    expect(await done(wrongEnvCo.company.id)).toBe(true);
+    expect(await blocked(wrongEnvCo.company.id)).toBe(false);
   });
 
   it("BOS-4861: the new-company auto-link uses the same login rule as the picker", async () => {
