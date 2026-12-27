@@ -20,6 +20,8 @@ const WAKE_TABLE = {
   message: "waiting",
   "rule request": "waiting",
   "decision answered": "waiting",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told. Never dropped.
+  "milestone date answered": "waiting",
   // BOS-3513: the owner took back an answer they gave by mistake; the raiser must treat it as not given. Never dropped.
   "decision taken back": "waiting",
   "deploy approved": "waiting",
@@ -228,6 +230,8 @@ const CEO_TREATMENT = {
   message: "immediate",
   "rule request": "immediate",
   "decision answered": "immediate",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told the result. Never dropped.
+  "milestone date answered": "immediate",
   "decision taken back": "immediate",
   "deploy approved": "immediate",
   "deploy rejected": "immediate",
