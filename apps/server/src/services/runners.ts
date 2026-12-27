@@ -14,7 +14,7 @@ import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./openc
 import { redact } from "./error-buffer.js";
 import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
-import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
+import { endUsedUpOnCleanRun, giveBackProbe, recordUsedUp } from "./account-used-up.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
@@ -144,19 +144,22 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return undefined;
     }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
-    // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
-    // on it ends the hold. Any funding source kind.
-    if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
+    // probe, 30 minutes on and then doubling up to 12 hours), so the scheduler holds its agents' wakes instead of starting
+    // runs that fail at once; a clean run on it ends the hold. Any funding source kind. BOS-4630: a probe that ended with
+    // neither (cut off, or some other error) said nothing about the account, so it gives back the longer wait it claimed.
+    const hdb = tx as unknown as Db;
+    const failed = !!outcome?.startsWith("error:");
+    const cutOff = /^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "");
+    if (ended.fundingSourceId) {
       const sourceId = ended.fundingSourceId;
-      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
-    } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
-      await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
-    } else if (ended && !ended.fundingSourceId && ended.agentId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: sourceId, startedAt: ended.startedAt }, at);
+      else if (!failed || !(await recordUsedUp(hdb, { fundingSourceId: sourceId, text: outcome!, at }, (window) => lastRealReset(hdb, sourceId, limitWindowKey(window.replace(/^the /, "")), at)))) await giveBackProbe(hdb, { fundingSourceId: sourceId }, ended.startedAt, at);
+    } else if (ended.agentId) {
       // BOS-3730: a run with no account used its company's default login; a Claude one records or ends that login's hold.
       const [agent] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
       if (agent && agent.agentKind === "claude") {
-        if (outcome?.startsWith("error:")) await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at });
-        else await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+        if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+        else if (!failed || !(await recordUsedUp(hdb, { companyId: ended.companyId, text: outcome!, at }))) await giveBackProbe(hdb, { companyId: ended.companyId }, ended.startedAt, at);
       }
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it

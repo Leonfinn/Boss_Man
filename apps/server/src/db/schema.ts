@@ -1092,8 +1092,8 @@ export const fundingSources = pgTable("funding_sources", {
   signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
-   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
-   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   * time (the reset the provider gave), or, when it gave none, until the next probe (30 minutes, then doubling up to
+   * 12 hours, BOS-4630). After it passes, the held wakes start spread out. Null: never used up, or a clean run since ended the hold.
    */
   usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
   /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
