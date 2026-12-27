@@ -26,7 +26,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, LINK_ORIGIN_MANUAL, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -1175,9 +1175,15 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const [same] = await db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, blocker.ticketId)));
         if (same) {
           const until = blocker.until ?? same.until;
-          if (until === same.until && (until !== "done" || !untilReason || untilReason === same.untilReason)) return same;
+          // BOS-4383: a link a person or agent asks for becomes theirs, so a same-files hold cleanup never removes it.
+          const takeOwnership = same.origin !== LINK_ORIGIN_MANUAL;
+          if (!takeOwnership && until === same.until && (until !== "done" || !untilReason || untilReason === same.untilReason)) return same;
           // BOS-3480: back to merged drops the reason; a fresh "until done" starts its own once-only wake.
-          const [changed] = await db.update(ticketDependencies).set({ until, untilReason: until === "done" ? (untilReason ?? same.untilReason) : null, ...(until !== same.until ? { doneConfirmWokenAt: null } : {}) }).where(eq(ticketDependencies.id, same.id)).returning();
+          const [changed] = await db
+            .update(ticketDependencies)
+            .set({ until, untilReason: until === "done" ? (untilReason ?? same.untilReason) : null, ...(until !== same.until ? { doneConfirmWokenAt: null } : {}), ...(takeOwnership ? { origin: LINK_ORIGIN_MANUAL } : {}) })
+            .where(eq(ticketDependencies.id, same.id))
+            .returning();
           await record(db, { companyId: t.companyId, ticketId, kind: "dependency", summary: `Waits on ticket ${blocker.ticketId} until it is ${until}`, at: now() });
           return changed!;
         }

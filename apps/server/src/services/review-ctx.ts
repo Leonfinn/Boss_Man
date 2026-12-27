@@ -852,8 +852,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const text = `Passed, held: ${w.label}. ${whyHalfMade} It stays approved and merges by itself when the window closes; leave it in review.`;
     if (!t) return new ReviewHeldError(text);
     const holdReason = w.halfMade
-      ? `Release window: a half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, so this change to ${what} waits until a Release run succeeds.`
-      : `Release window: it changes ${what}, so it merges by itself once the next Release run ends.`;
+      ? `Release window: a half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, so this change to ${what} waits until a Release run finishes the release.`
+      : `Release window: it changes ${what}, so it merges by itself once a Release run releases or is refused.`;
     const { added } = await ensureSystemHold(db, t.id, [], holdReason);
     if (added) {
       await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });

@@ -12,7 +12,7 @@
 # OpenCode (MIT) is the official opencode-ai npm package, unmodified, run as `opencode acp`.
 # Updates inside the container are off: new versions arrive by rebuilding (R9), e.g. weekly,
 # with scripts/update-runner.sh, which promotes a build only once its canary passes (R52):
-#   docker run --rm --network none boss-man-runner:candidate node_modules/.bin/tsx src/canary-main.ts
+#   docker run --rm --network none boss-man-runner:candidate node --disable-sigusr1 --import tsx src/canary-main.ts
 #
 # Optional build secret "extra_ca": a CA bundle for networks with a TLS-inspecting proxy.
 FROM node:22-bookworm-slim
@@ -225,4 +225,6 @@ ENV NODE_ENV=production BOSSMAN_IMAGE_VERSION=${BOSSMAN_IMAGE_VERSION} BOSSMAN_I
 # Healthy while the runner holds a live connection to the server.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
   CMD test -f /home/node/runner-data/connected && test $(( $(date +%s) - $(stat -c %Y /home/node/runner-data/connected) )) -lt 90
-CMD ["node_modules/.bin/tsx", "src/main.ts"]
+# BOS-4628: one Node process with --disable-sigusr1 (never the tsx CLI wrapper, which is a second Node without
+# the switch, and never NODE_OPTIONS, which check jobs and a project's older Node would inherit).
+CMD ["node", "--disable-sigusr1", "--import", "tsx", "src/main.ts"]

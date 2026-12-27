@@ -85,6 +85,25 @@ const NODE_GIT_FAILURE = /^Command failed: git (?:fetch|push)\b/i;
 const NOT_A_PUSH_ERROR = /^(?:Not pushed to GitHub|The runner answered|GitHub's CI run could not be started|The commit to publish)/i;
 /** A git client's own stderr line, without the runner's wrapper: remote:/fatal:/ssh:/HTTP 401/returned error/connection errors. */
 const GIT_STDERR_LINE = /^(?:remote:|fatal:|error:|ssh:|warning:|The requested URL|Could not resolve host|Connection (?:refused|reset|timed out)|HTTP (?:401|403|502|503|504)\b)/i;
+/**
+ * BOS-4621: the host's own words for a refused push or fetch, as the ticket page shows them. The runner wraps git's stderr
+ * ("Couldn't push the merge commit to bossman-ci/<ticket> for the git host's CI: <stderr>"); strip that wrapper, keep the
+ * "remote:" line if git had one, else what follows "unable to access '<url>':", and only then cap the length, so the
+ * wrapper cannot push the actual reason out.
+ */
+export function hostRefusalWords(message: string): string {
+  let text = message;
+  for (let i = 0; i < 3; i++) {
+    const stripped = text.replace(RUNNER_PUSH_FAILURE, "").replace(RUNNER_FETCH_FAILURE, "").replace(/^Command failed: git (?:fetch|push)[^\n]*\n?/i, "").trim();
+    if (stripped === text) break;
+    text = stripped;
+  }
+  const remote = [...text.matchAll(/\bremote:\s*([^\n]*)/gi)].map((m) => m[1]!.trim()).filter(Boolean);
+  const joined = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).join(" ");
+  const afterAccess = /unable to access '[^']*':\s*([\s\S]+)$/i.exec(joined)?.[1];
+  const words = remote.length ? remote.join(" ") : (afterAccess ?? joined.replace(/^(?:fatal|error):\s*/i, ""));
+  return words.replace(/\s+/g, " ").replace(/[\s.]+$/, "").trim().slice(0, 200).trimEnd();
+}
 export const hostRefusedPush = (message: string) => {
   if (NOT_A_PUSH_ERROR.test(message)) return false;
   if (BRANCH_REFUSED.test(message)) return false;
@@ -152,7 +171,7 @@ export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId:
 export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string } | { state: "deferred"; detail: string };
 
 /** BOS-4231: a current deferral, for the screens that describe a held ticket ("waits on BOS-n" or the git host refused/unreachable). */
-export type PreflightDeferred = { why: "push" | "fix"; fixes: string[] };
+export type PreflightDeferred = { why: "push" | "fix"; fixes: string[]; /** BOS-4621: the host's own words for a refused push, when kept. */ hostWords?: string };
 
 /** A deferred row's detail ("<agent>|<mark>|<why>|<since ms>|<words>"; the words may hold "|"). Older rows lack the since. */
 const parseDeferred = (detail: string) => {
@@ -198,7 +217,11 @@ export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Ma
     if (jobs.some((j) => j.ticketId === ticketId && j.commit !== r.sha && (j.queuedAt > r.at || (j.endedAt !== null && j.endedAt > r.at)))) continue;
     const d = parseDeferred(r.detail);
     const fixes = d.why === "fix" ? (/^Waits on (.*?)(?:, which fixes the merge check|$)/.exec(d.words)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [];
-    out.set(ticketId, { why: d.why, fixes });
+    // BOS-4621: the host's own words are the parenthetical deferredPushWords keeps for a refused push. Rows written
+    // before this fix still hold the runner's wrapper, so clean them here too.
+    const pushWords = d.why === "push" ? (/could not be reached \(([\s\S]*?)\)\. That is the account or the host/.exec(d.words)?.[1] ?? /could not be reached \(([\s\S]*)\)\./.exec(d.words)?.[1] ?? "") : "";
+    const hostWords = pushWords ? hostRefusalWords(pushWords) : "";
+    out.set(ticketId, { why: d.why, fixes, ...(hostWords ? { hostWords } : {}) });
   }
   return out;
 }
@@ -302,7 +325,10 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   }
 
   const fixHoldText = (fixes: string[]) => `Waits on ${fixes.join(", ")}, which fixes the merge check: GitHub's CI before review is not started while it is open. Your quick-check pass stands, and the run starts by itself once that ticket is merged and live; nothing to do.`;
-  const deferredPushWords = (message: string) => `GitHub refused Boss Man's git account or could not be reached (${message.slice(0, 300)}). That is the account or the host, not your code. Your quick-check pass stands.`;
+  const deferredPushWords = (message: string) => {
+    const host = hostRefusalWords(message);
+    return `GitHub refused Boss Man's git account or could not be reached${host ? ` (${host})` : ""}. That is the account or the host, not your code. Your quick-check pass stands.`;
+  };
   const deferredPushText = (message: string) =>
     `${deferredPushWords(message)} Boss Man tries GitHub's CI again by itself every ${Math.round(DEFER_RETRY_MS / 60_000)} minutes; nothing to do.`;
   const deferredPushUnheldText = (message: string) =>
