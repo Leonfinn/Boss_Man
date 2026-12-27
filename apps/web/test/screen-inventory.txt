@@ -81,6 +81,7 @@ reads:
 ## #/decisions
 sections: 
   - Agents
+  - Company-wide lessons
   - Dashboard
   - Decisions
   - Finish moving in: …
@@ -92,6 +93,7 @@ sections:
   - Right now …
   - Weekly summary
 reads: 
+  - /api/companies/:id/company-lessons
   - /api/companies/:id/dashboard
   - /api/companies/:id/funding-sources
   - /api/companies/:id/import-checklist
@@ -534,10 +536,12 @@ reads:
 ## #/wiki
 sections: 
   - Agents' briefing
+  - Company-wide lessons
   - Links
   - Wiki
 reads: 
   - /api/companies/:id/brief
+  - /api/companies/:id/company-lessons
   - /api/companies/:id/wiki
   - /api/companies/:id/wiki-deleted
   - /api/companies/:id/wiki-link-health
