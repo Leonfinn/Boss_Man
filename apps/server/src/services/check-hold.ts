@@ -5,10 +5,10 @@
 //    earlier records are not touched (no round was open, and a bounce from the hold never resets one). BOS-4062: when the agent
 //    already holds its limit of in-progress tickets it goes to Ready instead, and the idle-slot sweep wakes the agent once there is room.
 // It runs when a check job ends and again from a sweep, so a restart between a job's end and this step loses nothing.
-import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { fullLogPointer, missingVerdicts, readCriteria, squeezeFailures } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { checkJobs, runs, tickets, workflowColumns } from "../db/schema.js";
+import { activity, agents, checkJobs, runs, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkQueue, type CheckJob } from "./check-queue.js";
 import { moveTicket } from "./ticket-moves.js";
@@ -20,6 +20,7 @@ import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
+import { checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
 /**
  * BOS-3150: at most this many branch heads are read per standing-sweep pass. Each is a runner request; on 30 Nov 13 tickets
@@ -140,6 +141,12 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       if (ci.state === "failed") return (await bounceCi(ticketId, last, ci.detail)) ? "bounced" : "none";
       return (await release(ticketId, last)) ? "released" : "none";
     }
+    // BOS-4902: the check only timed out waiting for a check slot and never ran. Boss Man queued it again by itself
+    // (check-dispatcher.ts); once the tries are used up the ticket stays in review and the CEO is told, never the author.
+    if (last?.state === "failed" && checkTimedOutForSlot({ exitCode: last.exitCode, output: last.logTail ?? "" })) {
+      await keepForSlotTimeout(ticketId, t, last);
+      return "waiting";
+    }
     // BOS-3567: the failure is recorded first (once per job), so a second ticket failing the same untouched test has already
     // asked for the re-run on main when its own fault is judged; a failure that is main's keeps the ticket where it is.
     if (last?.state === "failed" && deps.mainFault) {
@@ -164,6 +171,29 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       );
     }
     return true;
+  }
+
+  /**
+   * BOS-4902: a held ticket's quick check gave up waiting for a slot after its tries. It never ran, so the ticket is
+   * not sent back to its author: it stays in review, and the CEO is told once, plainly, that the check never ran.
+   */
+  async function keepForSlotTimeout(ticketId: string, t: typeof tickets.$inferSelect, job: CheckJob): Promise<void> {
+    const [had] = await db
+      .select({ id: activity.id })
+      .from(activity)
+      .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "quick_check_slot_timeout"), sql`${activity.detail}->>'jobId' = ${job.id}`))
+      .limit(1);
+    if (had) return;
+    const message = `The quick check of ticket "${t.title}" (${job.commit.slice(0, 8)}) never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries, so nothing in the code was tested or failed. The ticket stays in Review as Being checked; no reviewer was woken and its author was not sent back. Ask the author to request the check again once the check line has room, or send the ticket back to them from the ticket page.`;
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    if (ceo) await tellOnce(`check hold slot timeout ${job.id}`, async () => deps.wake(ceo.id, { ticketId, reason: "decision", priority: 2, note: message }), deps.log);
+    await record(db, {
+      companyId: t.companyId,
+      ticketId,
+      kind: "quick_check_slot_timeout",
+      summary: `Its quick check never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries. It was not sent back to the author; the ticket stays in review and the CEO was told.`,
+      detail: { jobId: job.id, tries: SLOT_RETRY_ATTEMPTS },
+    });
   }
 
   /** Back to In progress, no wake: the agent's own run is what changed the branch (or nobody is working on it and the next wake finds the note). */

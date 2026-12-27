@@ -36,7 +36,8 @@ run_command() {
 # the rest queue in order, merge checks first. Each slot is a lock file held until this script exits.
 # A waiter prints its place and an estimated wait. Hand-run checks never give up. A merge check keeps its place for as
 # long as the queue moves, and gives up (exit 75) only when it stands still: neither its place nor who holds a slot has
-# changed for CHECK_ALL_STUCK_AFTER seconds (default 1 h, longer than a check runs); it then says so ("made no progress").
+# changed for CHECK_ALL_STUCK_AFTER seconds (default 2 h, longer than a full check's 90-minute limit; BOS-4902: at 1 h a
+# healthy full check taking 36 to 89 min looked stuck); it then says so ("made no progress").
 # CHECK_ALL_LOCK_WAIT, when set, is a hard cap on the whole wait for a merge check (exit 75, which Boss Man retries).
 # The merge check queues like the rest but goes ahead of waiting hand-run checks; one already running is never interrupted.
 # fd 9 is inherited by the command (pnpm/vitest): if a timed-out check leaves children behind they keep the slot until
@@ -60,7 +61,7 @@ elif [ "${CHECK_ALL_SLOTS:-1}" -gt 1 ]; then echo "check-all: CHECK_ALL_SLOTS=$C
 fi
 QDIR="$LOCK.queue"  # one file per waiting check, "<0 merge | 1 hand-run>-<time>-<pid>"; names sort into serving order
 WAIT=${CHECK_ALL_LOCK_WAIT:-0}; STUCK=0; prio=1
-if [ -n "${BOSSMAN_MERGE_CHECK:-}" ]; then prio=0; STUCK=${CHECK_ALL_STUCK_AFTER:-3600}; fi
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ]; then prio=0; STUCK=${CHECK_ALL_STUCK_AFTER:-7200}; fi
 AGEREF="$LOCK.age.$$"  # an empty file dated 2 h ago, to tell stale queue entries by their modification time
 # Fair line (BOS-558): a hand-run entry that has waited CHECK_ALL_AGE_AFTER seconds (default 1200, one full check) is served
 # before merge checks that queued after it (never before older ones); a new entry from the same folder replaces the older one (marker file REPLACED, read by the older

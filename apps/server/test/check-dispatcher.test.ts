@@ -4,6 +4,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { checkDispatcher, MACHINE_FAULT_MARKER, MACHINE_FAULT_RETRIES } from "../src/services/check-dispatcher.js";
+import { SLOT_RETRY_ATTEMPTS } from "../src/services/check-slot-wait.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -250,12 +251,40 @@ describe("check dispatcher", () => {
     expect(s.woken).toHaveLength(1);
   });
 
-  it("does not retry an exit 75 without the machine-fault marker (the lock wait has its own handling)", async () => {
+  // BOS-4902: a quick check that only timed out waiting for a check slot ran nothing, so it goes back in line at its old
+  // place, up to SLOT_RETRY_ATTEMPTS tries; after the last one it ends and says it never ran.
+  for (const [name, tail] of [
+    ["a plain lock wait", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock"],
+    ["a queue that made no progress", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock: the queue made no progress for 120 min (place 1 of 1; the check holding the slot has not changed)"],
+  ] as const) {
+    it(`queues a quick check again after ${name}, a stated number of times (BOS-4902)`, async () => {
+      const s = await setup();
+      const a = await s.req("slot1");
+      await s.d.pump();
+      for (let tries = 1; tries < SLOT_RETRY_ATTEMPTS; tries++) {
+        await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+        expect(s.woken).toHaveLength(0);
+        const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+        expect(row!.state).toBe("running");
+        expect(row!.id).toBe(a.id);
+      }
+      expect(s.sent.filter((m) => m.command.type === "check.run")).toHaveLength(SLOT_RETRY_ATTEMPTS);
+      // The last try times out too: the retries are used up, so it ends and the result says nothing was tested.
+      await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+      const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+      expect(row!.state).toBe("failed");
+      expect(s.woken).toHaveLength(1);
+      expect(s.woken[0]!.note).toContain("never ran");
+    });
+  }
+
+  it("does not requeue a merge check's slot timeout in the dispatcher (the merge gate retries it itself)", async () => {
     const s = await setup();
-    const a = await s.req("mf2");
+    const [t] = await s.db.insert(tickets).values({ companyId: s.runner.companyId, projectId: (await s.db.select().from(projects).limit(1))[0]!.id, title: "merge", number: 999 }).returning();
+    const m = (await s.q.enqueue({ companyId: s.runner.companyId, projectId: t!.projectId, ticketId: t!.id, kind: "merge", scope: "full", commit: "c-m", tree: "tm" })).job;
     await s.d.pump();
-    await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock" });
-    const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    await s.d.onDone(s.runner.id, { jobId: m.id, commit: m.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock" });
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, m.id));
     expect(row!.state).toBe("failed");
   });
 
