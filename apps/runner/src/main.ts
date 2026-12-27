@@ -20,7 +20,7 @@ import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
 import { fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "./agent-history.js";
 import { cleanUpFenceLine } from "./remove-folder.js";
-import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, totalMaxBytesFrom, type OpencodePruneFailureState } from "./opencode-prune.js";
+import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, opencodeDiskReport, pruneOpencodeSessions, totalMaxBytesFrom, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
@@ -266,6 +266,8 @@ let lastDiskReport: Awaited<ReturnType<typeof workspaces.housekeeping>> | null =
 const folderSizes = folderMeter({ paths: folderPaths(env, workspacesRoot, dataDir) });
 // BOS-4049: per-database OpenCode sizes, session counts, oldest session ages and consecutive prune failures.
 let lastOpencodeDatabases: OpencodeDatabaseReport[] | undefined;
+// BOS-4776: whether the latest clean-up pass finished with no deferred OpenCode work (so a total still over the limit is a real warning).
+let lastOpencodeTotalSettled = false;
 const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
   const space = diskGuard.read();
   const folders = folderSizes.peek();
@@ -273,7 +275,7 @@ const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
     ...report,
     ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}),
     ...(folders ? { folders } : {}),
-    ...(lastOpencodeDatabases ? { opencodeDatabases: lastOpencodeDatabases } : {}),
+    ...opencodeDiskReport(opencodeTotalMaxBytes, lastOpencodeTotalSettled, lastOpencodeDatabases),
     holding: diskGuard.hold() !== null,
   };
 };
@@ -380,7 +382,12 @@ const pruneOpencode = async (deferredRetry = false) => {
       if (r.deleted || r.failed || r.reclaimedBytes > 0 || r.converted > 0)
         log(`OpenCode session prune${deferredRetry ? " (deferred retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB each / ${Math.round(opencodeTotalMaxBytes / 1024 ** 3)} GB total): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
     }
-    if (!deferredRetry || changed) {
+    // BOS-4776: settled once no OpenCode database is deferred, so the server warns about a total still over the
+    // configured limit only after a clean-up pass had its full chance (not before one ran, or while retries pend).
+    const settledNow = deferredOpencodeHomes.size === 0;
+    const settledChanged = settledNow !== lastOpencodeTotalSettled;
+    lastOpencodeTotalSettled = settledNow;
+    if (!deferredRetry || changed || settledChanged) {
       lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
       if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
     }

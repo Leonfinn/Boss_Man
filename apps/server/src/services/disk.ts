@@ -3,7 +3,7 @@
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
 import { and, eq, gte, inArray, isNotNull, isNull, like, or } from "drizzle-orm";
-import { OPENCODE_DB_MAX_BYTES, OPENCODE_TOTAL_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
+import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, projects, runners, runs, settings, tickets } from "../db/schema.js";
 import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
@@ -314,12 +314,21 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
 
         const totalBytes = report.opencodeDatabases.reduce((sum, d) => sum + d.bytes, 0);
-        const totalOver = report.opencodeDatabases.length > 0 && totalBytes > OPENCODE_TOTAL_MAX_BYTES;
+        // BOS-4776: use the runner's configured total limit and only warn after a clean-up pass settled without
+        // pending deferrals; an older runner that doesn't report them gets no total warning.
+        const totalLimitBytes = report.opencodeTotalMaxBytes;
+        const totalOver =
+          report.opencodeDatabases.length > 0 &&
+          totalLimitBytes !== undefined &&
+          totalLimitBytes > 0 &&
+          report.opencodeTotalSettled === true &&
+          totalBytes > totalLimitBytes;
         const largest = [...report.opencodeDatabases].sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+        const damaged = report.opencodeDatabases.filter((d) => d.lastFailure || (d.consecutiveFailures ?? 0) > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 5);
         const overCap = report.opencodeDatabases.filter((d) => d.bytes > OPENCODE_DB_MAX_BYTES).sort((a, b) => b.bytes - a.bytes);
         const failing = report.opencodeDatabases.filter((d) => (d.consecutiveFailures ?? 0) >= 2).sort((a, b) => (b.consecutiveFailures ?? 0) - (a.consecutiveFailures ?? 0));
         if (company && (overCap.length || failing.length || totalOver)) {
-          const agentUuids = [...new Set([...overCap, ...failing, ...largest].map((d) => d.agentId).filter((id): id is string => !!id && UUID_RE.test(id)))];
+          const agentUuids = [...new Set([...overCap, ...failing, ...largest, ...damaged].map((d) => d.agentId).filter((id): id is string => !!id && UUID_RE.test(id)))];
           const agentRows = agentUuids.length
             ? await db
                 .select({ id: agents.id, name: agents.name })
@@ -333,6 +342,10 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
 
           if (totalOver) {
             const listed = largest.map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)})`);
+            const damagedList = damaged.map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)}${d.lastFailure ? `, ${d.lastFailure}` : ""})`);
+            const damagedNote = damagedList.length
+              ? ` Databases whose clean-up failed are counted at their full size but left out of the trimming other databases make up for: ${damagedList.join(", ")}.`
+              : "";
             const rows = await db
               .insert(decisions)
               .values({
@@ -340,9 +353,9 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 kind: "question",
                 tier: "owner",
                 question:
-                  `${company.name}'s OpenCode history databases hold ${gb(totalBytes)} together across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"}, over the ${gb(OPENCODE_TOTAL_MAX_BYTES)} total limit. The largest are ${listed.join(", ")}.` +
-                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up deletes the oldest sessions across all databases, but never a session in use or touched in the last 24 hours, and stops deleting once the total is near the limit; if the total is still over after a clean-up pass you get this card at most once a day.` +
-                  ` Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                  `${company.name}'s OpenCode history databases hold ${gb(totalBytes)} together across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"}, over the ${gb(totalLimitBytes!)} total limit. The largest are ${listed.join(", ")}.${damagedNote}` +
+                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up deletes the oldest sessions across all databases, but never a session in use or touched in the last 24 hours, and stops deleting once the total is near the limit. If the total is still over after a clean-up pass you get this card at most once a day.` +
+                  ` To keep less history, lower BOSSMAN_OPENCODE_SESSION_DAYS in your runner settings; otherwise nothing needs doing while the hourly clean-up keeps trying, unless the clean-up failures listed above persist (then the clean-up failure warning names what to check under Settings → Server and runner → Updates → Server health).`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
                 dedupeKey: `opencode-total-over:${runner.companyId}:${at.toISOString().slice(0, 10)}`,

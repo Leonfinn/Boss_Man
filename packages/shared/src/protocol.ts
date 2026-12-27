@@ -230,6 +230,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
       )
       .max(200)
       .optional(),
+    /** BOS-4776: the runner's effective combined OpenCode database limit in bytes (0 = off); absent from an older runner. */
+    opencodeTotalMaxBytes: z.number().nonnegative().optional(),
+    /** BOS-4776: true when the runner's latest full clean-up pass finished with no deferred opencode work, so a total over the limit means trimming could not get it under; absent from an older runner. */
+    opencodeTotalSettled: z.boolean().optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),
