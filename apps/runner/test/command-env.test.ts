@@ -44,7 +44,7 @@ describe("leaveToolLoginsOut", () => {
 
 describe("what commands are kept from", () => {
   it("Codex and OpenCode strip their model login names; Claude and Antigravity have none to strip", () => {
-    expect(commandStripNames("codex")).toEqual(["OPENAI_API_KEY", "CODEX_API_KEY"]);
+    expect(commandStripNames("codex")).toEqual(["OPENAI_API_KEY", "CODEX_API_KEY", "CHATGPT_PLAN_ACCESS_TOKEN"]);
     expect(commandStripNames("opencode")).toEqual(expect.arrayContaining(["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"]));
     expect(commandStripNames("claude")).toEqual([]);
     expect(commandStripNames("antigravity")).toEqual([]);
@@ -59,9 +59,9 @@ describe("what commands are kept from", () => {
     }
   });
   it("Codex's policy excludes the names and keeps whatever else the config already excluded", () => {
-    expect(codexShellPolicy(undefined)).toEqual({ exclude: ["OPENAI_API_KEY", "CODEX_API_KEY"] });
-    expect(codexShellPolicy({ inherit: "all", exclude: ["MY_SECRET", "OPENAI_API_KEY"] })).toEqual({ inherit: "all", exclude: ["MY_SECRET", "OPENAI_API_KEY", "CODEX_API_KEY"] });
-    for (const odd of [null, "x", 3, [1], { exclude: "x" }]) expect(codexShellPolicy(odd).exclude, JSON.stringify(odd)).toEqual(["OPENAI_API_KEY", "CODEX_API_KEY"]);
+    expect(codexShellPolicy(undefined)).toEqual({ exclude: ["OPENAI_API_KEY", "CODEX_API_KEY", "CHATGPT_PLAN_ACCESS_TOKEN"] });
+    expect(codexShellPolicy({ inherit: "all", exclude: ["MY_SECRET", "OPENAI_API_KEY"] })).toEqual({ inherit: "all", exclude: ["MY_SECRET", "OPENAI_API_KEY", "CODEX_API_KEY", "CHATGPT_PLAN_ACCESS_TOKEN"] });
+    for (const odd of [null, "x", 3, [1], { exclude: "x" }]) expect(codexShellPolicy(odd).exclude, JSON.stringify(odd)).toEqual(["OPENAI_API_KEY", "CODEX_API_KEY", "CHATGPT_PLAN_ACCESS_TOKEN"]);
   });
   it("OpenCode's commands go through the wrapper, which names the real shell and the names to strip", () => {
     const env = openCodeShellEnv("/bin/sh");

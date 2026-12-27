@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_NOT_REMOVED, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_ERRORS, CHATGPT_NOT_REMOVED, CHATGPT_PLAN_BASE_URL, CHATGPT_PLAN_ENV_NAME, CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_USAGE_LIMIT_PREFIX, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
@@ -36,6 +36,14 @@ import { PlainGitError } from "./git-config-guard.js";
 import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
+
+/** Redacts run-only tokens (agy's local server token, ChatGPT plan access token) before any stderr or error text is kept. */
+const hideRunTokens = (text: string, env: NodeJS.ProcessEnv): string => {
+  let out = hideAgyToken(text, env);
+  const planTok = env[CHATGPT_PLAN_ENV_NAME];
+  if (planTok) out = out.replaceAll(planTok, "[removed]");
+  return out;
+};
 
 /**
  * A merge request's step. A step named without what it needs is "invalid" and refused: before BOS-1070 a "finish" with
@@ -109,6 +117,10 @@ export type SessionManagerOptions = {
   antigravity?: Antigravity;
   /** The owner's ChatGPT sign-in on this runner (BOS-4885): signs in, keeps it renewed, and gives it up before unfenced work. */
   chatgpt?: ChatgptSignin;
+  /** Tests only (BOS-4886): stand-in OpenAI Responses API base URL for ChatGPT plan Codex runs. Production uses CHATGPT_PLAN_BASE_URL. */
+  chatgptPlanBaseUrl?: string;
+  /** Tests only (BOS-4886): how far ahead of the 1-hour access token's expiry to stop cleanly for renewal (default 2 minutes). */
+  chatgptPlanExpiryLeadMs?: number;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
   stateFile?: string;
   /** Git copies per ticket (R38). Without it, runs use the cwd they're given. */
@@ -1726,10 +1738,38 @@ export class SessionManager {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
+      const existingProviders =
+        typeof existing.model_providers === "object" && existing.model_providers !== null && !Array.isArray(existing.model_providers)
+          ? (existing.model_providers as Record<string, unknown>)
+          : {};
+      if (cmd.planAuth === "chatgpt") {
+        // BOS-4886: a run paid from the ChatGPT plan uses ONLY the runner's 1-hour access token, never a granted API key.
+        delete env.OPENAI_API_KEY;
+        delete env.CODEX_API_KEY;
+      } else {
+        // An API-key run never sees the ChatGPT plan token even if something set it in the base environment.
+        delete env[CHATGPT_PLAN_ENV_NAME];
+      }
       // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
       env.CODEX_CONFIG = JSON.stringify({
         ...existing,
         ...(cmd.model ? { model: cmd.model } : {}),
+        ...(cmd.planAuth === "chatgpt"
+          ? {
+              model_provider: CHATGPT_PLAN_PROVIDER_ID,
+              model_providers: {
+                ...existingProviders,
+                [CHATGPT_PLAN_PROVIDER_ID]: {
+                  name: "ChatGPT plan",
+                  base_url: this.opts.chatgptPlanBaseUrl ?? CHATGPT_PLAN_BASE_URL,
+                  env_key: CHATGPT_PLAN_ENV_NAME,
+                  wire_api: "responses",
+                  requires_openai_auth: false,
+                  supports_websockets: false,
+                },
+              },
+            }
+          : {}),
         shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
         // BOS-4629: a skill in the project can't have Codex add a tool server.
         features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
@@ -1947,6 +1987,18 @@ export class SessionManager {
         await this.opts.chatgpt?.removeForUnfenced();
       } catch {
         emit({ type: "run.ended", runId, stopReason: null, error: CHATGPT_NOT_REMOVED });
+        return;
+      }
+    }
+
+    // BOS-4886: a ChatGPT plan run requires the runner's kept sign-in and never falls back to a paid API key.
+    if (cmd.planAuth === "chatgpt") {
+      if (cmd.agentKind !== "codex") {
+        emit({ type: "run.ended", runId, stopReason: null, error: `${CHATGPT_SIGNIN_NEEDED} Only Codex runs can use your ChatGPT plan.` });
+        return;
+      }
+      if (!this.opts.chatgpt) {
+        emit({ type: "run.ended", runId, stopReason: null, error: `${CHATGPT_SIGNIN_NEEDED} ${CHATGPT_ERRORS.signed_out}` });
         return;
       }
     }
@@ -2229,6 +2281,27 @@ export class SessionManager {
         }
       }
     }
+    // BOS-4886: fetch a current 1-hour access token just before spawn (single-flight refresher; never the refresh token).
+    // Never start with an expired token, and never fall back to OPENAI_API_KEY/CODEX_API_KEY.
+    let planTokenExpiresAt: number | null = null;
+    if (cmd.agentKind === "codex" && cmd.planAuth === "chatgpt") {
+      const tok = await this.opts.chatgpt!.accessToken();
+      if (!tok.ok) {
+        dropSkills();
+        dropTmp();
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `${CHATGPT_SIGNIN_NEEDED} ${tok.error}` });
+        return;
+      }
+      if (tok.expiresAt <= Date.now()) {
+        dropSkills();
+        dropTmp();
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `${CHATGPT_SIGNIN_NEEDED} ${CHATGPT_ERRORS.try_later}` });
+        return;
+      }
+      env[CHATGPT_PLAN_ENV_NAME] = tok.token;
+      planTokenExpiresAt = tok.expiresAt;
+    }
+
     // Its own process group: the adapter runs Claude Code as a child, and if the adapter dies
     // Claude Code carries on headless with every permission denied (spike S4). Ending the run
     // kills the whole group.
@@ -2255,7 +2328,7 @@ export class SessionManager {
         this.oomScoreRefused = true;
         this.opts.log?.("agent runs can't be given the first place for the kernel's out-of-memory stop: this host refuses the write to /proc/self/oom_score_adj; the per-agent memory ceiling still applies");
       }
-      stderr = hideAgyToken(stderr + rest, env).slice(-4000);
+      stderr = hideRunTokens(stderr + rest, env).slice(-4000);
       if (!agyDir) return;
       // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
       gateText += rest;
@@ -2551,8 +2624,11 @@ export class SessionManager {
       const oomKill = memory.peekPeak(cmd.runId) ?? true;
       return started ? agentProcessExitedError(code, tail, { signal, oomKill }) : agentProcessExitedError(null, tail, { signal: "SIGKILL", oomKill });
     };
+    let expiryTimer: NodeJS.Timeout | null = null;
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
+      if (expiryTimer) clearTimeout(expiryTimer);
+      expiryTimer = null;
       // BOS-4036: sample one last time before killGroup so short runs still record their peak memory (including marked children, BOS-4084).
       const memory = this.opts.memory?.takePeak(cmd.runId, memRoot) ?? null;
       this.runs.delete(cmd.runId);
@@ -2582,6 +2658,18 @@ export class SessionManager {
       dropMcp();
     };
     state.end = (error) => finish(null, error);
+    // BOS-4886: stop cleanly before the 1-hour ChatGPT plan access token lapses, with a plain reason so the server queues
+    // an automatic resume with a fresh access token.
+    if (planTokenExpiresAt !== null) {
+      const leadMs = this.opts.chatgptPlanExpiryLeadMs ?? 2 * 60_000;
+      const stopInMs = Math.max(0, planTokenExpiresAt - Date.now() - leadMs);
+      expiryTimer = setTimeout(() => {
+        if (!this.runs.has(cmd.runId)) return;
+        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: CHATGPT_TOKEN_EXPIRED_STOP } });
+        finish(null, CHATGPT_TOKEN_EXPIRED_STOP);
+      }, stopInMs);
+      expiryTimer.unref?.();
+    }
     // BOS-4404: a stop before the session opens ends the run as cancelled and kills the agent's group. Until then the
     // session cancel has nothing to cancel, and the stuck start used to stay on the runner after the server gave up on it.
     state.abort = () => finish("cancelled", null);
@@ -2615,7 +2703,7 @@ export class SessionManager {
         }),
       );
       const authIds = (init.authMethods ?? []).map((m) => m.id);
-      if (authIds.includes("api-key") && (env.CODEX_API_KEY || env.OPENAI_API_KEY)) {
+      if (cmd.planAuth !== "chatgpt" && authIds.includes("api-key") && (env.CODEX_API_KEY || env.OPENAI_API_KEY)) {
         await this.setupStep(cmd.runId, "agent start", () => agent.request(methods.agent.authenticate, { methodId: "api-key" } as never));
       }
       // BOS-4449: the adapter answered, so it is running (the wrapper and the fence helper have exec'd into it). Checked now,
@@ -2880,7 +2968,7 @@ export class SessionManager {
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      let message = hideAgyToken(String((err as Error)?.message ?? err), env);
+      let message = hideRunTokens(String((err as Error)?.message ?? err), env);
       if (cmd.agentKind === "antigravity") {
         // BOS-3379: any failure of a Google run gets a fresh reading at once (a used-up window or a lapsed sign-in
         // shows there; what agy says when a window runs out was never seen). agy's -32000 "Authentication required"
@@ -2888,6 +2976,19 @@ export class SessionManager {
         void this.opts.antigravity?.read().catch(() => {});
         const code = (err as { code?: unknown })?.code;
         if (code === -32000 || /authentication required/i.test(message)) message = `${AGY_SIGNIN_NEEDED} ${message}`.slice(0, 500);
+      }
+      if (cmd.planAuth === "chatgpt") {
+        // BOS-4886: a usage limit (429 / quota / usage limit) pauses the work with plain words naming the ChatGPT plan,
+        // keeping any reset time OpenAI returned, and never falls back to a paid API key.
+        if (/\b429\b|too many requests|usage[_ ]limit|rate[_ ]limit|quota|limit reached/i.test(message)) {
+          message = `${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}, so work on it is paused until the limit resets (Boss Man never switches to a paid key by itself). ${message}`.slice(0, 600);
+        } else if (/\b401\b|unauthori[sz]ed|invalid[_ ]token|token[_ ]expired|authentication/i.test(message)) {
+          // A 401/auth refusal checks the sign-in at once so a revoked login raises the sign-in card and pauses work.
+          void this.opts.chatgpt?.check().catch(() => {});
+          if (this.opts.chatgpt && this.opts.chatgpt.reading().state !== "signed_in") {
+            message = `${CHATGPT_SIGNIN_NEEDED} ${CHATGPT_ERRORS.sign_in_again}`;
+          }
+        }
       }
       // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
       // OpenCode's store holds them; the reply that would have carried a figure never came.

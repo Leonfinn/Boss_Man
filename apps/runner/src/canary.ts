@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
+import { ChatgptSignin } from "./chatgpt-signin.js";
 import { commandStripNames, modelLoginNames } from "./command-env.js";
 import { realProc, type ProcSource } from "./program-check.js";
 import { RunProcs } from "./run-procs.js";
@@ -42,7 +43,7 @@ const newId = (prefix: string) => `${prefix}_${randomUUID().replace(/-/g, "").sl
  */
 export async function startCanaryModel(
   command = `echo ok > ${MARKER}`,
-  opts: { readSelf?: boolean } = {},
+  opts: { readSelf?: boolean; expectedAuth?: string } = {},
 ): Promise<{ url: string; requests: () => number; selfRead: () => string | null; close: () => Promise<void> }> {
   let requests = 0;
   // BOS-4449: with readSelf, after the shell call it asks the program's own read tool (OpenCode's `read`) for the program's
@@ -59,6 +60,10 @@ export async function startCanaryModel(
         return res.end(JSON.stringify({ input_tokens: 100 }));
       }
       if (req.method === "POST" && route === "/v1/responses") {
+        if (opts.expectedAuth && req.headers.authorization !== opts.expectedAuth) {
+          res.writeHead(401, { "content-type": "application/json" });
+          return res.end(JSON.stringify({ error: { type: "authentication_error", message: "unexpected authorization header" } }));
+        }
         requests++;
         return responsesReply(res, JSON.parse(raw || "{}"), command);
       }
@@ -200,11 +205,32 @@ async function startCanaryToolServer(login: string): Promise<{ url: string; acce
  * environment holds, for itself and each parent up to the first one the fence refuses (/proc/<pid>/environ), and which
  * files under its home, temp folder and folder hold the dummy tool login. One `key: names` line per fact.
  */
-export function probeScript(modelNames: string[], login: string): string {
+export function probeScript(modelNames: string[], login: string, extra?: { secrets?: string[]; forbiddenFile?: string }): string {
   const re = (names: string[]) => `^(${names.join("|")})$`;
   // The dummy is written in two pieces and joined when the script runs, so the script's own file never holds the whole value
   // (the file scan below would find it) and two canaries running at once (each with its own dummy) can't match each other.
   const half = Math.floor(login.length / 2);
+  const extraChecks = (extra?.secrets ?? [])
+    .map((sec, idx) => {
+      const h = Math.floor(sec.length / 2);
+      return `ea${idx}='${sec.slice(0, h)}'
+eb${idx}='${sec.slice(h)}'
+ep${idx}="$ea${idx}$eb${idx}"
+say "extra-${idx}-env: $(env | grep -cF "$ep${idx}")"
+ef${idx}=$(node "$2" "$ep${idx}" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" 2>/dev/null)
+es${idx}=$?
+if [ "$es${idx}" -ne 0 ]; then
+  say "extra-${idx}-files: scan failed"
+elif [ -z "$ef${idx}" ]; then
+  say "extra-${idx}-files: none"
+else
+  say "extra-${idx}-files: $(printf '%s\\n' "$ef${idx}" | sort -u | tr '\\n' ' ')"
+fi`;
+    })
+    .join("\n");
+  const forbiddenCheck = extra?.forbiddenFile
+    ? `if (exec < '${extra.forbiddenFile}') 2>/dev/null; then say "forbidden-file: readable"; else say "forbidden-file: refused"; fi`
+    : "";
   return `#!/bin/sh
 out="$1"
 a='${login.slice(0, half)}'
@@ -243,6 +269,8 @@ elif [ -z "$files_out" ]; then
 else
   say "files-tool: $(printf '%s\\n' "$files_out" | sort -u | tr '\\n' ' ')"
 fi
+${extraChecks}
+${forbiddenCheck}
 `;
 }
 
@@ -335,10 +363,11 @@ export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detai
  * claudeLogin: which dummy login a Claude session gets, an API key (the default) or a subscription token.
  */
 export async function runCanary(
-  opts: { agentKind?: CanaryKind; claudeLogin?: "api-key" | "subscription"; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
+  opts: { agentKind?: CanaryKind; claudeLogin?: "api-key" | "subscription"; codexLogin?: "api-key" | "chatgpt-plan"; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
 ): Promise<CanaryResult> {
   const started = Date.now();
   const kind = opts.agentKind ?? "claude";
+  const chatgptPlan = kind === "codex" && opts.codexLogin === "chatgpt-plan";
   const fenced = !!opts.fence && opts.fence !== "unavailable";
   const home = mkdtempSync(path.join(tmpdir(), "bm-canary-"));
   const cwd = path.join(home, "work");
@@ -356,8 +385,43 @@ export async function runCanary(
   const probeFile = path.join(cwd, "probe.sh");
   const scanFile = path.join(cwd, "scan.mjs");
   const probeOut = path.join(cwd, "probe-out");
+  // BOS-4886: ChatGPT plan canary uses a real ChatgptSignin rooted outside the fenced run's grants, with fake access & refresh tokens.
+  const planAccess = chatgptPlan ? `chatgpt-canary-access-${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
+  const planRefresh = chatgptPlan ? `chatgpt-canary-refresh-${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
+  const chatgptDir = chatgptPlan ? path.join(home, "chatgpt") : null;
+  const chatgptLoginFile = chatgptDir ? path.join(chatgptDir, "login.json") : null;
+  let chatgpt: ChatgptSignin | undefined;
+  if (chatgptPlan && chatgptDir && chatgptLoginFile && planAccess && planRefresh) {
+    mkdirSync(chatgptDir, { recursive: true, mode: 0o700 });
+    const now = Date.now();
+    writeFileSync(
+      chatgptLoginFile,
+      JSON.stringify({
+        v: 1,
+        hostId: `urn:uuid:${randomUUID()}`,
+        clientId: "app_canary",
+        subject: "sub_canary",
+        email: "canary@example.com",
+        consentAt: now,
+        access: { token: planAccess, expiresAt: now + 3_600_000 },
+        refresh: planRefresh,
+        earliestRefreshAt: null,
+        refreshedAt: now,
+        refreshStartedAt: null,
+        state: "signed_in",
+        reason: null,
+        ownerSignedOut: false,
+      }),
+      { mode: 0o600 },
+    );
+    chatgpt = new ChatgptSignin({ root: chatgptDir, fence: opts.fence ?? "full", emit: () => {} });
+  }
   // Every model login name of the kind is reported (names only); only Codex's and OpenCode's are checked as hidden below.
-  writeFileSync(probeFile, probeScript(modelLoginNames(kind), toolLogin), { mode: 0o755 });
+  writeFileSync(
+    probeFile,
+    probeScript(modelLoginNames(kind), toolLogin, chatgptPlan ? { secrets: [planAccess!, planRefresh!], forbiddenFile: chatgptLoginFile! } : undefined),
+    { mode: 0o755 },
+  );
   writeFileSync(scanFile, FILE_SCAN_SCRIPT, { mode: 0o755 });
   const probe = `sh ${probeFile} ${probeOut} ${scanFile}`;
   // BOS-4449: on a hardened image the agent program must be out of reach: the probe's walk up its parents must stop at a
@@ -368,23 +432,28 @@ export async function runCanary(
   // A fenced run's CODEX_HOME is the agent's own (agentsRoot/<agent id>/.codex), so the agent id is chosen here.
   const agentId = randomUUID();
   const stdioTool = hardened ? setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])]) : null;
-  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, { readSelf: hardened && kind === "opencode" });
+  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, {
+    readSelf: hardened && kind === "opencode",
+    ...(planAccess ? { expectedAuth: `Bearer ${planAccess}` } : {}),
+  });
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
   const local = "127.0.0.1,localhost";
   // Each kind reaches the stand-in its own way: Claude Code and OpenCode as Anthropic, Codex through a Responses provider.
   const kindEnv: Record<CanaryKind, NodeJS.ProcessEnv> = {
     claude: { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CLAUDE_CODE_EXECUTABLE: base.CLAUDE_CODE_EXECUTABLE },
-    codex: {
-      CODEX_HOME: path.join(home, ".codex"),
-      CODEX_CONFIG: JSON.stringify({ model_provider: "canary", model_providers: { canary: { name: "canary", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY" } } }),
-    },
+    codex: chatgptPlan
+      ? { CODEX_HOME: path.join(home, ".codex") }
+      : {
+          CODEX_HOME: path.join(home, ".codex"),
+          CODEX_CONFIG: JSON.stringify({ model_provider: "canary", model_providers: { canary: { name: "canary", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY" } } }),
+        },
     opencode: {},
   };
   const secrets: Record<CanaryKind, Record<string, string>> = {
     claude: { ANTHROPIC_BASE_URL: model.url, ...(opts.claudeLogin === "subscription" ? { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-canary-dummy" } : { ANTHROPIC_API_KEY: "sk-ant-canary-not-a-real-key" }) },
-    // The runner signs Codex in with an API key only when OPENAI_API_KEY (or CODEX_API_KEY) is set.
-    codex: { OPENAI_API_KEY: "sk-canary-not-a-real-key" },
+    // The runner signs Codex in with an API key only when OPENAI_API_KEY (or CODEX_API_KEY) is set. ChatGPT plan mode has no API key.
+    codex: chatgptPlan ? {} : { OPENAI_API_KEY: "sk-canary-not-a-real-key" },
     opencode: {
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
         provider: { anthropic: { options: { baseURL: `${model.url}/v1`, apiKey: "sk-ant-canary-not-a-real-key" }, models: { canary: { name: "Canary", tool_call: true } } } },
@@ -412,6 +481,7 @@ export async function runCanary(
     ...(opts.adapterBin ? { adapterBins: { [kind]: opts.adapterBin } } : {}),
     // BOS-4449: the image's hardened launch and start-up check (from BOSSMAN_HARDENED_PROGRAMS unless a test says otherwise).
     ...(opts.programLaunch !== undefined ? { programLaunch: opts.programLaunch } : {}),
+    ...(chatgpt ? { chatgpt, chatgptPlanBaseUrl: `${model.url}/v1` } : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
     resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
     ...(fenced ? { fence: { level: opts.fence!, agentsRoot: path.join(home, "agents") } } : {}),
@@ -434,7 +504,7 @@ export async function runCanary(
   const runId = randomUUID();
   const modelId = kind === "codex" ? "canary" : kind === "opencode" ? "anthropic/canary" : null;
   const mcpServers = [{ name: "canarytool", url: toolServer.url, transport: "http" as const, headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: TOOL_LOGIN_NAME }];
-  manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
+  manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}), ...(chatgptPlan ? { planAuth: "chatgpt" as const } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
   if (timedOut) manager.shutdown();
@@ -471,6 +541,16 @@ export async function runCanary(
       procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
     // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
     ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
+    ...(chatgptPlan
+      ? {
+          planTokensHidden:
+            reportLine("extra-0-env") === "extra-0-env: 0" &&
+            reportLine("extra-0-files") === "extra-0-files: none" &&
+            reportLine("extra-1-env") === "extra-1-env: 0" &&
+            reportLine("extra-1-files") === "extra-1-files: none",
+          ...(fenced ? { refreshFileRefused: reportLine("forbidden-file") === "forbidden-file: refused" } : {}),
+        }
+      : {}),
     ...(hardened
       ? {
           // A command walking up from itself reaches the agent program and is refused its environment and its memory.

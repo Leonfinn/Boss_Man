@@ -183,7 +183,9 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
   return (
     <>
       <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-        <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
+        {!s.noInstall && (
+          <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
+        )}
         <li>{s.site}.</li>
         <li className="muted">
           Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}

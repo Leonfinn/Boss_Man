@@ -1,0 +1,298 @@
+// BOS-4886: server scheduling, isolation, expiry resume, limits, and setup checklist for ChatGPT plan Codex runs.
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import {
+  CHATGPT_PLAN_AUTH_FEATURE,
+  CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT,
+  CHATGPT_PLAN_FORBIDDEN_PORTAL,
+  CHATGPT_PLAN_OLD_RUNNER,
+  CHATGPT_PLAN_USAGE_LIMIT_PREFIX,
+  CHATGPT_SIGNIN_FEATURE,
+  CHATGPT_SIGNIN_NEEDED,
+  CHATGPT_TOKEN_EXPIRED_STOP,
+  type RunnerCommand,
+  type RunnerEvent,
+} from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, decisions, engagements, fundingSources, quotaSamples, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { FEEDBACK_NOTE_REASON } from "../src/services/feedback-wake.js";
+
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+afterEach(async () => {
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+async function setup(features: string[] = [CHATGPT_SIGNIN_FEATURE, CHATGPT_PLAN_AUTH_FEATURE]) {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws" });
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", url: string, payload?: unknown) =>
+    built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+
+  const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { company: { id: string }; ceo: { id: string } };
+  const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+  const sent: RunnerCommand[] = [];
+  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), features);
+  let seq = 0;
+  const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
+
+  const plan = (await req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string };
+  const apiKey = (await req("POST", "/api/funding-sources", { name: "OpenAI API", kind: "api_payg", provider: "openai" })).json() as { id: string };
+  const secret = ((await req("POST", "/api/secrets", { name: "OpenAI Key", kind: "openai_api_key", value: "sk-test-paid-key" })).json() as { secret: { id: string } }).secret;
+  await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENAI_API_KEY" });
+  await req("PATCH", `/api/funding-sources/${apiKey.id}`, { secretId: secret.id });
+
+  const setSignin = async (state: "signed_in" | "signed_out" | "sign_in_again", sourceId: string | null = plan.id) => {
+    const now = new Date().toISOString();
+    await db
+      .update(runners)
+      .set({
+        chatgptFundingSourceId: sourceId,
+        chatgptSignin: {
+          state,
+          reason: state === "sign_in_again" ? "expired" : null,
+          email: state === "signed_out" ? null : "owner@example.com",
+          consentAt: state === "signed_out" ? null : now,
+          renewedAt: state === "signed_out" ? null : now,
+          readAt: now,
+        },
+      })
+      .where(eq(runners.id, reg.runnerId));
+  };
+
+  const makeAgent = async (name: string, fundingSourceId: string, model: string | null = null) => {
+    const a = (await req("POST", `/api/companies/${company.id}/agents`, { name, agentKind: "codex", fundingSourceId, model })).json() as { id: string };
+    return a.id;
+  };
+
+  const starts = () => sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start");
+  return { ...built, db, close, req, company, ceo, project, runnerId: reg.runnerId, runnerRow: runnerRow!, sent, starts, emit, plan, apiKey, setSignin, makeAgent };
+}
+
+describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
+  it("criterion 5: uses planAuth only when the ChatGPT plan is chosen to pay, and never switches to the OpenAI API key on an old runner", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("signed_in");
+    const planAgent = await c.makeAgent("Plan Dev", c.plan.id);
+    const keyAgent = await c.makeAgent("Key Dev", c.apiKey.id);
+    await c.db.delete(wakes);
+
+    await c.db.insert(wakes).values([
+      { companyId: c.company.id, agentId: planAgent, reason: "assigned", note: "Plan task" },
+      { companyId: c.company.id, agentId: keyAgent, reason: "assigned", note: "Key task" },
+    ]);
+    await c.scheduler.tick();
+
+    const planStart = c.starts().find((s) => s.agentId === planAgent);
+    const keyStart = c.starts().find((s) => s.agentId === keyAgent);
+    expect(planStart).toMatchObject({ agentKind: "codex", fundingSourceId: c.plan.id, planAuth: "chatgpt" });
+    expect(keyStart).toMatchObject({ agentKind: "codex", fundingSourceId: c.apiKey.id });
+    expect(keyStart?.planAuth).toBeUndefined();
+
+    // Old runner without CHATGPT_PLAN_AUTH_FEATURE: defers with plain words and does NOT fall back to apiKey.
+    c.runners.connect(c.runnerId, (cmd) => (c.sent.push(cmd), true), [CHATGPT_SIGNIN_FEATURE]);
+    c.sent.length = 0;
+    const [w] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: planAgent, reason: "assigned", note: "Old runner task" }).returning();
+    await c.db.update(runs).set({ endedAt: new Date() });
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    const [row] = await c.db.select().from(wakes).where(eq(wakes.id, w!.id));
+    expect(row!.statusReason).toBe(CHATGPT_PLAN_OLD_RUNNER);
+  });
+
+  it("criterion 3: never pays for engagement work or portal feedback from the ChatGPT plan", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("signed_in");
+    const dev = await c.makeAgent("Plan Dev", c.plan.id);
+    const { company: clientCo } = (await c.req("POST", "/api/companies", { name: "Client Co" })).json() as { company: { id: string } };
+    const [eng] = await c.db
+      .insert(engagements)
+      .values({ requesterCompanyId: clientCo.id, providerCompanyId: c.company.id, title: "Client work", scope: "Build it", status: "in_progress" })
+      .returning();
+    await c.db.delete(wakes);
+
+    // 1. Direct engagement ticket wake.
+    const engTicket = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Client work" })).json() as { id: string };
+    await c.db.update(tickets).set({ engagementId: eng!.id, assigneeAgentId: dev, systemState: "in_progress" }).where(eq(tickets.id, engTicket.id));
+    const [engWake] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: engTicket.id, reason: "assigned", note: "Build client feature" }).returning();
+
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    expect((await c.db.select().from(wakes).where(eq(wakes.id, engWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
+
+    // 2. Review wake on an engagement ticket.
+    await c.db.delete(wakes);
+    const [revWake] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: engTicket.id, reason: "review", note: "Review client feature" }).returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    expect((await c.db.select().from(wakes).where(eq(wakes.id, revWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
+
+    // 3. Portal feedback wake (and mixed CEO batch containing a portal feedback item).
+    await c.db.delete(wakes);
+    const [portalWake] = await c.db
+      .insert(wakes)
+      .values({ companyId: c.company.id, agentId: dev, reason: FEEDBACK_NOTE_REASON, note: "New feedback note in the feedback inbox (1 note): n1 (via portal)." })
+      .returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    expect((await c.db.select().from(wakes).where(eq(wakes.id, portalWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_PORTAL);
+
+    await c.db.delete(wakes);
+    const [mixedBatch] = await c.db
+      .insert(wakes)
+      .values({
+        companyId: c.company.id,
+        agentId: dev,
+        reason: "ceo batch",
+        note: "Batched notes",
+        batchItems: [
+          { reason: "nudge", ticketId: null, ticketRef: null, ticketTitle: null, fromAgent: "Dev", note: "Quick check", at: new Date().toISOString() },
+          { reason: FEEDBACK_NOTE_REASON, ticketId: null, ticketRef: null, ticketTitle: null, fromAgent: null, note: "New feedback note (via portal)", at: new Date().toISOString() },
+        ],
+      })
+      .returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    expect((await c.db.select().from(wakes).where(eq(wakes.id, mixedBatch!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_PORTAL);
+
+    // 4. Non-portal feedback wake is allowed on the ChatGPT plan.
+    await c.db.delete(wakes);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, reason: FEEDBACK_NOTE_REASON, note: "New feedback note in the feedback inbox (1 note): n2 (via owner)." });
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(1);
+    expect(c.starts()[0]).toMatchObject({ agentId: dev, fundingSourceId: c.plan.id, planAuth: "chatgpt" });
+  });
+
+  it("criterion 4: disconnected sign-in pauses work in plain words, never switches to the API key, and resumes on sign-in", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("sign_in_again");
+    const dev = await c.makeAgent("Plan Dev", c.plan.id);
+    await c.db.delete(wakes);
+
+    const [w] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, reason: "assigned", note: "Work on feature" }).returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    const [deferred] = await c.db.select().from(wakes).where(eq(wakes.id, w!.id));
+    expect(deferred!.statusReason).toContain(CHATGPT_SIGNIN_NEEDED);
+    expect(deferred!.statusReason).toContain("won't switch to a paid key");
+
+    // When the runner reports signed_in, the wake starts automatically on the ChatGPT plan.
+    await c.emit({
+      type: "runner.chatgpt",
+      state: "signed_in",
+      reason: null,
+      email: "owner@example.com",
+      consentAt: new Date().toISOString(),
+      renewedAt: new Date().toISOString(),
+      readAt: new Date().toISOString(),
+    });
+    await vi.waitFor(() => expect(c.starts()).toHaveLength(1), { timeout: 10_000, interval: 25 });
+    expect(c.starts()[0]).toMatchObject({ agentId: dev, fundingSourceId: c.plan.id, planAuth: "chatgpt" });
+  });
+
+  it("criterion 4: a usage limit pauses work in plain words and never falls back to the OpenAI API key", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("signed_in");
+    const dev = await c.makeAgent("Plan Dev", c.plan.id);
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Work" })).json() as { id: string };
+    await c.db.update(tickets).set({ assigneeAgentId: dev, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+
+    // 1. Run ends with the runner's ChatGPT usage-limit message: marks the plan used up, requeues with plain reason, never uses apiKey.
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: t.id, reason: "assigned", note: "Do work" });
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(1);
+    const runId = c.starts()[0]!.runId;
+    c.sent.length = 0;
+
+    await c.emit({ type: "run.ended", runId, stopReason: null, error: `${CHATGPT_PLAN_USAGE_LIMIT_PREFIX} · resets in 2 hours` });
+    await vi.waitFor(
+      async () => {
+        const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.plan.id));
+        expect(src!.usedUpUntil).not.toBeNull();
+      },
+      { timeout: 10_000, interval: 25 },
+    );
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+
+    // 2. Full quota window also pauses without switching to apiKey.
+    await c.db.update(fundingSources).set({ usedUpUntil: null, usedUpSince: null }).where(eq(fundingSources.id, c.plan.id));
+    await c.db.insert(quotaSamples).values({
+      fundingSourceId: c.plan.id,
+      window: "five_hour",
+      utilization: 1,
+      resetsAt: new Date(Date.now() + 2 * 3_600_000),
+    });
+    await c.db.delete(wakes);
+    const [qWake] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: t.id, reason: "assigned", note: "Wait for quota" }).returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    const [held] = await c.db.select().from(wakes).where(eq(wakes.id, qWake!.id));
+    expect(held!.statusReason).toMatch(/five_hour|nearly used up|ChatGPT Plus|allowance|resets/i);
+  });
+
+  it("criterion 2: a 1-hour access-token stop resumes the Codex session automatically, bounded per hour", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("signed_in");
+    const dev = await c.makeAgent("Plan Dev", c.plan.id);
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Long task" })).json() as { id: string };
+    await c.db.update(tickets).set({ assigneeAgentId: dev, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+
+    // Start run 1, record its Codex ACP session id, then end it with CHATGPT_TOKEN_EXPIRED_STOP.
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: t.id, reason: "assigned", note: "Start long task" });
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(1);
+    const run1 = c.starts()[0]!.runId;
+    c.sent.length = 0;
+    await c.emit({ type: "run.started", runId: run1, agentId: dev, acpSessionId: "codex-acp-session-42", model: null, resumed: false });
+    await c.emit({ type: "run.ended", runId: run1, stopReason: null, error: CHATGPT_TOKEN_EXPIRED_STOP });
+
+    // Server automatically queues a resume wake pointing at run1 and launches Codex with resumeSessionId + planAuth: "chatgpt".
+    await vi.waitFor(() => expect(c.starts()).toHaveLength(1), { timeout: 10_000, interval: 25 });
+    const [resume1] = await c.db.select().from(wakes).where(eq(wakes.reason, "resume"));
+    expect(resume1!.resumeRunId).toBe(run1);
+    expect(resume1!.note).toContain("one-hour pass ran out");
+    expect(c.starts()[0]).toMatchObject({ agentId: dev, agentKind: "codex", planAuth: "chatgpt", resumeSessionId: "codex-acp-session-42" });
+
+    // 2nd expiry in the same hour resumes once more; 3rd hits the per-hour cap and raises a CEO card instead of looping.
+    const run2 = c.starts()[0]!.runId;
+    c.sent.length = 0;
+    await c.emit({ type: "run.ended", runId: run2, stopReason: null, error: CHATGPT_TOKEN_EXPIRED_STOP });
+    await vi.waitFor(() => expect(c.starts()).toHaveLength(1), { timeout: 10_000, interval: 25 });
+    const run3 = c.starts()[0]!.runId;
+    c.sent.length = 0;
+    await c.emit({ type: "run.ended", runId: run3, stopReason: null, error: CHATGPT_TOKEN_EXPIRED_STOP });
+
+    await vi.waitFor(
+      async () => {
+        const cards = (await c.db.select().from(decisions)).filter((d) => d.question.includes("hit the one-hour access-token expiry"));
+        expect(cards).toHaveLength(1);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
+    expect(c.starts().filter((s) => s.agentId === dev)).toEqual([]);
+  });
+
+  it("criteria 6 & 7: setup checklist recognises a signed-in ChatGPT-plan-only company and refuses unsigned-in even with an API key granted", async () => {
+    const c = (ctx = await setup());
+    await c.db.update(agents).set({ fundingSourceId: c.plan.id, agentKind: "codex" }).where(eq(agents.id, c.ceo.id));
+    const credDone = async () => ((await c.req("GET", `/api/companies/${c.company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+
+    // Signed out: even though OPENAI_API_KEY is granted to the company, the CEO's ChatGPT plan is not signed in.
+    await c.setSignin("signed_out", null);
+    expect(await credDone()).toBe(false);
+
+    // Signed in on the runner for this ChatGPT plan: credential item ticks green with no API key needed.
+    await c.setSignin("signed_in", c.plan.id);
+    expect(await credDone()).toBe(true);
+  });
+});

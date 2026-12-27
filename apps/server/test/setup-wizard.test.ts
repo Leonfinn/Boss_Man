@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAccount, modelFitProblem, modelForProvider, type RunnerCommand } from "@boss-man/shared";
+import { CHATGPT_PLAN_AUTH_FEATURE, CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAccount, modelFitProblem, modelForProvider, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
@@ -190,15 +190,20 @@ describe("the setup wizard (R56)", () => {
         expect(modelFitProblem(row!.agentKind, o.provider, row!.model ?? ""), o.id).toBeNull();
         const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
         const sent: RunnerCommand[] = [];
-        c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
+        const features = o.provider === "google" ? ["antigravity"] : o.id === "chatgpt-plan" ? [CHATGPT_PLAN_AUTH_FEATURE] : undefined;
+        c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), features);
         if (o.provider === "google") {
           const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
           c.runners.ingest(runnerRow!, { seq: 1, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
         }
+        if (o.id === "chatgpt-plan") {
+          const now = new Date().toISOString();
+          await c.db.update(runnersTable).set({ chatgptFundingSourceId: source.id, chatgptSignin: { state: "signed_in", reason: null, email: "owner@example.com", consentAt: now, renewedAt: now, readAt: now } }).where(eq(runnersTable.id, reg.runnerId));
+        }
         await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
         await c.scheduler.tick();
         const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
-        expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+        expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id, ...(o.id === "chatgpt-plan" ? { planAuth: "chatgpt" } : {}) });
       } finally {
         await c.app.close();
         await c.close();

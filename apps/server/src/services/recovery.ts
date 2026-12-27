@@ -3,7 +3,7 @@
 // fresh. Either way, the prompt lists what Boss Man saw the agent finish, because a
 // resumed session can repeat steps it took after its last save (spike S4).
 import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
-import { isAgentProcessOomError } from "@boss-man/shared";
+import { CHATGPT_TOKEN_EXPIRED_STOP, isAgentProcessOomError } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { runnerEvents, runs, wakes } from "../db/schema.js";
 import { CHAT_REASON } from "./chat.js";
@@ -49,9 +49,12 @@ export function recoveryService(db: Db) {
       const lost = run.outcome?.startsWith("lost:");
       // A run that ended on a passing error (stream timeout, connection reset, API overloaded), BOS-2357.
       const failed = run.outcome?.startsWith("error:") ? run.outcome.replace(/^error:\s*/i, "").slice(0, 200) : null;
+      const tokenExpired = !!run.outcome?.includes(CHATGPT_TOKEN_EXPIRED_STOP);
       const note = [
         // BOS-4036: a kill for memory is not an error that passes by itself; say what may have caused it.
-        isAgentProcessOomError(run.outcome)
+        tokenExpired
+          ? "Your previous run stopped because the ChatGPT plan sign-in's one-hour pass ran out, and this run picks it up with a fresh one."
+          : isAgentProcessOomError(run.outcome)
           ? "Your previous run was killed because the runner ran out of memory, and this run picks it up. If a command you started was using a lot of memory, run it in smaller parts."
           : failed
             ? `Your previous run ended on an error that usually passes by itself (${failed}), and this run picks it up.`

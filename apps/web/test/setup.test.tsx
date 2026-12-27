@@ -571,8 +571,8 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
   const TEST_SITE_STEPS = [
     { name: "Claude Pro or Max plan", meta: "Fixed monthly · One command on a computer" },
     { name: "Anthropic API key", meta: "Pay as you go · Browser only" },
-    // BOS-4794: sign-ins that can't reach an agent yet stay in the list, plainly marked and not pickable.
-    { name: "ChatGPT plan", meta: "Not available yet · Fixed monthly" },
+    // BOS-4886: ChatGPT plan is now switched on; only Ollama Cloud stays marked unavailable until its build lands.
+    { name: "ChatGPT plan", meta: "Fixed monthly · Browser only" },
     { name: "OpenAI API key", meta: "Pay as you go · Browser only" },
     { name: "Ollama Cloud plan", meta: "Not available yet · Fixed monthly" },
     { name: "Ollama Cloud API key", meta: "Pay as you go · Browser only" },
@@ -734,18 +734,26 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(screen.queryByText("Save and connect")).toBeNull();
   });
 
-  it("the two sign-ins that can't reach an agent stay in the list but can't be picked; an available plan row says to install and sign in, then pays for the CEO with one click", async () => {
+  it("an unavailable sign-in stays in the list but can't be picked; ChatGPT plan and Google AI plan open with their sign-in steps and pay for the CEO with one click", async () => {
     stub();
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     await screen.findByRole("list", { name: "Ways to connect an agent" });
-    for (const id of ["chatgpt-plan", "ollama-plan"]) {
-      const row = screen.getByTestId(`setup-connect-row-${id}`);
-      const button = row.querySelector("button")!;
-      expect(button.disabled).toBe(true);
-      expect(row.querySelector(".connect-detail")).toBeNull();
-      fireEvent.click(button);
-      expect(row.querySelector(".connect-detail")).toBeNull();
-    }
+    const ollamaRow = screen.getByTestId("setup-connect-row-ollama-plan");
+    const ollamaBtn = ollamaRow.querySelector("button")!;
+    expect(ollamaBtn.disabled).toBe(true);
+    expect(ollamaRow.querySelector(".connect-detail")).toBeNull();
+    fireEvent.click(ollamaBtn);
+    expect(ollamaRow.querySelector(".connect-detail")).toBeNull();
+
+    // BOS-4886: ChatGPT plan is now switched on, needs only a browser (no runner-computer install step), and pays for the CEO in one click.
+    fireEvent.click(await screen.findByText("ChatGPT plan"));
+    const chatgptDetail = screen.getByTestId("setup-connect-row-chatgpt-plan").querySelector(".connect-detail")!;
+    const chatgptItems = Array.from(chatgptDetail.querySelectorAll("ol li")).map((li) => li.textContent!);
+    expect(chatgptItems[0]).toContain("Settings → Funding");
+    expect(chatgptItems[0]).toContain("Continue with ChatGPT");
+    expect(chatgptDetail.textContent).not.toContain("Install ChatGPT on the computer the runner runs on");
+    expect(screen.getByRole("button", { name: "Pay for the CEO with ChatGPT plan" })).toBeTruthy();
+
     fireEvent.click(await screen.findByText("Google AI plan"));
     const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
     const items = Array.from(detail.querySelectorAll("ol li")).map((li) => li.textContent!);

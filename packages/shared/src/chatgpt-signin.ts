@@ -112,3 +112,39 @@ export const CHATGPT_BLOCKED_WORDS: Record<ChatgptBlocked, string> = {
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 /** Where the owner removes Boss Man's access at OpenAI by hand. */
 export const CHATGPT_REVOKE_BY_HAND = "OpenAI couldn't be told, so also remove Boss Man's access in ChatGPT's own settings.";
+
+// BOS-4886: running Codex agents on the owner's ChatGPT plan.
+/** Dedicated env var for the 1-hour OAuth access token (never ACCESS_TOKEN, which could collide with a project secret). */
+export const CHATGPT_PLAN_ENV_NAME = "CHATGPT_PLAN_ACCESS_TOKEN";
+/** Codex custom model_provider id for Sign in with ChatGPT (OpenAI's documented codex-app-server setup). */
+export const CHATGPT_PLAN_PROVIDER_ID = "openai_chatgpt_plan";
+/** Documented OpenAI Responses API base URL for Sign in with ChatGPT. */
+export const CHATGPT_PLAN_BASE_URL = "https://api.openai.com/v1";
+/** Plain run-feed message and end reason when a plan-funded Codex run stops cleanly before its 1-hour access token lapses. */
+export const CHATGPT_TOKEN_EXPIRED_STOP = "The ChatGPT plan sign-in's one-hour pass ran out; Boss Man is continuing with a fresh one.";
+/** Prefix for a ChatGPT plan run that could not start or continue because the runner has no working ChatGPT sign-in. */
+export const CHATGPT_SIGNIN_NEEDED = "ChatGPT sign-in needed:";
+/** Prefix for a ChatGPT plan run that hit a usage limit (429 / quota / usage limit), paused without switching to a paid key. */
+export const CHATGPT_PLAN_USAGE_LIMIT_PREFIX = "The ChatGPT plan hit its usage limit";
+/** Held reason when the company's runner predates BOS-4886 and cannot supply the ChatGPT plan access token. */
+export const CHATGPT_PLAN_OLD_RUNNER =
+  "The runner is too old to run agents on your ChatGPT plan: update it from Settings → Server and runner → Updates → Build and update runners.";
+/** Held reason when an engagement ticket tries to run on the ChatGPT plan (OpenAI terms: another user's/company's work may not use the plan). */
+export const CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT =
+  "ChatGPT plan cannot pay for another company's engagement work. Move the agent to an API key or another account to run this work.";
+/** Held reason when a portal visitor's feedback wake tries to run on the ChatGPT plan (OpenAI terms: another user's activity may not use the plan). */
+export const CHATGPT_PLAN_FORBIDDEN_PORTAL =
+  "ChatGPT plan cannot pay for a portal visitor's feedback work. Move the agent to an API key or another account to triage portal feedback.";
+
+/**
+ * Shared rule (BOS-4886): work for another company's engagement or a portal visitor is never paid from the owner's ChatGPT plan.
+ * Used by both the scheduler and tests so there is one decision.
+ */
+export function chatgptPlanForbidsWork(input: {
+  engagementId?: string | null;
+  isPortalFeedback?: boolean;
+}): { forbidden: false } | { forbidden: true; kind: "engagement" | "portal"; reason: string } {
+  if (input.engagementId) return { forbidden: true, kind: "engagement", reason: CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT };
+  if (input.isPortalFeedback) return { forbidden: true, kind: "portal", reason: CHATGPT_PLAN_FORBIDDEN_PORTAL };
+  return { forbidden: false };
+}

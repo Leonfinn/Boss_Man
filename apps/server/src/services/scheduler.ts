@@ -5,7 +5,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
-import { CARRY_ON_MINUTES, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { chatgptWords } from "./chatgpt-signin.js";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -394,7 +395,7 @@ const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end 
 export type TickResult = { launched: number; deferred: number; waiting: number; dropped: number; paused: boolean };
 
 /** BOS-3815: what a queue pass reads once about each ticket its wakes name, instead of once per wake per question. */
-type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title" | "reviewHeldAt"> & {
+type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title" | "reviewHeldAt" | "engagementId"> & {
   cap: (typeof tickets.$inferSelect)["costCapMicros"];
   projectCap: (typeof projects.$inferSelect)["ticketCostCapMicros"];
   projectName: string;
@@ -531,6 +532,19 @@ export function schedulerService(
   async function companyAgyReady(companyId: string): Promise<boolean> {
     const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
     return r?.state === "signed_in" && !r.stop;
+  }
+
+  /** BOS-4886: is this funding source an OpenAI subscription (ChatGPT plan)? */
+  const isChatgptPlan = (s: { kind: string; provider: string } | null | undefined) => s?.kind === "subscription" && s?.provider === "openai";
+  /** BOS-4886: a feedback wake (or CEO batch) carrying any portal-origin note (feedback-wake.ts keeps "(via portal)"). */
+  const isPortalFeedbackWake = (w: { reason: string; note: string | null; batchItems?: Array<{ reason: string; note: string }> | null }) =>
+    (w.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(w.note ?? "")) ||
+    !!w.batchItems?.some((item) => item.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(item.note ?? ""));
+  /** BOS-4886: can a ChatGPT plan run start on the company's runner (signed in for this account, and runner supports planAuth)? */
+  async function companyChatgptReady(companyId: string, sourceId: string): Promise<boolean> {
+    const [r] = await db.select({ id: runners.id, chatgpt: runners.chatgptSignin, sourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId));
+    if (!r || r.sourceId !== sourceId || r.chatgpt?.state !== "signed_in") return false;
+    return !deps.runners.isConnected(r.id) || deps.runners.can(r.id, CHATGPT_PLAN_AUTH_FEATURE);
   }
 
   /**
@@ -1219,10 +1233,10 @@ export function schedulerService(
    * never answered with a Claude subscription. An ordered Claude account still serves Claude models; a source that
    * is a subscription is preferred over a pay-as-you-go one (no extra cost), then the owner's account order, then name.
    */
-  async function servingSourceFor(harness: string, model: string) {
+  async function servingSourceFor(harness: string, model: string, opts: { excludeChatgptPlan?: boolean } = {}) {
     // Funding sources belong to the whole install (they have no company), so any company's agents may use them.
     const rows = await db.select().from(fundingSources);
-    const serving = rows.filter((s) => sourceServesModel(harness, s, model));
+    const serving = rows.filter((s) => sourceServesModel(harness, s, model) && (!opts.excludeChatgptPlan || !isChatgptPlan(s)));
     // A reported model list would narrow this further, but provider+model is the rule that decides attribution here.
     return (
       serving.sort((a, b) => (a.kind === "subscription" ? 0 : 1) - (b.kind === "subscription" ? 0 : 1) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name))[0] ?? null
@@ -1509,6 +1523,11 @@ export function schedulerService(
     // null when none applies or the step's account was held (the agent's own model and account are used then).
     const runModel = step?.model ?? agent.model;
     const runSource = onSource ?? (step ? step.fundingSourceId : (agent.fundingSourceId ?? null));
+    // BOS-4886: mark a Codex run paid from an OpenAI subscription so the runner supplies its 1-hour access token and
+    // points Codex at the ChatGPT plan provider. Never fall back to an API key on an older runner.
+    const [runSourceRow] = runSource ? await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, runSource)) : [];
+    const planAuth = agent.agentKind === "codex" && isChatgptPlan(runSourceRow) ? ("chatgpt" as const) : undefined;
+    if (planAuth === "chatgpt" && !deps.runners.can(runner.id, CHATGPT_PLAN_AUTH_FEATURE)) return { ok: false, reason: CHATGPT_PLAN_OLD_RUNNER };
 
     const runId = randomUUID();
     // Claim the wake before any side effect, so it can never start two runs.
@@ -1539,6 +1558,14 @@ export function schedulerService(
           .innerJoin(projects, eq(projects.id, tickets.projectId))
           .where(eq(tickets.id, runTicketId))
       : [];
+    // BOS-4886 defense-in-depth: never launch engagement or portal feedback work on the ChatGPT plan.
+    if (planAuth === "chatgpt") {
+      const forbid = chatgptPlanForbidsWork({ engagementId: ticket?.engagementId, isPortalFeedback: isPortalFeedbackWake(w) });
+      if (forbid.forbidden) {
+        await db.update(wakes).set({ runId: null }).where(eq(wakes.id, w.id));
+        return { ok: false, reason: forbid.reason };
+      }
+    }
     const copy = await reviewCopy(w, onTicket);
     const briefAt = now();
     // A watch wake carries its ticket for the queue and the caps, but its run only reports on it: no worktree, no start, no ticket brief.
@@ -1596,10 +1623,10 @@ export function schedulerService(
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
     const mcpToken = await issueRunToken(db, { companyId: w.companyId, agentId: w.agentId, runId });
     if (w.deployId) await deps.deploys?.bindRun(w.deployId, runId);
-    // Claude can reopen the interrupted ACP session (spike S4); other agents start fresh. A stepped-down run never
-    // reopens a session (nor does a resume of a stepped-down one): the prompt cache and context belong to the session's
-    // own model. An agent with no model set keeps reopening: its run row holds what the runner reported ("default").
-    const [previous] = w.resumeRunId && agent.agentKind === "claude" ? await db.select({ acpSessionId: runs.acpSessionId, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
+    // Claude and Codex (BOS-4886: 1-hour ChatGPT token renewal) can reopen the interrupted ACP session; other agents start
+    // fresh. A stepped-down run never reopens a session (nor does a resume of a stepped-down one): the prompt cache and
+    // context belong to the session's own model. An agent with no model set keeps reopening: its run row holds what the runner reported ("default").
+    const [previous] = w.resumeRunId && (agent.agentKind === "claude" || agent.agentKind === "codex") ? await db.select({ acpSessionId: runs.acpSessionId, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
     // The agent's skills (R71) and tool servers go with every run, whatever woke it. The owner chat is the one exception: the board-only chats
     // (CEO, Scrum Master, PA) have no built-in tools to use them. An ordinary agent's chat has the same set as its ticket runs (BOS-1300).
     const withTools = caps.skillsAndToolServers;
@@ -1674,6 +1701,7 @@ export function schedulerService(
       // The company's fence setting (BOS-325). A runner that can't fence only gets here for an owner-chosen Off or a
       // board-tools-only run (the fence hold in tickOnce, BOS-373), so it is not asked.
       ...(company.fenceMode !== "off" && deps.runners.can(runner.id, "fence") ? { fence: true } : {}),
+      ...(planAuth ? { planAuth } : {}),
     });
     if (!sent) {
       if (w.deployId) await deps.deploys?.unbindRun(w.deployId);
@@ -1934,6 +1962,7 @@ export function schedulerService(
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
           if (source.provider === "google" && !(await companyAgyReady(companyId))) return false;
+          if (isChatgptPlan(source) && !(await companyChatgptReady(companyId, source.id))) return false;
           // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
           // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
           const accounts = await accountsFor(db, source);
@@ -2777,7 +2806,7 @@ export function schedulerService(
           ids.length
             ? (
                 await db
-                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, reviewHeldAt: tickets.reviewHeldAt, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
+                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, reviewHeldAt: tickets.reviewHeldAt, engagementId: tickets.engagementId, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
                   .from(tickets)
                   .innerJoin(projects, eq(projects.id, tickets.projectId))
                   .where(inArray(tickets.id, ids))
@@ -2800,8 +2829,8 @@ export function schedulerService(
             ).map((c) => [c.id, c])
           : [],
       );
-      // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // The runner's agy and ChatGPT sign-in states (BOS-3379, BOS-4886) come with it, so wakes read no runner row of their own.
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -2888,6 +2917,13 @@ export function schedulerService(
         let defaultTarget: HoldTarget | null = null;
         let onSource: string | undefined;
         let storedSourceServes = true;
+        const wakeEngagementId = async (): Promise<string | null> => {
+          if (w.ticketId) return (await ticketOf(w.ticketId))?.engagementId ?? null;
+          const ids = w.reason === REVIEW_REASON ? reviewTicketsOf(w.note) : wakeTicketIds(w);
+          if (!ids.length) return null;
+          const [eng] = await db.select({ engagementId: tickets.engagementId }).from(tickets).where(and(eq(tickets.companyId, w.companyId), inArray(tickets.id, ids), isNotNull(tickets.engagementId))).limit(1);
+          return eng?.engagementId ?? null;
+        };
         if (isStep) {
           const [row] = await db.select().from(fundingSources).where(eq(fundingSources.id, option.sourceId));
           if (!row || !sourceServesModel(agent.agentKind, row, model)) return { kind: "unavailable" };
@@ -2898,13 +2934,20 @@ export function schedulerService(
           source = row ?? null;
           storedSourceServes = !agent.model || !source || sourceServesModel(agent.agentKind, source, agent.model);
           if (!storedSourceServes) {
-            const serving = await servingSourceFor(agent.agentKind, agent.model!);
+            const forbid = chatgptPlanForbidsWork({ engagementId: await wakeEngagementId(), isPortalFeedback: isPortalFeedbackWake(w) });
+            const serving = await servingSourceFor(agent.agentKind, agent.model!, { excludeChatgptPlan: forbid.forbidden });
             if (serving) onSource = serving.id;
             else await flagNoServingSource(w, agent);
           }
         } else if (onDefaultLogin(agent)) {
           const c = passCompanies.get(w.companyId);
           defaultTarget = c ? defaultLoginFrom(c) : null;
+        }
+
+        // BOS-4886: work for another company's engagement or a portal visitor is never paid from the owner's ChatGPT plan.
+        if (source && storedSourceServes && isChatgptPlan(source)) {
+          const forbid = chatgptPlanForbidsWork({ engagementId: await wakeEngagementId(), isPortalFeedback: isPortalFeedbackWake(w) });
+          if (forbid.forbidden) return fail(forbid.reason, null);
         }
 
         // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
@@ -2945,6 +2988,20 @@ export function schedulerService(
             const agyState = runner?.agy ?? null;
             if (agyState !== "signed_in") {
               return fail(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
+            }
+          }
+          // BOS-4886: a ChatGPT plan (OpenAI subscription) runs only on a runner that supports planAuth and holds a signed-in
+          // ChatGPT login for this account; disconnected or unsigned-in work pauses with plain words and never switches to a paid key.
+          if (storedSourceServes && isChatgptPlan(source)) {
+            const runner = passRunners.get(w.companyId);
+            if (runner && !deps.runners.can(runner.id, CHATGPT_PLAN_AUTH_FEATURE)) return fail(CHATGPT_PLAN_OLD_RUNNER, null);
+            const mine = runner?.chatgptSourceId === source.id ? runner.chatgpt : null;
+            if (mine?.state !== "signed_in") {
+              if (mine?.state === "sign_in_again") {
+                const why = chatgptWords(mine);
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner${why ? ` (${why})` : ""}. Sign in again under Settings → Funding (Boss Man won't switch to a paid key by itself).`, null);
+              }
+              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner yet. Sign in under Settings → Funding (Boss Man won't switch to a paid key by itself).`, null);
             }
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so a run on an infinite model never waits for the

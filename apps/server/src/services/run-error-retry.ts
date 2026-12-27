@@ -4,7 +4,7 @@
 // the CEO gets one card naming the error. A run killed for memory (BOS-4036) is resumed under the same cap. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, isAgentProcessOomError } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, isAgentProcessOomError } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -18,6 +18,12 @@ const WINDOW_MS = 3_600_000;
 export const AGY_SIGNIN_RESUME_KIND = "agy_signin_resume";
 /** BOS-3379: restarts allowed per ticket an hour for a Google run that started signed in and still said it needs a sign-in. */
 export const AGY_SIGNIN_RESUMES_PER_HOUR = 3;
+export const CHATGPT_TOKEN_RESUME_KIND = "chatgpt_token_resume";
+/** BOS-4886: automatic resumes allowed per ticket in an hour when a ChatGPT plan run stops for 1-hour access-token renewal. */
+export const CHATGPT_TOKEN_RESUMES_PER_HOUR = 2;
+export const CHATGPT_SIGNIN_RESUME_KIND = "chatgpt_signin_resume";
+/** BOS-4886: restarts allowed per ticket in an hour for a ChatGPT plan run that started signed in and still said it needs a sign-in. */
+export const CHATGPT_SIGNIN_RESUMES_PER_HOUR = 2;
 
 /** The wording of errors that pass by themselves: stream and SSE read timeouts, resets, 5xx and overloaded (529). */
 const TRANSIENT =
@@ -84,6 +90,44 @@ export function runErrorRetry(db: Db, deps: Deps) {
         const woke = (await deps.resume(runId)) as { outcome?: string } | null;
         if (!woke || woke.outcome === "dropped") return "skipped";
         await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: AGY_SIGNIN_RESUME_KIND, summary: `A Google run found agy signed out; put it back to wait for the sign-in: ${error}`, detail: { runId, error }, at });
+        return "resumed";
+      }
+      // BOS-4886: a ChatGPT plan run stopped cleanly before its 1-hour access token ran out. Queue an automatic resume with
+      // a fresh token, bounded to CHATGPT_TOKEN_RESUMES_PER_HOUR per hour so short-lived or misbehaving tokens pause cleanly instead of looping.
+      if (run.outcome.includes(CHATGPT_TOKEN_EXPIRED_STOP)) {
+        const recentToken = await db
+          .select({ id: activity.id })
+          .from(activity)
+          .where(and(eq(activity.kind, CHATGPT_TOKEN_RESUME_KIND), scope, gt(activity.at, new Date(at.getTime() - WINDOW_MS))));
+        if (recentToken.length >= CHATGPT_TOKEN_RESUMES_PER_HOUR) {
+          await card(
+            `ChatGPT plan runs on this ticket hit the one-hour access-token expiry ${recentToken.length + 1} times in the last hour, so Boss Man paused it instead of looping. Check the ChatGPT sign-in in Settings → Funding, then wake the ticket again.`,
+            `chatgpt-token-limit:${run.ticketId ?? run.agentId}:${Math.floor(at.getTime() / WINDOW_MS)}`,
+          );
+          return "card";
+        }
+        const woke = (await deps.resume(runId)) as { outcome?: string } | null;
+        if (!woke || woke.outcome === "dropped") return "skipped";
+        await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: CHATGPT_TOKEN_RESUME_KIND, summary: "The ChatGPT plan sign-in's one-hour pass ran out; resumed the run with a fresh one.", detail: { runId }, at });
+        return "resumed";
+      }
+      // BOS-4886: a ChatGPT plan run found the sign-in missing or lapsed. Put it back so the scheduler holds it until the owner signs in again;
+      // bound repeats in case the runner's stored reading still says signed_in.
+      if (run.outcome.includes(CHATGPT_SIGNIN_NEEDED)) {
+        const recentChatgpt = await db
+          .select({ id: activity.id })
+          .from(activity)
+          .where(and(eq(activity.kind, CHATGPT_SIGNIN_RESUME_KIND), scope, gt(activity.at, new Date(at.getTime() - WINDOW_MS))));
+        if (recentChatgpt.length >= CHATGPT_SIGNIN_RESUMES_PER_HOUR) {
+          await card(
+            `ChatGPT plan runs on this ticket said the ChatGPT sign-in is needed ${recentChatgpt.length + 1} times in the last hour, so Boss Man stopped restarting it. Check Settings → Funding (Boss Man won't switch to a paid key by itself). Latest error: ${error}`,
+            `chatgpt-signin-limit:${run.ticketId ?? run.agentId}:${Math.floor(at.getTime() / WINDOW_MS)}`,
+          );
+          return "card";
+        }
+        const woke = (await deps.resume(runId)) as { outcome?: string } | null;
+        if (!woke || woke.outcome === "dropped") return "skipped";
+        await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: CHATGPT_SIGNIN_RESUME_KIND, summary: `A ChatGPT plan run needs a working ChatGPT sign-in; put it back to wait: ${error}`, detail: { runId, error }, at });
         return "resumed";
       }
       const kind = classifyRunError(run.outcome);

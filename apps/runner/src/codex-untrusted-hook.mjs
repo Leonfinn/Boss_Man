@@ -10,6 +10,7 @@ const PATCHES = [
   ['trust_level: "trusted"', 'trust_level: "untrusted"'],
   ["projects: Object.fromEntries(sessionRoots.map(", "...globalThis.__bossmanProjectNotes(projectPath, this.config),\n      projects: Object.fromEntries(globalThis.__bossmanFolders(sessionRoots).map("],
   ["let serversToConfigure = requestedServers;", "await globalThis.__bossmanOwnServers(this.codexClient, projectPath, requestedServers.map((mcp) => mcp.name));\n    let serversToConfigure = requestedServers;"],
+  ["const hookConfig = prepareCodexHookConfig(config2);", "const hookConfig = globalThis.__bossmanStartupConfig(prepareCodexHookConfig(config2), config2, toToml);"],
 ];
 // Codex's own default limit on project notes.
 const LIMIT_BYTES = 32 * 1024;
@@ -24,6 +25,20 @@ function foldersFromRoot(cwd) {
     if (path.dirname(at) === at) return folders.slice(-1);
   }
 }
+
+// BOS-4886: codex-acp runs account/read before thread/start, so app-server must know about a custom provider whose
+// requires_openai_auth is false (such as the ChatGPT plan provider reading CHATGPT_PLAN_ACCESS_TOKEN by env_key name).
+// Only the provider metadata (never a token value) goes on app-server's command line.
+globalThis.__bossmanStartupConfig = (hookConfig, config, toToml) => {
+  const id = typeof config?.model_provider === "string" ? config.model_provider : null;
+  const providers = config?.model_providers && typeof config.model_providers === "object" && !Array.isArray(config.model_providers) ? config.model_providers : null;
+  const provider = id && /^[A-Za-z0-9_-]+$/.test(id) && providers ? providers[id] : null;
+  if (!provider || typeof provider !== "object" || Array.isArray(provider) || provider.requires_openai_auth !== false) return hookConfig;
+  return {
+    ...hookConfig,
+    appServerStartupArgs: [...hookConfig.appServerStartupArgs, "-c", `model_provider=${toToml(id)}`, "-c", `model_providers.${id}=${toToml(provider)}`],
+  };
+};
 
 // Codex looks trust up under the folder's real path as well as the one given, and in each folder up to the
 // repository's root, and a "trusted" line in the agent's own settings for any of them would win. So each is named.
