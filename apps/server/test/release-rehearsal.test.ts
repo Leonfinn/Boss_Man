@@ -144,8 +144,10 @@ describe("the steps are one list for both", () => {
     const inside = all.filter((s) => /REHEARSAL/.test(s.run ?? "")).map((s) => s.name);
     expect(inside).toEqual([
       "Pick the commit and the version (weekly runs and rehearsals nobody pressed; a weekly skip ends the run green with its reason)",
+      "Pick the commit to release (a half-finished release of this version resumes on its own commit)",
       "Docs gate (BOS-2666; stage wording, What's new, a recorded docs check; before any tag or release, both ways of starting)",
       'Image label gate (BOS-2841; the What\'s new entries of this release say "In image <version>" in the commit being released)',
+      "QA gate (BOS-5090; QA's recorded walk of this exact version and commit, before any tag or release)",
       "Hand what was decided to the next jobs",
       "Check every image in every registry (identical digest, signature, SBOM, provenance)",
       "Add the version and beta tags (the same digests, nothing is rebuilt)",
@@ -302,6 +304,65 @@ describe("a rehearsal's steps, run", () => {
       const r = run(rehearsal, event);
       expect(r.status, `${rehearsal} ${event}: ${r.out}`).toBe(1);
     }
+  });
+
+  // BOS-5090: the step's own text and the real gate script, against a repository whose main may or may not hold the pass.
+  describe("the QA gate", () => {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const version = "0.1.0-beta.9";
+
+    function walk(record?: (walked: string) => string) {
+      const dir = sandbox({});
+      symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir } }).trim();
+      git("init", "-q", "-b", "main");
+      git("commit", "-q", "--allow-empty", "-m", "the candidate");
+      const sha = git("rev-parse", "HEAD");
+      if (record) {
+        mkdirSync(join(dir, "docs/qa-passes"), { recursive: true });
+        writeFileSync(join(dir, "docs/qa-passes", `${version}.md`), record(sha));
+        git("add", "docs");
+        git("commit", "-q", "--author=Quinn - QA <qa@example.com>", "-m", "the walk");
+      }
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+      const run = (REHEARSAL: string, GITHUB_EVENT_NAME: string) => runStep(dir, "QA gate", { VERSION: version, SHA: sha, REHEARSAL, GITHUB_EVENT_NAME });
+      return { run, sha };
+    }
+
+    const template = (sha: string) => execFileSync(join(root, "scripts/release-qa-gate.sh"), ["template", version, sha], { encoding: "utf8" });
+    const passed = (sha: string) => template(sha).replaceAll("- [ ] ", "- [pass] ");
+
+    it.each([["schedule", "the weekly timed run"], ["workflow_dispatch", "a run started by hand or by Boss Man"]])("refuses %s (%s) without a pass", (event) => {
+      const r = walk().run("0", event);
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toContain(`::error title=Release blocked: no QA pass::Release blocked: QA has not passed version ${version}`);
+      expect(r.githubEnv).toBe("");
+    });
+
+    it("lets a rehearsal go on, so that QA can walk what it rehearsed", () => {
+      const r = walk().run("1", "schedule");
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain(`::notice title=A real release of ${version} still needs QA's pass::`);
+      expect(r.githubEnv).toBe("");
+    });
+
+    it("lets the release go on with a pass for this commit and version, and says so in the log", () => {
+      const w = walk(passed);
+      const r = w.run("0", "schedule");
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain(`QA pass read for version ${version} at commit ${w.sha}, recorded by Quinn - QA`);
+    });
+
+    it("refuses an unfinished walk", () => {
+      const r = walk(template).run("0", "workflow_dispatch");
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toContain("not passed: - [ ] install");
+    });
+
+    it("runs before the release job can tag anything", () => {
+      expect(wf.jobs.resolve!.steps!.some((s) => s.name?.startsWith("QA gate"))).toBe(true);
+      expect(wf.jobs.release!.if).toContain("needs.resolve.result == 'success'");
+    });
   });
 
   it.each(["refuse", "skip"])("a pick that says %s ends a rehearsal green as not run", (word) => {

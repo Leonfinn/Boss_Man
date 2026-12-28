@@ -37,6 +37,7 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
 DEPTH="${RELEASE_PICK_DEPTH:-30}"
 CAND="${RELEASE_CANDIDATE_SH:-$HERE/release-candidate.sh}"
 GATE="${RELEASE_DOCS_GATE_SH:-$HERE/release-docs-gate.sh}"
+QA="${RELEASE_QA_GATE_SH:-$HERE/release-qa-gate.sh}"
 # BOS-4141: every GitHub API and registry read goes through the shared retry (429, 5xx, timeouts retried; a refusal at
 # once). A registry or API that kept failing ends the run with a reason (exit 75 from the helper), never a quiet skip of a
 # good commit.
@@ -143,6 +144,13 @@ cmd_pick() {
   # and comes first, so GitHub's API is asked about CI only for covered commits and until the newest green uncovered one
   # is known: a walk of hundreds of commits costs no more API calls than before.
   list="$("$GATE" candidates "$DEPTH")" || die "could not list main's commits"
+  # BOS-5090: QA's record lands on main after the commit QA walked, so a real run that walked newest first would always
+  # take a commit QA never saw. With a pass for this version, only the passed commit is judged; a rehearsal ignores it.
+  local walked
+  if [ "$REHEARSAL" != 1 ] && walked="$("$QA" commit "$version")"; then
+    say "QA passed ${walked:0:12} for $version, so only that commit is looked at"
+    list="$walked"
+  fi
   while read -r sha; do
     [ -n "$sha" ] || continue
     # BOS-2666: only a commit whose docs were checked (every commit since the recorded check touches docs only).

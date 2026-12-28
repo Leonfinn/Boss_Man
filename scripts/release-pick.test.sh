@@ -478,4 +478,19 @@ fi
 grep -q "could not read the CI runs of $C4" "$S/err" || fail "the outage should be explained: $(cat "$S/err")"
 grep -q "try 1/2" "$S/err" || fail "a 503 on the CI list should be retried: $(cat "$S/err")"
 
+# 16. BOS-5090: QA walked C3 and its record landed after it (C4 here). A real run takes C3, not the newest commit; a
+# rehearsal still takes the newest one, which is what QA walks next.
+reset; good "$C3"; good "$C4"
+# shellcheck disable=SC2016 # "$1 $2" is for the fake script to expand
+printf '#!/usr/bin/env bash\n[ "$1 $2" ="commit 0.1.0-beta.11" ] && echo %s\n' "$C3" >"$S/bin/fake-qa"; chmod +x "$S/bin/fake-qa"
+qa_pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" RELEASE_QA_GATE_SH="$S/bin/fake-qa" \
+  GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="$1" PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
+out="$(qa_pick 0)"
+[ "$(field "$out" sha)" = "$C3" ] || fail "a real run should take the commit QA passed, got: $out"
+[ "$(field "$(qa_pick 1)" sha)" = "$C4" ] || fail "a rehearsal should still take the newest commit"
+# A passed commit that can't be released is never swapped for another.
+rm "$S/fake/img/boss-man-server_$(tagof "$C3")"
+out="$(qa_pick 0)"
+[ -z "$(field "$out" sha)" ] || fail "no other commit may stand in for the one QA passed, got: $out"
+
 echo "release-pick.test.sh: ok"
