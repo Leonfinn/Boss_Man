@@ -107,6 +107,10 @@ export type EnqueueInput = {
   scope?: CheckScope;
   commit: string;
   tree: string;
+  /** BOS-4943: the merge-queue base commit (`prep.targetSha`) for merge jobs built by `prepare()`; ignored for pre-review jobs and never set when lifting a queued pre-review job. */
+  mergeBase?: string | null;
+  /** BOS-4943: the git tree of `mergeBase` when stacked on a merge-queue member (`train.treeOf(base)`), so a server restart that rebuilds identical code with a new commit timestamp still reuses the queued, running or passed job; ignored when `mergeBase` is null or for pre-review jobs. */
+  mergeBaseTree?: string | null;
   command?: string | null;
   priority?: number;
   fixesMain?: boolean;
@@ -333,13 +337,40 @@ export function checkQueue(db: Db) {
     // merge-kind job. A pass or running job of another kind was scanned without the list and must not stand in for the gate.
     // (A queued job lifted to merge below is dispatched as merge, so it does get the list.)
     const listScanned = (j: CheckJob) => input.kind !== "merge" || j.kind === "merge";
-    const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j));
+    // BOS-4943: a merge job with a non-null mergeBase narrowed its web browser tests to that base, so it can only answer
+    // a merge request with the same base (either the same base commit SHA, e.g. main's tip, or the same base tree content
+    // when a server restart re-prepared identical code ahead in the merge queue with a new commit timestamp). An un-narrowed
+    // job (mergeBase === null) compared against origin/main and still covers the whole tree. Pre-review requests want an
+    // un-narrowed check (wantMergeBase === null), so a narrowed merge job never answers them either.
+    const wantMergeBase = input.kind === "merge" ? (input.mergeBase ?? null) : null;
+    let wantMergeBaseTree = wantMergeBase ? (input.mergeBaseTree ?? null) : null;
+    // BOS-4943: after a restart-rebuilt member ahead lands on main, a second restart prepares the ticket behind as head
+    // on main (wantMergeBase = landed commit, wantMergeBaseTree = null). If any candidate on this tree still carries the
+    // old base commit with a mergeBaseTree, resolve wantMergeBase's tree from projects.mainStateTree when mainStateCommit
+    // matches wantMergeBase exactly so queued, running and passed checks stay reusable across any number of restarts.
+    if (
+      wantMergeBase !== null &&
+      wantMergeBaseTree === null &&
+      sameTree.some((j) => j.mergeBase !== null && j.mergeBase !== wantMergeBase && j.mergeBaseTree !== null)
+    ) {
+      const [proj] = await db
+        .select({ commit: projects.mainStateCommit, tree: projects.mainStateTree })
+        .from(projects)
+        .where(eq(projects.id, input.projectId));
+      if (proj?.commit === wantMergeBase && proj.tree) wantMergeBaseTree = proj.tree;
+    }
+    const sameBase = (j: CheckJob) =>
+      j.mergeBase === null ||
+      (wantMergeBase !== null &&
+        (j.mergeBase === wantMergeBase ||
+          (j.mergeBaseTree !== null && wantMergeBaseTree !== null && j.mergeBaseTree === wantMergeBaseTree)));
+    const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j) && sameBase(j));
     if (passed) return { job: passed, reused: "passed" };
     // The same ticket already has a live job on this tree that can answer: it is the answer (BOS-1412). Asking again
     // for code that is already waiting must never cancel or re-queue it: the agent re-reading its own position used to
-    // send the job to the back of a long line. It must be wide enough and, for a merge request, list-scanned unless it is
-    // still queued (it gets lifted to merge below, so it does get the list).
-    const live = sameTree.find((j) => j.ticketId === input.ticketId && j.state !== "passed" && wide(j) && (listScanned(j) || j.state === "queued"));
+    // send the job to the back of a long line. It must be wide enough, cover the same mergeBase, and for a merge request
+    // be list-scanned unless it is still queued (it gets lifted to merge below, so it does get the list).
+    const live = sameTree.find((j) => j.ticketId === input.ticketId && j.state !== "passed" && wide(j) && (listScanned(j) || j.state === "queued") && sameBase(j));
     if (live) {
       // A merge request lifts a live pre-review job on the same tree to merge, so the gate's wait is not spent behind quick checks.
       // BOS-1390: the lift is guarded on state = 'queued' too. A pump holds a different lock (check_jobs_claim), so it can claim
@@ -347,12 +378,30 @@ export function checkQueue(db: Db) {
       // merge reuses as "live", never having been scanned with the owner's list. No row means it was claimed: fall through and
       // queue a fresh merge job, which the gate dispatches with the list.
       if (input.kind === "merge" && live.kind !== "merge" && live.state === "queued") {
+        // BOS-4943: leave mergeBase null on a lifted pre-review job — its commit is still the ticket's own branch commit
+        // (which may be a merge of origin/main), not a merge-queue commit built by prepare().
         const [lifted] = await db
           .update(checkJobs)
           .set({ kind: "merge", fixesMain: live.fixesMain || !!input.fixesMain })
           .where(and(eq(checkJobs.id, live.id), eq(checkJobs.state, "queued")))
           .returning();
         if (lifted) return { job: lifted, reused: "live" };
+      } else if (
+        input.kind === "merge" &&
+        live.kind === "merge" &&
+        live.state === "queued" &&
+        wantMergeBase !== null &&
+        live.mergeBase !== null &&
+        live.mergeBase !== wantMergeBase
+      ) {
+        // BOS-4943: a queued narrowed merge job reused via mergeBaseTree moves commit and mergeBase together (like retarget),
+        // keeping HEAD^1 === BOSSMAN_MERGE_BASE when dispatched and letting later restarts match wantMergeBase directly.
+        const [rebased] = await db
+          .update(checkJobs)
+          .set({ commit: input.commit, mergeBase: wantMergeBase, mergeBaseTree: wantMergeBaseTree })
+          .where(and(eq(checkJobs.id, live.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
+          .returning();
+        return { job: rebased ?? live, reused: "live" };
       } else {
         return { job: live, reused: "live" };
       }
@@ -384,6 +433,8 @@ export function checkQueue(db: Db) {
         scope,
         commit: input.commit,
         tree: input.tree,
+        mergeBase: wantMergeBase,
+        mergeBaseTree: wantMergeBaseTree,
         command: input.command ?? null,
         priority: input.priority ?? 1,
         fixesMain: input.fixesMain ?? false,
@@ -401,8 +452,14 @@ export function checkQueue(db: Db) {
    * guarded on state = 'queued': a job a runner has claimed is never changed under it (null then). The place in line (queuedAt)
    * stays. Nothing here pushes; "finish" still needs the tree to equal the checked one.
    */
-  async function retarget(jobId: string, to: { commit: string; tree: string }): Promise<CheckJob | null> {
-    const [row] = await db.update(checkJobs).set({ commit: to.commit, tree: to.tree }).where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge"))).returning();
+  async function retarget(jobId: string, to: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null }): Promise<CheckJob | null> {
+    const mergeBase = to.mergeBase ?? null;
+    const mergeBaseTree = mergeBase ? (to.mergeBaseTree ?? null) : null;
+    const [row] = await db
+      .update(checkJobs)
+      .set({ commit: to.commit, tree: to.tree, mergeBase, mergeBaseTree })
+      .where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
+      .returning();
     return row ?? null;
   }
 
@@ -896,12 +953,12 @@ export function checkQueue(db: Db) {
     if (!tip?.commit || tip.commit !== job.commit) return;
     if (ok) {
       const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, job.projectId));
-      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now);
+      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now, job.tree);
       return;
     }
     const f = checkLogFacts(logTail);
     if (timedOut || typeof job.exitCode !== "number" || (!f.steps.length && !f.test)) return;
-    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now, job.tree);
     // BOS-3567: the failing test files are kept with the record, so a branch failing only on them is main's fault (main-rot.ts).
     if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RED_KIND, summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim(), detail: { projectId: job.projectId, commit: job.commit, files: failingTestFiles(logTail, job.id), jobId: job.id }, at: now });
   }
@@ -920,7 +977,7 @@ export function checkQueue(db: Db) {
     if (tip !== job.commit) return void (await note(`The re-run on main of ${named} ended (${verdict}), but main has moved on from ${job.commit.slice(0, 12)} since, so it says nothing about main now. Main's state is unchanged.`, "moved"));
     if (verdict === "passed") return void (await note(`Main (${job.commit.slice(0, 12)}) passed a re-run of ${named}, so main stays as it was: the tickets that failed it are not failing because of main (look at their branches or the machine they ran on).`, verdict));
     if (verdict === "unclear") return void (await note(`The re-run on main of ${named} could not tell (${job.reason ?? "no result"}). Main's state is unchanged.`, verdict));
-    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now, job.tree);
     // The re-run's own vitest output names files relative to their package; keep the repo paths it was asked to run that failed.
     const named2 = failingTestFiles(logTail, job.id);
     const hit = files.filter((f) => named2.some((n) => sameFile(f, n)));
@@ -1046,10 +1103,15 @@ export function checkQueue(db: Db) {
   }
 
   /** Main's state for a project, set by the merge gate: red when a check of main's own tip fails, green on its first pass. */
-  async function setMainState(projectId: string, state: "green" | "red" | "unknown", commit: string | null, now = new Date()): Promise<{ changed: boolean }> {
-    const [cur] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
+  async function setMainState(projectId: string, state: "green" | "red" | "unknown", commit: string | null, now = new Date(), tree?: string | null): Promise<{ changed: boolean }> {
+    const [cur] = await db.select({ s: projects.mainState, commit: projects.mainStateCommit }).from(projects).where(eq(projects.id, projectId));
     if (!cur) return { changed: false };
-    await db.update(projects).set({ mainState: state, mainStateSince: cur.s === state ? undefined : now, mainStateCommit: commit }).where(eq(projects.id, projectId));
+    // BOS-4943: keep mainStateTree bound strictly to mainStateCommit (never carry an older commit's tree onto a new commit).
+    const mainStateTree = tree !== undefined ? tree : cur.commit === commit ? undefined : null;
+    await db
+      .update(projects)
+      .set({ mainState: state, mainStateSince: cur.s === state ? undefined : now, mainStateCommit: commit, ...(mainStateTree !== undefined ? { mainStateTree } : {}) })
+      .where(eq(projects.id, projectId));
     return { changed: cur.s !== state };
   }
 

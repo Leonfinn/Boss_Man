@@ -4,7 +4,7 @@
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, max, ne, or, sql } from "drizzle-orm";
-import { type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { linkWords, type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
@@ -402,10 +402,53 @@ export type HoldingCardView = {
   staleHint: string | null;
 };
 
-/** A card's question as one short line for the screen. */
+const firstQuestionLine = (q: string) => q.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+
+/** A card's question as one short plain-text line for a label or title: links show their words, never markup (BOS-4167). */
 export function shortQuestion(q: string, max = 140): string {
-  const line = q.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+  const line = firstQuestionLine(linkWords(q));
   return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
+}
+
+// A Markdown link, a [[page]] name, or a bare #/route: one unit that must never be cut in half.
+const QUESTION_LINK = /!?\[(?:[^\[\]]|\[[^\[\]]*\])+\]\([^)]*\)|\[\[[^\]]+\]\]|#[\/][a-z]+(?:\/[^\s]*)?/g;
+
+/**
+ * A card's question as one short line that keeps its links whole (BOS-4167): the merge queue's screen renders them
+ * clickable, so a cut at the limit stops before a link, never through its title or address. The limit counts the
+ * words a person sees (link titles, not stored addresses).
+ */
+export function shortQuestionWithLinks(q: string, max = 140): string {
+  const line = firstQuestionLine(q);
+  if (linkWords(line).length <= max) return line;
+  const units: Array<{ raw: string; visible: number }> = [];
+  const plain = (text: string) => {
+    for (const m of text.matchAll(/\S+\s*/g)) units.push({ raw: m[0], visible: m[0].length });
+  };
+  let at = 0;
+  for (const m of line.matchAll(QUESTION_LINK)) {
+    if (m.index! > at) plain(line.slice(at, m.index!));
+    units.push({ raw: m[0], visible: linkWords(m[0]).length });
+    at = m.index! + m[0].length;
+  }
+  if (at < line.length) plain(line.slice(at));
+  const limit = max - 1;
+  let out = "";
+  let seen = 0;
+  let cut = false;
+  for (const u of units) {
+    if (out && seen + u.visible > limit) {
+      cut = true;
+      break;
+    }
+    out += u.raw;
+    seen += u.visible;
+    if (seen >= limit) {
+      cut = true;
+      break;
+    }
+  }
+  return cut ? `${out.trimEnd()}…` : out.trimEnd();
 }
 
 export type RecentRow = {
@@ -454,7 +497,7 @@ export type MergeQueueView = {
   startBrakeOff?: StartBrakeOff | null;
   /** BOS-2359: each project's landing turn in this company, with the estimates; empty when no turn is held. */
   landingTurns?: LandingTurnView[];
-  /** BOS-3211: each project whose release window is open: workflow-file changes wait until the next Release run ends. Absent when none is. */
+  /** BOS-3211: each project whose release window is open: workflow-file changes wait until a Release run releases or is refused. Absent when none is. */
   releaseWindows?: Array<{ projectId: string; project: string; label: string; closes: string; why: string; closesBy: string }>;
 };
 
@@ -1143,7 +1186,7 @@ export function mergeQueueService(
           else waiting.push({ ...base, state: "held", label: `held by ${hold.reviewer ?? "a reviewer"}: ${hold.label}`, stuck: false, next: hold.ready ? "What it waited for is done; the reviewer re-checks and releases it." : "Boss Man wakes the reviewer once what it waits on has closed.", actor: "agent", decisionId: null });
           continue;
         }
-        const view = (kind: HoldingCardView["kind"], staleHintText: string | null = null): HoldingCardView => ({ id: card!.id, kind, question: shortQuestion(card!.question), raisedBy: card!.raisedBy, raisedAt: card!.raisedAt.toISOString(), staleHint: staleHintText });
+        const view = (kind: HoldingCardView["kind"], staleHintText: string | null = null): HoldingCardView => ({ id: card!.id, kind, question: shortQuestionWithLinks(card!.question), raisedBy: card!.raisedBy, raisedAt: card!.raisedAt.toISOString(), staleHint: staleHintText });
         if (card?.type === "risk_review") {
           // BOS-4017: with no code repo there is nothing to merge; approving finishes the work.
           const noRepo = !r.repoUrl;

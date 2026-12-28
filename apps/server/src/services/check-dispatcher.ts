@@ -73,6 +73,9 @@ export type CheckDispatcherDeps = {
   drainPending?: () => Promise<WaitKind | boolean | null>;
 };
 
+/** BOS-4943: valid 40-char SHA-1 or 64-char SHA-256 commit SHA for BOSSMAN_MERGE_BASE. */
+const MERGE_BASE_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
+
 /** A quick check's time limit; exported so the stuck-work ledger's check-over-limit rule reads the same figure (BOS-3247). */
 export const DEFAULT_TIMEOUT = 30 * 60_000;
 /** The full check takes 30 to 50 minutes (CLAUDE.md), so a full job gets longer than a quick one. */
@@ -232,7 +235,17 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     // BOS-1043: only the merge gate's job carries the list. An agent-requested check reports its scan result back to the
     // agent, so a listed value named by file and line would let it test guesses against the owner's list.
     const sendList = !!list && job.kind === "merge";
-    const command = job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh");
+    const baseCommand = job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh");
+    // BOS-4943: pass the merge-queue base commit in the command so scripts/check-quick.sh can pick affected web browser
+    // tests from the ticket's own change rather than tickets ahead in the merge queue, on both the company runner and
+    // existing check workers without rebuilding worker images (same dispatch-only pattern as BOS-3145).
+    const mergeBase = job.kind === "merge" && job.mergeBase && MERGE_BASE_SHA.test(job.mergeBase) ? job.mergeBase : null;
+    const command =
+      job.kind === "pre_review"
+        ? `export BOSSMAN_PRE_REVIEW_CHECK=1; ${baseCommand}`
+        : mergeBase
+          ? `export BOSSMAN_MERGE_BASE=${mergeBase}; ${baseCommand}`
+          : baseCommand;
     return {
       type: "check.run" as const,
       jobId: job.id,
@@ -244,7 +257,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       // code isn't compared, docs/34-check-workers.md): the Truenas worker kept running pre-review checks without it and
       // five ran out of their 30 minutes in a day. The command runs under `sh -c`, so the export reaches the script on any
       // runner or worker version. Sent only, never stored: the queue still compares the job's own command.
-      command: job.kind === "pre_review" ? `export BOSSMAN_PRE_REVIEW_CHECK=1; ${command}` : command,
+      command,
       timeoutMs: deps.timeoutMs ?? (job.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT),
       ...(sendList ? { scanList: list } : {}),
       ...(limits ? { limits } : {}),

@@ -7,6 +7,7 @@ import { useState } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { Company } from "../api";
 import { api } from "../api";
+import { linked } from "../components/MessageText";
 import { hashQuery, usePoll, useRoute } from "../hooks";
 import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
@@ -244,7 +245,7 @@ function needsButton(r: WaitingRow): { text: string; href: string } | null {
  * The card that holds this merge (BOS-1078): its question, who raised it and a link straight to it. When the owner
  * has already signed off, it says so, so a different card holding the merge never reads as a second sign-off.
  */
-function HeldBy({ row }: { row: WaitingRow }) {
+function HeldBy({ row, companyId }: { row: WaitingRow; companyId?: string }) {
   const card = row.card;
   if (!card || card.kind === "merge") return null;
   const link = (
@@ -262,7 +263,7 @@ function HeldBy({ row }: { row: WaitingRow }) {
   return (
     <p className="mq-line" data-held-by="card">
       {row.signedOffAt ? <>You signed this off at {clockText(row.signedOffAt)}. It's held by a different card: </> : <>Held by a card: </>}
-      <q>{card.question}</q>, raised by {who}. {link}
+      <q>{linked(card.question, companyId)}</q>, raised by {who}. {link}
       {card.staleHint ? (
         <>
           {" "}
@@ -555,7 +556,7 @@ export function Waiting({ rows: given, companyId, onMoved, serverHost, firstNumb
                     to merge first.
                   </p>
                 ) : null}
-                <HeldBy row={r} />
+                <HeldBy row={r} companyId={companyId} />
               </article>
             );
           })}

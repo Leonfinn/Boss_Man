@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
@@ -27,8 +27,10 @@ import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
-import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
+import { AttachFileButton, ImagePreviews, attachmentErrorMessage, uploadAttachmentFile, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
+import { plainText } from "../components/MessageText";
+import { linkContext, linkPieces } from "../links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
 // freeze or a reload must not cost the owner what they wrote. The cards arrive one at a time, so
@@ -166,7 +168,7 @@ const ALREADY_LANDING = /already being checked and merged|merge is running now/i
 const PREVIEW_LINES = 8;
 
 /** Long text shows its first lines and opens in place, so a card stays short until it's read. */
-export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs, noun }: { text: string; label?: string; lines?: number; chars?: number; refs?: Decision["refs"]; /** Names what opens ("plan": "Show the whole plan (21 lines)"). */ noun?: string }) {
+export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs, companyId, noun }: { text: string; label?: string; lines?: number; chars?: number; refs?: Decision["refs"]; /** The card's company, for page links (BOS-4167). */ companyId?: string; /** Names what opens ("plan": "Show the whole plan (21 lines)"). */ noun?: string }) {
   const [open, setOpen] = useState(false);
   const lines = text.split("\n");
   const byLines = lines.length > keep + 2 ? lines.slice(0, keep).join("\n") : text;
@@ -175,7 +177,7 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
   return (
     <div>
       {label && <p style={{ fontWeight: 600, margin: "8px 0 4px" }}>{label}</p>}
-      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{long && !open ? <><Linked text={preview} refs={refs} />…</> : <Linked text={text} refs={refs} />}</p>
+      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{long && !open ? <><Linked text={preview} refs={refs} companyId={companyId} />…</> : <Linked text={text} refs={refs} companyId={companyId} />}</p>
       {long && (
         <button type="button" className="linkish" aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? "▾ Show less" : noun ? `▸ Show the whole ${noun} (${lines.length} line${lines.length === 1 ? "" : "s"})` : `▸ Show all${byLines !== text ? ` (${lines.length - keep} more lines)` : ""}`}
@@ -368,7 +370,7 @@ function ownerSetupQuestionParts(question: string, steps: string[]): OwnerSetupQ
  * The fences are read by the same parser as the server's card lint (BOS-550), so a step the lint accepts renders
  * its commands as blocks, labelled fence lines and indented list items included.
  */
-function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"]; stored?: StepSource | null }) {
+function StepText({ text, refs, companyId, stored }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links (BOS-4167). */ companyId?: string; stored?: StepSource | null }) {
   // BOS-1665: the server takes the R19 tag out once and keeps the step's source beside it (`stored`). A card raised
   // before that still has the tag in its text, so it is split here too; either way the owner reads a muted line.
   const split = splitStepSource(text);
@@ -378,7 +380,7 @@ function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"
   const parts: StepPiece[] = parsed.length ? parsed : [{ type: "text", text: shown }];
   return (
     <>
-      {parts.map((p, i) => (p.type === "command" ? <CommandBlock key={i} command={p.text} where={p.where} /> : <span key={i} style={{ display: "block", whiteSpace: "pre-wrap" }}><Linked text={p.text} refs={refs} /></span>))}
+      {parts.map((p, i) => (p.type === "command" ? <CommandBlock key={i} command={p.text} where={p.where} /> : <span key={i} style={{ display: "block", whiteSpace: "pre-wrap" }}><Linked text={p.text} refs={refs} companyId={companyId} /></span>))}
       {source?.kind === "seen" && (
         <span className="muted" data-step-source style={{ display: "block", fontSize: 12 }}>Written from <a href={`/api/ticket-images/${source.imageId}`} target="_blank" rel="noreferrer">your screenshot</a>{source.takenAt ? ` of ${source.takenAt}` : ""}</span>
       )}
@@ -389,13 +391,24 @@ function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"
   );
 }
 
-function Linked({ text, refs }: { text: string; refs?: Decision["refs"] }) {
-  if (!refs || !Object.keys(refs).length) return <>{text}</>;
+/**
+ * A card's text with its links made clickable (BOS-4167): the same shared builder chat, Markdown and the wiki use
+ * (links.ts), so a wiki page named on a card opens in one click and a ticket number inside a page address is never
+ * turned into a ticket. It reads the card's own resolved tickets (`refs`), which keep the server's wording exactly,
+ * and the company, so [[slug]] names a page in this company's wiki. A new report card writes each page as a
+ * Markdown link carrying the page's stored address, so that link opens it. Old cards that still carry the plain
+ * "(page <slug>)" text are left as plain text; links are made when shown, never guessed into a slug (BOS-4167).
+ */
+export function Linked({ text, refs, companyId }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links. */ companyId?: string }) {
+  const ctx = linkContext(companyId, refs ? Object.values(refs).find((t) => t.ref)?.ref.replace(/-\d+$/, "") : null, { tickets: refs ? Object.values(refs).map((t) => ({ id: t.ticketId, number: Number(t.ref.replace(/^.*-/, "")), prefix: t.ref.replace(/-\d+$/, "") })) : undefined });
   return (
     <>
-      {text.split(/\b([A-Za-z][A-Za-z0-9]{0,9}-\d{1,9})\b/).map((part, i) => {
-        const t = i % 2 ? refs[part.toUpperCase()] : undefined;
-        return t ? <a key={i} href={`#/tickets/${t.ticketId}`} title={t.title}>{part}</a> : part;
+      {linkPieces(text, ctx).map((p, i) => {
+        if (p.kind === "text") return <Fragment key={i}>{p.text}</Fragment>;
+        if (p.kind === "image") return <a key={i} href={p.src} target="_blank" rel="noreferrer"><img src={p.src} alt={p.alt} loading="lazy" style={{ maxWidth: "100%" }} /></a>;
+        if (p.kind === "file") return <a key={i} href={p.href} download>{p.text}</a>;
+        const title = refs?.[p.text.toUpperCase()]?.title;
+        return <a key={i} href={p.href} title={title}>{p.text}</a>;
       })}
     </>
   );
@@ -743,20 +756,58 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     setOwnWords(({ [id]: _, ...rest }) => rest);
     clearDraft(draftOwn(id));
   };
-  // Pictures and files pasted or picked into an answer in the owner's own words (BOS-759). `answering`
-  // is the card whose box is open, so an upload goes to that card's ticket.
-  const answering = useRef<string | undefined>(undefined);
-  const img = useImageAttach(companies[0]?.id, undefined, { ticketIdOf: () => answering.current });
-  // BOS-2742: the card the attachments belong to. One page-wide attach list serves every card, so a picture added on
-  // one card is dropped (not sent) when the owner starts attaching on another, and only its own card shows or sends it.
-  const [attachFor, setAttachFor] = useState<string | null>(null);
-  const attachTo = (d: Decision) => {
-    answering.current = cardTicketId(d);
-    if (attachFor === d.id) return;
-    img.clear();
-    setAttachFor(d.id);
+  // Pictures and files pasted or picked on a card (BOS-759, BOS-2742, BOS-4967). Kept per card so two
+  // open cards never share one hidden file input or steal each other's uploads, and each upload goes
+  // to the card's own company and ticket.
+  const [cardAttached, setCardAttached] = useState<Record<string, string[]>>({});
+  const [cardAttachBusy, setCardAttachBusy] = useState<Record<string, number>>({});
+  const [cardAttachError, setCardAttachError] = useState<Record<string, string | null>>({});
+  const attachedTo = (id: string) => cardAttached[id] ?? [];
+  const attachingCard = (id: string) => (cardAttachBusy[id] ?? 0) > 0;
+  const uploadForCard = async (d: Decision, files: File[]) => {
+    if (!files.length) return;
+    const forTicket = cardTicketId(d);
+    setCardAttachBusy((b) => ({ ...b, [d.id]: (b[d.id] ?? 0) + 1 }));
+    setCardAttachError((e) => ({ ...e, [d.id]: null }));
+    try {
+      for (const f of files) {
+        const markdown = await uploadAttachmentFile(d.companyId, f, forTicket);
+        setCardAttached((all) => ({ ...all, [d.id]: [...(all[d.id] ?? []), markdown] }));
+      }
+    } catch (err) {
+      setCardAttachError((e) => ({ ...e, [d.id]: attachmentErrorMessage(err) }));
+    } finally {
+      setCardAttachBusy((b) => {
+        const next = Math.max((b[d.id] ?? 1) - 1, 0);
+        if (next === 0) {
+          const { [d.id]: _, ...rest } = b;
+          return rest;
+        }
+        return { ...b, [d.id]: next };
+      });
+    }
   };
-  const attachedTo = (id: string) => (attachFor === id ? img.attached : []);
+  const pasteForCard = (d: Decision, e: ClipboardEvent) => {
+    const files = [...e.clipboardData.files];
+    if (!files.length) return;
+    // A copied screenshot has no text; when there is text too, it still pastes as usual.
+    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+    void uploadForCard(d, files);
+  };
+  const removeForCard = (id: string, markdown: string) => {
+    setCardAttached((all) => {
+      const next = (all[id] ?? []).filter((m) => m !== markdown);
+      if (!next.length) {
+        const { [id]: _, ...rest } = all;
+        return rest;
+      }
+      return { ...all, [id]: next };
+    });
+  };
+  const clearCardAttach = (id: string) => {
+    setCardAttached(({ [id]: _, ...rest }) => rest);
+    setCardAttachError(({ [id]: _, ...rest }) => rest);
+  };
   // A team plan's ticked hires, by position; all of them until the owner unticks one.
   const [picks, setPicks] = useState<Record<string, number[]>>({});
   // A model-change card being edited before approval.
@@ -900,7 +951,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     inFlight.current.add(d.id);
     setBusy(d.id);
     setAttaching(d.id);
-    answering.current = cardTicketId(d);
     try {
       // Attach it to the ticket the card is about, so it sits with the work; else the company, which agents still open.
       const ticketId = d.context?.type === "risk_review" ? d.context.ticketId ?? undefined : d.context?.blockerTicketId ?? undefined;
@@ -909,7 +959,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       await api(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: withAttachments(`${ANSWER_IN_FILE}\n\n${markdown}`, attachedTo(d.id)), custom: true } });
       setAnswered((a) => ({ ...a, [d.id]: ANSWER_IN_FILE }));
       forgetOwn(d.id);
-      img.clear();
+      clearCardAttach(d.id);
       setErrors(({ [d.id]: _, ...rest }) => rest);
       setNotices(({ [d.id]: _, ...rest }) => rest);
       onAnswered();
@@ -975,15 +1025,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       const note = (extra.custom ? notes[d.id] ?? "" : withAttachments(notes[d.id]?.trim() ?? "", attachedTo(d.id))).trim();
       const reasonLink = reasonLinks[d.id]?.trim();
       const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}), ...(d.context?.type === "lesson" && companyLesson[d.id] ? { company: true } : {}) } });
-      setAnswered((a) => ({ ...a, [d.id]: option }));
+      setAnswered((a) => ({ ...a, [d.id]: option || "Attachment sent" }));
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
       forgetOwn(d.id);
       forgetAsking(d.id);
-      if (attachFor === d.id) {
-        img.clear();
-        setAttachFor(null);
-      }
+      clearCardAttach(d.id);
       setModelEdits(({ [d.id]: _, ...rest }) => rest);
       if (r?.endedHere) setEndedHere((x) => ({ ...x, [d.id]: true }));
       setErrors(({ [d.id]: _, ...rest }) => rest);
@@ -1240,18 +1287,18 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : d.context?.type === "instructions" && d.context.instructions ? (
                       <>
                         {/* The question holds only the start of the new text; the decision keeps all of it, and that is what's applied. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} /></h2>
-                        <MoreText label="New instructions" text={d.context.instructions} />
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <MoreText label="New instructions" text={d.context.instructions} companyId={d.companyId} />
                       </>
                     ) : d.context?.type === "standing_rules" ? (
                       <>
                         {/* The decision holds the exact text that will be saved, already stripped and capped; show all of it. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} /></h2>
-                        {d.context.text ? <MoreText label="New rules" text={d.context.text} /> : <p>This clears the standing rules.</p>}
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} companyId={d.companyId} /></h2>
+                        {d.context.text ? <MoreText label="New rules" text={d.context.text} companyId={d.companyId} /> : <p>This clears the standing rules.</p>}
                       </>
                     ) : d.context?.type === "owner_setup" && setup ? (
                       // The server's question repeats the steps as plain numbered text (raiseOwnerSetup), so any
@@ -1259,16 +1306,16 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592), and
                       // the notes the server adds after them show below them (BOS-4615).
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={setup.heading} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={setup.heading} refs={d.refs} companyId={d.companyId} /></h2>
                         {setup.opening.map((p, i) => (
-                          <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                          <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
                       </>
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
                             one row below with its technical details folded, so the card is not read twice. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         {d.context.covered && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>Already covered: {d.context.covered}</p>}
                         {d.context.costLine && <p style={{ margin: 0, fontWeight: 600 }}>{d.context.costLine}</p>}
                         <p style={{ margin: 0 }}>
@@ -1277,28 +1324,28 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       </>
                     ) : !x && !rule && d.question.split("\n").length > PREVIEW_LINES + 2 ? (
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
-                        <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} />
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} />
                       </>
                     ) : x ? (
                       <h2 style={{ whiteSpace: "pre-wrap" }}>{d.agentName && !x.push ? `Let ${d.agentName} run a command that ${EFFECT_WORDS[x.effect]}?` : x.title}</h2>
                     ) : rule ? (
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : (
                       // (BOS-1236) The first sentence is the heading; whatever follows reads as a normal paragraph.
                       (() => {
                         const [head, rest] = firstSentence(d.question);
                         return (
                           <>
-                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} /></h2>
-                            {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} /></p>}
+                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} companyId={d.companyId} /></h2>
+                            {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} companyId={d.companyId} /></p>}
                           </>
                         );
                       })()
                     )}
                     {rule && (
                       <>
-                        <p style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} /></p>
+                        <p style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} /></p>
                         <details>
                           <summary>The exact rule</summary>
                           <ul style={{ paddingLeft: 18 }}>
@@ -1447,7 +1494,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         {d.context.handSteps && d.context.handSteps.length > 0 ? (
                           <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                             {d.context.handSteps.map((s, i) => (
-                              <li key={i}><StepText text={s} refs={d.refs} /></li>
+                              <li key={i}><StepText text={s} refs={d.refs} companyId={d.companyId} /></li>
                             ))}
                           </ol>
                         ) : (
@@ -1468,7 +1515,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>What to do</p>
                         <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                           {d.context.steps.map((s, i) => (
-                            <li key={i}><StepText text={s} refs={d.refs} stored={d.context?.stepSources?.[i]} /></li>
+                            <li key={i}><StepText text={s} refs={d.refs} companyId={d.companyId} stored={d.context?.stepSources?.[i]} /></li>
                           ))}
                         </ol>
                         {/* The lint's findings (BOS-417): small, under the steps, never the headline. */}
@@ -1491,20 +1538,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     {d.context?.type === "owner_setup" && setup && setup.afterSteps.length > 0 && (
                       <div data-owner-setup-after-steps style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                         {setup.afterSteps.map((p, i) => (
-                          <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                          <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
                       </div>
                     )}
                     {d.context?.check && (
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>How to check it worked</p>
-                        <div style={{ fontSize: 14 }}><StepText text={d.context.check} refs={d.refs} /></div>
+                        <div style={{ fontSize: 14 }}><StepText text={d.context.check} refs={d.refs} companyId={d.companyId} /></div>
                       </div>
                     )}
                     {d.context?.rollback && (
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>How to roll back</p>
-                        <div style={{ fontSize: 14 }}><StepText text={d.context.rollback} refs={d.refs} /></div>
+                        <div style={{ fontSize: 14 }}><StepText text={d.context.rollback} refs={d.refs} companyId={d.companyId} /></div>
                       </div>
                     )}
                     {d.context?.quiet && (
@@ -1529,13 +1576,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     {d.context?.triedFirst && (
                       <details className="plan">
                         <summary>What {d.agentName ?? "the agent"} tried first</summary>
-                        <p style={{ fontSize: 14 }}><Linked text={d.context.triedFirst} refs={d.refs} /></p>
+                        <p style={{ fontSize: 14 }}><Linked text={d.context.triedFirst} refs={d.refs} companyId={d.companyId} /></p>
                       </details>
                     )}
                     {d.context?.planText && (
                       // (BOS-1236) About four lines to start; "Show the whole plan" opens it in place.
                       <div className="plan-preview">
-                        <MoreText text={d.context.planText} chars={240} lines={4} noun="plan" refs={d.refs} />
+                        <MoreText text={d.context.planText} chars={240} lines={4} noun="plan" refs={d.refs} companyId={d.companyId} />
                       </div>
                     )}
                     {d.context?.output && (
@@ -1740,22 +1787,14 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     rows={noteFor.length ? 4 : 2}
                                     value={notes[d.id] ?? ""}
                                     onChange={(text) => editNote(d.id, text)}
-                                    onPaste={
-                                      attachable
-                                        ? (e) => {
-                                            if (!e.clipboardData.files.length) return;
-                                            attachTo(d);
-                                            img.onPaste(e);
-                                          }
-                                        : undefined
-                                    }
+                                    onPaste={attachable ? (e) => pasteForCard(d, e) : undefined}
                                   />
                                   {attachable && (
                                     <>
-                                      {mine.length > 0 && <ImagePreviews attached={mine} onRemove={img.remove} />}
-                                      {attachFor === d.id && img.error && <p className="error" role="alert">{img.error}</p>}
-                                      <div className="actions" onClickCapture={() => attachTo(d)}>
-                                        {img.button}
+                                      {mine.length > 0 && <ImagePreviews attached={mine} onRemove={(m) => removeForCard(d.id, m)} />}
+                                      {cardAttachError[d.id] && <p className="error" role="alert">{cardAttachError[d.id]}</p>}
+                                      <div className="actions">
+                                        <AttachFileButton busy={attachingCard(d.id)} disabled={!d.companyId} onFiles={(files) => void uploadForCard(d, files)} />
                                       </div>
                                     </>
                                   )}
@@ -1878,11 +1917,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 placeholder={d.recommendedOption ?? undefined}
                                 value={ownWords[d.id] ?? ""}
                                 onChange={(text) => editOwn(d.id, text)}
-                                onPaste={(e) => {
-                                  // A pasted picture or file is attached, unless text was copied with it (BOS-759).
-                                  if (e.clipboardData.files.length) attachTo(d);
-                                  img.onPaste(e);
-                                }}
+                                onPaste={(e) => pasteForCard(d, e)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Tab" && !e.shiftKey && d.recommendedOption && !ownWords[d.id]) {
                                     e.preventDefault();
@@ -1891,10 +1926,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 }}
                                 textareaStyle={{ padding: "8px 12px", border: "1px solid var(--line-strong)", borderRadius: 8, font: "inherit" }}
                                 onSendAsFile={(long) => answerAsFile(d, long)}
-                                attaching={attaching === d.id || img.busy}
-                                error={img.error}
+                                attaching={attaching === d.id || attachingCard(d.id)}
+                                error={cardAttachError[d.id] ?? null}
                               >
-                                {attachedTo(d.id).length > 0 && <ImagePreviews attached={attachedTo(d.id)} onRemove={img.remove} />}
+                                {attachedTo(d.id).length > 0 && <ImagePreviews attached={attachedTo(d.id)} onRemove={(m) => removeForCard(d.id, m)} />}
                               </OwnerMessageBox>
                               {d.recommendedOption && !ownWords[d.id] && (
                                 <button type="button" className="use-suggestion" onClick={() => editOwn(d.id, d.recommendedOption!)}>
@@ -1903,11 +1938,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               )}
                             </div>
                             <div className="actions">
-                              <span onClickCapture={() => attachTo(d)}>{img.button}</span>
-                              <button type="submit" className="btn primary" disabled={busy === d.id || img.busy || (!ownWords[d.id]?.trim() && !attachedTo(d.id).length) || tooLongToSend(ownWords[d.id] ?? "", attachedTo(d.id))}>
+                              <AttachFileButton busy={attachingCard(d.id)} disabled={!d.companyId} onFiles={(files) => void uploadForCard(d, files)} />
+                              <button type="submit" className="btn primary" disabled={busy === d.id || attachingCard(d.id) || (!ownWords[d.id]?.trim() && !attachedTo(d.id).length) || tooLongToSend(ownWords[d.id] ?? "", attachedTo(d.id))}>
                                 Send my answer
                               </button>
-                              <button type="button" className="btn" onClick={() => { answering.current = undefined; if (attachFor === d.id) { img.clear(); setAttachFor(null); } forgetOwn(d.id); }}>
+                              <button type="button" className="btn" onClick={() => { clearCardAttach(d.id); forgetOwn(d.id); }}>
                                 Back to the options
                               </button>
                             </div>
@@ -1947,6 +1982,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
+
           {waitingCards.length > 0 && (
             // (BOS-551) Cards whose ticket is back with an agent: not the owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
             // A link to one of these (BOS-1159) opens the fold and marks the card, so it is never hidden behind a closed group.
@@ -1957,7 +1993,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                   <li key={d.id} id={`decision-${d.id}`} className={d.id === linkedId ? "linked" : undefined} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 8 }}>
                     <ProjectLabel d={d} />
                     <TicketRefs about={d.about} />
-                    <strong>{d.question.split("\n")[0]}</strong>
+                    <strong>{plainText(d.question.split("\n")[0] ?? "")}</strong>
                     {d.waiting ? <div className="muted" style={{ fontSize: 13 }}>{d.waiting}</div> : null}
                   </li>
                 ))}
@@ -1975,7 +2011,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
             {recentNotices.map((n) => (
               <li key={n.id} className="strip stack-narrow strip-cols" style={{ fontSize: 14 }}>
-                <RolledTitle text={n.question.split("\n")[0] ?? ""} /> <span className="muted strip-when">· {atTime(n.notice.at)}</span>
+                <RolledTitle text={plainText(n.question.split("\n")[0] ?? "")} /> <span className="muted strip-when">· {atTime(n.notice.at)}</span>
                 <div>{n.notice.text}</div>
                 {n.notice.newer && <a href={`#/decisions/${n.notice.newer.decisionId}`}>Open the newer card ›</a>}
               </li>
@@ -2077,7 +2113,7 @@ export function answeredSummary(rows: AnsweredItem[]): string | null {
 export function answeredToCsv(rows: AnsweredItem[]): string {
   return buildCsv(
     ["Answered at", "Company", "Ticket", "Question", "Answer", "Note", "Answered by", "Waited (minutes)"],
-    rows.map((i) => [i.at, i.companyName ?? "", i.ticket?.ref ?? "", i.question, i.status === "answered" ? i.answer ?? "" : "(withdrawn)", i.note ?? "", i.by === "owner" ? "owner" : i.by === "ceo" ? i.byName ?? "CEO" : i.by === "auto" ? "automatic" : "withdrawn", String(waitedMinutes(i) ?? "")]),
+    rows.map((i) => [i.at, i.companyName ?? "", i.ticket?.ref ?? "", plainText(i.question), i.status === "answered" ? i.answer ?? "" : "(withdrawn)", i.note ?? "", i.by === "owner" ? "owner" : i.by === "ceo" ? i.byName ?? "CEO" : i.by === "auto" ? "automatic" : "withdrawn", String(waitedMinutes(i) ?? "")]),
   );
 }
 
@@ -2189,7 +2225,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened, companyId, companies.join(","), takeBackKey]);
   const takeBack = async (i: AnsweredItem) => {
-    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
+    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${plainText(i.question.split("\n")[0] ?? "")}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
     setTakingBack((t) => ({ ...t, [i.id]: true }));
     setTakeBackError(null);
     try {
@@ -2282,7 +2318,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
 export function AnsweredRow({ item: i, pinned, canTakeBack, takingBack, onTakeBack }: { item: AnsweredItem; pinned?: boolean; canTakeBack?: boolean; takingBack?: boolean; onTakeBack?: () => void }) {
   return (
     <li id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${pinned ? " linked" : ""}`} aria-current={pinned ? "true" : undefined} style={{ fontSize: 14 }} data-answered-row>
-      <RolledTitle text={i.question} />
+      <RolledTitle text={plainText(i.question)} />
       <div>
         {i.status === "answered" ? (
           <>
@@ -2359,7 +2395,7 @@ export function teamAlertNeedsOwner(a: Pick<TeamAlert, "ownerLine">): boolean {
 
 export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
   if (a.ownerLine?.trim()) return a.ownerLine.trim();
-  const first = a.question.replace(/\s+/g, " ").trim();
+  const first = plainText(a.question).replace(/\s+/g, " ").trim();
   const sentence = first.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? first;
   const matter = !sentence || /\bowner\b/i.test(sentence) ? "Boss Man raised a matter for the team." : sentence;
   return `${matter} Nothing for you to do yet.`;
@@ -2372,7 +2408,7 @@ export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): str
  * The tag and "covered by a newer card ›" beside it say why it closed; the notice inside says the rest.
  */
 export function closedLineFor(n: Pick<ClosedNoticeCard, "question" | "notice">): string {
-  const head = (n.question.split("\n")[0] ?? "").trim();
+  const head = plainText(n.question.split("\n")[0] ?? "");
   const own = (/^.*?[.?!](?=\s|$)/.exec(head)?.[0] ?? head).replace(/\.$/, "");
   const day = new Date(n.notice.at).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
   return `${own} (closed ${day})`;
@@ -2402,7 +2438,7 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
           <li key={a.id} id={`closed-${a.id}`} data-closed-card>
             <details>
               <summary className={`covered-line${newer ? " wraps" : ""}`}>
-                <span className="tag grey">{verb}</span> {a.question.split("\n")[0]}{" "}
+                <span className="tag grey">{verb}</span> {plainText(a.question.split("\n")[0] ?? "")}{" "}
                 <span className="muted">
                   ·{" "}
                   {newer
@@ -2481,19 +2517,19 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
                       <summary className="muted">These steps are kept to read; there is nothing to press.</summary>
                       <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                         {steps.map((s, i) => (
-                          <li key={i}><StepText text={s} /></li>
+                          <li key={i}><StepText text={s} companyId={n.companyId} /></li>
                         ))}
                       </ol>
                       {afterSteps.length > 0 && (
                         <div data-owner-setup-after-steps style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                           {afterSteps.map((p, i) => (
-                            <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} /></p>
+                            <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} companyId={n.companyId} /></p>
                           ))}
                         </div>
                       )}
                       {n.context.check && (
                         <p className="muted" style={{ fontSize: 13 }}>
-                          How to check it worked: <StepText text={n.context.check} />
+                          How to check it worked: <StepText text={n.context.check} companyId={n.companyId} />
                         </p>
                       )}
                     </details>
