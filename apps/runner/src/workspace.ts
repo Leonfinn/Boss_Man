@@ -2819,9 +2819,9 @@ export class Workspaces {
    * Whether the ticket's branch still merges into the target (BOS-426): the same merge-tree try as a
    * merge, but nothing is built or pushed. A clone's branch is synced first (BOS-832), so it reads the
    * ticket's real head, not a stale one. A branch that is gone here, or a failed git call, throws:
-   * the caller must not read "couldn't tell" as "clean".
+   * the caller must not read "couldn't tell" as "clean". `why`: the renumber step's reason, when it looked and refused (BOS-4982).
    */
-  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[] }> {
+  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[]; why?: string }> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
@@ -2831,7 +2831,7 @@ export class Workspaces {
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       const tried = await this.tryMerge(repo, `refs/heads/${branchFor(spec.ticketId)}`, target, auth);
-      return tried.status === "conflicts" ? { clashes: true, files: tried.files } : { clashes: false, files: [] };
+      return tried.status === "conflicts" ? { clashes: true, files: tried.files, ...(tried.why ? { why: tried.why } : {}) } : { clashes: false, files: [] };
     });
   }
 
