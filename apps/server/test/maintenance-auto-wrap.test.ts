@@ -200,7 +200,7 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     const trialEnd = new Date(c.now().getTime() + 14 * MIN);
     await c.onTrial(trialEnd);
     await c.queueRunner(trialEnd);
-    await c.report({ id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled.", replayed: "true" });
+    await c.report({ id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled." });
     await c.pass();
     expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", auto: expect.any(Object), forUpdate: "runner" });
     // More passes keep the same one wrap-up: no lift, no second record, and no failed-update notice.
