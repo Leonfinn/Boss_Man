@@ -48,11 +48,11 @@ cp "$G/CHANGELOG.md" "$S/before.md"
 
 # 1. Unlabelled: the release gate refuses, naming the line and saying what to do.
 if out="$(cd "$G" && "$L" check 0.1.0-beta.4 "$prev" "$cur" 2>&1)"; then fail "the gate passed an unlabelled commit"; fi
-echo "$out" | grep -q 'CHANGELOG.md:.*Not in an image yet' || fail "the refusal does not name the file and line: $out"
-echo "$out" | tail -n 1 | grep -q 'label 0.1.0-beta.4' || fail "the last line does not say how to fix it: $out"
+grep -q 'CHANGELOG.md:.*Not in an image yet' <<<"$out" || fail "the refusal does not name the file and line: $out"
+tail -n 1 <<<"$out" | grep 'label 0.1.0-beta.4' >/dev/null || fail "the last line does not say how to fix it: $out"
 # BOS-3203: the label gate reads labels from main (RELEASE_DOCS_RECORD_REF), where the website reads them, not from the
 # released commit, so a code merge after the docs-check sha cannot push the picked commit back before the labels.
-echo "$out" | tail -n 1 | grep -qi 'label them on main' || fail "the last line does not say to label on main: $out"
+tail -n 1 <<<"$out" | grep -i 'label them on main' >/dev/null || fail "the last line does not say to label on main: $out"
 
 # 2. A release labels only its own lines.
 (cd "$G" && "$L" label 0.1.0-beta.4 > "$S/label.out")
@@ -87,7 +87,7 @@ cur2="$(commit labelled)"
 printf '\n<!-- Docs checked up to fedcba9876543210fedcba9876543210fedcba98 -->\n' >> "$G/CHANGELOG.md"
 cur3="$(commit twochecks)"
 if out="$(cd "$G" && RELEASE_PREV_SHA="$prev" "$GATE" check 0.1.0-beta.4 "$cur3" 2>&1)"; then fail "the docs gate passed a file with two checked lines"; fi
-echo "$out" | grep -q 'exactly one' || fail "the docs gate did not refuse on the two lines: $out"
+grep -q 'exactly one' <<<"$out" || fail "the docs gate did not refuse on the two lines: $out"
 
 # 7. The release gate passes the labelled commit.
 (cd "$G" && "$L" check 0.1.0-beta.4 "$prev" "$cur2") || fail "the gate refused a labelled commit"

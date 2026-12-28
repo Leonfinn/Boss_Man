@@ -82,6 +82,8 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
   if (t.systemState === "watching") {
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
+    // BOS-3681: the recorded merge is already live; later commits on the branch still need merging, with no update card.
+    if (t.goLiveWait === "later") return { kind: "go-live", text: "Merged. Waiting for go-live: later commits on its branch still need merging (the recorded merge is already live).", ownerAction: "Nothing is stuck. Its agent still has to merge the later commits; no server update or update card is involved." };
     if (t.goLiveWait) return { kind: "go-live", text: "Merged. Waiting for go-live: the work is not running on your server yet.", ownerAction: "Nothing is stuck. The update card, if one is open, is the only step." };
     // BOS-4626: the server's watch end, criteria-aware and the same date the Board card shows.
     // BOS-3157: with a card open on the ticket, "nothing here asks anything of you" would sit right above "Waiting on your decision".
