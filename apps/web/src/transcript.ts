@@ -72,6 +72,8 @@ export function describe(item: TranscriptItem): { tone: "text" | "tool" | "note"
           return { tone: "note", label: "Project settings not loaded", body: u.text ?? "" };
         case "project_notes":
           return { tone: "note", label: "Project notes skipped", body: u.text ?? "" };
+        case "settings_files":
+          return { tone: "note", label: "Settings files as reviewed", body: u.text ?? "" };
         case "message_delivered": {
           // The run carries only the start of a long message; say how much there was so it isn't read as the whole thing.
           const shown = String(u.text ?? "");

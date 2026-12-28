@@ -423,10 +423,10 @@ const SETTINGS = {
 };
 
 // Only for the note, so a path that can't be looked at (.codex as a plain file or a link to itself) counts as absent.
+// So does an empty folder: the run-start reset leaves one when it removes a planted add-on (BOS-4417).
 function listed(file: string): boolean {
   try {
-    lstatSync(file);
-    return true;
+    return !lstatSync(file).isDirectory() || readdirSync(file).length > 0;
   } catch {
     return false;
   }

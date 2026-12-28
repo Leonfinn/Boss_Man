@@ -1,5 +1,6 @@
 // Runner daemon: one per company. Dials out to the Boss Man server, runs agents over ACP
 // on its commands, and journals every event until the server has it (R31).
+import "./sigusr1.js";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
@@ -189,6 +190,7 @@ const sessions: SessionManager = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  protectHome: true,
   // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
   memory: {
     peekPeak: (runId) => memGuard.peekPeak(runId),

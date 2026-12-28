@@ -21,6 +21,7 @@ group("run transcript", () => {
     expect(describe(item(4, "run.workspace", { branch: "bossman/t1", baseCommit: "abcdef0123", created: true, restoredPatch: false })).label).toBe("New workspace on bossman/t1 from abcdef0");
     expect(describe(item(5, "run.update", { update: { kind: "project_settings", text: "They were not loaded." } }))).toEqual({ tone: "note", label: "Project settings not loaded", body: "They were not loaded." });
     expect(describe(item(6, "run.update", { update: { kind: "project_notes", text: "Project notes file AGENTS.md was skipped." } }))).toEqual({ tone: "note", label: "Project notes skipped", body: "Project notes file AGENTS.md was skipped." });
+    expect(describe(item(7, "run.update", { update: { kind: "settings_files", text: "This branch changes one." } }))).toEqual({ tone: "note", label: "Settings files as reviewed", body: "This branch changes one." });
   });
 
   it("pages through a long run and keeps only the newest events (R43)", async () => {
