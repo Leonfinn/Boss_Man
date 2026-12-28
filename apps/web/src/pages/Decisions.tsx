@@ -940,7 +940,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const answeredWaiting = answeredHere.filter((d) => !!d.waiting).length;
   // Until the first tally arrives, the cards themselves stand in, so the heading is never blank.
   // With a project chosen the server's tally (all projects) no longer fits, so the count comes from the visible cards.
-  const counted = projectFilter ?{ open: queueCards.length, waiting: waitingCards.length } : tally ?? tallyPoll.data ?? { open: queueCards.length, waiting: waitingCards.length };
+  // A malformed tally figure falls back to the cards too, never a NaN on screen.
+  const fallbackCounts = { open: queueCards.length, waiting: waitingCards.length };
+  const rawTally = projectFilter ? null : tally ?? tallyPoll.data;
+  const tallyNumber = (value: unknown, fallback: number) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
+  const counted = { open: tallyNumber(rawTally?.open, fallbackCounts.open), waiting: tallyNumber(rawTally?.waiting, fallbackCounts.waiting) };
   const counts = {
     open: Math.max(counted.open - answeredQueue, 0),
     waiting: Math.max(counted.waiting - answeredWaiting, 0),

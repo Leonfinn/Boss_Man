@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import type { StartHold } from "@boss-man/shared";
+import { figureText, type StartHold } from "@boss-man/shared";
 import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 // BOS-5074: the shared start answer on the real screens (Vite in-process, real styles.css) in headless Chromium:
@@ -103,6 +103,7 @@ const startBlock = (items: Array<{ id: "claude" | "funding" | "runner"; label: s
 const dashboardApi = (block: ReturnType<typeof startBlock>) => ({
   ...API,
   "/api/companies": [company],
+  "/api/decisions/tally": { open: 0, waiting: 0 },
   "/api/companies/c1/start-block": block,
   "/api/companies/c1/dashboard": {
     agents: [],
@@ -446,6 +447,8 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
         expect(r.bar).toContain("The agent fence, the lock that keeps each agent to its own files, isn't working on this machine.");
         expect(r.links).toEqual([{ text: "Choose", href: "#/decisions/d1" }]);
         expect(r.page).not.toContain("Nothing needs you.");
+        expect(r.page).not.toContain("NaN");
+        expect(r.page).toContain(`${figureText("decisions.needYou", 0)} in App Co`);
         expect(r.page).toContain("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.");
         expect(r.overflow).toBeLessThanOrEqual(1);
         await shot(dec, "decisions-fence", width);
