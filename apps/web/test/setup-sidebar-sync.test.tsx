@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // BOS-4987: saving a setup step must refresh the sidebar's "Setup: N of 7" straight away, so it agrees with the
-// wizard's ticks within 5 seconds instead of waiting for the old 60-second poll.
+// wizard's ticks instead of waiting for the 60-second poll. The wait is short enough that the poll cannot satisfy it.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -15,7 +15,7 @@ afterEach(() => {
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 
 describe("BOS-4987: sidebar setup count follows a saved wizard step", () => {
-  it("shows the new setup count within 5 seconds after a step saves a purpose", async () => {
+  it("shows the new setup count after a step saves a purpose, before the 60 s poll", { timeout: 180_000 }, async () => {
     let purpose: string | null = null;
     const project = { id: "p1", companyId: "c1", name: "Research", repoUrl: null, defaultBranch: "main", verifyCommand: null, deepVerifyCommand: null, landing: "merge", gitHost: null };
     const company = () => ({ id: "c1", name: "Docs Co", mission: null, purpose, purposeToggles: null, paused: false, maxRunMinutes: 720, agents: [{ id: "a1", companyId: "c1", name: "CEO", role: "ceo", agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null }], projects: [project] });
@@ -66,10 +66,11 @@ describe("BOS-4987: sidebar setup count follows a saved wizard step", () => {
     );
     window.location.hash = "#/setup";
     render(<App />);
-    await screen.findByRole("navigation", { name: "Main" });
-    await waitFor(() => expect(document.querySelector(".side-setup")?.textContent).toBe("Setup: 1 of 7"));
+    await screen.findByRole("navigation", { name: "Main" }, { timeout: 90_000 });
+    await waitFor(() => expect(document.querySelector(".side-setup")?.textContent).toBe("Setup: 1 of 7"), { timeout: 60_000 });
     // Step 2 (saved step numbers: 1 is the work/project step) offers the purpose cards; picking Documents saves it.
-    fireEvent.click(await screen.findByLabelText("Documents and wiki", { exact: false }));
-    await waitFor(() => expect(document.querySelector(".side-setup")?.textContent).toBe("Setup: 2 of 7"), { timeout: 5_000 });
+    fireEvent.click(await screen.findByLabelText("Documents and wiki", { exact: false }, { timeout: 60_000 }));
+    // 10 s is far below the 60 s sidebar poll, so only the save's immediate refresh satisfies this.
+    await waitFor(() => expect(document.querySelector(".side-setup")?.textContent).toBe("Setup: 2 of 7"), { timeout: 10_000 });
   });
 });

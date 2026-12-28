@@ -473,9 +473,16 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
             )
             .catch(() => null)
         : Promise.resolve(null),
-    3_000,
+    60_000,
     `setup-open-${current?.id}`,
   );
+  // BOS-4987 review: the sidebar poll stays at 60 s on every page; wizard saves reload it straight away, and leaving
+  // the setup page re-reads it in case a step turned done without a save (the runner connecting).
+  const wasSetupPage = useRef(page === "setup");
+  useEffect(() => {
+    if (wasSetupPage.current && page !== "setup") setupOpen.reload();
+    wasSetupPage.current = page === "setup";
+  }, [page, setupOpen.reload]);
   // (BOS-1485) The company switcher's figure for every company: the same tally call, once per company.
   const companyIds = (companies.data ?? []).map((c) => c.id);
   const companyTallies = usePoll(

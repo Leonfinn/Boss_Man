@@ -6,7 +6,6 @@ import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { usableFundingSources } from "./company-funding.js";
-import { systemTicketIds } from "./system-tickets.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -194,8 +193,14 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         .filter((id): id is string => !!id);
       // BOS-4987: neither are the other tickets Boss Man opens by itself (a project brief, a scanner or CI ticket),
       // nor a task an agent made on its own: only a ticket the owner asked for ticks "Write a first ticket".
-      const ownTicketIds = [...jobTicketIds, ...(await systemTicketIds(db, companyId))];
-      const ownerMade = and(eq(tickets.companyId, companyId), isNull(tickets.createdByAgentId), ownTicketIds.length ? notInArray(tickets.id, ownTicketIds) : undefined);
+      // The system markers are matched with NOT EXISTS so the query does not grow with every ticket Boss Man opens.
+      const systemPrefix = `system-ticket:${companyId}:`;
+      const ownerMade = and(
+        eq(tickets.companyId, companyId),
+        isNull(tickets.createdByAgentId),
+        jobTicketIds.length ? notInArray(tickets.id, jobTicketIds) : undefined,
+        sql`not exists (select 1 from ${settings} where ${settings.key} = ${systemPrefix} || ${tickets.id})`,
+      );
       const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(ownerMade);
       const { firstMerge, work } = await this.progress();
       const [anyProject] = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId)).limit(1);

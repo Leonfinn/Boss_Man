@@ -190,6 +190,17 @@ describe("the setup wizard (R56)", () => {
     expect((await ticketItem()).done).toBe(true);
   });
 
+  it("BOS-4987: the owner's project-brief button does not tick First task", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Brief Co" })).json() as { company: { id: string } };
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "documents" });
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Research" })).json() as { id: string };
+    const brief = await c.req("POST", `/api/projects/${project.id}/brief`);
+    expect(brief.statusCode).toBe(201);
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "ticket")!.done).toBe(false);
+  });
+
   it("BOS-4987: a ticket an agent made does not tick First task on a no-code company", async () => {
     const c = (ctx = await setup());
     const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Docs Co" })).json() as { company: { id: string }; ceo: { id: string } };
