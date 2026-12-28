@@ -468,17 +468,20 @@ find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "lab
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
-# BOS-5082: the launcher installs Claude Code with a one-shot container before the runner starts. A failed install still starts the
-# runner, so only the launcher's runner list says so. Releases made before the Update fix (BOS-4805) all have this fault too.
+# BOS-5082: the launcher installs Claude Code with a one-shot container before the runner starts, and a failed install still starts
+# the runner. So run Claude Code inside the runner, from the folder its own lockfile names (the runner's rule for "ready"), and read
+# the launcher's list. Releases made before the Update fix (BOS-4805) all have this fault too, so for them it is only a note.
+# shellcheck disable=SC2016 # expanded inside the runner
+pack_probe='d="/opt/bossman-claude/$(sha256sum /opt/bossman-claude-pack/package-lock.json | cut -c1-24)"; [ -f "$d/READY" ] || { echo "no ready Claude Code folder at $d"; exit 1; }; "$d/node_modules/.bin/claude" --version'
+pack_there=1
+claude="$(docker exec --user 1000:1000 "$(find_name "$P" boss-man.launcher=1)" sh -c "$pack_probe" 2>&1)" || pack_there=0
 runners="$(call GET /runners 2>&1)"
-pack_log() { docker logs "$NL" 2>&1 | grep -i 'claude pack' | tail -3 | cut -c1-400 | tr '\n' ' '; }
-case "$runners" in
-  *'"packFault"'*)
-    if [ "${INSTALL_BEFORE_UPDATER_FIX:-}" = 1 ]; then echo "NOTE Claude Code didn't install on the runner. This release was made before the fix (BOS-5082): $(pack_log)"
-    else bad "Claude Code didn't install on the runner: $(pack_log)"; fi ;;
-  *'"slug":"smoke"'*) ok "Claude Code installed on the runner" ;;
-  *) bad "the launcher's runner list: $runners" ;;
-esac
+case "$runners" in *'"packFault"'*) pack_there=0 ;; *'"slug":"smoke"'*) ;; *) pack_there=0 ;; esac
+if [ "$pack_there" = 1 ]; then ok "Claude Code is on the runner and runs: $claude"
+else
+  why="Claude Code isn't on the runner: $claude | launcher's list: $runners | $(docker logs "$NL" 2>&1 | grep -i 'claude pack' | tail -1 | cut -c1-400)"
+  if [ "${INSTALL_BEFORE_UPDATER_FIX:-}" = 1 ]; then echo "NOTE $why. This release was made before the fix (BOS-5082)"; else bad "$why"; fi
+fi # BOS-5082
 # BOS-2528 (BOS-1227 criterion 4): with INSTALL_HELPER_MOVE=1 the live stack is used once more, before the runner is removed: the updater's
 # helper move recreates the launcher while this runner lives, then a move whose guard fails its check changes nothing. Needs a registry
 # that takes pushes (CI's local one); see scripts/helper-move-live.sh.
