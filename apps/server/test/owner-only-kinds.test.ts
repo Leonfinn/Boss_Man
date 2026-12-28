@@ -21,6 +21,7 @@ const ALERTS: Partial<Record<AlertKind, Reason | null>> = {
   no_progress: null,
   server_freezes: "host step",
   runner_memory_over: "host step",
+  reserved_memory_near: "host step",
   google_signin: "secret",
   chatgpt_signin: "secret",
   google_agy_stopped_owner: null,
