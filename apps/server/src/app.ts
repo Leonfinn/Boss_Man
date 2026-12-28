@@ -89,6 +89,7 @@ import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
 import { closeInvalidCards } from "./services/card-validity.js";
+import { markStaleCards } from "./services/card-facts.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
 import { alertLadder, GOT_IT } from "./services/alert-ladder.js";
 import { EngagementError, engagementsService } from "./services/engagements.js";
@@ -1381,6 +1382,8 @@ export async function buildApp(opts: AppOptions) {
       let closed = await clearing.check();
       // BOS-1193: the validity table runs over every open agent card: a dead one closes by itself.
       closed += await closeInvalidCards(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now, notify: (n) => notes.notify(n) }).catch((err) => { app.log.error({ err }, "closing dead cards failed"); return 0; });
+      // BOS-5038: what is left open is marked when the tickets it is about have moved on.
+      await markStaleCards(db, { now: opts.now, log: (line) => app.log.error(line) }).catch((err) => app.log.error({ err }, "marking cards that may be out of date failed"));
       return closed;
     },
     // A feature the roadmap commits to but nothing is working on (BOS-595): the sweep raises one CEO

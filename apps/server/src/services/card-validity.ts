@@ -57,13 +57,13 @@ export function isOwnerOnly(c: { type?: string; ownerOnly?: unknown; ownerMustDo
 }
 
 /** The tickets a card is about: the one it names, else the ones it holds up. */
-async function cardTickets(db: Db, d: CardRow) {
+export async function cardTickets(db: Db, d: CardRow) {
   const named = (d.context as Ctx).ticketId ?? (d.context as Ctx).ladder?.ticketId;
   const ids = typeof named === "string" && UUID_RE.test(named)
     ? [named]
     : (await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id))).map((r) => r.id);
   if (!ids.length) return [];
-  return db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, d.companyId)));
+  return db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, d.companyId)));
 }
 
 /**

@@ -1119,7 +1119,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter(teamAlertNeedsOwner).map((a) => (
               <li key={a.id} data-testid="with-team-row-owner">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}{a.staleReason ? ` · May be out of date: ${a.staleReason}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1133,7 +1133,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}{a.staleReason ? ` · May be out of date: ${a.staleReason}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1245,6 +1245,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         Do before: {d.doBefore.join("; ")}
                       </p>
                     ) : null}
+                    {/* BOS-5038: its ticket has moved on since the card was written, so say so before the question is read. */}
+                    {d.staleReason && !done && (
+                      <p data-testid="card-stale" className="card-stale" style={{ margin: "8px 0", padding: "8px 12px", borderRadius: 8, background: "var(--amber-soft)", color: "var(--amber-ink)", fontSize: 14, overflowWrap: "anywhere" }}>
+                        <strong>May be out of date:</strong> {d.staleReason}
+                      </p>
+                    )}
                     {/* A Boss Man update carrying the fix for a live problem (BOS-639) leads with it, above everything else on the card. */}
                     {d.context?.type === "self_deploy" && d.context.urgent && (
                       <p className="urgent-deploy" style={{ margin: "8px 0", padding: "8px 12px", borderRadius: 8, background: "var(--red-soft)", color: "var(--red-ink)", fontWeight: 700, fontSize: 16, overflowWrap: "anywhere" }}>

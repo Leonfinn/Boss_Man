@@ -737,13 +737,14 @@ export const decisions = pgTable("decisions", {
   context: jsonb("context").notNull().default({}),
   createdAt: createdAt(),
   answeredAt: timestamp("answered_at", { withTimezone: true }),
+  /** BOS-5038: since when an open card's linked tickets differ from when it was raised, and how, in plain words; null while nothing changed (card-facts.ts). */
+  staleAt: timestamp("stale_at", { withTimezone: true }),
+  staleReason: text("stale_reason"),
   /**
-   * Retired by BOS-3984: these eight columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
+   * Retired by BOS-3984: these six columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
    * writes them. They stay because the release before this one still selects them, and an update can switch back to it
    * (docs/10-migrations.md, expand/contract); a later migration can drop them.
    */
-  staleAt: timestamp("stale_at", { withTimezone: true }),
-  staleReason: text("stale_reason"),
   recheckStage: text("recheck_stage"),
   recheckStageAt: timestamp("recheck_stage_at", { withTimezone: true }),
   recheckedAt: timestamp("rechecked_at", { withTimezone: true }),
