@@ -92,7 +92,7 @@ describe.skipIf(!browser)("the Claude Code install line in a real browser (BOS-3
         const got = await page.evaluate(read);
         expect(got.visible).toBe(true);
         expect(got.text).toContain("Claude Code isn't installed on this runner (the install didn't finish in 15 minutes).");
-        expect(got.text).toContain("Press Reconnect runner to try the install again.");
+        expect(got.text).toContain("Press Try again to run the install again now; Boss Man also keeps trying by itself.");
         expect(got.inside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.above).toBe(true);
