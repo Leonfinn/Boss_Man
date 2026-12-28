@@ -744,6 +744,10 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: scripts/release-publish.sh rehearse
+      # BOS-5090: before the PASSED line, so a version is never offered to QA without the files to install it.
+      - name: Keep the candidate's signed files where QA can fetch them (an image tagged candidate-, never a release tag)
+        if: ${{ env.RELEASE_SKIP == '' && env.REHEARSAL == '1' }}
+        run: scripts/release-publish.sh candidate
       - name: Say what the rehearsal proved
         if: ${{ env.REHEARSAL == '1' }}
         env:

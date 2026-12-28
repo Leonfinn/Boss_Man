@@ -3,7 +3,7 @@
 // that the rehearsal skips exactly the steps that publish and nothing else, that every step that could write is guarded, and
 // that the watcher and the install test treat a rehearsal as its own thing.
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,9 +133,10 @@ describe("the steps are one list for both", () => {
     expect(wf.jobs.release!.if).not.toContain("needs.addons.result == 'success'");
   });
 
-  it("adds in a rehearsal only the publication rehearsal and the line that says it passed", () => {
+  it("adds in a rehearsal only the publication rehearsal, QA's candidate files and the line that says it passed", () => {
     expect(all.filter(onlyInRehearsal).map((s) => s.name)).toEqual([
       "Rehearse the publication (a throwaway draft release with the same files, deleted again; no tag, no public release)",
+      "Keep the candidate's signed files where QA can fetch them (an image tagged candidate-, never a release tag)",
       "Say what the rehearsal proved",
     ]);
   });
@@ -363,6 +364,21 @@ describe("a rehearsal's steps, run", () => {
       expect(wf.jobs.resolve!.steps!.some((s) => s.name?.startsWith("QA gate"))).toBe(true);
       expect(wf.jobs.release!.if).toContain("needs.resolve.result == 'success'");
     });
+  });
+
+  // BOS-5090: the one other thing a rehearsal puts in a registry.
+  it.each([["1", true], ["0", false]] as const)("with REHEARSAL=%s keeps the listed files for QA under a candidate- tag: %s", (rehearsal, pushes) => {
+    const dir = sandbox({ "bin/docker": ['printf "%s\\n" "$*" >> "$HOME/docker-args"', 'ls "${@: -1}/files" > "$HOME/pushed"'] });
+    symlinkSync(fileURLToPath(new URL("../../../scripts", import.meta.url)), join(dir, "scripts"));
+    for (const f of ["images.env", "release.json", "not-listed"]) writeFileSync(join(dir, f), "x\n");
+    writeFileSync(join(dir, "release-assets.txt"), "release.json\nimages.env\n");
+    const r = runStep(dir, "Keep the candidate's signed files", { REHEARSAL: rehearsal, VERSION: "0.1.0-beta.9", RELEASE_SHA: "0123456789ab".padEnd(40, "0"), IMAGE_PREFIXES: "ghcr.io/me\ndocker.io/me", GITHUB_REPOSITORY_OWNER: "me", RETRY_PAUSE: "0" });
+    expect(r.status === 0, r.out).toBe(pushes);
+    expect(existsSync(join(dir, "docker-args"))).toBe(pushes);
+    if (!pushes) return;
+    expect(readFileSync(join(dir, "docker-args"), "utf8")).toMatch(/^buildx build --push --platform linux\/amd64,linux\/arm64 --provenance=false -t ghcr\.io\/me\/boss-man-updater:candidate-0\.1\.0-beta\.9-0123456789ab \S+\n$/);
+    expect(readFileSync(join(dir, "pushed"), "utf8")).toBe("images.env\nrelease.json\n");
+    expect(r.out).toContain("::notice title=Candidate 0.1.0-beta.9 for QA::");
   });
 
   it.each(["refuse", "skip"])("a pick that says %s ends a rehearsal green as not run", (word) => {

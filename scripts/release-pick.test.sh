@@ -482,7 +482,7 @@ grep -q "try 1/2" "$S/err" || fail "a 503 on the CI list should be retried: $(ca
 # rehearsal still takes the newest one, which is what QA walks next.
 reset; good "$C3"; good "$C4"
 # shellcheck disable=SC2016 # "$1 $2" is for the fake script to expand
-printf '#!/usr/bin/env bash\n[ "$1 $2" ="commit 0.1.0-beta.11" ] && echo %s\n' "$C3" >"$S/bin/fake-qa"; chmod +x "$S/bin/fake-qa"
+printf '#!/usr/bin/env bash\n[ "$1 $2" = "commit 0.1.0-beta.11" ] && echo %s\n' "$C3" >"$S/bin/fake-qa"; chmod +x "$S/bin/fake-qa"
 qa_pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" RELEASE_QA_GATE_SH="$S/bin/fake-qa" \
   GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="$1" PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 out="$(qa_pick 0)"
