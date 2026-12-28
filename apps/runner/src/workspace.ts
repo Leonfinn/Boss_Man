@@ -35,7 +35,7 @@ import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
 import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
 import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
-import { clearUnsafeGitConfig, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
+import { clearUnsafeGitConfig, copyNeedsNoMend, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { asLeft, onDisk, readSetAside, same, writeSetAside, type SetAside } from "./set-aside.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
@@ -792,6 +792,22 @@ export class Workspaces {
   private async mendCopy(repo: string, dir: string) {
     const gitDir = path.join(dir, ".git");
     if (this.fenceCloneGit) {
+      // BOS-5025: a healthy copy needs no cleanup child (two per review prep at ~340 ms each on the CI runner). Read-only check
+      // first, then the guard; anything unusual falls through to the fenced child as before.
+      if (copyNeedsNoMend(dir)) {
+        const guardOk = await this.configGuard.check(path.join(gitDir, "config"), dir).then(
+          () => true,
+          () => false,
+        );
+        if (guardOk) {
+          const index = lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false });
+          if (!index) return;
+          if (index.isFile()) {
+            await this.ensureIndexReadable(repo, dir);
+            return;
+          }
+        }
+      }
       const mended = await runFencedCleanup<MendCopyResult>({
         roots: [dir],
         op: { kind: "mendCopy", dir, pathEnv: this.baseEnv.PATH },
@@ -809,15 +825,7 @@ export class Workspaces {
         console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
         await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
       } else if (mended.indexIsFile) {
-        const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
-          () => "",
-          (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
-        );
-        if (/index file|bad signature|bad index/i.test(err)) {
-          await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
-          console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
-          await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
-        }
+        await this.ensureIndexReadable(repo, dir);
       }
       return;
     }
@@ -825,6 +833,18 @@ export class Workspaces {
     openCopy(dir);
     await this.mendConfig(repo, dir, gitDir);
     await this.mendIndex(repo, dir, gitDir);
+  }
+
+  /** Replaces a copy's index with one made from its last commit when git can't read it (BOS-4417). */
+  private async ensureIndexReadable(repo: string, dir: string) {
+    const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
+      () => "",
+      (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
+    );
+    if (!/index file|bad signature|bad index/i.test(err)) return;
+    await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
+    console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
+    await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
   }
 
   /** The copy's index entries as [tag, path]: `H` is an ordinary one, `S` one git doesn't look for on disk (skip-worktree). */
