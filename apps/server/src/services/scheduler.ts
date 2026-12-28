@@ -10,6 +10,7 @@ import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
 import { agentHold } from "./fence-default.js";
+import { claudePackHoldReason, claudePackMissing, type ClaudePackFault } from "./claude-pack-state.js";
 import { runCapabilities } from "./run-capabilities.js";
 import { runFolder } from "./run-folder.js";
 import type { Db } from "../db/client.js";
@@ -442,6 +443,8 @@ export function schedulerService(
     requireRunnerProof?: boolean;
     /** Server errors; a company id files the line under that company's recent errors in server_status. */
     log?: (msg: string, companyId?: string) => void;
+    /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */
+    packFault?: (companyId: string) => Promise<ClaudePackFault | null>;
   },
 ) {
   const limits = { ...DEFAULT_LIMITS, ...deps.limits };
@@ -2861,7 +2864,17 @@ export function schedulerService(
           : [],
       );
       // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // BOS-5077: its harness report comes too, to decide whether Claude Code is ready on this runner.
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, harnessVersions: runners.harnessVersions }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // BOS-5077: a connected runner that reports no Claude Code pack holds only wakes that would run Claude. Whether it
+      // is missing comes from the runner's hello (harnessVersions), not from the launcher's fault note, so a stale fault
+      // never holds work on a runner where Claude Code works. The reason comes from the launcher's fault note (cached).
+      const claudePackHeld = new Map<string, string>();
+      for (const r of passRunners.values()) {
+        if (!deps.runners.isConnected(r.id) || !claudePackMissing(r.harnessVersions)) continue;
+        const fault = (await deps.packFault?.(r.companyId).catch(() => null)) ?? null;
+        claudePackHeld.set(r.companyId, claudePackHoldReason(fault));
+      }
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -3137,6 +3150,14 @@ export function schedulerService(
         const fenceWhy = fenceHeld.get(w.companyId);
         if (fenceWhy && !boardToolsOnly(w)) {
           await wait(fenceWhy);
+          continue;
+        }
+        // BOS-5077: Claude Code missing holds a Claude agent's work (it would fail at the runner) with a visible reason;
+        // the wake stays queued and starts by itself as soon as the runner reports a ready pack. Codex and OpenCode
+        // agents are untouched. Chat and reply lanes keep their own path and still say directly that Claude is missing.
+        const packWhy = claudePackHeld.get(w.companyId);
+        if (packWhy && w.reason !== CHAT_REASON && !isReplyLane(w.reason) && passAgents.get(w.agentId)?.agentKind === "claude") {
+          await wait(packWhy);
           continue;
         }
         // A wake that outlived its ticket is a replay of an old note or nudge, and starting it wakes its

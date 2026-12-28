@@ -373,7 +373,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       const now = new Date();
       const prev = opts.reset ? null : readPackRetryState(cfg.dataRoot);
       const attempt = (prev?.attempt ?? 0) + 1;
-      const next = packNextRetry(attempt, now);
+      // "The installer couldn't start" is what an image Docker doesn't have looks like (BOS-5082); trying the same
+      // command again cannot change it, so it counts as given up at once. A working install or Try again clears it.
+      const next = pack.kind === "installer" ? null : packNextRetry(attempt, now);
       const fault = { reason: pack.reason, kind: pack.kind, attempt, ...(next ? { nextTryAt: next.toISOString() } : { gaveUp: true }) };
       writePackRetryState(cfg.dataRoot, { attempt, nextTryAt: (next ?? now).toISOString(), ...(next ? {} : { gaveUp: true }) });
       for (const s of slugs) writePackFault(companyDir(cfg, s), fault, now);

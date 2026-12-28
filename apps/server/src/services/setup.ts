@@ -6,6 +6,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { usableFundingSources } from "./company-funding.js";
+import { claudePackGaveUp, claudePackMissing, claudePackReason, type ClaudePackFault } from "./claude-pack-state.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -50,7 +51,7 @@ type AccountContext = {
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */ packFault?: (companyId: string) => Promise<ClaudePackFault | null>; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
   /**
    * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
@@ -135,14 +136,14 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
       const [[runner], [runnerAgy], grants, usable] = await Promise.all([
-        db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ id: runners.id, harnessVersions: runners.harnessVersions }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
         usableFundingSources(db, companyId),
       ]);
       const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const ceo = team.find((a) => a.role === "ceo");
-      const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
+      const items: Array<{ id: "claude" | "funding" | "runner" | "claudeCode"; label: string; reason: string; kind?: string; gaveUp?: boolean; nextTryAt?: string }> = [];
       const displayName = (a: { name: string }) => (a.name === "CEO" ? "the CEO" : a.name);
       // BOS-4794 review: work out the account for each agent, not from the CEO alone, so a working worker isn't
       // told it has no account when only the CEO's sign-in is bad. Paused agents aren't expected to start.
@@ -150,8 +151,16 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const accountDeps: AccountContext = { usable, runner: runnerAgy ?? null };
       const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants, accountDeps) })));
       const blocked = accounts.filter(({ account }) => !account.ok);
+      const accountBlockedIds = new Set(blocked.map(({ agent }) => agent.id));
       const runnerMissing = !runner || !deps.isConnected(runner.id);
-      const someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
+      // BOS-5077: Claude Code missing on a connected runner blocks Claude agents only; Codex and OpenCode agents still start.
+      const claudeMissing = !runnerMissing && !!runner && claudePackMissing(runner.harnessVersions);
+      const claudeBlocked = claudeMissing ? active.filter((a) => a.agentKind === "claude") : [];
+      const claudeBlockedIds = new Set(claudeBlocked.map((a) => a.id));
+      const packFault = claudeMissing ? ((await deps.packFault?.(companyId).catch(() => null)) ?? null) : null;
+      const packReason = claudeMissing ? claudePackReason(packFault) : null;
+      const gaveUp = claudePackGaveUp(packFault);
+      const someCanStart = !runnerMissing && accounts.some(({ agent, account }) => account.ok && !claudeBlockedIds.has(agent.id));
       const shown = blocked.find(({ agent }) => agent.id === ceo?.id) ?? blocked[0];
       if (shown) items.push({ id: "claude", label: shown.account.label ?? "an account to run on", reason: shown.account.reason ?? "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
@@ -159,12 +168,18 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         items.push({ id: "funding", label: "what pays for the CEO", reason: `${displayName(ceo)} has no account to run on yet` });
       }
       if (runnerMissing) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
+      if (claudeBlocked.length && packReason) {
+        items.push({ id: "claudeCode", label: "Claude Code on this runner", reason: packReason, ...(packFault?.kind ? { kind: packFault.kind } : {}), ...(gaveUp ? { gaveUp: true } : {}), ...(packFault?.nextTryAt ? { nextTryAt: packFault.nextTryAt } : {}) });
+      }
+      const blockedAll = active.filter((a) => accountBlockedIds.has(a.id) || claudeBlockedIds.has(a.id));
       return {
         items,
         noFunding: blocked.map(({ agent }) => agent.id),
-        blockedNames: blocked.map(({ agent }) => displayName(agent)),
-        ceoBlocked: blocked.some(({ agent }) => agent.id === ceo?.id),
+        noClaude: claudeBlocked.map((a) => a.id),
+        blockedNames: blockedAll.map(displayName),
+        ceoBlocked: !!ceo && (accountBlockedIds.has(ceo.id) || claudeBlockedIds.has(ceo.id)),
         someCanStart,
+        claudePack: claudeMissing && packReason ? { reason: packReason, trying: !gaveUp, gaveUp, ...(packFault?.kind ? { kind: packFault.kind } : {}), ...(packFault?.nextTryAt ? { nextTryAt: packFault.nextTryAt } : {}) } : null,
       };
     },
 

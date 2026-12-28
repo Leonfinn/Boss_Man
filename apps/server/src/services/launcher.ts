@@ -16,7 +16,9 @@ import type { runnersService } from "./runners.js";
 
 export type LauncherOptions = { url: string; keyFile: string };
 /** `current`: running the image `boss-man-runner:current` points at now (absent from a launcher older than the server). */
-export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. */ packFault?: { reason: string; since: string } };
+export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. BOS-5077 adds its kind and automatic retry state. */ packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean } };
+/** BOS-5077: the launcher's answer to "Try again" for the Claude Code install (runs the installer beside the runner, never recreates it). */
+export type PackRetryResult = { ok: true } | { ok: false; reason: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
 
 export class LauncherError extends Error {
   constructor(
@@ -691,6 +693,13 @@ export function launcherService(
       await expectRestart(db, companyId, "owner restart");
       await call("POST", `/runners/${slug}/restart`);
       return { slug };
+    },
+
+    /** BOS-5077: runs the Claude Code installer again now, beside the running runner (no recreate and no restart). */
+    async retryPack(companyId: string): Promise<PackRetryResult> {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its Claude Code install can't be retried.");
+      const slug = await slugFor(companyId);
+      return call<PackRetryResult>("POST", `/runners/${slug}/pack/retry`);
     },
 
     /**

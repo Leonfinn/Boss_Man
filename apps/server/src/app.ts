@@ -29,6 +29,7 @@ import { gitHostService } from "./services/git-hosts.js";
 import { classifyGitPushError, githubCallsService, type GithubCallsService } from "./services/github-calls.js";
 import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./services/github-rate-limit.js";
 import { setupService } from "./services/setup.js";
+import { claudePackFaultReader } from "./services/claude-pack-state.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "./services/run-time-limit.js";
 import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
@@ -436,6 +437,8 @@ export async function buildApp(opts: AppOptions) {
   });
   const models = modelsService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, now: opts.now });
   const launch = launcherService(db, { runners, options: opts.launcher, fetch: opts.fetch, lookup: opts.lookup, purgePollMs: opts.launcherPurgePollMs, purgeDeadlineMs: opts.launcherPurgeDeadlineMs, penpotUrl: (companyId) => secretsSvc.grantedValue(companyId, PENPOT_ENV.url) });
+  // BOS-5077: the launcher's Claude Code fault note (reason and retry state), cached for a few seconds for the scheduler and the start check.
+  const packFaultFor = claudePackFaultReader((companyId) => launch.status(companyId), { now: opts.now, ttlMs: 3_000 });
   // BOS-1582: the guard opens the company's Penpot from its PENPOT_URL grant, so a change to that grant re-sends the list.
   secretsSvc.onGrantChange(({ companyId, envName }) => {
     if (envName === PENPOT_ENV.url) void launch.syncAllow(companyId);
@@ -728,6 +731,7 @@ export async function buildApp(opts: AppOptions) {
   };
   const scheduler = schedulerService(db, {
     runners,
+    packFault: packFaultFor,
     chapters,
     chat,
     funding,
@@ -1721,7 +1725,7 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => githubWrites.close());
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
-  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts) });
+  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), packFault: packFaultFor, hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts) });
   const review = reviewService(db, {
     runners,
     work,
@@ -2774,6 +2778,8 @@ export async function buildApp(opts: AppOptions) {
       throw err;
     };
     owner.post("/api/companies/:id/runner/launch", async (req, reply) => launch.start(IdParam.parse(req.params).id).catch(launchErrors(reply)));
+    // BOS-5077: "Try again" for a failed Claude Code install; runs the installer beside the runner, never recreates it.
+    owner.post("/api/companies/:id/runner/pack/retry", async (req, reply) => launch.retryPack(IdParam.parse(req.params).id).catch(launchErrors(reply)));
     owner.post("/api/companies/:id/runner/restart", async (req, reply) => launch.restart(IdParam.parse(req.params).id).catch(launchErrors(reply)));
     owner.delete("/api/companies/:id/runner/launch", async (req, reply) => launch.stop(IdParam.parse(req.params).id).catch(launchErrors(reply)));
 

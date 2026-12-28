@@ -554,6 +554,26 @@ describe("the runner launcher (R55)", () => {
     expect((await s.call("POST", "/runners/nope/pack/retry")).status).toBe(404);
   });
 
+  it("BOS-5077: 'the installer couldn't start' (a missing image) counts as given up at once, without useless retries", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    const create = fake.docker.create;
+    fake.docker.create = async (name, spec) => {
+      if (name.includes("claude-pack")) throw new Error("No such image: boss-man-runner:current");
+      return create(name, spec);
+    };
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+    expect(fault()).toMatchObject({ reason: "the installer couldn't start", kind: "installer", attempt: 1, gaveUp: true });
+    expect(fault()!.nextTryAt).toBeUndefined();
+    expect(await api.retryPackInstalls(Date.now() + 24 * 60 * 60_000)).toBe(false);
+    // The button still tries there and then; with the image there it works and clears the fault.
+    fake.docker.create = create;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(fault()).toBeNull();
+  });
+
   it("BOS-3777: a fault file that is unreadable or isn't ours is no line", async () => {
     const s = await serve();
     await s.call("PUT", "/runners/app-co", { token: TOKEN });
