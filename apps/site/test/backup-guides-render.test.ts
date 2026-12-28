@@ -305,6 +305,7 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
           expect(goBack.text).toContain("Go back to the previous release after the 15 minutes");
           expect(goBack.text).toContain("run them there as root");
           expect(goBack.text).not.toContain("$D/host-deployer.sh");
+          expect(goBack.text).toContain("stopping an old 0.1.0-beta.7 install with the four commands");
           expect(goBack.text).toContain("throwaway Debian 12 container");
           expect(goBack.text).toContain("old owner password (not tried)");
           expect(goBack.text).toContain("not yet confirmed");
