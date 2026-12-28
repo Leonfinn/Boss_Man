@@ -31,7 +31,7 @@ describe("pastWaitKindLabel (BOS-3437)", () => {
 
 describe("pastWaitReason (BOS-4330)", () => {
   it("says who started a server update and why Boss Man applied a setting, and nothing where the label already says it", () => {
-    expect(pastWaitReason({ ...base, kind: "server", reason: "server update to 996d01a4, started by the owner (alex), Deploy on the update card for 996d01a4" })).toBe("Server update to 996d01a4, started by the owner (alex), Deploy on the update card for 996d01a4");
+    expect(pastWaitReason({ ...base, kind: "server", reason: "server update to 996d01a4, started by the owner (alex) with Deploy on the update card for 996d01a4" })).toBe("Server update to 996d01a4, started by the owner (alex) with Deploy on the update card for 996d01a4");
     expect(pastWaitReason({ ...base, kind: "settings", reason: "runner settings applied by Boss Man: x" })).toBe("Runner settings applied by Boss Man: x");
     expect(pastWaitReason({ ...base, kind: "settings", reason: "setting change" })).toBeNull();
     expect(pastWaitReason(base)).toBeNull();

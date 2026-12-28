@@ -16,8 +16,8 @@ afterAll(async () => {
   await server?.close();
 });
 
-const CARD = "the owner (alex), Deploy on the update card for 996d01a4";
-const HAND = 'the owner (alex), "Quiet the machine first" on the to-do to apply 996d01a4 by hand';
+const CARD = "the owner (alex) with Deploy on the update card for 996d01a4";
+const HAND = 'the owner (alex) with "Quiet the machine first" on the to-do to apply 996d01a4 by hand';
 const CASES = [
   { endsBy: "go-ahead", startedBy: CARD, ending: /it goes ahead by .+ at the latest, and new checks start once it is done\.$/ },
   { endsBy: "if-memory", startedBy: CARD, ending: /only if the machine reports enough free memory; if not, it is not sent and new checks start again\.$/ },

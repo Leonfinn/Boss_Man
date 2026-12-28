@@ -86,9 +86,9 @@ describe("trial soft hold for a server update with no wait row (BOS-2862)", () =
     await liveWithNoWait(c, Date.now(), 10_000, { id });
     const w = await c.deployWait.step();
     expect(w?.adopted).toBe(true);
-    expect(w?.startedBy).toBe("the owner, Deploy on the update card for e071cf14; no wait was on when it went live, so Boss Man opened this trial hold itself");
+    expect(w?.startedBy).toBe("the owner with Deploy on the update card for e071cf14; no wait was on when it went live, so Boss Man opened this trial hold itself");
     const [hold] = await c.db.select().from(updateHolds);
-    expect(hold?.reason).toContain("started by the owner, Deploy on the update card for e071cf14");
+    expect(hold?.reason).toContain("started by the owner with Deploy on the update card for e071cf14");
   });
 
   it("names the host deployer when no answered update card has that id", async () => {

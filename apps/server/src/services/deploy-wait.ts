@@ -87,7 +87,7 @@ export type DeployWait = {
   /** BOS-2862: opened by the wait itself for a server trial the host reported with no wait row (see adoptTrial). */
   adopted?: boolean;
   /**
-   * BOS-4330: who or what started this update, in plain words ("the owner (alex), Deploy on the update card for 996d01a4").
+   * BOS-4330: who or what started this update, in plain words ("the owner (alex) with Deploy on the update card for 996d01a4").
    * Shown on the merge queue banner and kept on the hold record. On 16 Dec a hold began at 17:42 that the owner did not
    * recognise, and nothing on screen or in holdRecords said what started it.
    */
@@ -97,8 +97,8 @@ export type DeployWait = {
 /** BOS-4330: the words a wait gives when the caller named nobody (an older caller, a test). */
 export function startedByWords(origin: "approve" | "hand", by?: string | null, via?: string | null, commit?: string): string {
   const who = by && by !== "the owner" ? `the owner (${by})` : "the owner";
-  const how = via ?? (origin === "hand" ? `"${QUIET_FIRST}" on the to-do to apply ${commit ? short(commit) : "the update"} by hand` : `Deploy on the update card${commit ? ` for ${short(commit)}` : ""}`);
-  return `${who}, ${how}`;
+  if (via) return `${who}, ${via}`;
+  return `${who} with ${origin === "hand" ? `"${QUIET_FIRST}" on the to-do to apply ${commit ? short(commit) : "the update"} by hand` : `Deploy on the update card${commit ? ` for ${short(commit)}` : ""}`}`;
 }
 
 /** BOS-2862: the last server deploy whose trial already had its hold (`<to_commit>@<ended>`), so a lifted hold isn't opened again. */

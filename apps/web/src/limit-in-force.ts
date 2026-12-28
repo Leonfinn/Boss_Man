@@ -39,7 +39,7 @@ export function inForceHeadline(l: LimitInForce | null | undefined): string | nu
  */
 export function inForceReason(l: LimitInForce): string {
   const since = l.since ? ` since ${clock(l.since)}` : "";
-  const until = l.until ? ` It goes back to ${l.saved} when the update's hold lifts; the step it is on now ends by ${clock(l.until)} at the latest.` : "";
+  const until = l.until ? ` It goes back to ${l.saved} when the update's hold lifts; the update's current step ends by ${clock(l.until)} at the latest.` : "";
   return `Lower because ${l.because}${since}.${until} ${NOTHING_TO_CHANGE}`;
 }
 const NOTHING_TO_CHANGE = "Nothing to change: runs already going carry on, and your number comes back by itself.";
@@ -49,6 +49,6 @@ const NOTHING_TO_CHANGE = "Nothing to change: runs already going carry on, and y
  * second time, nor the end time when `endSaid`.
  */
 export function inForceAfterUpdate(l: LimitInForce, endSaid: boolean): string {
-  const step = l.until && !endSaid ? `; the step it is on now ends by ${clock(l.until)} at the latest` : "";
+  const step = l.until && !endSaid ? `; the update's current step ends by ${clock(l.until)} at the latest` : "";
   return `The limit goes back to ${l.saved} when the update's hold lifts${step}. ${NOTHING_TO_CHANGE}`;
 }

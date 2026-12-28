@@ -18,7 +18,7 @@ afterAll(async () => {
 });
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
-const REASON = "server update to 996d01a4, started by the owner (alex), Deploy on the update card for 996d01a4";
+const REASON = "server update to 996d01a4, started by the owner (alex) with Deploy on the update card for 996d01a4";
 const api = {
   ...API,
   "/api/self-deploy": { enabled: true, pending: false, status: null, available: { tip: "aaaaaaa1", deployed: "aaaaaaa1", checkedAt: ago(1), commits: [] }, deployer: { reportedAt: ago(0), late: false } },
@@ -75,7 +75,7 @@ describe.skipIf(!can)("Earlier waits: a server update's hold (BOS-4330, real pag
         });
         expect(facts.intro).toContain("updates itself or a company's runner");
         expect(facts.server).toContain("Server update: The update went live and its trial ended, 2 notes");
-        expect(facts.why).toBe("Server update to 996d01a4, started by the owner (alex), Deploy on the update card for 996d01a4");
+        expect(facts.why).toBe("Server update to 996d01a4, started by the owner (alex) with Deploy on the update card for 996d01a4");
         expect(facts.runnerHasReason).toBe(false);
         expect(facts.height).toBeGreaterThan(0);
         expect(facts.inside).toBe(true);

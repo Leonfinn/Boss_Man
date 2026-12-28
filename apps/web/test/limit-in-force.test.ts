@@ -47,7 +47,7 @@ describe("the sentence explaining a lower limit", () => {
   it("gives the reason, since when, when the update's step ends, and that the owner need change nothing", () => {
     expect(inForceReason(held)).toBe(
       `Lower because a server update is waiting for a quiet machine since ${clock(held.since!)}. ` +
-        `It goes back to 16 when the update's hold lifts; the step it is on now ends by ${clock(held.until!)} at the latest. ` +
+        `It goes back to 16 when the update's hold lifts; the update's current step ends by ${clock(held.until!)} at the latest. ` +
         "Nothing to change: runs already going carry on, and your number comes back by itself.",
     );
   });
@@ -56,7 +56,7 @@ describe("the sentence explaining a lower limit", () => {
     const reason = inForceReason({ ...held, since: null });
     expect(reason).toBe(
       `Lower because a server update is waiting for a quiet machine. ` +
-        `It goes back to 16 when the update's hold lifts; the step it is on now ends by ${clock(held.until!)} at the latest. ` +
+        `It goes back to 16 when the update's hold lifts; the update's current step ends by ${clock(held.until!)} at the latest. ` +
         "Nothing to change: runs already going carry on, and your number comes back by itself.",
     );
     expect(reason).not.toContain("since ");

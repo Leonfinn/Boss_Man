@@ -63,7 +63,7 @@ describe("a server update wait keeps a hold record that says who started it (BOS
     const [row] = await rows();
     expect(row?.kind).toBe(SERVER_HOLD_KIND);
     expect(row?.startedAt.toISOString()).toBe("2026-12-16T17:42:18.000Z");
-    expect(row?.reason).toBe("server update to bbbbbbbb, started by the owner (alex), Deploy on the update card for bbbbbbbb");
+    expect(row?.reason).toBe("server update to bbbbbbbb, started by the owner (alex) with Deploy on the update card for bbbbbbbb");
     expect(row?.endedAt).toBeNull();
     expect(row?.events.map((e) => e.text)).toContain("Waiting for a quiet machine");
   });
@@ -140,7 +140,7 @@ describe("one end time for the banner and updateWaits (BOS-4330)", () => {
     expect(wait?.kind).toBe("server-quiet");
     expect(why.until).toBe("2026-12-16T18:42:18.000Z");
     expect(why.until).toBe(wait?.endsAt);
-    expect(why.startedBy).toBe("the owner (alex), Deploy on the update card for bbbbbbbb");
+    expect(why.startedBy).toBe("the owner (alex) with Deploy on the update card for bbbbbbbb");
   });
 
   it("moves to the build's end once the update is sent, still matching updateWaits", async () => {
@@ -157,8 +157,8 @@ describe("one end time for the banner and updateWaits (BOS-4330)", () => {
 
   it("the banner's sentence names who started it and says it goes ahead at that time", () => {
     const clockUtc = (iso: string) => iso.slice(11, 16);
-    expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T18:42:18Z", startedBy: "the owner (alex), Deploy on the update card for 996d01a4", endsBy: "go-ahead" }, clockUtc)).toBe(
-      "Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for 996d01a4; it goes ahead by 18:42 at the latest, and new checks start once it is done.",
+    expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T18:42:18Z", startedBy: "the owner (alex) with Deploy on the update card for 996d01a4", endsBy: "go-ahead" }, clockUtc)).toBe(
+      "Paused for a server update since 17:42, started by the owner (alex) with Deploy on the update card for 996d01a4; it goes ahead by 18:42 at the latest, and new checks start once it is done.",
     );
     expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T19:27:00Z" }, clockUtc)).toBe("Paused for a server update since 17:42; new checks start once it is done; the step it is on ends by 19:27 at the latest.");
   });
@@ -182,7 +182,7 @@ describe("the banner, updateWaits and the CEO's wake say how this wait really en
     const svc = deployWaitService(db, d);
     await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
     const b = await banner();
-    expect(b.text).toBe("Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for bbbbbbbb; it goes ahead by 18:42 at the latest, and new checks start once it is done.");
+    expect(b.text).toBe("Paused for a server update since 17:42, started by the owner (alex) with Deploy on the update card for bbbbbbbb; it goes ahead by 18:42 at the latest, and new checks start once it is done.");
     const [wait] = await activeWaits(db);
     expect(wait).toMatchObject({ endsAt: b.until, atEnd: "go-ahead", endsWords: "goes ahead at 18:42 UTC at the latest" });
     offset = 61 * MIN;
@@ -200,10 +200,10 @@ describe("the banner, updateWaits and the CEO's wake say how this wait really en
     const svc = deployWaitService(db, d);
     await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex", origin: "hand" });
     const b = await banner();
-    expect(b.text).toBe(`Paused for a server update since 17:42, started by the owner (alex), "Quiet the machine first" on the to-do to apply bbbbbbbb by hand; it waits to be applied by hand, and if it hasn't been by 18:42, new checks start again.`);
+    expect(b.text).toBe(`Paused for a server update since 17:42, started by the owner (alex) with "Quiet the machine first" on the to-do to apply bbbbbbbb by hand; it waits to be applied by hand, and if it hasn't been by 18:42, new checks start again.`);
     const [wait] = await activeWaits(db);
     expect(wait).toMatchObject({ endsAt: b.until, atEnd: "give-up", endsWords: "ends at 18:42 UTC and the hold is lifted" });
-    expect((await rows())[0]?.reason).toBe(`server update to bbbbbbbb, started by the owner (alex), "Quiet the machine first" on the to-do to apply bbbbbbbb by hand`);
+    expect((await rows())[0]?.reason).toBe(`server update to bbbbbbbb, started by the owner (alex) with "Quiet the machine first" on the to-do to apply bbbbbbbb by hand`);
     offset = 31 * MIN;
     await svc.step();
     expect(woken).toHaveLength(1);
@@ -221,7 +221,7 @@ describe("the banner, updateWaits and the CEO's wake say how this wait really en
     const svc = deployWaitService(db, d);
     await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
     const b = await banner();
-    expect(b.text).toBe("Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for bbbbbbbb; it goes ahead by 18:42 only if the machine reports enough free memory; if not, it is not sent and new checks start again.");
+    expect(b.text).toBe("Paused for a server update since 17:42, started by the owner (alex) with Deploy on the update card for bbbbbbbb; it goes ahead by 18:42 only if the machine reports enough free memory; if not, it is not sent and new checks start again.");
     const [wait] = await activeWaits(db);
     expect(wait).toMatchObject({ endsAt: b.until, atEnd: "give-up", endsWords: "at 18:42 UTC it goes ahead only if the machine reports enough free memory; if not, it is not sent and the hold is lifted" });
     offset = 31 * MIN;
@@ -240,10 +240,10 @@ describe("the banner, updateWaits and the CEO's wake say how this wait really en
     const ids = [ID, "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
     const commits = [B, "c".repeat(40), "d".repeat(40)];
     for (const [i, decisionId] of ids.entries()) await svc.begin({ decisionId, commit: commits[i]!, fromCommit: A, by: "alex" });
-    expect((await svc.get())?.startedBy).toBe("the owner (alex), Deploy on the update card for dddddddd (it replaced the waiting approval for cccccccc)");
+    expect((await svc.get())?.startedBy).toBe("the owner (alex) with Deploy on the update card for dddddddd (it replaced the waiting approval for cccccccc)");
     const all = await rows();
     expect(all).toHaveLength(1);
-    expect(all[0]?.events.map((e) => e.text)).toContain("Replaced by a newer approval for cccccccc; before it: the owner (alex), Deploy on the update card for bbbbbbbb");
+    expect(all[0]?.events.map((e) => e.text)).toContain("Replaced by a newer approval for cccccccc; before it: the owner (alex) with Deploy on the update card for bbbbbbbb");
   });
 });
 

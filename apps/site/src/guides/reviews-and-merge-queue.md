@@ -59,7 +59,7 @@ The top of the page says what needs attention, as coloured labels you can choose
 
 If none of these apply, it says "Nothing needs you. Everything here is moving by itself."
 
-When a server update is waiting for a quiet machine, both tabs say so, for example: "Paused for a server update since 14:05, started by the owner (alex), Deploy on the update card for 996d01a4; it goes ahead by 15:05 at the latest, and new checks start once it is done. A server update is waiting for these 2 running checks to finish; no new merges start until it's done. Nothing needs stopping." You do not need to stop anything. The update starts by itself when the running checks finish.
+When a server update is waiting for a quiet machine, both tabs say so, for example: "Paused for a server update since 14:05, started by the owner (alex) with Deploy on the update card for 996d01a4; it goes ahead by 15:05 at the latest, and new checks start once it is done. A server update is waiting for these 2 running checks to finish; no new merges start until it's done. Nothing needs stopping." You do not need to stop anything. The update starts by itself when the running checks finish.
 
 Each tab shows a count: **Merges** counts the approved work in the merge line, and **Quick checks** counts the quick and full checks. The count turns amber when something on that tab needs you or is held.
 

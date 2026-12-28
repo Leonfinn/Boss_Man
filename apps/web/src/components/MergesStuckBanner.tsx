@@ -37,7 +37,7 @@ export function pausedSummary(view: Pick<MergeHealthView, "line"> | null | undef
 }
 
 /**
- * BOS-4330: "Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for 996d01a4; it
+ * BOS-4330: "Paused for a server update since 17:42, started by the owner (alex) with Deploy on the update card for 996d01a4; it
  * goes ahead by 18:42 at the latest, and new checks start once it is done." What follows the start depends on `endsBy`. The
  * server's pausedHead (merge-line-health.ts) words it the same.
  */

@@ -68,7 +68,7 @@ describe("Dashboard Right now: the update line carries the run limit in force", 
     const quiet = { waiting: true, phase: "waiting", deadline: "2026-11-16T10:30:00.000Z", endsAt: end, endsBy: "go-ahead" };
     const same = "Nothing to change: runs already going carry on, and your number comes back by itself.";
     expect(text(quiet)).toBe(`Server update waits for a quiet machine. It goes ahead by itself by ${at(end)} at the latest. The limit goes back to 16 when the update's hold lifts. ${same}`);
-    expect(text({ ...quiet, phase: "sent", endsBy: undefined })).toBe(`The server update has gone to the machine. The limit goes back to 16 when the update's hold lifts; the step it is on now ends by ${at(end)} at the latest. ${same}`);
+    expect(text({ ...quiet, phase: "sent", endsBy: undefined })).toBe(`The server update has gone to the machine. The limit goes back to 16 when the update's hold lifts; the update's current step ends by ${at(end)} at the latest. ${same}`);
     // No update in the reading (it could not be read): the limit gives its own reason.
     expect(text(null)).toContain("Lower because a server update is waiting for a quiet machine");
   });
