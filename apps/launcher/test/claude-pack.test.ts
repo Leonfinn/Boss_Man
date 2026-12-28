@@ -94,7 +94,7 @@ function fakeDocker(exitCode = 0) {
 describe("the pack installer spec (DR-050)", () => {
   it("mounts the pack volume read-write and no company data, and runs the installer command", () => {
     const spec = packInstallerSpec(config(), "app-co");
-    expect(spec.Cmd).toEqual(["node_modules/.bin/tsx", "src/claude-pack-main.ts"]);
+    expect(spec.Cmd).toEqual(["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"]);
     expect(spec.HostConfig.Mounts).toEqual([{ Type: "volume", Source: "boss-man-claude-pack", Target: "/opt/bossman-claude" }]);
     expect(spec.HostConfig.CapDrop).toEqual(["ALL"]);
     expect((spec.HostConfig as { LogConfig?: unknown }).LogConfig).toEqual({ Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } });

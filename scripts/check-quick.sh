@@ -559,7 +559,31 @@ fi
   if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|^scripts/check-test-clock' && [ -z "${BOSSMAN_FULL_CHECK_NEXT:-}" ] && [ -f scripts/check-test-clock.mjs ]; then
     step "guard: test clock (no new literal date still to come in a test)" test_clock_changed
   fi
-if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
+# BOS-4867: a change to a file outside apps/ and packages/ (e.g. .github/workflows/ci.yml) can break a script test that
+# reads it, but the script tests ran only when a scripts/*.mjs changed, so GitHub main failed on ci-no-bail.test.mjs first.
+# When no script changed, run only the scripts/*.test.mjs files that name a changed file outside apps/ and packages/ by its
+# repo path on a code line (the rule whole-repo package tests and shell tests follow). A ci.yml change picks
+# ci-no-bail.test.mjs (well under a second); all 26 script test files took 38 s on the company runner, so the rest stay out.
+script_tests_for_changes() { # prints the scripts/*.test.mjs files to run, one per line (repo paths)
+  local t code outside
+  outside="$(grep -vE '^(apps|packages)/' <<<"$changed" || true)"
+  [ -n "$outside" ] || return 0
+  for t in scripts/*.test.mjs; do
+    [ -f "$t" ] || continue
+    # Code lines only: a line whose first non-space characters start a JS comment (//, /* or * in a block comment) does not
+    # count; a trailing comment after code still does, which can only pick a test too many.
+    code="$(grep -vE '^[[:space:]]*(//|/\*|\*)' "$t" 2>/dev/null || true)"
+    if [ -n "$code" ] && grep -qF -f <(printf '%s\n' "$outside") <<<"$code" 2>/dev/null; then echo "$t"; fi
+  done
+}
+if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs
+else
+  script_tests="$(script_tests_for_changes)"
+  if [ -n "$script_tests" ]; then
+    # shellcheck disable=SC2086  # one argument per file; script test paths have no spaces
+    step "script tests ($(grep -c . <<<"$script_tests"): $(tr '\n' ' ' <<<"$script_tests" | sed 's/ $//'))" node --test $script_tests
+  fi
+fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
   # A runner image built before they were added has neither tool: that is a SKIP naming the fix, not a failure.
   if has '^docker-compose[^/]*\.yml$|^deploy/.*\.ya?ml$|^\.github/workflows/|^scripts/check-compose\.sh$'; then
