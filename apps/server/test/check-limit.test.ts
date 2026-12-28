@@ -1,6 +1,6 @@
 // BOS-1152: the runners follow "Checks at once" after a launcher restart, and a lower limit always says why.
 import { describe, expect, it } from "vitest";
-import { agentsAtOnce, budgetLine, checkLimitReconciler, isTransientStagingRun, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, offWhy, runnerMemoryOverText, runnerOff, STAGING_TRANSIENT_CAP_MS } from "../src/services/check-limit.js";
+import { agentsAtOnce, budgetLine, checkLimitReconciler, isTransientStagingRun, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, memoryOff, offWhy, runnerMemoryOverText, runnerOff, STAGING_TRANSIENT_CAP_MS, wizardMemoryLine } from "../src/services/check-limit.js";
 import type { LauncherChecks } from "../src/services/launcher.js";
 
 const GB = 1024 ** 3;
@@ -115,13 +115,13 @@ describe("BOS-4106: Settings says when a runner got less than it needs, and what
     { slug: "boss-man-co", slots: 1, memoryBytes: 16.75 * GB, plannedBytes: 16.75 * GB, plannedSlots: 1, why: "16.8 GB: less than ...", neededBytes: 19 * GB },
     { slug: "small", slots: 1, memoryBytes: 8 * GB, plannedBytes: 8 * GB, plannedSlots: 1, why: "8 GB: 1 agent at once and 1 check." },
   ];
-  it("names the short runner with what it needs, and the other containers' limits without the other stack's runner", () => {
-    const line = memoryLine(lc({ why: "x", memoryBytes: 16 * GB, budget, runners }));
+  it("BOS-5070: names the short runner with what it needs, the other containers' limits, sharing, and advice in Soo's words", () => {
+    const line = memoryLine(lc({ why: "x", memoryBytes: 16 * GB, budget, runners, companies: { "boss-man-co": { agents: 12, checks: true }, small: { agents: 1, checks: false } } }));
     expect(line).toBe(
-      "Memory on this 30 GB machine: 4.5 GB is kept for the server and database, and other containers are allowed 6.6 GB (penpot 4.6 GB, other-tool 2 GB). " +
-        "Each runner may use up to its own limit while the other runners are idle (counted at 1 GB each). " +
-        "boss-man-co got less memory than its settings need, so fewer agents or checks fit at once. To give them more: give penpot or other-tool a smaller memory limit, lower Agents at once, or add memory. " +
-        "Each company's runner: boss-man-co 16.8 GB (less than the 19 GB it needs), small 8 GB.",
+      "This machine has 30 GB of memory. 4.5 GB of it is kept for the server and database, and other containers may use up to 6.6 GB (penpot 4.6 GB, other-tool 2 GB). " +
+        "boss-man-co's runner can use up to 16.8 GB. With its settings it needs 19 GB, so its agents may be slow or stop part-way. small's runner can use up to 8 GB. " +
+        "Each limit is worked out with the other runners idle, counted at 1 GB each, so the machine can run short if several are busy at once. " +
+        "To give boss-man-co's runner more memory, give penpot or other-tool a smaller memory limit, lower Agents at once, move a company to another machine or add memory to this machine.",
     );
   });
   it("says nothing about a shortfall when every runner got what it needs", () => {
@@ -134,6 +134,189 @@ describe("BOS-4106: Settings says when a runner got less than it needs, and what
     const card = runnerMemoryOverText(over);
     expect(card).toMatch(/^A Boss Man runner on this 30 GB machine has a memory limit that doesn't fit beside everything else: 4\.5 GB is kept for the server, database and Docker, other containers are allowed 6\.6 GB \(penpot 4\.6 GB, other-tool 2 GB\), and each other runner is counted at 1 GB while idle\. boss-man-co is under the 6 GB/);
     expect(card).not.toMatch(/add up to more/);
+  });
+});
+
+describe("BOS-5070: wizard and Settings memory wording (Soo's words)", () => {
+  const GB = 1024 ** 3;
+  const budget = (hostGB: number, extra: Record<string, unknown> = {}) => ({
+    hostBytes: hostGB * GB,
+    reserveBytes: 1.5 * GB,
+    otherLimitedBytes: 0,
+    guardBytes: 0,
+    others: [],
+    unlimited: [],
+    budgetBytes: Math.max(0, (hostGB - 1.5) * GB),
+    peerIdleBytes: GB,
+    runnerCount: 1,
+    short: [] as string[],
+    envMemoryCap: null as number | null,
+    needBytes: 6 * GB,
+    runnersBytes: 2 * GB,
+    scaled: true,
+    over: false,
+    ...extra,
+  });
+  const small = lc({
+    why: "x",
+    memoryBytes: 2 * GB,
+    agents: 1,
+    ceilingBytes: 2 * GB,
+    budget: budget(3.7, { short: ["fernfield-reports"], over: true }),
+    companies: { "fernfield-reports": { agents: 1, checks: false } },
+    runners: [{ slug: "fernfield-reports", slots: 1, memoryBytes: 0, plannedBytes: 2 * GB, plannedSlots: 1, why: "x", neededBytes: 6 * GB }],
+  });
+  const eight = lc({
+    why: "x",
+    memoryBytes: 4.5 * GB,
+    agents: 1,
+    ceilingBytes: 4.5 * GB,
+    budget: budget(8, { reserveBytes: 3.2 * GB, short: ["acme"], over: true }),
+    companies: { acme: { agents: 1, checks: true } },
+    runners: [{ slug: "acme", slots: 1, memoryBytes: 4.5 * GB, plannedBytes: 4.5 * GB, plannedSlots: 1, why: "x", neededBytes: 6 * GB }],
+  });
+  it("wizard on a 3.7 GB machine says memory, recommendation, risk and that you can carry on, in three sentences", () => {
+    const line = wizardMemoryLine(small, "fernfield-reports", false)!;
+    expect(line).toBe("This machine has 3.7 GB of memory, and we recommend at least 8 GB. An agent may be slow or stop part-way. You can carry on and try one small task.");
+    expect(line.match(/[.!?](\s|$)/g)!.length).toBeLessThanOrEqual(3);
+  });
+  it("wizard W0/W2: shows nothing when the machine size is unknown or this company has no runner yet", () => {
+    expect(wizardMemoryLine(lc({ why: "x", memoryBytes: 4 * GB, runners: [] }), "acme")).toBeNull();
+    const noRunner = lc({ why: "x", memoryBytes: 2 * GB, budget: budget(16), runners: [] });
+    expect(wizardMemoryLine(noRunner, "acme")).toBeNull();
+  });
+  it("wizard W3/W4: never shows 0 GB and gives no restart promise when no limit is in force, nor when the limit is as big as the machine", () => {
+    const noLimit = lc({
+      why: "x",
+      memoryBytes: 11 * GB,
+      agents: 6,
+      ceilingBytes: 11 * GB,
+      budget: budget(16, { scaled: false, runnersBytes: 11 * GB }),
+      runners: [{ slug: "a", slots: 1, memoryBytes: 0, plannedBytes: 11 * GB, plannedSlots: 1, why: "x" }],
+    });
+    expect(wizardMemoryLine(noLimit, "a")).toBe("The runner can use as much of this machine's 16 GB of memory as is free. You can carry on. If memory runs out, an agent or Boss Man itself may stop.");
+    expect(wizardMemoryLine({ ...noLimit, memoryLimitSupported: false }, "a")).toBe(
+      "This machine's Docker can't limit memory, so the runner can use as much of its 16 GB as is free. You can carry on. If memory runs out, an agent or Boss Man itself may stop.",
+    );
+    const asBig = { ...noLimit, runners: [{ slug: "a", slots: 1, memoryBytes: 16 * GB, plannedBytes: 16 * GB, plannedSlots: 1, why: "x" }] };
+    expect(wizardMemoryLine(asBig, "a")).toBe("The runner can use as much of this machine's 16 GB of memory as is free. You can carry on. If memory runs out, an agent or Boss Man itself may stop.");
+    for (const l of [wizardMemoryLine(noLimit, "a")!, wizardMemoryLine({ ...noLimit, memoryLimitSupported: false }, "a")!, memoryLine(noLimit)!, memoryLine(noLimit, "a")!]) {
+      expect(l).not.toMatch(/0 GB/);
+      expect(l).not.toMatch(/next restart/i);
+    }
+  });
+  it("wizard W5/W6: a limit under the settings need says so, with or without 'several agents' and lower Agents advice", () => {
+    expect(wizardMemoryLine(eight, "acme", true)).toBe(
+      "The runner can use up to 4.5 GB of this machine's 8 GB of memory. With your settings it needs 6 GB for itself, so an agent may be slow or stop part-way. You can carry on and try one small task.",
+    );
+    const two = {
+      ...eight,
+      memoryBytes: 6 * GB,
+      ceilingBytes: 6 * GB,
+      budget: budget(10, { reserveBytes: 1.5 * GB, short: ["acme"], over: true }),
+      companies: { acme: { agents: 2, checks: true } },
+      runners: [{ slug: "acme", slots: 1, memoryBytes: 6 * GB, plannedBytes: 6 * GB, plannedSlots: 1, why: "x", neededBytes: 9 * GB }],
+    };
+    expect(wizardMemoryLine(two, "acme", true)).toBe(
+      "The runner can use up to 6 GB of this machine's 10 GB of memory. With your settings it needs 9 GB for itself, so agents may be slow or stop part-way when several work at once. You can carry on. If that happens, lower Agents at once in Settings → Server and runner → Limits and checks.",
+    );
+  });
+  it("wizard W7: says how much the runner can use, and that it is enough only when known true", () => {
+    const normal = lc({
+      why: "x",
+      memoryBytes: 8 * GB,
+      agents: 6,
+      ceilingBytes: 8 * GB,
+      budget: budget(16, { reserveBytes: 4 * GB, scaled: false, runnersBytes: 8 * GB }),
+      companies: { acme: { agents: 6, checks: true } },
+      runners: [{ slug: "acme", slots: 1, memoryBytes: 8 * GB, plannedBytes: 8 * GB, plannedSlots: 1, why: "x" }],
+    });
+    expect(wizardMemoryLine(normal, "acme")).toBe("The runner can use up to 8 GB of this machine's 16 GB of memory. That is enough for your settings.");
+    expect(wizardMemoryLine(normal, "acme")).toBe("The runner can use up to 8 GB of this machine's 16 GB of memory. That is enough for your settings.");
+    expect(wizardMemoryLine({ ...normal, budget: budget(16, { reserveBytes: 4 * GB, scaled: false, runnersBytes: 8 * GB, envMemoryCap: 9 * GB }) }, "acme")).toBe(
+      "The runner can use up to 8 GB of this machine's 16 GB of memory.",
+    );
+    const waiting = { ...normal, runners: [{ slug: "acme", slots: 1, memoryBytes: 6 * GB, plannedBytes: 8 * GB, plannedSlots: 1, why: "x" }] };
+    expect(wizardMemoryLine(waiting, "acme")).toBe("The runner can use up to 6 GB of this machine's 16 GB of memory.");
+  });
+  it("Settings follows S1–S4 for the finished examples", () => {
+    expect(memoryLine(eight)!).toBe(
+      "This machine has 8 GB of memory, and 3.2 GB of it is kept for the server and database. acme's runner can use up to 4.5 GB. With its settings it needs 6 GB, so its agents may be slow or stop part-way. To give it more memory, add memory to this machine.",
+    );
+    const dockerCannot = { ...small, memoryLimitSupported: false };
+    expect(memoryLine(dockerCannot)!).toBe(
+      "This machine has 3.7 GB of memory. This machine's Docker can't limit memory, so fernfield-reports's runner can use as much as is free. If memory runs out, an agent or Boss Man itself may stop. We recommend at least 8 GB.",
+    );
+    const thirty = lc({
+      why: "x",
+      memoryBytes: 16.8 * GB,
+      budget: budget(30, {
+        reserveBytes: 4.5 * GB,
+        otherLimitedBytes: 6.6 * GB,
+        others: [
+          { name: "penpot", memoryBytes: 4.6 * GB },
+          { name: "other-tool", memoryBytes: 2 * GB },
+        ],
+        runnerCount: 2,
+        short: [] as string[],
+        runnersBytes: 24.8 * GB,
+        scaled: true,
+        over: false,
+      }),
+      companies: { acme: { agents: 12, checks: true }, small: { agents: 1, checks: false } },
+      runners: [
+        { slug: "acme", slots: 1, memoryBytes: 16.8 * GB, plannedBytes: 16.8 * GB, plannedSlots: 1, why: "x", neededBytes: 19 * GB },
+        { slug: "small", slots: 1, memoryBytes: 8 * GB, plannedBytes: 8 * GB, plannedSlots: 1, why: "x" },
+      ],
+    });
+    expect(memoryLine(thirty)!).toBe(
+      "This machine has 30 GB of memory. 4.5 GB of it is kept for the server and database, and other containers may use up to 6.6 GB (penpot 4.6 GB, other-tool 2 GB). " +
+        "acme's runner can use up to 16.8 GB. With its settings it needs 19 GB, so its agents may be slow or stop part-way. small's runner can use up to 8 GB. " +
+        "Each limit is worked out with the other runners idle, counted at 1 GB each, so the machine can run short if several are busy at once. " +
+        "To give acme's runner more memory, give penpot or other-tool a smaller memory limit, lower Agents at once, move a company to another machine or add memory to this machine.",
+    );
+  });
+  it("Settings S2: no limit (Docker can apply one or can't tell why) and a waiting limit, never 0 GB", () => {
+    const unknown = memoryLine(small)!;
+    expect(unknown).not.toMatch(/0 GB/);
+    expect(unknown).not.toMatch(/next restart/i);
+    expect(unknown).toContain("fernfield-reports's runner has no memory limit, so it can use as much as is free. If memory runs out, an agent or Boss Man itself may stop.");
+    expect(unknown).toContain("To give it more memory, add memory to this machine.");
+    expect(unknown).not.toMatch(/lower Agents at once|move a company|other runners/);
+    const canApply = { ...small, memoryLimitSupported: true };
+    expect(memoryLine(canApply)!).toContain("fernfield-reports's runner has no memory limit now. After its next restart it can use up to 2 GB.");
+    const waiting = lc({
+      why: "x",
+      memoryBytes: 24 * GB,
+      memoryLimitSupported: true,
+      budget: budget(40, { reserveBytes: 6 * GB, runnerCount: 1, short: ["acme"], over: true }),
+      companies: { acme: { agents: 12, checks: true } },
+      runners: [{ slug: "acme", slots: 1, memoryBytes: 24 * GB, plannedBytes: 20 * GB, plannedSlots: 1, why: "x", neededBytes: 22 * GB }],
+    });
+    expect(memoryLine(waiting)!).toContain("acme's runner can use up to 24 GB now, and up to 20 GB after its next restart. With its settings it needs 22 GB, so its agents may be slow or stop part-way.");
+  });
+  it("a runner with no limit is not treated as off-plan where the host cannot apply limits (no churn), and offWhy says no limit", () => {
+    const r = { slug: "a", slots: 1, memoryBytes: 0, plannedBytes: 2 * GB, plannedSlots: 1 };
+    const host = { slots: 1, memoryBytes: 2 * GB, budget: budget(3.7, { short: ["a"], over: true }), memoryLimitSupported: false };
+    expect(memoryOff(r, host)).toBe(false);
+    expect(runnerOff(r, host)).toBe(false);
+    expect(memoryOff(r, { ...host, memoryLimitSupported: true })).toBe(true);
+    expect(offWhy({ ...host, memoryLimitSupported: true, runners: [r] })).toBe("the runner launcher's plan differs from what this runner was made with (a: memory no limit → 2 GB).");
+    expect(offWhy({ ...host, memoryLimitSupported: true, runners: [r] })).not.toContain("0 GB");
+  });
+  it("the memory card follows the same advice rules and names no other runner when there is one", () => {
+    const card = runnerMemoryOverText({
+      ...budget(8, { reserveBytes: 3.2 * GB, short: ["acme"], over: true, scaled: true, runnersBytes: 4.5 * GB }),
+      shortCanLowerAgents: false,
+    });
+    expect(card).toContain("What to do: add memory to this machine. This card closes itself once the limits fit.");
+    expect(card).not.toContain("lower Settings");
+    expect(card).not.toContain("each other runner");
+    const card2 = runnerMemoryOverText({
+      ...budget(10, { reserveBytes: 1.5 * GB, short: ["acme"], over: true, scaled: true, runnersBytes: 4.5 * GB }),
+      shortCanLowerAgents: true,
+    });
+    expect(card2).toContain("lower Settings → Server and runner → Limits and checks → Agents at once");
   });
 });
 

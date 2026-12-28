@@ -112,6 +112,15 @@ describe("Checks in Settings", () => {
     render(<CheckQueueSetting />);
     expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("11 GB memory limit");
     expect(screen.queryByTestId("runner-memory-line")).toBeNull();
+    cleanup();
+    // BOS-5070: the "a limit is a cap" note is left out when no runner has a limit.
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...view, runner: { ...runner, hasMemoryLimit: true } })));
+    render(<CheckQueueSetting />);
+    expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("A limit is the most a runner can use, not memory set aside for it.");
+    cleanup();
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...view, runner: { ...runner, hasMemoryLimit: false } })));
+    render(<CheckQueueSetting />);
+    expect((await screen.findByTestId("check-runner-limit")).textContent).not.toContain("A limit is the most a runner can use");
   });
 
   it("BOS-4032: a launcher that shares the machine: no single runner size, no 'not a share of it' warning, each company's size in the line", async () => {
@@ -128,7 +137,7 @@ describe("Checks in Settings", () => {
     stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner } });
     render(<CheckQueueSetting />);
     const line = await screen.findByTestId("check-runner-limit");
-    expect(line.textContent).toContain("each company's runner has its own memory limit");
+    expect(line.textContent).toContain("Each runner can run up to 1 check at once.");
     expect(line.textContent).not.toContain("25 GB memory limit");
     expect(line.textContent).not.toContain("Applying");
     expect(screen.getByTestId("runner-memory-line").textContent).toBe(memoryLine);

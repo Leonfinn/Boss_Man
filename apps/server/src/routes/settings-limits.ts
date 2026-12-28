@@ -173,6 +173,8 @@ export function settingsLimitsRoutes(
           // BOS-4032: true when the launcher sizes all runners together against the machine (it reports a budget); the panel then
           // shows each company's size, not one runner's limit, and drops the old "not a share of it" warning.
           shared: !!lc.budget,
+          // BOS-5070: false when no runner has a limit (Docker reports 0), so the "a limit is a cap" note is left out.
+          hasMemoryLimit: lc.runners.some((r) => r.memoryBytes > 0),
           // Each runner against its own share, by the reconciler's rule (runnerOff), so this clears once they are recreated.
           pending: lc.runners.filter((r) => runnerOff(r, lc)).length,
           applying: hold?.kind === "settings",
