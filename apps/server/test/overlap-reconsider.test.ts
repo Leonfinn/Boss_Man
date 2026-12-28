@@ -4,15 +4,17 @@
 // trial merge at the moment the mark is set: the ordinary ticket ahead waits for it instead (approvals kept), or one
 // whose merge check is already running lands first, or both urgent keep their order, or a runner giving no answer leaves
 // the hold for the sweep to try again.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, reviewRequests, settings, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, companies, projects, reviewRequests, runners, settings, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { inMergeLine } from "../src/services/merge-line-conflicts.js";
+import { heldPriorityTickets, OVERLAP_PRIORITY_HELD_KIND, OVERLAP_PRIORITY_PENDING_KIND } from "../src/services/overlap-hold.js";
 import { RETEST_KEY_PREFIX } from "../src/services/overlap-retest.js";
+import type { TrialRunners } from "../src/services/trial-clash.js";
 import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -215,5 +217,151 @@ describe("marking a held ticket urgent or as a live fix re-checks the hold at on
     const answered = ctx.trial.requests.length;
     await ctx.sweeps.run();
     expect(ctx.trial.requests.length).toBe(answered);
+  });
+
+  it("keeps retrying a repeat mark after an answer that kept the hold, even when the runner's unavailable row is throttled", async () => {
+    await skipRetest();
+    const a = await mk("Approved, already urgent", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id, urgent: true });
+    const b = await mk("Held fix", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    ctx.trial.setGate(async () => {
+      throw new Error("The runner didn't answer in time.");
+    });
+    await ctx.work.updateTicket(b.id, { urgent: true });
+    ctx.trial.setGate(null);
+    await ctx.sweeps.run();
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const answered = ctx.trial.requests.length;
+    await ctx.sweeps.run();
+    expect(ctx.trial.requests.length).toBe(answered);
+
+    // A second mark lands while the runner is silent again: it must be tried again even though a "held" answer is on record.
+    ctx.trial.setGate(async () => {
+      throw new Error("The runner didn't answer in time.");
+    });
+    await ctx.work.updateTicket(b.id, { fixesLive: "the dashboard is blank" });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const pending = await ctx.db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_PRIORITY_PENDING_KIND)));
+    expect(pending.length).toBeGreaterThan(0);
+    ctx.trial.setGate(null);
+    await ctx.sweeps.run();
+    expect(ctx.trial.requests.length).toBeGreaterThan(answered);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+  });
+
+  it("Boss Man's own crowded-blocker urgent mark re-checks a held ticket in the same sweep pass", async () => {
+    await skipRetest();
+    const a = await mk("Approved, ordinary", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const b = await mk("Held bottleneck", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    // Three finished tickets wait on B, so the crowded-blocker sweep step marks B urgent itself.
+    for (let i = 0; i < 3; i++) {
+      const f = await mk(`Finished waiting ${i}`);
+      await ctx.db.insert(ticketDependencies).values({ id: randomUUID(), blockedTicketId: f.id, blockerTicketId: b.id, until: "merged" });
+      await ctx.db.insert(reviewRequests).values({ id: randomUUID(), ticketId: f.id, kind: "code", reviewerAgentId: ctx.other.id, round: 1, seq: 1, status: "approved", decidedAt: new Date() });
+    }
+    expect((await row(b.id)).urgent).toBe(false);
+
+    // One pass: the crowded-blocker step runs after the priority-hold retry step, so only the mark's own hook can lift the hold now.
+    await ctx.sweeps.run();
+
+    expect((await row(b.id)).urgent).toBe(true);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await deps(a.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+  });
+
+  it("survives a server restart between the mark and the answer: the rebuilt app's sweep releases the hold", async () => {
+    await skipRetest();
+    const a = await mk("Approved, ordinary", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const b = await mk("Held fix", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    ctx.trial.setGate(async () => {
+      throw new Error("The runner didn't answer in time.");
+    });
+    await ctx.work.updateTicket(b.id, { urgent: true });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+
+    await ctx.app.close();
+    const rebuilt = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    const trial = await fakeTrialRunner(ctx.db, ctx.co.company.id, clashOnSharedFiles(ctx.db), rebuilt.runners as never);
+    ctx = { ...ctx, ...rebuilt, trial };
+    await ctx.sweeps.run();
+
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect(await deps(b.id)).toEqual([]);
+    expect((await deps(a.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+  });
+
+  it("picks up in the sweep a mark written without the hook running (a crash, or an older server during a swap)", async () => {
+    await skipRetest();
+    const a = await mk("Approved, ordinary", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const b = await mk("Held fix", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    // Written straight to the row, as a crash before the hook or an older server during a blue/green swap would.
+    await ctx.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, b.id));
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+
+    await ctx.sweeps.run();
+
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await deps(a.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+  });
+
+  it("does not wipe a hold that lands while the re-check is waiting on the runner (BOS-4573)", async () => {
+    const a = await mk("Approved, ordinary", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const b = await mk("Held fix", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    let release!: () => void;
+    let entered!: () => void;
+    const wait = new Promise<void>((r) => (release = r));
+    const started = new Promise<void>((r) => (entered = r));
+    ctx.trial.setGate(async () => {
+      entered();
+      await wait;
+    });
+    const updating = ctx.work.updateTicket(b.id, { urgent: true });
+    await started;
+    // A second hold record lands during the runner wait: the mark's release must leave it alone.
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: "overlap_hold", summary: "Second hold landed while the trial merge ran", detail: { blockerIds: [a.id], files: DEPLOYER }, at: new Date() });
+    release();
+    await updating;
+
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect(await reviews(b.id)).toEqual([]);
+  });
+
+  it("does not pick an offline company's older held priority tickets ahead of a connected company's", async () => {
+    const [offline] = await ctx.db.insert(companies).values({ name: "Offline Co" }).returning();
+    const [offlineProject] = await ctx.db.insert(projects).values({ companyId: offline!.id, name: "Offline project" }).returning();
+    const [offlineRunner] = await ctx.db.insert(runners).values({ companyId: offline!.id, tokenHash: `test-${randomUUID()}` }).returning();
+    const now = new Date();
+    const older = (await ctx.db.insert(tickets).values({ companyId: offline!.id, projectId: offlineProject!.id, title: "Older held priority", systemState: "review", reviewHeldAt: new Date(now.getTime() - 60_000), urgent: true }).returning())[0]!;
+    const newer = (await ctx.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title: "Newer held priority", systemState: "review", reviewHeldAt: now, urgent: true }).returning())[0]!;
+    const onlineRunner = (await ctx.db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, ctx.co.company.id)))[0]!;
+    const trial: TrialRunners = {
+      isConnected: (id) => id === onlineRunner.id,
+      can: (id, feature) => id === onlineRunner.id && feature === "trial-merge",
+      request: async () => {
+        throw new Error("not asked");
+      },
+    };
+    expect(await heldPriorityTickets(ctx.db, trial, 3)).toEqual([newer.id]);
+    expect(older.id).toBeTruthy();
+    expect(offlineRunner).toBeTruthy();
+  });
+
+  it("records a settlement row when an answer keeps the hold, and a pending row on each new re-check", async () => {
+    await skipRetest();
+    const a = await mk("Approved, already urgent", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id, urgent: true });
+    const b = await mk("Held fix", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    await ctx.work.updateTicket(b.id, { urgent: true });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const settled = await ctx.db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_PRIORITY_HELD_KIND)));
+    expect(settled).toHaveLength(1);
   });
 });

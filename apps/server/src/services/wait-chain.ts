@@ -269,6 +269,8 @@ export async function crowdedBlockers(db: Db, opts: { companyId?: string } = {})
 export type CrowdedDeps = {
   wake: (input: { agentId: string; ticketId?: string | null; reason: string; note?: string | null; priority?: number }) => Promise<unknown>;
   log?: (message: string) => void;
+  /** BOS-4743: a held ticket this step marked urgent is re-checked at once (the sweep is the safety net). */
+  reconsiderPriorityHold?: (ticketId: string) => Promise<unknown>;
 };
 
 /** The CEO of a company (the one that reads a "this ticket is the bottleneck" note), or null when there isn't one. */
@@ -291,7 +293,7 @@ export async function raiseCrowdedBlockers(db: Db, deps: CrowdedDeps): Promise<{
   let marked = 0;
   let told = 0;
   for (const c of crowded) {
-    const [b] = await db.select({ urgent: tickets.urgent, projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, c.ticketId));
+    const [b] = await db.select({ urgent: tickets.urgent, projectId: tickets.projectId, systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, c.ticketId));
     if (!b) continue;
     const [noted] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, c.ticketId), eq(activity.kind, URGENT_KIND))).limit(1);
     if (!noted) {
@@ -304,6 +306,7 @@ export async function raiseCrowdedBlockers(db: Db, deps: CrowdedDeps): Promise<{
         if (changed.length) {
           marked++;
           retierWaiting(b.projectId, c.ticketId, 0);
+          if (b.systemState === "review" && b.reviewHeldAt) await deps.reconsiderPriorityHold?.(c.ticketId).catch(() => undefined);
         }
       }
       await record(db, { companyId: c.companyId, ticketId: c.ticketId, kind: URGENT_KIND, summary: `${c.waitingFinished} finished tickets wait on this one: marked urgent` });

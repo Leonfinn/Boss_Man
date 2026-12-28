@@ -2818,7 +2818,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           alone("reconsider priority holds", async () => {
             let released = 0;
             const trial = trialWithin(opts.trialRunners!, TRIAL_STEP_BUDGET_MS);
-            for (const id of await heldPriorityTickets(db)) {
+            for (const id of await heldPriorityTickets(db, opts.trialRunners!)) {
               const r = await opts.reconsiderPriorityHold!(id, trial).catch(() => null);
               if (r?.outcome === "lifted") released++;
             }

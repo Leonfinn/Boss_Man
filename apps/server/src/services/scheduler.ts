@@ -3464,17 +3464,24 @@ export function schedulerService(
      * nothing changes. Never throws.
      */
     async reconsiderPriorityHold(ticketId: string, trial?: TrialRunners): Promise<ReconsiderResult> {
+      // BOS-4573: remember the hold before the trial waits on the runner. A newer hold landing meanwhile must stand.
+      const began = await holdStamp(db, ticketId);
+      if (!began) return { outcome: "not_held" };
       const r = await reconsiderOverlapHold(db, ticketId, { trial: trial ?? trialWithin(deps.runners, TRIAL_STEP_BUDGET_MS), now });
       if (r.outcome !== "lifted" || !r.release) return r;
       const at = now();
-      const [t] = await db
-        .update(tickets)
-        .set({ reviewHeldAt: null, stateNote: r.release.stateNote, stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
-        .where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)))
-        .returning();
+      const t = await endHoldIfSame(db, ticketId, began, async (tx) => {
+        const [u] = await tx
+          .update(tickets)
+          .set({ reviewHeldAt: null, stateNote: r.release!.stateNote, stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+          .where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)))
+          .returning();
+        if (!u) return null;
+        if (r.release!.note) await tx.insert(ticketMessages).values({ companyId: u.companyId, ticketId, author: "system", text: r.release!.note });
+        await record(tx, { companyId: u.companyId, ticketId, kind: OVERLAP_PRIORITY_RELEASED_KIND, summary: r.release!.stateNote, at });
+        return u;
+      });
       if (!t) return { ...r, outcome: "not_held" };
-      if (r.release.note) await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: r.release.note });
-      await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_PRIORITY_RELEASED_KIND, summary: r.release.stateNote, at });
       const rows = await requestReviews(db, t);
       await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId]);
       return r;

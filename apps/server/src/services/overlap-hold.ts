@@ -39,7 +39,7 @@
 import { and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, companies, decisions, reviewHoldWaits, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, decisions, reviewHoldWaits, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
 import { CI_PAUSED } from "./ci-publish.js";
@@ -410,6 +410,24 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
 
 export const OVERLAP_PRIORITY_RELEASED_KIND = "overlap_priority_released";
 export const OVERLAP_PRIORITY_HELD_KIND = "overlap_priority_held";
+export const OVERLAP_PRIORITY_PENDING_KIND = "overlap_priority_pending";
+
+/**
+ * BOS-4743: records that a held priority ticket is being re-checked. A pending row newer than the latest settled
+ * (held/released) row keeps the sweep trying even when an earlier mark was settled or the runner's unavailable row
+ * was throttled. It is written once per unsettled re-check, not once per sweep pass.
+ */
+async function notePriorityRecheck(db: Db, t: { id: string; companyId: string }, at: Date): Promise<Date> {
+  const settled = [OVERLAP_PRIORITY_HELD_KIND, OVERLAP_PRIORITY_RELEASED_KIND];
+  const [last] = await db.select({ at: activity.at }).from(activity).where(and(eq(activity.ticketId, t.id), inArray(activity.kind, settled))).orderBy(desc(activity.at)).limit(1);
+  const settledAt = last ? last.at.getTime() : -Infinity;
+  const [pending] = await db.select({ at: activity.at }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_PRIORITY_PENDING_KIND))).orderBy(desc(activity.at)).limit(1);
+  if (pending && pending.at.getTime() > settledAt) return pending.at;
+  // Sorts strictly after any settlement even on a pinned test clock.
+  const when = new Date(last ? Math.max(at.getTime(), last.at.getTime() + 1) : at.getTime());
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: OVERLAP_PRIORITY_PENDING_KIND, summary: "Re-checking the same-files hold after it was marked urgent or as a live fix", at: when }).catch(() => undefined);
+  return when;
+}
 
 export type ReconsiderOutcome = "not_held" | "held" | "retry" | "lifted";
 export type ReconsiderResult = {
@@ -428,10 +446,12 @@ export type ReconsiderResult = {
 export async function reconsiderOverlapHold(db: Db, ticketId: string, o: { trial?: TrialRunners; now?: () => Date } = {}): Promise<ReconsiderResult> {
   try {
     const now = o.now ?? (() => new Date());
-    const [t] = await db.select({ companyId: tickets.companyId, systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
+    const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId, systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
     if (!t || t.systemState !== "review" || !t.reviewHeldAt) return { outcome: "not_held" };
     const before = await heldBeforeReviewBy(db, ticketId);
     if (!before.length) return { outcome: "not_held" };
+    const pendingAt = await notePriorityRecheck(db, t, now());
+    const settledAt = (base: Date) => new Date(Math.max(base.getTime(), pendingAt.getTime() + 1));
     const r = await overlapHold(db, ticketId, { now, ...(o.trial ? { trial: o.trial } : {}) });
     // No answer or a server error: nothing is lifted; the hold stays and the sweep tries again.
     if (r.tested === "unavailable" || r.tested === "error") return { outcome: "retry", tested: r.tested };
@@ -440,7 +460,7 @@ export async function reconsiderOverlapHold(db: Db, ticketId: string, o: { trial
     // A same-files hold still stands (for example the ticket ahead is urgent too, or its branch could not be read).
     const after = await heldBeforeReviewBy(db, ticketId);
     if (after.length) {
-      const at = now();
+      const at = settledAt(now());
       // A real answer was given and the hold still stands (for example the ticket ahead is urgent too). Record it so
       // the sweep retries only a hold whose trial merge got no answer, not this one every minute.
       await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_PRIORITY_HELD_KIND, summary: `Still held after being marked urgent or as a live fix: waits on ${list(after.map(name))}`, detail: { blockerIds: after.map((b) => b.id) }, at }).catch(() => undefined);
@@ -487,10 +507,19 @@ export async function reconsiderOverlapHold(db: Db, ticketId: string, o: { trial
 }
 
 /**
- * BOS-4743: held tickets that are urgent or a live fix, for the sweep to re-check when a trial merge gave no answer.
- * Oldest hold first; bounded per pass so one slow runner never holds the sweep.
+ * BOS-4743: held tickets that are urgent or a live fix and still need their same-files hold re-checked. Oldest hold
+ * first, bounded per pass so one slow runner never holds the sweep. A ticket with no settled (held/released) row since
+ * its hold, or with a pending re-check newer than its latest settlement, is picked up: that covers a restart between the
+ * mark and the answer, a server error, an unavailable row throttled for an hour, a repeat mark after an answer, and
+ * Boss Man's own crowded-blocker mark. Only companies with a connected trial-capable runner are asked, so an offline
+ * company can't starve the others.
  */
-export async function heldPriorityTickets(db: Db, limit = 3): Promise<string[]> {
+export async function heldPriorityTickets(db: Db, trial: TrialRunners, limit = 3): Promise<string[]> {
+  const runnerRows = await db.select({ id: runners.id, companyId: runners.companyId }).from(runners);
+  const connected = new Set(
+    runnerRows.filter((r) => trial.isConnected(r.id) && (trial.can(r.id, "trial-merge") || trial.can(r.id, "merge-conflicts"))).map((r) => r.companyId),
+  );
+  if (!connected.size) return [];
   const rows = await db
     .select({ id: tickets.id })
     .from(tickets)
@@ -500,19 +529,27 @@ export async function heldPriorityTickets(db: Db, limit = 3): Promise<string[]> 
         isNotNull(tickets.reviewHeldAt),
         isNull(tickets.mergedAt),
         isNull(tickets.checkHoldAt),
+        inArray(tickets.companyId, [...connected]),
         or(eq(tickets.urgent, true), sql`coalesce(trim(${tickets.fixesLive}), '') <> ''`),
-        // Only one whose latest re-check got no answer (overlapHold logs that): a real answer that keeps the hold, or
-        // lifts it, is recorded after it and stops the retry.
-        sql`exists (select 1 from "activity" a where a."ticket_id" = ${tickets.id} and a."kind" = ${OVERLAP_TRIAL_UNAVAILABLE_KIND})
-          and not exists (
-            select 1 from "activity" a2
-            where a2."ticket_id" = ${tickets.id}
-              and a2."kind" in (${OVERLAP_PRIORITY_HELD_KIND}, ${OVERLAP_PRIORITY_RELEASED_KIND})
-              and a2."at" >= (
-                select max(a3."at") from "activity" a3
-                where a3."ticket_id" = ${tickets.id} and a3."kind" = ${OVERLAP_TRIAL_UNAVAILABLE_KIND}
+        sql`(
+          not exists (
+            select 1 from "activity" s
+            where s."ticket_id" = ${tickets.id}
+              and s."kind" in (${OVERLAP_PRIORITY_HELD_KIND}, ${OVERLAP_PRIORITY_RELEASED_KIND})
+              and s."at" >= ${tickets.reviewHeldAt}
+          )
+          or exists (
+            select 1 from "activity" p
+            where p."ticket_id" = ${tickets.id}
+              and p."kind" = ${OVERLAP_PRIORITY_PENDING_KIND}
+              and p."at" > coalesce(
+                (select max(s2."at") from "activity" s2
+                 where s2."ticket_id" = ${tickets.id}
+                   and s2."kind" in (${OVERLAP_PRIORITY_HELD_KIND}, ${OVERLAP_PRIORITY_RELEASED_KIND})),
+                ${tickets.reviewHeldAt}
               )
-          )`,
+          )
+        )`,
       ),
     )
     .orderBy(asc(tickets.reviewHeldAt), asc(tickets.id))
