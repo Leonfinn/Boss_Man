@@ -105,7 +105,8 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
     throw went;
   }
   reportAnswered();
-  reportSlow(Date.now() - started);
+  // A write may legitimately take a long time (a company delete purges folders): the stall banner is for reads.
+  if (readOnly(init)) reportSlow(Date.now() - started);
   const text = await res.text();
   let data: Record<string, unknown> = {};
   try {

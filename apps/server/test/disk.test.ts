@@ -397,6 +397,23 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect((await c.db.select().from(companies).where(eq(companies.id, other.id)))[0]!.diskCapBytes).toBeNull();
   });
 
+  // BOS-4305: a clean-up pass never deletes the copy of a ticket with a run still going, however long it has been done;
+  // the first pass after the run ends does.
+  it("keeps a long-done ticket's workspace while a run is going on it (BOS-4305)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Long done, still running");
+    await c.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
+    c.advance(8 * DAY);
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, ticketId: t.id, startedAt: new Date() });
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toEqual([]);
+
+    await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, runId));
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: t.id }]);
+  });
+
   // BOS-4051: each ticket's kept scratch size is kept with the report, and all scratch over 30 GiB raises the disk alert card naming
   // the two biggest tickets by title, once a day, without releasing or deleting a live ticket's folder.
   it("keeps each ticket's scratch size, and all scratch over 30 GiB raises the disk alert card naming the two biggest tickets", async () => {

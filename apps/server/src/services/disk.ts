@@ -93,20 +93,21 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         const value = { totalBytes: report.totalBytes, at: at.toISOString() };
         await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
       }
+      // BOS-3938, BOS-4305: a ticket with a run still going, of any kind, keeps its copy, whatever else is true of it:
+      // deleting it would break the run's working folder. The next hourly pass frees it.
+      const busy = await withOpenRun(ids);
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
       const mergedCutoff = now().getTime() - limits.mergedGraceMs;
-      // BOS-3938: tickets with a run still going keep their copy, whatever else is true of them. Only a runner that sends
-      // storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a quiet ticket's scratch during the
-      // release itself, so a report without it frees no merged copy.
+      // BOS-3938: only a runner that sends storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a
+      // quiet ticket's scratch during the release itself, so a report without it frees no merged copy.
       const runnerKeepsScratch = report.storeBytes !== undefined;
-      const mergedIds = limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
-      const busy = await withOpenRun(mergedIds);
-      const mergedFree = new Set(mergedIds.filter((id) => !busy.has(id)));
+      const mergedFree = new Set(limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : []);
       const released: string[] = [];
       for (const w of report.tickets) {
         const t = byId.get(w.ticketId);
         // A ticket of another company is never touched: the report doesn't get to choose.
         if (t && t.companyId !== runner.companyId) continue;
+        if (busy.has(w.ticketId)) continue;
         const long = t && t.state === "done" && t.lastActivityAt.getTime() < cutoff;
         if (t && !long && !mergedFree.has(w.ticketId)) continue;
         // Only a watching ticket still needs its scratch.

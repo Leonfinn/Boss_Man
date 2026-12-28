@@ -1,5 +1,5 @@
 {
-  "id": "16500bbe-fac5-44b9-94cb-2bb3c7a0dbb7",
+  "id": "c45d6bdb-8063-4d68-8ca1-96ef1f515c9b",
   "prevId": "14be4a24-f8ae-44f5-904e-1ba97dc84a06",
   "version": "7",
   "dialect": "postgresql",
@@ -71,6 +71,21 @@
             },
             {
               "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_ticket": {
+          "name": "activity_ticket",
+          "columns": [
+            {
+              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2981,7 +2996,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "project_id": {
           "name": "project_id",
@@ -3153,7 +3168,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -11231,12 +11246,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "disk_tickets": {
-          "name": "disk_tickets",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "addons": {
           "name": "addons",
           "type": "jsonb",
@@ -11597,6 +11606,21 @@
             },
             {
               "expression": "ended_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runs_run_ticket": {
+          "name": "runs_run_ticket",
+          "columns": [
+            {
+              "expression": "run_ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -15000,6 +15024,21 @@
           "columns": [
             {
               "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "wakes_ticket": {
+          "name": "wakes_ticket",
+          "columns": [
+            {
+              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
