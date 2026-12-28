@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { nearTests, relatedTestCount, relatedTests } from "./related-tests-count.mjs";
+import { nearTests, packageWideFiles, relatedTestCount, relatedTests } from "./related-tests-count.mjs";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "related-tests-count.mjs");
 
@@ -97,6 +97,41 @@ test("the command line prints the count, or with --near the uncapped count then 
     assert.equal(near.stdout, "1\ntest/leaf.test.ts\n");
     // No package dir: usage, exit 2.
     assert.equal(run([]).status, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("BOS-5015: vite/vitest config and configured setupFiles/globalSetup count every test in the package", () => {
+  const root = fixture();
+  const w = (f, text) => {
+    mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+    writeFileSync(path.join(root, f), text);
+  };
+  try {
+    w("vite.config.ts", 'import { helper } from "./build-helper";\nexport default { test: { setupFiles: ["./test/setup.ts"], globalSetup: ["test/global.ts"] }, helper };\n');
+    w("vitest.config.ts", 'import viteConfig from "./vite.config";\nexport default viteConfig;\n');
+    w("build-helper.ts", "export const helper = 1;\n");
+    w("test/setup-dep.ts", "export const dep = 1;\n");
+    w("test/setup.ts", 'import { dep } from "./setup-dep";\nimport type { leaf } from "../src/leaf";\nexport const s = dep;\n');
+    w("test/global.ts", "export default function () {}\n");
+    w("test/setup-unit.test.ts", 'import { s } from "./setup";\nexport const x = s;\n');
+
+    const total = relatedTests(root, ["vite.config.ts"]).length;
+    assert.equal(total, 13, "all 13 test files in the fixture");
+    assert.equal(relatedTestCount(root, ["vitest.config.ts"]), total);
+    assert.equal(relatedTestCount(root, ["build-helper.ts"]), total);
+    assert.equal(relatedTestCount(root, ["test/setup.ts"]), total);
+    assert.equal(relatedTestCount(root, ["test/setup-dep.ts"]), total);
+    assert.equal(relatedTestCount(root, ["test/global.ts"]), total);
+    // Type-only import in setup.ts does not pull src/leaf.ts into packageWideFiles (so it stays well under the whole suite).
+    assert.ok(!packageWideFiles(root).has(path.resolve(root, "src/leaf.ts")));
+    assert.ok(relatedTestCount(root, ["src/leaf.ts"]) < total);
+    // nearTests still picks only the branch's own test and direct importers, never the whole suite.
+    assert.deepEqual(nearTests(root, ["vite.config.ts", "test/setup.ts", "test/setup-unit.test.ts"]), {
+      files: ["test/setup-unit.test.ts"],
+      total: 1,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

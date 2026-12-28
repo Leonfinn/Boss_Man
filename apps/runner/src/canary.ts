@@ -433,11 +433,19 @@ export async function runCanary(
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
   // BOS-4449 round 2 (Freddy): sampled all through the turn, not once, so a git or a hook the program starts after a step is
-  // seen too. From the run's start until it ends; merged across samples (see mergeProcessLogins).
+  // seen too. Merged across samples (see mergeProcessLogins).
+  // BOS-5026: started once `setup` reports "tools check" (after `initialize` answered and `checkPrograms` confirmed the
+  // pre-exec /bin/sh and /usr/bin/perl fence wrappers have exec'd into the execute-only adapter, and before `session/new`
+  // opens the session or any agent command can run), so a tick never catches Boss Man's own pre-exec wrappers. Some
+  // adapters (such as Codex) start the agent program and short-lived start-up helpers during `initialize`; anything still
+  // alive at "tools check" is caught by the initial sample, and `samplerStarted` ensures a missed start fails the check.
   let procSnapshot: ProcessLogins | null = null;
   let nodes: RunNodes | null = null;
+  let done = false;
+  let samplerStarted = false;
+  let sampler: ReturnType<typeof setInterval> | null = null;
   let hookMarked = false;
-  const sampleProcs = () => {
+  const sampleNow = () => {
     procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
     // BOS-4627 (Freddy round 1): release the hardened canary hook as soon as the sampler has actually seen it,
     // rather than tying hook lifetime to a fixed sleep.
@@ -451,7 +459,12 @@ export async function runCanary(
       }
     }
   };
-  const sampler = hardened ? setInterval(sampleProcs, 100) : null;
+  const stopSampler = () => {
+    done = true;
+    if (!sampler) return;
+    clearInterval(sampler);
+    sampler = null;
+  };
   const manager: SessionManager = new SessionManager({
     // Nothing listens here: the session has to carry on without Boss Man's tools.
     mcpUrl: `${model.url}/mcp`,
@@ -461,6 +474,17 @@ export async function runCanary(
     ...(stdioTool && kind === "codex" ? { extraMcpServers: [{ name: CANARY_STDIO_TOOL, command: stdioTool.command, args: stdioTool.args, env: [] }] } : {}),
     // BOS-4449: the image's hardened launch and start-up check (from BOSSMAN_HARDENED_PROGRAMS unless a test says otherwise).
     ...(opts.programLaunch !== undefined ? { programLaunch: opts.programLaunch } : {}),
+    ...(hardened
+      ? {
+          setup: (_runId, step) => {
+            if (step === "tools check" && !sampler && !done) {
+              sampleNow();
+              sampler = setInterval(sampleNow, 100);
+              samplerStarted = true;
+            }
+          },
+        }
+      : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
     resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
     reviewed: standingFilesReviewed(cwd),
@@ -471,14 +495,17 @@ export async function runCanary(
       // the program, its helpers, tool servers and hooks it started) is listed from the runner's side, and each environment
       // the runner can read is looked at for the model login names (names only). The command itself is the probe's part.
       if (e.type === "run.permission_request" && !nodes) {
-        sampleProcs();
+        sampleNow();
         // BOS-4449 (Jane, round 1): every Node process of the run must have been started with --disable-sigusr1, so no
         // command can open its debugger with SIGUSR1. The real signal would end the adapter (and so this run); that the
         // switch works on the image's Node is image-tests.sh hardened's part.
         nodes = runNodesWithSwitch(manager);
       }
       if (e.type === "run.permission_request") manager.handle({ type: "permission.decide", runId: e.runId, requestId: e.requestId, verdict: "allow" });
-      if (e.type === "run.ended") finish();
+      if (e.type === "run.ended") {
+        stopSampler();
+        finish();
+      }
     },
   });
   const runId = randomUUID();
@@ -487,8 +514,8 @@ export async function runCanary(
   manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
+  stopSampler();
   if (timedOut) manager.shutdown();
-  if (sampler) clearInterval(sampler);
 
   const text = events
     .map((e) => (e.type === "run.update" ? (e.update as { kind?: string; text?: string }) : null))
@@ -533,7 +560,7 @@ export async function runCanary(
           // A command walking up from itself reaches the agent program and is refused its environment and its memory.
           programUnreadable: procLines.some((l) => / refused$/.test(l)) && report.some((l) => /^mem \d+ refused$/.test(l)) && !report.some((l) => /^mem \d+ readable$/.test(l)),
           ...(kind === "opencode" ? { ownReadToolRefused: model.selfRead() !== null && !/\b(PATH|HOME)=/.test(model.selfRead()!) } : {}),
-          ...processChecks(kind, procSnapshot, nodes),
+          ...processChecks(kind, procSnapshot, nodes, samplerStarted),
         }
       : {}),
     ...(kind === "claude" ? {} : { projectSettingsIgnored: plantedServer.accepted() + plantedServer.refused() === 0 && !existsSync(plantedRan) }),
@@ -559,12 +586,15 @@ export async function runCanary(
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
   const procs = procSnapshot as ProcessLogins | null;
-  const procReport = procs
-    ? [
-        `processes (sampled through the turn): ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`,
-        `process names seen: ${procs.names.join(" ")}`,
-      ]
-    : [];
+  const procReport = [
+    ...(hardened && !samplerStarted ? ["process sampler: never started"] : []),
+    ...(procs
+      ? [
+          `processes (sampled through the turn): ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`,
+          `process names seen: ${procs.names.join(" ")}`,
+        ]
+      : []),
+  ];
   const n = nodes as RunNodes | null;
   const nodeReport = n ? [`node processes: ${n.nodes}, started without ${NO_SIGNAL_DEBUGGER}: ${n.withoutSwitch.join(" ") || "none"}`] : [];
   return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...hookReport, ...procReport, ...nodeReport] };
@@ -585,11 +615,13 @@ export function processChecks(
   kind: CanaryKind,
   s: ProcessLogins | null,
   n: RunNodes | null,
+  samplerStarted = true,
 ): { noProcessShowsLogin: boolean; signalDebuggerOff: boolean; projectProcessesSeen: boolean } {
   return {
-    noProcessShowsLogin: !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
+    noProcessShowsLogin: samplerStarted && !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
     signalDebuggerOff: !!n && n.withoutSwitch.length === 0 && (kind === "opencode" || n.nodes > 0),
     projectProcessesSeen:
+      samplerStarted &&
       !!s &&
       canaryProjectNames(kind).every((name) => s.names.includes(name)) &&
       // BOS-4417: managed settings disable all non-managed Claude hooks, so the project's PreToolUse hook must not run.
