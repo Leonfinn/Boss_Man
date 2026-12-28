@@ -10,12 +10,13 @@ import { heldSummary, heldText, inLineOf, pausedSlotsText, pausedSummary, paused
 import { effectiveRecommendation, figureText, whyUnderRecommended } from "@boss-man/shared";
 import { inForceHeadline, inForceReason, type LimitInForce } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
+import { plainText } from "./MessageText";
 
 export const NEEDS_YOU_MAX = 3;
 
 /** BOS-4479: the one-line title a Dashboard Needs you row shows: the question's first line and first sentence. */
 export function shortTitle(question: string): string {
-  const line = (question.split(/\r?\n/).find((l) => l.trim()) ?? "").replace(/\s+/g, " ").trim();
+  const line = (plainText(question).split(/\r?\n/).find((l) => l.trim()) ?? "").replace(/\s+/g, " ").trim();
   return line.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? line;
 }
 
@@ -285,9 +286,9 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
             return (
               <li key={d.id} className="dash-needs-item">
                 <span className="tag amber">{k.tag}</span>
-                <a className="dash-needs-title" href={`#/decisions/${d.id}`} title={d.question}>{shortTitle(d.question)}</a>
+                <a className="dash-needs-title" href={`#/decisions/${d.id}`} title={plainText(d.question)}>{shortTitle(d.question)}</a>
                 <small className="muted">{small}</small>
-                <a className="btn primary dash-needs-btn" href={`#/decisions/${d.id}`} aria-label={`${k.button}: ${d.question}`}>{k.button}</a>
+                <a className="btn primary dash-needs-btn" href={`#/decisions/${d.id}`} aria-label={`${k.button}: ${plainText(d.question)}`}>{k.button}</a>
               </li>
             );
           })}

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { charactersReread, commandReadWork, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
+import { unreadableCommandRefusal } from "../src/unreadable-command.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
 const destroys = (c: string | string[]) => commandRisks(c).some((r) => r.kind === "destroys");
@@ -2810,12 +2811,25 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     [`python3 -c 'import subprocess; subprocess.run(["git", "pu"+"sh", "origin", "feat"])'`, "runs python3 code that pushes or publishes"],
     [`node -e 'const c = "git push origin main"'`, "runs node code that pushes or publishes"],
     [`node -e 'require("child_process").execSync("git push origin feat")'`, "runs node code that pushes or publishes"],
+    [`node -e 'console.log(process.env.BOSSMAN_SCRATCH); require("child_process").execSync("git push origin feat")'`, "runs node code that pushes or publishes"],
     [`git push origin feat`, "pushes to a remote (git push)"],
   ] as const)("keeps push label, Allow suggestion and CEO push-routing for ordinary push %j (Criterion 3)", (c, why) => {
     expect(commandRisks(c), c).toEqual([expect.objectContaining({ kind: "pushes", why })]);
     expect(recommendedVerdict(exec(c)), c).toBe("allow");
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
     expect(evaluatePermission(exec(c), pushesToCeo), c).toMatchObject({ outcome: "ceo", rule: "Pushes go to the CEO" });
+  });
+
+  it("keeps BOS-4875 hidden secret reads on the owner route when mixed with a shell variable (BOS-5036 interaction)", () => {
+    const c = `node -e "const g=globalThis; let k='pro'; k+='cess'; console.log(typeof g[k], '$D')"`;
+    const risks = commandRisks(c);
+    expect(risks).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
+    ]);
+    expect(risks[0]?.unreadable).toBeUndefined();
+    expect(unreadableCommandRefusal(c)).toBeNull();
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+    expect(recommendedVerdict(exec(c))).toBe("deny");
   });
 
   it.each([

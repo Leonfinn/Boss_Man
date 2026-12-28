@@ -6,7 +6,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { and, asc, eq, lte } from "drizzle-orm";
-import { isPrivateAddress } from "@boss-man/shared";
+import { isPrivateAddress, linkWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { alertDestinations, alertRetries } from "../db/schema.js";
 import { appUrl } from "./notifications.js";
@@ -30,10 +30,11 @@ const slackEscape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;"
 
 /** The request body for each destination type. Slack: title in bold, one line, a link. Discord: the same in its markup. */
 export function formatBody(type: DestinationType, p: AlertPayload): unknown {
-  const one = clip(p.text.replace(/\s+/g, " ").trim(), 300);
+  const words = linkWords(p.text);
+  const one = clip(words.replace(/\s+/g, " ").trim(), 300);
   if (type === "slack") return { text: [`*${slackEscape(clip(p.title, 150))}*`, slackEscape(one), ...(p.url ? [`<${p.url}|Open in Boss Man>`] : [])].filter(Boolean).join("\n") };
   if (type === "discord") return { content: clip([`**${clip(p.title, 150).replace(/[*_`~|>]/g, "")}**`, one,...(p.url ? [`<${p.url}>`] : [])].filter(Boolean).join("\n"), 1900), allowed_mentions: { parse: [] } };
-  return { kind: p.kind, title: p.title, text: p.text, url: p.url, at: p.at };
+  return { kind: p.kind, title: p.title, text: words, url: p.url, at: p.at };
 }
 
 /**

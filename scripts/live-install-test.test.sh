@@ -79,12 +79,12 @@ env -u GITHUB_ACTIONS -u LIVE_INSTALL_THROWAWAY PATH="$T/bin:$PATH" LIVE_INSTALL
 # 4. A page with no install command fails, and says so.
 printf '<html><body><pre><code>sudo apt-get update</code></pre></body></html>' > "$T/site/guides/install-on-linux"
 run nocommand
-[ "$?" = 1 ] && [ "$(jq -r .result "$T/nocommand/result.json")" = fail ] && jq -r .reason "$T/nocommand/result.json" | grep -q "no install command" && ok "a page with no install command fails (exit 1, reason in result.json)" || bad "no-command page: $(cat "$T/nocommand.out")"
+[ "$?" = 1 ] && [ "$(jq -r .result "$T/nocommand/result.json")" = fail ] && jq -r .reason "$T/nocommand/result.json" | grep "no install command" >/dev/null && ok "a page with no install command fails (exit 1, reason in result.json)" || bad "no-command page: $(cat "$T/nocommand.out")"
 
 # 5. A page the site does not have fails.
 rm -f "$T/site/guides/install-on-linux"
 run nopage
-[ "$?" = 1 ] && jq -r .reason "$T/nopage/result.json" | grep -q "could not read the live page" && ok "a page that cannot be read fails" || bad "missing page: $(cat "$T/nopage.out")"
+[ "$?" = 1 ] && jq -r .reason "$T/nopage/result.json" | grep "could not read the live page" >/dev/null && ok "a page that cannot be read fails" || bad "missing page: $(cat "$T/nopage.out")"
 
 # 6. The pasted commands run as shown (the one with a question on a terminal, and the one with --host) and the server answers.
 cat > "$T/site/guides/install-on-linux" <<EOF
@@ -114,7 +114,7 @@ cat > "$T/site/guides/install-on-linux" <<EOF
 </body></html>
 EOF
 run notfound
-[ "$?" = 1 ] && grep -q "exit code 22" "$T/notfound/output-1.log" && jq -r .reason "$T/notfound/result.json" | grep -q "did not install a healthy Boss Man" && ok "a command whose download is a 404 fails the run (the BOS-4137 case)" || bad "404 case: $(cat "$T/notfound.out")"
+[ "$?" = 1 ] && grep -q "exit code 22" "$T/notfound/output-1.log" && jq -r .reason "$T/notfound/result.json" | grep "did not install a healthy Boss Man" >/dev/null && ok "a command whose download is a 404 fails the run (the BOS-4137 case)" || bad "404 case: $(cat "$T/notfound.out")"
 cat > "$T/site/guides/install-on-linux" <<EOF
 <html><body>
 <pre><code>curl -fsSL &quot;$base/install-images.sh&quot; | bash</code></pre>
@@ -125,7 +125,7 @@ EOF
 # 7. A command that stops part-way fails, with its output kept.
 : > "$T/site/fail-install"
 run stops
-[ "$?" = 1 ] && grep -q "the fake install fails" "$T/stops/output-1.log" && jq -r .reason "$T/stops/result.json" | grep -q "did not install a healthy Boss Man" && ok "a command that stops fails the run and its output is kept" || bad "stopping command: $(cat "$T/stops.out")"
+[ "$?" = 1 ] && grep -q "the fake install fails" "$T/stops/output-1.log" && jq -r .reason "$T/stops/result.json" | grep "did not install a healthy Boss Man" >/dev/null && ok "a command that stops fails the run and its output is kept" || bad "stopping command: $(cat "$T/stops.out")"
 rm -f "$T/site/fail-install"
 
 # 7b. GitHub's API limit on try 1 is retried; a real failure on try 2 is the finding and is not retried a third time.
@@ -145,7 +145,7 @@ rm -f "$T/site/unhealthy"
 
 # 9. The size ceiling is a failure, not a quiet cost.
 run big LIVE_INSTALL_OUT_MAX_KB=1
-[ "$?" = 1 ] && jq -r .reason "$T/big/result.json" | grep -q "ceiling" && ok "an output folder over its size ceiling fails the run" || bad "ceiling: $(cat "$T/big.out")"
+[ "$?" = 1 ] && jq -r .reason "$T/big/result.json" | grep "ceiling" >/dev/null && ok "an output folder over its size ceiling fails the run" || bad "ceiling: $(cat "$T/big.out")"
 
 # 10. The hourly check's key (BOS-4139): the same while the website is unchanged, new after a publish or a changed command.
 published_key() { env LIVE_INSTALL_SITE_URL="$base" scripts/live-install-published-key.sh 2>"$T/key.err"; }

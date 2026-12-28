@@ -6,6 +6,7 @@ import { z } from "zod";
 import { commandRisks, DESTRUCTIVE, isInlineSecretReadRisk, matchesDestructive, matchesNonDeleteDestructive, printsEnvironment, PUSHING, readCommandRisks, type Risk } from "./destructive.js";
 import { ENV_PRINT_RULE } from "./env-print.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
+import { PROTECTED_FILE_RULE, writesProtectedFile } from "./protected-files.js";
 import { isBenignInlineOnly } from "./inline-code.js";
 
 export type PolicyOutcome = "allow" | "deny" | "ceo" | "owner";
@@ -45,6 +46,8 @@ export type PolicyMatch = {
   pushing?: boolean;
   /** Only matches a call to one of Boss Man's own tools that isn't a command (isBossmanCall). Built-in rule only. */
   bossmanCall?: boolean;
+  /** STOPGAP (BOS-4417, retired by DR-095 ticket 2): matches readable writes to Protected permission/hook/startup files. Built-in rule only. */
+  protectedFileWrite?: boolean;
 };
 
 export type PolicyRuleSpec = { name: string; match: PolicyMatch; outcome: PolicyOutcome };
@@ -132,6 +135,9 @@ export const BUILTIN_GUARDS: PolicyRuleSpec[] = [
   { name: "Pushing and publishing go to the owner", match: { pushing: true }, outcome: "owner" },
   // Plain rm, unlink and rmdir aren't "destructive", but of a check slot or another run's folder they are (BOS-1545): the CEO decides.
   { name: RESERVED_TMP_REMOVAL_RULE, match: { kinds: ["execute"], reservedTmpRemoval: true }, outcome: "ceo" },
+  // STOPGAP (BOS-4417, retired by DR-095 ticket 2's reachOf): readable writes to harness settings/hooks, git config/hooks,
+  // ~/.gitconfig or shell start-up files go to that company's CEO first, never silently.
+  { name: PROTECTED_FILE_RULE, match: { protectedFileWrite: true }, outcome: "ceo" },
 ];
 
 /** Table row 6: the built-in allows. Never reached by a request a guard caught, and company routing rules never apply to them. */
@@ -362,7 +368,8 @@ export function matches(rule: PolicyMatch, info: PermissionInfo, cache?: MatchCa
     if (!info.title || !re || !re.test(info.title)) return false;
   }
   if (rule.bossmanCall && !isBossmanCall(info)) return false;
-  return Boolean(rule.kinds || rule.commandPattern || rule.titlePattern || rule.scratchOnly || rule.destructive || rule.pushing || rule.bossmanCall || rule.reservedTmpRemoval || rule.inlineCodeOnly);
+  if (rule.protectedFileWrite && !writesProtectedFile(info)) return false;
+  return Boolean(rule.kinds || rule.commandPattern || rule.titlePattern || rule.scratchOnly || rule.destructive || rule.pushing || rule.bossmanCall || rule.reservedTmpRemoval || rule.protectedFileWrite || rule.inlineCodeOnly);
 }
 
 /**
@@ -545,9 +552,9 @@ export function decidePermission(info: PermissionInfo, rules: PolicyRuleSpec[], 
   // Row 4: company deny rules.
   const deny = rules.find((r) => r.outcome === "deny" && matches(r.match, info, cache, true));
   if (deny) return { outcome: "deny", rule: deny.name, row: 4 };
-  // Rows 5 and 7 share the owner's order: the first company allow or routing rule that matches decides, so "ask me for ^x__delete" above "allow ^x__" still asks. A guarded request is lifted only by the owner's /tmp-only switch, which checks every path itself.
+  // Rows 5 and 7 share the owner's order: the first company allow or routing rule that matches decides, so "ask me for ^x__delete" above "allow ^x__" still asks. A guarded request is lifted only by the owner's /tmp-only switch, which checks every path itself (never for Protected file writes).
   const isRoute = (r: PolicyRuleSpec) => r.outcome === "ceo" || r.outcome === "owner";
-  const first = rules.find((r) => ((r.outcome === "allow" && (!guard || r.match.scratchOnly)) || isRoute(r)) && matches(r.match, info, cache));
+  const first = rules.find((r) => ((r.outcome === "allow" && (!guard || (r.match.scratchOnly && !guard.match.protectedFileWrite))) || isRoute(r)) && matches(r.match, info, cache));
   if (first && first.outcome === "allow") return { outcome: "allow", rule: first.name, row: 5 };
   // Row 7 may change who is asked about a guarded request, never turn it into an allow.
   // BOS-1453: a cleanup that only deletes plain entries directly in /tmp is allowed by the rules, with no card. On unless the company turned it off;
@@ -594,6 +601,8 @@ const vouched = (s: string) => WORKSPACE_DELETE.test(s) || TEMP_DELETE.test(s) |
  * (mkfs, dd, docker rm, force push, zfs destroy, shred). It only picks the suggested button.
  */
 export function recommendedVerdict(info: PermissionInfo): "allow" | "deny" {
+  // BOS-4417: writing to Protected permission, hook, git config or shell start-up files is always recommended Deny.
+  if (writesProtectedFile(info)) return "deny";
   const cmd = commandOf(info.rawInput) ?? info.title ?? "";
   const found = risksOf(info).filter((r) => r.kind === "destroys");
   // Temp cleanup is Allow whatever else is in it: cleanupScope already refuses shred, pushes and other destructive words,
