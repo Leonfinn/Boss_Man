@@ -125,6 +125,21 @@ describe("the old updater left by a hand-over", () => {
     expect(s.daemon.find("updater-old")).toBeUndefined();
     expect(await removeStoppedOldUpdater(s.deps)).toBe("skipped");
   });
+
+  test("straight after a take-over, it is waited for and then removed", async () => {
+    const s = await withUpdater();
+    const old = s.daemon.addPlain("updater-old", { "boss-man.install": "test" }, IMAGE);
+    let now = 0;
+    const clock = {
+      now: () => now,
+      sleep: async (ms: number) => {
+        now += ms;
+        old.running = false;
+      },
+    };
+    expect(await removeStoppedOldUpdater({ ...s.deps, clock }, { waitForOld: true })).toBe("removed");
+    expect(s.daemon.find("updater-old")).toBeUndefined();
+  });
 });
 
 describe("converge(): Compose started an older updater", () => {

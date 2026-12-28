@@ -338,10 +338,14 @@ export async function hasOwnName(d: Pick<MoveDeps, "cfg" | "docker">, hostname: 
   return !!holder && holder.Id.startsWith(hostname);
 }
 
-/** Compose counts a stopped `<name>-old` as a second updater, so it goes once it has exited. Never stops a running one. */
-export async function removeStoppedOldUpdater(d: Pick<MoveDeps, "cfg" | "docker">): Promise<"skipped" | "removed" | "failed"> {
+/**
+ * Compose counts a stopped `<name>-old` as a second updater, and `up -d` then removes the new one and keeps the old, so it goes
+ * once it has exited. Never stops a running one.
+ */
+export async function removeStoppedOldUpdater(d: Pick<MoveDeps, "cfg" | "docker" | "clock">, opts: { waitForOld?: boolean } = {}): Promise<"skipped" | "removed" | "failed"> {
   const sw = d.cfg.swap;
   if (!sw) return "skipped";
+  if (opts.waitForOld) await waitForOldUpdaterExit(d);
   const oldName = `${sw.selfName}${OLD_SUFFIX}`;
   try {
     const info = await d.docker.inspectOurs(oldName);

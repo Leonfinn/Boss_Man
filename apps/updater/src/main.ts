@@ -69,6 +69,8 @@ async function main() {
     if (!(await callHandover({ ...cfg, swap: sw! }, key, s.nextUpdater!, (sw!.handoverCallSeconds - 10) * 1000))) throw new UpdaterError("handover_refused", "The old updater did not hand over, so this one stopped.");
     state.load();
     log("took over from the previous updater");
+    // At once, not after the first settle: until it is gone, `up -d` would remove this updater and keep the old one.
+    await removeStoppedOldUpdater(deps, { waitForOld: true });
   } else if (sw) {
     await docker.remove(`${sw.selfName}${OLD_SUFFIX}`).catch(() => undefined);
   }

@@ -375,11 +375,14 @@ if [ "$fixed" = 0 ] && [ -z "$asked_updater" ] && [ "${PRESS_START_CHECKS:-}" !=
   exit "$fail"
 fi
 moved_forward() { [ "$(updater_digest)" = "$(digest_of updater)" ] && [ -z "$(docker ps -q --filter "name=^$UP-old\$" --filter "name=^$UP-next\$")" ]; }
-# An updater without the fix removes the stopped old one only when it next starts, and compose would start that old one instead.
+# An updater without the fix removes the stopped old one only when it next starts. Compose run while both are there removes the
+# new one and keeps the old, so this waits until the old one is gone.
+no_old_updater() { [ -z "$(docker ps -aq --filter "name=^$UP-old\$")" ]; }
 restart_unfixed() {
   [ "$fixed" = 0 ] || return 0
   say "NOTE: release $to's updater has no BOS-4820 fix, so it is restarted to remove the stopped old updater"
   docker restart "$UP" >"$T/restart.log" 2>&1 || bad "the updater could not be restarted: $(cut -c1-300 "$T/restart.log")"
+  wait_for 120 "the restarted updater did not remove the stopped old updater" no_old_updater
 }
 start_again() { # <which time>
   dc up -d >"$T/up2.log" 2>&1 || { bad "the start command ($1) failed: $(tail -n 1 "$T/up2.log" | cut -c1-300)"; return; }
