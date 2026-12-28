@@ -296,7 +296,10 @@ jobs:
           tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName,publishedAt,isDraft \
             | jq -r --arg v "v$VERSION" '[.[] | select(.isDraft | not)] | (map(select(.tagName == $v)) | first | .publishedAt) as $at
                 | map(select($at != null and .publishedAt < $at)) | sort_by(.publishedAt) | last | .tagName // empty')"
-          if [ -z "$tag" ] || ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -x 'install-images.sh'; then
+          # Read first: a GitHub fault here must fail the step, not look like a release with no updater.
+          assets=""
+          if [ -n "$tag" ]; then assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"; fi
+          if ! grep -qx 'install-images.sh' <<<"$assets"; then
             echo "::notice::No release before v$VERSION has an updater, so there is no Update to press."
             exit 0
           fi

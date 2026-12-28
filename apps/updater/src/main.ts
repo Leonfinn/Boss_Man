@@ -7,7 +7,7 @@ import { converge, firstStart, installPinned, reconcile, relinkServer } from "./
 import { createLogCapsCache, inspectComposeLogCaps } from "./log-caps.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
 import { createUpdaterCoordinator } from "./scheduler.js";
-import { callHandover, healEgress, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
+import { callHandover, healComposeLabels, healEgress, healSelfNetwork, newGate, OLD_SUFFIX, removeStoppedOldUpdater } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, ensureTempFolder, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
@@ -30,6 +30,7 @@ async function main() {
     networks: sw ? [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork, ...(sw.egressNetwork ? [sw.egressNetwork] : [])] : [cfg.network],
     volumes: sw ? [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source) : [],
     socketBind: sw ? `${sw.socketHostPath}:/var/run/docker.sock` : undefined,
+    composeProject: sw?.composeProject,
     launcherVolumes: sw?.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
   });
   const state = stateStore(cfg.stateDir);
@@ -97,6 +98,7 @@ async function main() {
   if (sw) {
     const relinkTried = { done: false };
     const pinnedTried = { done: false };
+    const relabelTried = { done: false };
     coordinator = createUpdaterCoordinator({
       watch,
       initialReady: false,
@@ -106,10 +108,14 @@ async function main() {
           if (atStart) {
             for (const n of await firstStart(deps)) log(n);
             markInitialReady();
-            if (takingOver) await healSelfNetwork(deps, { waitForOld: true });
+            if (takingOver) {
+              await healSelfNetwork(deps, { waitForOld: true });
+              await removeStoppedOldUpdater(deps);
+            }
           } else {
             await healSelfNetwork(deps);
             await healEgress(deps, egressNote);
+            await removeStoppedOldUpdater(deps);
           }
           for (const n of await reconcile(deps)) log(n);
           await converge(deps);
@@ -117,6 +123,8 @@ async function main() {
           for (const n of await installPinned(deps, pinnedTried)) log(n);
           // BOS-2717: a server made before the Install button existed is given its link by itself.
           for (const n of await relinkServer(deps, relinkTried)) log(n);
+          // Last: after a hand-over this process is about to exit.
+          await healComposeLabels(deps, relabelTried);
         } catch (e) {
           log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
         } finally {
