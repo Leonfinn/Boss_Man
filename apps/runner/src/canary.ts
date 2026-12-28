@@ -422,10 +422,13 @@ export async function runCanary(
   // seen too. Merged across samples (see mergeProcessLogins).
   // BOS-5026: started once `setup` reports "tools check" (after `initialize` answered and `checkPrograms` confirmed the
   // pre-exec /bin/sh and /usr/bin/perl fence wrappers have exec'd into the execute-only adapter, and before `session/new`
-  // starts the agent program, tool servers, hooks or commands), so a tick never catches Boss Man's own pre-exec wrappers.
+  // opens the session or any agent command can run), so a tick never catches Boss Man's own pre-exec wrappers. Some
+  // adapters (such as Codex) start the agent program and short-lived start-up helpers during `initialize`; anything still
+  // alive at "tools check" is caught by the initial sample, and `samplerStarted` ensures a missed start fails the check.
   let procSnapshot: ProcessLogins | null = null;
   let nodes: RunNodes | null = null;
   let done = false;
+  let samplerStarted = false;
   let sampler: ReturnType<typeof setInterval> | null = null;
   const sampleNow = () => {
     procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
@@ -451,6 +454,7 @@ export async function runCanary(
             if (step === "tools check" && !sampler && !done) {
               sampleNow();
               sampler = setInterval(sampleNow, 100);
+              samplerStarted = true;
             }
           },
         }
@@ -523,7 +527,7 @@ export async function runCanary(
           // A command walking up from itself reaches the agent program and is refused its environment and its memory.
           programUnreadable: procLines.some((l) => / refused$/.test(l)) && report.some((l) => /^mem \d+ refused$/.test(l)) && !report.some((l) => /^mem \d+ readable$/.test(l)),
           ...(kind === "opencode" ? { ownReadToolRefused: model.selfRead() !== null && !/\b(PATH|HOME)=/.test(model.selfRead()!) } : {}),
-          ...processChecks(kind, procSnapshot, nodes),
+          ...processChecks(kind, procSnapshot, nodes, samplerStarted),
         }
       : {}),
     ...(kind === "claude" ? {} : { projectSettingsIgnored: plantedServer.accepted() + plantedServer.refused() === 0 && !existsSync(plantedRan) }),
@@ -549,12 +553,15 @@ export async function runCanary(
   const failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
   const detail = timedOut ? `timed out after ${timeoutMs} ms; failed: ${failed.join(", ")}` : failed.length ? `failed: ${failed.join(", ")}${end?.error ? ` (${end.error})` : ""}` : "all checks passed";
   const procs = procSnapshot as ProcessLogins | null;
-  const procReport = procs
-    ? [
-        `processes (sampled through the turn): ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`,
-        `process names seen: ${procs.names.join(" ")}`,
-      ]
-    : [];
+  const procReport = [
+    ...(hardened && !samplerStarted ? ["process sampler: never started"] : []),
+    ...(procs
+      ? [
+          `processes (sampled through the turn): ${procs.refused} refused, ${procs.readable} readable, readable with a login name: ${procs.readableWithLogin.map((e) => ((t) => (t ? `${e} (known exception, ${t})` : e))(knownLoginHelper(kind, e))).join(" ") || "none"}`,
+          `process names seen: ${procs.names.join(" ")}`,
+        ]
+      : []),
+  ];
   const n = nodes as RunNodes | null;
   const nodeReport = n ? [`node processes: ${n.nodes}, started without ${NO_SIGNAL_DEBUGGER}: ${n.withoutSwitch.join(" ") || "none"}`] : [];
   return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...procReport, ...nodeReport] };
@@ -575,11 +582,13 @@ export function processChecks(
   kind: CanaryKind,
   s: ProcessLogins | null,
   n: RunNodes | null,
+  samplerStarted = true,
 ): { noProcessShowsLogin: boolean; signalDebuggerOff: boolean; projectProcessesSeen: boolean } {
   return {
-    noProcessShowsLogin: !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
+    noProcessShowsLogin: samplerStarted && !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
     signalDebuggerOff: !!n && n.withoutSwitch.length === 0 && (kind === "opencode" || n.nodes > 0),
     projectProcessesSeen:
+      samplerStarted &&
       !!s &&
       canaryProjectNames(kind).every((name) => s.names.includes(name)) &&
       // BOS-4417: managed settings disable all non-managed Claude hooks, so the project's PreToolUse hook must not run.

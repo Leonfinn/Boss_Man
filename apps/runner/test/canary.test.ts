@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CANARY_HOOK_COMM, CANARY_STDIO_TOOL, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, standingFilesReviewed, startCanaryModel } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { realProc } from "../src/program-check.js";
@@ -107,10 +107,12 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     }
   });
 
-  it("fails on a readable process holding a login, an unswitched Node (Codex's own launcher), or no reading at all", () => {
+  it("fails on a readable process holding a login, an unswitched Node (Codex's own launcher), no reading at all, or a sampler that never started", () => {
     expect(processChecks("codex", procs(3, ["12(codex-helper):OPENAI_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
     expect(processChecks("codex", procs(3), nodes(2, [13])).signalDebuggerOff).toBe(false);
     expect(processChecks("claude", null, null)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: false, projectProcessesSeen: false });
+    expect(processChecks("opencode", procs(1), nodes(0), false)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: true, projectProcessesSeen: false });
+    expect(processChecks("codex", procs(2), nodes(1), false)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: true, projectProcessesSeen: false });
   });
 
   it("fails when the samples never saw the project's tool server, or when a Claude project hook ran despite BOS-4417's lock", () => {
@@ -188,9 +190,10 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
   // fence wrappers exec'd into the execute-only adapter long before the first 100 ms sample. Once BOS-4417 added fenced
   // cleanup before spawn, ticks landed inside that ~17–40 ms window, saw the readable wrapper holding the model login, and
   // failed noProcessShowsLogin intermittently in CI (images arm64). Starting the sampler on setup("tools check") — right after
-  // initialize + checkPrograms verify the adapter itself is refused, and before session/new starts the program — skips only
-  // the pre-exec launcher while still catching any readable process holding a model login afterwards.
-  it("ignores a readable pre-exec launcher wrapper before initialize, while still failing on a readable login leak after startup (BOS-5026)", async () => {
+  // initialize + checkPrograms verify the adapter itself is refused, and before session/new opens the session or any agent
+  // command can run — avoids Boss Man's pre-exec wrappers while still catching any readable process holding a model login
+  // from "tools check" onward, and failing noProcessShowsLogin if the sampler never started.
+  it("ignores a readable pre-exec launcher wrapper before initialize, while failing on a post-startup login leak or a sampler that never started (BOS-5026)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-preexec-"));
     try {
       const execOnlyOpencode = path.join(dir, "opencode");
@@ -244,6 +247,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(clean.checks.sessionStarted, clean.detail).toBe(true);
       expect(clean.checks.noProcessShowsLogin, clean.report?.join(" | ")).toBe(true);
       expect(clean.report?.join("\n")).toContain("readable with a login name: none");
+      expect(clean.report?.join("\n")).not.toContain("process sampler: never started");
 
       const caught = await runCanary({
         agentKind: "opencode",
@@ -254,6 +258,30 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(caught.checks.sessionStarted, caught.detail).toBe(true);
       expect(caught.checks.noProcessShowsLogin, caught.report?.join(" | ")).toBe(false);
       expect(caught.report?.join("\n")).toMatch(/readable with a login name:.*:OPENCODE_CONFIG_CONTENT/);
+
+      // Jane's review catch: if "tools check" never fires so the periodic sampler never starts, run.permission_request still
+      // takes its own snapshot — noProcessShowsLogin must still fail instead of passing on that single snapshot.
+      const proto = SessionManager.prototype as unknown as { setupReport(runId: string, step: string): void };
+      const origSetupReport = proto.setupReport;
+      const spy = vi.spyOn(proto, "setupReport").mockImplementation(function (this: SessionManager, runId: string, step: string) {
+        if (step === "tools check") return;
+        return origSetupReport.call(this, runId, step);
+      });
+      try {
+        const missed = await runCanary({
+          agentKind: "opencode",
+          programLaunch: { privateNode: "/nonexistent/node", opencode: cleanWrapper },
+          baseEnv: { PATH: process.env.PATH },
+          timeoutMs: 30_000,
+        });
+        expect(missed.checks.sessionStarted, missed.detail).toBe(true);
+        expect(missed.checks.permissionAsked, missed.detail).toBe(true);
+        expect(missed.checks.noProcessShowsLogin, missed.report?.join(" | ")).toBe(false);
+        expect(missed.checks.projectProcessesSeen, missed.report?.join(" | ")).toBe(false);
+        expect(missed.report?.join("\n")).toContain("process sampler: never started");
+      } finally {
+        spy.mockRestore();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
