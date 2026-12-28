@@ -230,6 +230,10 @@ describe("the merge gate renumbers a clashing migration (BOS-690)", () => {
 
     it("a branch that changes one of those parts is renumbered and lands, with both sides' changes", async () => {
       const { o, ws, two } = await twoBranches(addColumn("alpha"), (s) => void (linkOf(s).onDelete = "cascade"));
+      // Read the reason first: before the fix this fails with the false "both change the same part of the schema".
+      const prep = await ws.merge(two, "main", "m3", {}, { phase: "prepare" });
+      expect((prep as { why?: string }).why).toBeUndefined();
+      expect(prep.status).toBe("prepared");
       expect(await ws.clash(two, "main")).toEqual({ clashes: false, files: [] });
       expect(await ws.merge(two, "main", "m3")).toMatchObject({ status: "merged", renamed: [{ from: "0004_beta", to: "0005_beta" }] });
       const main = mainCheckout(o);
