@@ -3,9 +3,10 @@ import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite } from "./real-page";
 
-// BOS-5073: the first-task wizard step at 1440 and 390 px in its three states (empty, filled in,
-// added). The real app and styles.css load through Vite; the API answers with fixtures. Skipped,
-// not failed, where no browser or Vite is installed.
+// BOS-5073: the first-task wizard step at 1440 and 390 px in every state Soo reads: empty,
+// filled in (ticked and not ticked), description only, left and come back to, added (ticked and
+// not ticked), failed, and with no project. The real app and styles.css load through Vite; the
+// API answers with fixtures. Skipped, not failed, where no browser or Vite is installed.
 
 const ceo = { id: "a-ceo", companyId: "c1", name: "Maeve", role: "ceo", agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null };
 const company = { id: "c1", name: "Harbour Studio", mission: null, paused: false, ticketPrefix: "HAR", agents: [ceo] };
@@ -27,7 +28,7 @@ const saveShot = async (name: string, page: any) => {
   await page.screenshot({ path: path.join(out, name), fullPage: true });
 };
 
-async function openSetup(width: number, height: number) {
+async function openSetup(width: number, height: number, opts: { projects?: unknown[]; fail?: string } = {}) {
   const page: any = await browser!.newPage({ viewport: { width, height } });
   let added = false;
   const posts: unknown[] = [];
@@ -38,18 +39,20 @@ async function openSetup(width: number, height: number) {
     let body: unknown;
     if (p === "/api/setup-progress") body = method === "PUT" ? {} : { dismissed: false, step: 7, companyId: "c1" };
     else if (p === "/api/companies") body = [company];
-    else if (p === "/api/companies/c1/projects") body = [archived, project];
+    else if (p === "/api/companies/c1/projects") body = opts.projects ?? [archived, project];
     else if (p === "/api/companies/c1/setup-checklist") body = [{ id: "ticket", label: "Write a first ticket", done: added }];
     else if (p === "/api/companies/c1/start-block") body = { items: [], noFunding: [] };
     else if (p === "/api/projects/p1/tickets" && method === "POST") {
       posts.push(JSON.parse(route.request().postData() ?? "{}"));
+      if (opts.fail) return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ message: opts.fail }) }).catch(() => undefined);
       added = true;
       body = { id: "t1" };
     } else body = API[p] ?? {};
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) }).catch(() => undefined);
   });
   await page.goto(`${server!.resolvedUrls.local[0]}#/setup`, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  await page.waitForSelector("#setup-ticket-title", { timeout: 30_000 });
+  if (opts.projects?.length === 0 || (opts.projects?.length === 1 && opts.projects[0] === archived)) await page.getByRole("button", { name: "Go to that step" }).waitFor({ timeout: 30_000 });
+  else await page.waitForSelector("#setup-ticket-title", { timeout: 30_000 });
   return { page, posts };
 }
 
@@ -57,32 +60,95 @@ const primaries = (page: any) => page.locator("button.btn.primary").allInnerText
 
 describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", () => {
   for (const [name, width, height] of [["1440", 1440, 900], ["390", 390, 844]] as const) {
-    it(`shows one main action and saves the three states at ${name} px`, async () => {
+    it(`shows one main action and saves every state at ${name} px`, async () => {
       const { page, posts } = await openSetup(width, height);
       try {
         expect(await page.locator("h1").innerText()).toBe("First task");
-        expect(await page.locator("body").innerText()).toContain("Client reports");
-        expect(await page.locator("body").innerText()).toContain("Maeve");
+        const text = await page.locator("body").innerText();
+        expect(text).toContain("This adds a task to the Board, in your project Client reports.");
+        expect(text).toContain("Give it to Maeve now. They start within a minute or so, if they are free.");
+        expect(text).toContain("The task waits on the Board. Nobody starts it until you give it to someone.");
         expect(await primaries(page)).toEqual(["Skip for now"]);
         await saveShot(`bos5073-empty-${name}.png`, page);
 
         await page.locator("#setup-ticket-title").fill("Draft a proposal");
         await page.locator("#setup-ticket-body").fill("A short proposal for a new client.");
-        await page.locator("input[type='checkbox']").check();
         expect(await primaries(page)).toEqual(["Add this task"]);
-        await saveShot(`bos5073-filled-${name}.png`, page);
+        expect(await page.getByRole("button", { name: "Next without adding it" }).count()).toBe(1);
+        await saveShot(`bos5073-filled-unticked-${name}.png`, page);
+
+        await page.locator("input[type='checkbox']").check();
+        expect(await page.locator("body").innerText()).toContain("Maeve reads the task, plans it and gets it going.");
+        expect(await primaries(page)).toEqual(["Add this task"]);
+        await saveShot(`bos5073-filled-ticked-${name}.png`, page);
+
+        await page.getByRole("button", { name: "Next without adding it" }).click();
+        expect(await page.locator("h1").innerText()).toBe("Before you go");
+        await page.getByRole("button", { name: "Back", exact: true }).click();
+        await page.waitForSelector("#setup-ticket-title", { timeout: 15_000 });
+        expect(await page.locator("#setup-ticket-title").inputValue()).toBe("Draft a proposal");
+        expect(await page.locator("#setup-ticket-body").inputValue()).toBe("A short proposal for a new client.");
+        expect(await page.locator("input[type='checkbox']").isChecked()).toBe(true);
+        expect(await page.locator("body").innerText()).toContain('You haven\'t added this task yet. Press "Add this task" to put it on the Board.');
+        await saveShot(`bos5073-restored-${name}.png`, page);
 
         await page.getByRole("button", { name: "Add this task" }).click();
         await page.getByRole("link", { name: "Open the task" }).waitFor({ timeout: 15_000 });
         expect(posts).toEqual([{ title: "Draft a proposal", body: "A short proposal for a new client.", assigneeAgentId: "a-ceo" }]);
+        expect(await page.locator("body").innerText()).toContain("Added to Client reports and given to Maeve.");
         expect(await primaries(page)).toEqual(["Next: Before you go"]);
-        await saveShot(`bos5073-added-${name}.png`, page);
+        await saveShot(`bos5073-added-ticked-${name}.png`, page);
 
         const scroll = await page.evaluate(() => ({ scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth }));
         expect(scroll.scrollW).toBeLessThanOrEqual(scroll.innerW);
       } finally {
         await page.close();
       }
-    }, 60_000);
+
+      const descOnly = await openSetup(width, height);
+      try {
+        await descOnly.page.locator("#setup-ticket-body").fill("Only a description");
+        expect(await descOnly.page.locator("body").innerText()).toContain("Give the task a title first.");
+        expect(await descOnly.page.getByRole("button", { name: "Add this task" }).isDisabled()).toBe(true);
+        expect(await primaries(descOnly.page)).toEqual(["Add this task"]);
+        await saveShot(`bos5073-description-only-${name}.png`, descOnly.page);
+      } finally {
+        await descOnly.page.close();
+      }
+
+      const unticked = await openSetup(width, height);
+      try {
+        await unticked.page.locator("#setup-ticket-title").fill("No owner yet");
+        await unticked.page.getByRole("button", { name: "Add this task" }).click();
+        await unticked.page.getByRole("link", { name: "Open the task" }).waitFor({ timeout: 15_000 });
+        expect(await unticked.page.locator("body").innerText()).toContain("Added to Client reports. Nobody has it yet: open it and choose who should do it.");
+        await saveShot(`bos5073-added-unticked-${name}.png`, unticked.page);
+      } finally {
+        await unticked.page.close();
+      }
+
+      const failed = await openSetup(width, height, { fail: "That project is archived." });
+      try {
+        await failed.page.locator("#setup-ticket-title").fill("Try this");
+        await failed.page.locator("#setup-ticket-body").fill("Still here");
+        await failed.page.getByRole("button", { name: "Add this task" }).click();
+        await failed.page.getByRole("alert").waitFor({ timeout: 15_000 });
+        expect(await failed.page.getByRole("alert").innerText()).toBe("The task wasn't added: That project is archived. What you typed is still here. Try again.");
+        expect(await failed.page.locator("#setup-ticket-title").inputValue()).toBe("Try this");
+        expect(await primaries(failed.page)).toEqual(["Add this task"]);
+        await saveShot(`bos5073-failed-${name}.png`, failed.page);
+      } finally {
+        await failed.page.close();
+      }
+
+      const none = await openSetup(width, height, { projects: [archived] });
+      try {
+        expect(await none.page.locator("body").innerText()).toContain('A task needs a project to go in. Name one in the "What will your team work on?" step, then come back.');
+        expect(await primaries(none.page)).toEqual(["Go to that step"]);
+        await saveShot(`bos5073-no-project-${name}.png`, none.page);
+      } finally {
+        await none.page.close();
+      }
+    }, 120_000);
   }
 });

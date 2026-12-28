@@ -35,16 +35,18 @@ function primaryButtons() {
   return [...document.querySelectorAll("button.primary")].map((b) => b.textContent?.trim());
 }
 
-function makeStub(opts: { ticketDone?: boolean } = {}) {
+function makeStub(opts: { ticketDone?: boolean; projects?: Project[]; fail?: string; company?: Company } = {}) {
   let done = opts.ticketDone ?? false;
+  const co = opts.company ?? company;
   const posts: Array<{ url: string; body: unknown }> = [];
   stubFetchByUrl({
-    "/api/setup-progress": (_url, init) => (init?.method === "PUT" ? {} : { dismissed: false, step: 7, companyId: "c1" }),
-    "/api/companies/c1/projects": [archived, project],
-    "/api/companies/c1/setup-checklist": () => [{ id: "ticket", label: "Write a first ticket", done }],
-    "/api/companies/c1/start-block": { items: [], noFunding: [] },
-    "/api/projects/p1/tickets": (_url, init) => {
+    "/api/setup-progress": (_url: string, init?: RequestInit) => (init?.method === "PUT" ? {} : { dismissed: false, step: 7, companyId: co.id }),
+    [`/api/companies/${co.id}/projects`]: opts.projects ?? [archived, project],
+    [`/api/companies/${co.id}/setup-checklist`]: () => [{ id: "ticket", label: "Write a first ticket", done }],
+    [`/api/companies/${co.id}/start-block`]: { items: [], noFunding: [] },
+    "/api/projects/p1/tickets": (_url: string, init?: RequestInit) => {
       posts.push({ url: "/api/projects/p1/tickets", body: JSON.parse(String(init?.body)) });
+      if (opts.fail) return new Response(JSON.stringify({ message: opts.fail }), { status: 409, headers: { "content-type": "application/json" } });
       done = true;
       return { id: "t1" };
     },
@@ -68,11 +70,15 @@ describe("setup wizard first task step (BOS-5073)", () => {
     expect(await screen.findByText("Studio 42")).toBeTruthy();
     expect(screen.getByText(/adds a task to the Board, in your project/)).toBeTruthy();
     expect(screen.getByText(/You can skip this and add tasks later from the Board/)).toBeTruthy();
-    expect(screen.getByText(/leave this unticked, the task is added to the Board with nobody assigned/)).toBeTruthy();
-    expect(screen.getByText(/Give it to Priya/)).toBeTruthy();
+    expect(screen.getByText("The task waits on the Board. Nobody starts it until you give it to someone.")).toBeTruthy();
+    expect(screen.getByText("Give it to Priya now. They start within a minute or so, if they are free.")).toBeTruthy();
     expect(screen.queryByText(/A old project/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Add this task" })).toBeNull();
     expect(primaryButtons()).toEqual(["Skip for now"]);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /Give it to Priya/ }));
+    expect(screen.getByText("Priya reads the task, plans it and gets it going.")).toBeTruthy();
+    expect(screen.queryByText("The task waits on the Board. Nobody starts it until you give it to someone.")).toBeNull();
   });
 
   it("makes Add this task the only main action while filled in, and sends the CEO only when ticked", async () => {
@@ -82,6 +88,7 @@ describe("setup wizard first task step (BOS-5073)", () => {
     fireEvent.change(title, { target: { value: "Draft a proposal" } });
     expect(primaryButtons()).toEqual(["Add this task"]);
     expect(screen.getByRole("button", { name: "Add this task" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("button", { name: "Next without adding it" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("checkbox", { name: /Give it to Priya/ }));
     fireEvent.click(screen.getByRole("button", { name: "Add this task" }));
@@ -91,22 +98,26 @@ describe("setup wizard first task step (BOS-5073)", () => {
 
     await screen.findByRole("link", { name: "Open the task" });
     expect(primaryButtons()).toEqual(["Next: Before you go"]);
-    expect(screen.getByText("Added to Studio 42.")).toBeTruthy();
+    expect(screen.getByText("Added to Studio 42 and given to Priya.")).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Second task" } });
+    expect(primaryButtons()).toEqual(["Add this task"]);
+    expect(screen.getByRole("button", { name: "Next without adding it" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Add this task" }));
     await waitFor(() => expect(posts).toHaveLength(2));
     expect(posts[1]!.body).toEqual({ title: "Second task", body: null });
+    await waitFor(() => expect(screen.getByText("Added to Studio 42. Nobody has it yet: open it and choose who should do it.")).toBeTruthy());
   });
 
-  it("pressing Next with a filled-in task that was not added keeps the title, description and tick for Back", async () => {
+  it("pressing Next with a filled-in task that was not added keeps the title, description and tick for Back and says it was not added", async () => {
     makeStub({ ticketDone: true });
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
     fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "Keep this title" } });
     fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Keep this description" } });
     fireEvent.click(screen.getByRole("checkbox", { name: /Give it to Priya/ }));
     expect(primaryButtons()).toEqual(["Add this task"]);
-    fireEvent.click(screen.getByRole("button", { name: "Next: Before you go" }));
+    expect(screen.queryByText(/You haven't added this task yet/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Next without adding it" }));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Before you go");
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("First task");
@@ -114,14 +125,84 @@ describe("setup wizard first task step (BOS-5073)", () => {
     await waitFor(() => expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Keep this description"));
     expect((screen.getByRole("checkbox", { name: /Give it to Priya/ }) as HTMLInputElement).checked).toBe(true);
     expect(primaryButtons()).toEqual(["Add this task"]);
+    expect(screen.getByText('You haven\'t added this task yet. Press "Add this task" to put it on the Board.')).toBeTruthy();
   });
 
-  it("uses any CEO name and leaves out an assignee when the tick is off", async () => {
-    const { posts } = makeStub();
+  it("says what is missing when only a description is typed and keeps Add this task greyed out", async () => {
+    makeStub();
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("Description"), { target: { value: "A description with no title" } });
+    expect(screen.getByText("Give the task a title first.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add this task" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "Next without adding it" })).toBeTruthy();
+    expect(primaryButtons()).toEqual(["Add this task"]);
+  });
+
+  it("gives the full added line with any CEO name and leaves out an assignee when the tick is off", async () => {
+    const renamed: Company = { ...company, agents: [{ ...company.agents[0]!, name: "Maeve" }] };
+    const { posts } = makeStub({ company: renamed });
+    render(<Setup companies={[renamed]} go={() => {}} onChanged={() => {}} />);
     fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "No owner yet" } });
     fireEvent.click(screen.getByRole("button", { name: "Add this task" }));
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]!.body).toEqual({ title: "No owner yet", body: null });
+    await waitFor(() => expect(screen.getByText("Added to Studio 42. Nobody has it yet: open it and choose who should do it.")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Give this one away" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Give it to Maeve/ }));
+    expect(screen.getByText("Maeve reads the task, plans it and gets it going.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add this task" }));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]!.body).toEqual({ title: "Give this one away", body: null, assigneeAgentId: "a1" });
+    await waitFor(() => expect(screen.getByText("Added to Studio 42 and given to Maeve.")).toBeTruthy());
+  });
+
+  it("keeps the typed text and says so when adding fails", async () => {
+    const { posts } = makeStub({ fail: "That project is archived." });
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "Try this" } });
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Still here" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add this task" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("The task wasn't added: That project is archived. What you typed is still here. Try again.");
+    expect(screen.queryByRole("link", { name: "Open the task" })).toBeNull();
+    expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Try this");
+    expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Still here");
+    expect(primaryButtons()).toEqual(["Add this task"]);
+  });
+
+  it("uses the CEO wording when the CEO has the default name and leaves the tick out with no CEO", async () => {
+    const defaultCeo: Company = { ...company, agents: [{ ...company.agents[0]!, name: "CEO" }] };
+    makeStub({ company: defaultCeo });
+    render(<Setup companies={[defaultCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("Give it to the CEO now. They start within a minute or so, if they are free.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: /Give it to the CEO/ }));
+    expect(screen.getByText("The CEO reads the task, plans it and gets it going.")).toBeTruthy();
+    cleanup();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+
+    const noCeo: Company = { ...company, agents: [] };
+    const { posts } = makeStub({ company: noCeo });
+    render(<Setup companies={[noCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "Nobody yet" } });
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByText(/reads the task, plans it/)).toBeNull();
+    expect(screen.queryByText(/The task waits on the Board/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add this task" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+  });
+
+  it("names the project step by its title when there is no active project and offers Go to that step", async () => {
+    makeStub({ projects: [archived] });
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText('A task needs a project to go in. Name one in the "What will your team work on?" step, then come back.')).toBeTruthy();
+    expect(screen.queryByText(/step 2/)).toBeNull();
+    expect(primaryButtons()).toEqual(["Go to that step"]);
+    expect(screen.getByRole("button", { name: "Skip for now" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Back" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Go to that step" }));
+    expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("What will your team work on?");
   });
 });

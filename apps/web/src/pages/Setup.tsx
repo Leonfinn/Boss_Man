@@ -6,7 +6,7 @@ import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider,
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
-import { clearDraft, useFormDraft } from "../drafts";
+import { clearDraft, readDraft, useFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { useAction } from "./settings/shared";
 import { Funding } from "./settings/Funding";
@@ -722,39 +722,90 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
   );
 }
 
-function TicketStep({ company, nextTitle, stepDone, onChanged, onBack, onNext }: { company: Company; nextTitle: string; stepDone: boolean; onChanged: () => void; onBack: () => void; onNext: () => void }) {
+function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onBack, onGoProject, onNext }: { company: Company; projectTitle: string; nextTitle: string; stepDone: boolean; onChanged: () => void; onBack: () => void; onGoProject: () => void; onNext: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
+  const who = ceo ? (ceo.name === "CEO" ? "the CEO" : ceo.name) : "";
+  const Who = who ? `${who[0]!.toUpperCase()}${who.slice(1)}` : "";
+  // BOS-5074: the tick's label follows the start check and its words are shared; the lines under it explain the choice.
   const block = useStartBlock(company.id);
-  const ready = block !== null && block.items.length === 0;
   const metaKey = `setup-ticket-meta/${company.id}`;
-  const [meta, setMeta, resetMeta] = useFormDraft<{ title: string; toCeo: boolean }>(metaKey, { title: "", toCeo: false }, (v) => !v.title && !v.toCeo);
-  const [body, setBody] = useState("");
+  const [meta, setMeta, resetMeta, metaRestored] = useFormDraft<{ title: string; toCeo: boolean }>(metaKey, { title: "", toCeo: false }, (v) => !v.title && !v.toCeo);
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
   const bodyKey = `setup-ticket-body/${company.id}`;
+  const [body, setBody] = useState(() => readDraft(bodyKey));
+  const [restoredText, setRestoredText] = useState(() => metaRestored || readDraft(bodyKey) !== "");
+  const [adding, setAdding] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string; taskId?: string } | null>(null);
-  const project = (projects.data ?? []).find((p) => !p.archivedAt);
+  const project = projects.data?.find((p) => !p.archivedAt);
   const filled = meta.title.trim() !== "" || body.trim() !== "";
   const done = stepDone || !!note?.ok;
+  useEffect(() => {
+    if (!filled) setRestoredText(false);
+  }, [filled]);
+  const missing = new Set((block?.items ?? []).map((i) => i.id));
+  const accountMissing = missing.has("claude") || missing.has("funding");
+  const runnerMissing = missing.has("runner");
+  const tickLabel = !block
+    ? `Give it to ${who}.`
+    : !accountMissing && !runnerMissing
+      ? `Give it to ${who} now. They start within a minute or so, if they are free.`
+      : accountMissing && runnerMissing
+        ? `Give it to ${who}. They start once an account and the runner are connected.`
+        : accountMissing
+          ? `Give it to ${who}. They start once an account is connected.`
+          : `Give it to ${who}. They start once the runner is connected.`;
   const add = async (e: FormEvent) => {
     e.preventDefault();
-    if (!project) return;
+    if (!project || adding) return;
+    const toCeo = meta.toCeo && !!ceo;
+    setAdding(true);
     try {
       const t = await api<{ id: string }>(`/api/projects/${project.id}/tickets`, {
         method: "POST",
-        body: { title: meta.title.trim(), body: body.trim() || null, ...(meta.toCeo && ceo ? { assigneeAgentId: ceo.id } : {}) },
+        body: { title: meta.title.trim(), body: body.trim() || null, ...(toCeo ? { assigneeAgentId: ceo!.id } : {}) },
       });
       resetMeta();
       setBody("");
       clearDraft(bodyKey);
-      setNote({ ok: true, text: `Added to ${project.name}.`, taskId: t.id });
+      setRestoredText(false);
+      setNote({
+        ok: true,
+        text: toCeo
+          ? `Added to ${project.name} and given to ${who}.`
+          : `Added to ${project.name}. Nobody has it yet: open it and choose who should do it.`,
+        taskId: t.id,
+      });
       onChanged();
     } catch (err) {
-      setNote({ ok: false, text: (err as Error).message });
+      const reason = (err as Error).message.replace(/\.+$/, "");
+      setNote({ ok: false, text: `The task wasn't added: ${reason}. What you typed is still here. Try again.` });
+    } finally {
+      setAdding(false);
     }
   };
-  if (!project) return <p className="muted">Name a project first (step 2), then come back for this.</p>;
+  if (projects.data === undefined) return null;
+  if (!project) {
+    return (
+      <>
+        <p style={{ margin: 0 }}>
+          A task needs a project to go in. Name one in the "{projectTitle}" step, then come back.
+        </p>
+        <div className="setup-nav">
+          <button type="button" className="btn" onClick={onBack}>
+            Back
+          </button>
+          <button type="button" className="btn" onClick={onNext}>
+            Skip for now
+          </button>
+          <button type="button" className="btn primary" onClick={onGoProject}>
+            Go to that step
+          </button>
+        </div>
+      </>
+    );
+  }
+  const descriptionOnly = body.trim() !== "" && meta.title.trim() === "";
   return (
     <>
       <form onSubmit={add} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
@@ -773,15 +824,22 @@ function TicketStep({ company, nextTitle, stepDone, onChanged, onBack, onNext }:
           <div className="field" style={{ gap: 4 }}>
             <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
               <input type="checkbox" checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
-              {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once an account is connected and the runner is running.`}
+              {tickLabel}
             </label>
-            <small className="muted">If you leave this unticked, the task is added to the Board with nobody assigned to it.</small>
+            <small className="muted">
+              {meta.toCeo
+                ? `${Who} reads the task, plans it and gets it going.`
+                : "The task waits on the Board. Nobody starts it until you give it to someone."}
+            </small>
           </div>
         )}
         {filled && (
-          <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!meta.title.trim()}>
-            Add this task
-          </button>
+          <>
+            {descriptionOnly && <small className="muted">Give the task a title first.</small>}
+            <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={adding || descriptionOnly}>
+              {adding ? "Adding…" : "Add this task"}
+            </button>
+          </>
         )}
         {note && (
           <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
@@ -795,14 +853,21 @@ function TicketStep({ company, nextTitle, stepDone, onChanged, onBack, onNext }:
           </p>
         )}
       </form>
+      {restoredText && filled && (
+        <p className="muted" style={{ margin: 0 }}>
+          You haven't added this task yet. Press "Add this task" to put it on the Board.
+        </p>
+      )}
       <div className="setup-nav">
         <button type="button" className="btn" onClick={onBack}>
           Back
         </button>
         {filled ? (
-          <button type="button" className="btn" onClick={onNext}>
-            {done ? `Next: ${nextTitle}` : "Skip for now"}
-          </button>
+          adding ? null : (
+            <button type="button" className="btn" onClick={onNext}>
+              Next without adding it
+            </button>
+          )
         ) : done ? (
           <button type="button" className="btn primary" onClick={onNext}>
             Next: {nextTitle}
@@ -985,10 +1050,12 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
         {step === 7 && company && (
           <TicketStep
             company={company}
+            projectTitle={STEPS.find((x) => x.id === "project")!.title}
             nextTitle={STEPS[next]!.title}
             stepDone={done("ticket")}
             onChanged={refresh}
             onBack={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}
+            onGoProject={() => move(STEPS.findIndex((x) => x.id === "project"))}
             onNext={() => move(next)}
           />
         )}
