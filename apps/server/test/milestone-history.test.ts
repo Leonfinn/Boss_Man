@@ -178,4 +178,42 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     // Nothing was written to the activity log as a fact about when the date was set.
     expect((await c.db.select().from(activity).where(and(eq(activity.companyId, c.company.id), eq(activity.kind, "roadmap")))).length).toBe(0);
   });
+
+  it("does not record a date set for a dateless milestone, then records its first date as fact when one is set", async () => {
+    const c = await setup();
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Dateless", targetDate: null }).returning();
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Old work", milestoneId: ms!.id, size: 2, systemState: "in_progress", createdAt: new Date("2026-11-20T09:00:00Z") } as never);
+
+    await backfillMilestoneHistory(c.db);
+    const before = await c.history(ms!.id);
+    expect(before.some((e) => e.kind === "date_set")).toBe(false);
+    expect(await c.scopes(ms!.id)).toHaveLength(0);
+    // Its membership is still backfilled as estimated, from the ticket's creation day.
+    expect(before.some((e) => e.kind === "joined" && e.estimated)).toBe(true);
+
+    const firstDate = daysFromToday(20);
+    const res = await c.req("PATCH", `/api/milestones/${ms!.id}`, { targetDate: firstDate });
+    expect(res.statusCode).toBe(200);
+    const after = await c.history(ms!.id);
+    const set = after.filter((e) => e.kind === "date_set");
+    expect(set).toHaveLength(1);
+    expect(set[0]).toMatchObject({ oldDate: null, newDate: firstDate, actorKind: "owner", estimated: false });
+    expect(await c.scopes(ms!.id)).toMatchObject([{ kind: "date_set", ticketCount: 1, totalPoints: 2, estimated: false }]);
+    const road = (await c.req("GET", `/api/roadmap?today=${daysFromToday(1)}`)).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { firstTargetDate: string | null; dateSetEstimated: boolean } }> }> }>;
+    const row = road[0]!.objectives[0]!.milestones.find((x) => x.id === ms!.id)!;
+    expect(row.history).toMatchObject({ firstTargetDate: firstDate, dateSetEstimated: false });
+  });
+
+  it("records a ticket added after backfill to an empty milestone as fact, not an estimate", async () => {
+    const c = await setup();
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Empty old one", targetDate: daysFromToday(30) }).returning();
+    await backfillMilestoneHistory(c.db);
+    // No review-log match and no tickets, so nothing was written for it during the backfill.
+    expect(await c.history(ms!.id)).toHaveLength(0);
+
+    const ticket = await c.ticket("First one", { milestoneId: ms!.id, size: 3 });
+    const joined = (await c.history(ms!.id)).filter((e) => e.kind === "joined" && e.ticketId === ticket.id);
+    expect(joined).toHaveLength(1);
+    expect(joined[0]).toMatchObject({ estimated: false, actorKind: "owner" });
+  });
 });

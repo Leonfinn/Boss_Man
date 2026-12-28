@@ -106,7 +106,7 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
         if (!ticketId || milestoneId === undefined) return fail("Give ticketId and milestoneId (or null to take it out).");
         const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
         if (!t) return fail("No ticket with that ID in your company.");
-        await work.updateTicket(ticketId, { milestoneId });
+        await work.updateTicket(ticketId, { milestoneId, byAgentId: scope.agentId });
         await log(milestoneId ? "put it in a milestone" : "took it out of its milestone", ticketId);
         return text(milestoneId ? `Ticket ${ticketId} is in the milestone now.` : `Ticket ${ticketId} has no milestone now.`);
       } catch (err) {

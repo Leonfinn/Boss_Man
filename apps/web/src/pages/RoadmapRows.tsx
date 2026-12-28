@@ -237,15 +237,19 @@ const finishedOn = (m: RoadmapMilestone) => (m.finishedAt ? m.finishedAt.slice(0
 const shortDay = (iso: string) => short(iso.slice(0, 10));
 const estimated = (on: boolean) => (on ? " (estimated)" : "");
 const countOf = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const ADDED_TICKETS_SHOWN = 6;
 
 /** BOS-4925: the tickets and points added since the milestone's date was set, so nobody works it out by hand. */
 export function addedSinceText(m: RoadmapMilestone): string | null {
   const h = m.history;
   if (!h?.scope || !h.addedSince) return null;
   const when = shortDay(h.scope.at);
-  const est = estimated(h.scope.estimated || h.dateSetEstimated);
+  const est = estimated(h.scope.estimated);
   if (h.addedSince.count === 0) return `Since its date was set ${when}${est}: no tickets added`;
-  const list = h.addedSince.tickets.map((t) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`).join(", ");
+  // A backfilled milestone can have many added tickets; cap the inline list so the collapsed row stays short.
+  const shown = h.addedSince.tickets.slice(0, ADDED_TICKETS_SHOWN);
+  const more = h.addedSince.count - shown.length;
+  const list = shown.map((t) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`).join(", ") + (more > 0 ? ` and ${more} more` : "");
   return `Since its date was set ${when}${est}: ${countOf(h.addedSince.count, "ticket", "tickets")} added, ${countOf(h.addedSince.points, "point", "points")}: ${list}`;
 }
 

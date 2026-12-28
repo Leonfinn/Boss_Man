@@ -124,10 +124,20 @@ export async function syncMilestoneMembership(db: Db, milestoneIds: string[], at
     m.set(r.ticketId, r);
     stored.set(r.milestoneId, m);
   }
+  // Once the one-time backfill has run, a milestone with no history rows is a new one (not an unbackfilled old one),
+  // so its joins are recorded as fact rather than estimated from ticket creation times.
+  let backfilled: boolean | null = null;
+  const backfillDone = async () => {
+    if (backfilled === null) {
+      const [guard] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, MILESTONE_HISTORY_BACKFILL_DONE));
+      backfilled = !!guard;
+    }
+    return backfilled;
+  };
   for (const id of ids) {
     const nowRows = current.get(id) ?? [];
     const mine = stored.get(id) ?? new Map();
-    if (!mine.size && nowRows.length && !(await hasMilestoneHistory(db, id))) {
+    if (!mine.size && nowRows.length && !(await backfillDone()) && !(await hasMilestoneHistory(db, id))) {
       for (const t of nowRows) {
         await db.insert(milestoneMembers).values({ milestoneId: id, ticketId: t.id, joinedAt: t.createdAt, estimated: true }).onConflictDoNothing();
         await db.insert(milestoneHistory).values({ milestoneId: id, kind: "joined", ticketId: t.id, at: t.createdAt, actorKind: "system", estimated: true, reason: "Estimated from when the ticket was created" });
@@ -330,7 +340,7 @@ export async function backfillMilestoneHistory(db: Db, log: (message: string) =>
       const match = reviews.find((r) => titleMatches(r.text, m.title));
       const earliestTicket = members.map((t) => t.createdAt).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
       const dateSetAt = match?.at ?? earliestTicket;
-      if (dateSetAt) {
+      if (m.targetDate && dateSetAt) {
         await db.insert(milestoneHistory).values({
           milestoneId: m.id,
           kind: "date_set",

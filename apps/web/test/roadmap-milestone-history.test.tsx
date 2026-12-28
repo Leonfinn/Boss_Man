@@ -86,4 +86,22 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     const group = screen.getByText(/^Done \(1/).closest("details")!;
     expect(group.querySelector("[data-testid='rm-done-history']")?.textContent).toContain(`Marked done ${s("2026-11-28")} (estimated).`);
   });
+
+  it("marks only the latest scope as estimated, and caps the inline added list", async () => {
+    const added = Array.from({ length: 8 }, (_, i) => ({ id: `t${i}`, ref: `BOS-${i + 1}`, title: `Ticket ${i + 1}`, points: 1 }));
+    const m = ms("m1", "Launch", "on_track", {
+      history: {
+        ...history,
+        dateSetEstimated: true,
+        scope: { at: "2026-12-01T00:00:00.000Z", ticketCount: 2, points: 4, estimated: false },
+        addedSince: { count: 8, points: 8, tickets: added },
+      },
+    });
+    stub([m]);
+    render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
+    const line = await screen.findByTestId("rm-added");
+    expect(line.textContent).toBe(
+      `Since its date was set ${s("2026-12-01")}: 8 tickets added, 8 points: BOS-1 (1 point), BOS-2 (1 point), BOS-3 (1 point), BOS-4 (1 point), BOS-5 (1 point), BOS-6 (1 point) and 2 more`,
+    );
+  });
 });
