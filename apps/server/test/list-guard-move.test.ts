@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { WorkspaceDiff } from "@boss-man/shared";
+import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { tickets } from "../src/db/schema.js";
@@ -35,13 +35,14 @@ async function setup() {
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
-  const runner = { diff: NEW_REASON, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, files: { ...FILES } as Record<string, string>, diffCalls: 0 };
+  const runner = { diff: NEW_REASON, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, files: { ...FILES } as Record<string, string>, diffCalls: 0, pathCommands: [] as Array<Extract<RunnerCommand, { type: "workspace.diff" }>> };
   const connect = (feats: string[]) =>
     built.runners.connect(
       reg.runnerId,
       (c) => {
         if (c.type === "workspace.diff") {
           runner.diffCalls++;
+          if (c.path) runner.pathCommands.push(c as Extract<RunnerCommand, { type: "workspace.diff" }>);
           queueMicrotask(() =>
             built.runners.resolveReply(
               runner.diffFails
@@ -141,6 +142,8 @@ describe("BOS-2522: the list guards at the move to review", () => {
     expect(out).toContain('list guard wake-classes');
     expect(out).toContain('"plan due": "<class>",');
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    expect(ctx.runner.pathCommands.length).toBeGreaterThan(0);
+    for (const c of ctx.runner.pathCommands) expect(c).toMatchObject({ pinnedBase: BASE.baseCommit, pinnedHead: BASE.head });
   });
 
   it("BOS-4661: re-fetches a server source file the runner cut partway through for size", async () => {

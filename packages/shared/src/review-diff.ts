@@ -166,9 +166,9 @@ function cutToBytes(text: string, maxBytes: number): string {
   return nl > 0 ? out.slice(0, nl + 1) : out;
 }
 
-/** The note the runner puts in a capped generated file's section, saying how to read the whole file. */
+/** The plain note the runner puts in a capped generated file's section (also shown on the owner's Ticket page). */
 export function generatedCutNote(path: string, shownBytes: number, totalBytes: number): string {
-  return `${RUNNER_CUT_PREFIX}: ${path} is a generated file, so its diff was capped at ${shownBytes} of ${totalBytes} bytes. Read the whole file with git in the review copy (tickets file "${path}" stops at 256 KiB), or ask for this one file's diff with path "${path}" (capped to the same limit).]`;
+  return `${RUNNER_CUT_PREFIX}: ${path} is a generated file, so only the first ${shownBytes} of ${totalBytes} bytes are shown.]`;
 }
 
 /**

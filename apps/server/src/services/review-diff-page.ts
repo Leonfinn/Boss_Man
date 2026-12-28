@@ -107,7 +107,8 @@ export function omittedDiffFiles(input: {
     const sec = byPath.get(p);
     const text = sec ? input.diff.slice(sec.start, sec.end) : "";
     const cut = (sec && sectionWasCut(text)) || explicit.has(p);
-    const partialOldRunner = !!sec && input.truncated && sec === last && !text.endsWith("\n");
+    // An older runner sends no cutFiles: its slice ending on a newline can still be mid-file, so flag the last section.
+    const partialOldRunner = !!sec && input.truncated && sec === last && (!input.cutFiles || !text.endsWith("\n"));
     const leftOut = !sec && input.truncated && filePaths.has(p);
     if (cut || partialOldRunner) out.push({ path: p, why: "cut", generated: isGeneratedDiffPath(p) });
     else if (leftOut) out.push({ path: p, why: "left out", generated: isGeneratedDiffPath(p) });

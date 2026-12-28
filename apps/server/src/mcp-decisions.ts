@@ -477,6 +477,7 @@ export function registerDecisionTools(
             return fail(`This page came from a different diff (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}; page 1 used base ${pin.baseCommit.slice(0, 12)}, head ${pin.head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
           }
           if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { runId: scope.runId, baseCommit: d.baseCommit, head: d.head, diffHash, staleBase: d.staleBase ?? null });
+          const effectivePin = pin ?? { baseCommit: d.baseCommit, head: d.head };
           // BOS-1567: remember the head this diff showed, so submit can refuse an approval if the branch moved since.
           // BOS-4661: also remember which hand-written files it left out, for submit when the runner can't re-read the diff.
           await review.noteRead(input.ticketId, scope.agentId, d.head, omittedHandWrittenFiles(d));
@@ -486,7 +487,7 @@ export function registerDecisionTools(
           let paged: { text: string; error?: string };
           if (input.path) {
             // BOS-4661: ask for one changed file's diff (the runner can fetch it even when the full diff was cut).
-            const one = await review.diffPath(input.ticketId, input.path, scope.companyId, pin ?? undefined);
+            const one = await review.diffPath(input.ticketId, input.path, scope.companyId, effectivePin, d);
             const changed = one.files.length ? one.files : d.files.map((f) => f.path);
             if (!changed.includes(input.path)) return fail(`${input.path} is not one of this branch's changed files, so there are no changes to show for it. Changed files:\n${changed.join("\n") || "(none)"}`);
             if (one.cut && one.diff) {

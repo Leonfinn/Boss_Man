@@ -28,7 +28,7 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup() {
+async function setup(feats: string[] = []) {
   const { db, close } = await openPglite();
   const built = await buildApp({
     db,
@@ -49,11 +49,15 @@ async function setup() {
   const [ticket] = await db.insert(tickets).values({ companyId, projectId: project!.id, title: "Slow review diff", branch: "bossman/slow" }).returning();
 
   let onRequest: ((cmd: RunnerCommand & { requestId: string }) => void) | null = null;
-  built.runners.connect(reg.runnerId, (c) => {
-    const requestId = (c as { requestId?: string }).requestId;
-    if (requestId) onRequest?.(c as RunnerCommand & { requestId: string });
-    return true;
-  });
+  built.runners.connect(
+    reg.runnerId,
+    (c) => {
+      const requestId = (c as { requestId?: string }).requestId;
+      if (requestId) onRequest?.(c as RunnerCommand & { requestId: string });
+      return true;
+    },
+    feats,
+  );
 
   const nextRequest = () =>
     new Promise<RunnerCommand & { requestId: string }>((resolve) => {
@@ -100,6 +104,24 @@ describe("review workspace request 60 s timeout (BOS-4333)", () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1_000);
     await rejection;
+  });
+
+  it("gives a one-file diff the same 60 s limit when fetching takes over 15 s", async () => {
+    const s = await setup(["diff-path"]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const asked = s.nextRequest();
+    const pending = s.review.diffPath(s.ticketId, "apps/server/src/services/review-rounds.ts");
+    const cmd = await asked;
+    expect(cmd.type).toBe("workspace.diff");
+    expect((cmd as Extract<RunnerCommand, { type: "workspace.diff" }>).path).toBe("apps/server/src/services/review-rounds.ts");
+
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(settled).toBe(false);
+
+    s.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: DIFF });
+    await expect(pending).resolves.toMatchObject({ truncated: false });
   });
 
   it("gives workspace.migrations the same 60 s limit when fetching takes over 15 s", async () => {

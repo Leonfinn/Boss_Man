@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { WorkspaceDiff } from "@boss-man/shared";
+import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, projects, reviewRequests, tickets } from "../src/db/schema.js";
@@ -50,6 +50,8 @@ async function setup() {
     diff: BASE as WorkspaceDiff,
     diffFails: false,
     byPath: { [SOURCE]: { ...BASE, diff: SOURCE_SECTION, truncated: false } } as Record<string, WorkspaceDiff>,
+    diffCalls: 0,
+    pathCommands: [] as Array<Extract<RunnerCommand, { type: "workspace.diff" }>>,
   };
   const connect = (feats: string[]) => {
     built.runners.connect(
@@ -59,6 +61,8 @@ async function setup() {
         if (!requestId) return true;
         const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
         if (c.type === "workspace.diff") {
+          runner.diffCalls++;
+          if (c.path) runner.pathCommands.push(c as Extract<RunnerCommand, { type: "workspace.diff" }>);
           if (runner.diffFails) queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: "runner diff timed out" }));
           else ok(c.path ? (runner.byPath[c.path] ?? { ...runner.diff, diff: "", truncated: true }) : runner.diff);
         } else if (c.type === "workspace.head") ok({ head: HEAD });
@@ -109,13 +113,22 @@ describe("BOS-4661: review tool with a cut diff", () => {
     expect(out).not.toContain("only generated files were capped");
   });
 
-  it("returns a changed file's diff by path from a runner that can fetch one file", async () => {
+  it("returns a changed file's diff by path from a runner that can fetch one file, pinned to that diff", async () => {
     ctx.connect(["diff-path"]);
     const t = await ctx.ticket();
     const out = await review(ctx.rev.id, t.id, { action: "diff", path: SOURCE });
     expect(out).toContain("+export const feature = 1;");
     expect(out).toContain("+export const other = 2;");
     expect(out).not.toContain('"snapshot": true');
+    expect(ctx.runner.pathCommands.at(-1)).toMatchObject({ path: SOURCE, pinnedBase: BASE.baseCommit, pinnedHead: HEAD });
+  });
+
+  it("does not fetch the full diff twice for a path read on an older runner", async () => {
+    const t = await ctx.ticket();
+    const before = ctx.runner.diffCalls;
+    const out = await review(ctx.rev.id, t.id, { action: "diff", path: SOURCE });
+    expect(out).toContain("cut the diff before");
+    expect(ctx.runner.diffCalls - before).toBe(1);
   });
 
   it("says plainly a changed file was cut and how to read it on an older runner, never that it isn't in the diff", async () => {
@@ -243,7 +256,8 @@ describe("BOS-4661: review tool with a cut diff", () => {
     ctx.runner.diff = { ...BASE, files: [{ path: SNAP, added: 9000, removed: 0 }], diff: "", truncated: true };
     const t = await ctx.ticket();
     await review(ctx.rev.id, t.id, { action: "diff" });
-    ctx.runner.diffFails = true;
+    // A fresh full diff now reports a hand-written file left out; submit must use the recorded read for this head.
+    ctx.runner.diff = BASE;
     const ok = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
     expect(ok).toContain("Approved");
     expect(ok).not.toContain("Outside the diff:");

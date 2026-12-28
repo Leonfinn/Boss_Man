@@ -8,13 +8,13 @@ import type { Db } from "../db/client.js";
 import { projects, ticketImages, tickets, ticketTransitions } from "../db/schema.js";
 import { hasSeededMarker, isLayoutCandidatePath, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
 import { omittedDiffFiles } from "./review-diff-page.js";
-import { fetchDiffPaths } from "./list-guard-move.js";
+import { fetchDiffPaths, type DiffPathPin } from "./list-guard-move.js";
 
 type Reads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
   /** BOS-4661: one file's diff, for a changed screen file the runner cut out of the full diff. */
-  diffPath?(ticketId: string, path: string, companyId?: string): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
+  diffPath?(ticketId: string, path: string, companyId?: string, pin?: DiffPathPin): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
   /** BOS-4661: whether the runner can fetch one file's diff, so an older runner is not asked for a full diff per file. */
   canDiffPath?(ticketId: string, companyId?: string): Promise<boolean>;
 };
@@ -26,7 +26,7 @@ async function completeLayoutDiff(review: Reads, ticketId: string, companyId: st
   const omitted = new Set(omittedDiffFiles({ diff: d.diff, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles }).map((o) => o.path));
   const missing = d.files.map((f) => f.path).filter((p) => isLayoutCandidatePath(p) && omitted.has(p));
   if (!missing.length) return d;
-  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing);
+  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing, { baseCommit: d.baseCommit, head: d.head });
   const extra = fetched.filter(Boolean).join("\n");
   return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
 }

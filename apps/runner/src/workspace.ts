@@ -1860,7 +1860,9 @@ export class Workspaces {
       // BOS-4661: --no-renames here too, so the patch agrees with the file list above (a rename is a delete plus
       // an add, each with its own section). core.quotepath=false keeps non-ASCII paths unquoted.
       const full = await this.git(["-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", ...(file ? [baseCommit, "--", file] : [baseCommit])], { cwd: dir, env, repo });
-      const composed = composeReviewDiff(full, maxBytes);
+      // BOS-4661: a single changed file asked for by path uses the whole diff limit for its generated cap,
+      // so a large lockfile or snapshot can still be read in full from the review tool.
+      const composed = composeReviewDiff(full, maxBytes, file ? maxBytes : undefined);
       const { truncated, cutFiles } = composed;
       const mergedInto = tip && head !== recorded ? await this.landedOn(repo, dir, head, tip) : null;
       return {

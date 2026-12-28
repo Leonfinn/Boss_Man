@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { WorkspaceDiff } from "@boss-man/shared";
+import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { addPngText, SCREENSHOT_MARKER_KEY, SCREENSHOT_MARKER_SEEDED } from "../../../scripts/png-marker.mjs";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -43,8 +43,9 @@ async function setup() {
   await req("PATCH", `/api/projects/${withRepo.id}`, { repoUrl: "https://github.com/example/customer-app.git" });
   const noRepo = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Notes" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
-  const runner = { diff: LAYOUT, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, testText: BROWSER_TEST as string | null };
+  const runner = { diff: LAYOUT, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, testText: BROWSER_TEST as string | null, pathCommands: [] as Array<Extract<RunnerCommand, { type: "workspace.diff" }>> };
   built.runners.connect(reg.runnerId, (c) => {
+    if (c.type === "workspace.diff" && c.path) runner.pathCommands.push(c as Extract<RunnerCommand, { type: "workspace.diff" }>);
     if (c.type === "workspace.diff")
       queueMicrotask(() =>
         built.runners.resolveReply(
@@ -147,6 +148,8 @@ describe("BOS-2511: a screen change at the move to review", () => {
     expect(refused).toContain("real-browser check before review");
     expect(refused).toContain(BOARD);
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    expect(ctx.runner.pathCommands.length).toBeGreaterThan(0);
+    for (const c of ctx.runner.pathCommands) expect(c).toMatchObject({ pinnedBase: BASE.baseCommit, pinnedHead: BASE.head });
     // A handler-only edit in the same hidden file reads its lines and needs no render check.
     ctx.runner.byPath[BOARD] = section(["+  const onOpen = () => setOpen(true);"]);
     await toReview(t.id, { surfaces: "Board card" });

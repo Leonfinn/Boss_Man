@@ -61,7 +61,7 @@ export async function saveDiffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
 }
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. BOS-4656: a later page passes the base and head page 1 used so it cannot come from another diff. */
-export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: DiffPin): Promise<WorkspaceDiff> {
+export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: Pick<DiffPin, "baseCommit" | "head">): Promise<WorkspaceDiff> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
   if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
@@ -91,7 +91,7 @@ export type ReviewFileDiff = { diff: string; truncated: boolean; head: string | 
  * file; an older runner gets the full diff and the server slices it, saying plainly `cut` when the
  * runner truncated before that file. Returns `cut: true` rather than claiming a changed file is absent.
  */
-export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, path: string, companyId?: string, pin?: DiffPin): Promise<ReviewFileDiff> {
+export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, path: string, companyId?: string, pin?: Pick<DiffPin, "baseCommit" | "head">, full?: WorkspaceDiff): Promise<ReviewFileDiff> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
   if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
@@ -99,15 +99,19 @@ export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if (!runner) throw new ReviewError(409, "The company has no runner.");
   try {
     if (deps.runners.can(runner.id, "diff-path")) {
-      const d = await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({
-        type: "workspace.diff",
-        requestId,
-        projectId: t.projectId,
-        ticketId,
-        baseRef: defaultBranch,
-        path,
-        ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}),
-      }));
+      const d = await deps.runners.request<WorkspaceDiff>(
+        runner.id,
+        (requestId) => ({
+          type: "workspace.diff",
+          requestId,
+          projectId: t.projectId,
+          ticketId,
+          baseRef: defaultBranch,
+          path,
+          ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}),
+        }),
+        RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+      );
       if (pin && (d.baseCommit !== pin.baseCommit || d.head !== pin.head)) {
         throw new ReviewError(409, `This file's diff came from a different diff than the first page (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
       }
@@ -117,12 +121,13 @@ export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
       const sizeCut = !!d.cutFiles?.some((c) => c.path === path) && !!section && !sectionWasCut(section);
       return { diff: section ?? "", truncated: d.truncated, head: d.head || null, files, cut: (!section && files.includes(path)) || sizeCut };
     }
-    const d = await this.diff(ticketId, companyId, "base", pin);
+    // An older runner can't fetch one file: reuse the full diff the caller already read when it has one.
+    const d = full ?? (await this.diff(ticketId, companyId, "base", pin));
     const files = d.files.map((f) => f.path);
     if (!files.includes(path)) return { diff: "", truncated: d.truncated, head: d.head || null, files, cut: false };
     const section = diffSectionForPath(d.diff, path);
     const secs = diffSections(d.diff);
-    const partial = !!section && d.truncated && secs[secs.length - 1]?.path === path && !section.endsWith("\n");
+    const partial = !!section && d.truncated && secs[secs.length - 1]?.path === path && (!d.cutFiles || !section.endsWith("\n"));
     return { diff: section ?? "", truncated: d.truncated, head: d.head || null, files, cut: !section || partial };
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
@@ -372,14 +377,18 @@ export async function submit(
   let diffText = "";
   if (input.verdict === "changes_requested" && input.comments?.some((c) => !c.code)) diffText = await this.diff(ticketId).then((d) => d.diff, () => "");
   // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
-  // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. When the live
-  // diff can't be read, use what the reviewer's own `review diff` recorded for this same head; never skip the check.
+  // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. A recorded read
+  // for this same head is used first; otherwise read the live diff, and refuse if that can't be read. Never skip the check.
   const checkUnshown = async (summary: string | undefined, approvedHead?: string | null, recorded?: Pick<ReviewRow, "readHead" | "readOmitted">): Promise<void> => {
     if (!input.reviewerAgentId || !needsBranchHead) return;
-    const d = await this.diff(ticketId).catch(() => null);
     let missing: string[] | null = null;
-    if (d) missing = omittedHandWrittenFiles(d);
-    else if (approvedHead && recorded?.readHead === approvedHead && recorded.readOmitted != null) missing = recorded.readOmitted;
+    // The reviewer's own recorded read for this exact head is cheaper than a fresh full diff (BOS-4503);
+    // fall back to the live diff when there is no matching record.
+    if (approvedHead && recorded?.readHead === approvedHead && recorded.readOmitted != null) missing = recorded.readOmitted;
+    else {
+      const d = await this.diff(ticketId).catch(() => null);
+      if (d) missing = omittedHandWrittenFiles(d);
+    }
     if (missing === null) throw new ReviewError(409, DIFF_UNREADABLE_REFUSAL);
     checkUnshownHandWritten(summary, missing);
   };

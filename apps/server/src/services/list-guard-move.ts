@@ -9,11 +9,13 @@ import { projects, tickets } from "../db/schema.js";
 import { guardReads, listGuardRefusal, wantsAddedLines } from "./list-guard-gate.js";
 import { omittedDiffFiles } from "./review-diff-page.js";
 
+export type DiffPathPin = { baseCommit: string; head: string };
+
 export type MoveReads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
   /** BOS-4661: one file's diff, for a changed source file the runner cut out of the full diff. */
-  diffPath?(ticketId: string, path: string, companyId?: string): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
+  diffPath?(ticketId: string, path: string, companyId?: string, pin?: DiffPathPin): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
   /** BOS-4661: whether the runner can fetch one file's diff, so an older runner is not asked for a full diff per file. */
   canDiffPath?(ticketId: string, companyId?: string): Promise<boolean>;
 };
@@ -24,14 +26,14 @@ export function diffOnce(review: MoveReads): MoveReads {
   return {
     diff: (ticketId, companyId) => (d ??= review.diff(ticketId, companyId)),
     readFile: (ticketId, path, companyId) => review.readFile(ticketId, path, companyId),
-    ...(review.diffPath ? { diffPath: (ticketId: string, path: string, companyId?: string) => review.diffPath!(ticketId, path, companyId) } : {}),
+    ...(review.diffPath ? { diffPath: (ticketId: string, path: string, companyId?: string, pin?: DiffPathPin) => review.diffPath!(ticketId, path, companyId, pin) } : {}),
     ...(review.canDiffPath ? { canDiffPath: (ticketId: string, companyId?: string) => review.canDiffPath!(ticketId, companyId) } : {}),
   };
 }
 
 /** BOS-4661: fetch per-file diffs a few at a time, so a branch with many cut source files doesn't fire a burst of full diffs at the runner. */
 export const DIFF_PATH_CONCURRENCY = 4;
-export async function fetchDiffPaths(review: { diffPath?: MoveReads["diffPath"] }, ticketId: string, companyId: string, paths: string[]): Promise<string[]> {
+export async function fetchDiffPaths(review: { diffPath?: MoveReads["diffPath"] }, ticketId: string, companyId: string, paths: string[], pin?: DiffPathPin): Promise<string[]> {
   if (!review.diffPath || !paths.length) return [];
   const out: string[] = new Array(paths.length).fill("");
   let next = 0;
@@ -39,7 +41,7 @@ export async function fetchDiffPaths(review: { diffPath?: MoveReads["diffPath"] 
     while (next < paths.length) {
       const i = next++;
       const p = paths[i]!;
-      out[i] = await review.diffPath!(ticketId, p, companyId).then((r) => (r.cut ? "" : r.diff), () => "");
+      out[i] = await review.diffPath!(ticketId, p, companyId, pin).then((r) => (r.cut ? "" : r.diff), () => "");
     }
   };
   await Promise.all(Array.from({ length: Math.min(DIFF_PATH_CONCURRENCY, paths.length) }, () => worker()));
@@ -57,7 +59,7 @@ export async function completeGuardDiff(review: MoveReads, ticketId: string, com
   const omitted = new Set(omittedDiffFiles({ diff: d.diff, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles }).map((o) => o.path));
   const missing = d.files.map((f) => f.path).filter((p) => wantsAddedLines(p) && omitted.has(p));
   if (!missing.length) return d;
-  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing);
+  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing, { baseCommit: d.baseCommit, head: d.head });
   const extra = fetched.filter(Boolean).join("\n");
   return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
 }

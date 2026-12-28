@@ -286,7 +286,9 @@ describe("git workspaces (R38)", () => {
     expect(sections[0]!.text).toContain("+export const other = 2;");
     expect(sections[0]!.text.endsWith("\n")).toBe(true);
     expect(sections[1]!.text).toContain("[diff cut by the runner");
-    expect(sections[1]!.text).toContain(`tickets file "${snapshot}"`);
+    expect(sections[1]!.text).toContain(`${snapshot} is a generated file, so only the first`);
+    expect(sections[1]!.text).not.toContain("tickets file");
+    expect(sections[1]!.text).not.toContain("review copy");
     expect(d.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
 
     // Asking for one file by path returns just that file's changes, full.
@@ -296,7 +298,31 @@ describe("git workspaces (R38)", () => {
     expect(one.diff).not.toContain(snapshot);
     const capped = await ws.diff(spec, undefined, undefined, {}, snapshot);
     expect(capped.truncated).toBe(true);
+    expect(capped.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
     expect(capped.diff).toContain("[diff cut by the runner");
+  });
+
+  // BOS-4661: asking for one generated file by path uses the overall diff limit, not the 16 KiB generated cap.
+  it("returns a large generated lockfile in full when asked for by path", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const lock = "pnpm-lock.yaml";
+    const rows = Array.from({ length: 1200 }, (_, i) => `  "dep-${i}": "${"x".repeat(40)}"`);
+    writeFileSync(path.join(w.path, lock), `lockfileVersion: 9\n${rows.join("\n")}\n`);
+    git(w.path, "add", ".");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Change lockfile");
+
+    const d = await ws.diff(spec);
+    expect(d.cutFiles).toEqual([{ path: lock, reason: "generated" }]);
+    expect(d.diff).toContain("[diff cut by the runner");
+    expect(d.diff).not.toContain("dep-1199");
+
+    const one = await ws.diff(spec, undefined, undefined, {}, lock);
+    expect(one.truncated).toBe(false);
+    expect(one.diff).toContain("dep-1199");
+    expect(one.diff).not.toContain("[diff cut by the runner");
   });
 
   // BOS-4661: the file list uses --no-renames, so the patch must too; otherwise a rename beside a capped snapshot

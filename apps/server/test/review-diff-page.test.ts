@@ -62,8 +62,13 @@ describe("BOS-4661: a big generated snapshot cannot hide hand-written source", (
     const composed = composeReviewDiff(full);
     const d = { files, diff: composed.diff, truncated: composed.truncated, cutFiles: composed.cutFiles };
     expect(composed.truncated).toBe(true);
+    expect(composed.diff).toContain("[diff cut by the runner");
+    expect(composed.diff).not.toContain("tickets file");
+    expect(composed.diff).not.toContain("review copy");
     expect(omittedHandWrittenFiles(d)).toEqual([]);
     expect(omittedDiffFiles({ diff: d.diff, files: files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles })).toEqual([{ path: SNAP, why: "cut", generated: true }]);
+    const snapPage = pageDiff({ diff: d.diff, path: SNAP, cut: true, files: files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles });
+    expect(snapPage.text).toContain(`tickets file "${SNAP}"`);
 
     let offset = 0;
     let got = "";
@@ -95,10 +100,15 @@ describe("BOS-4661: a big generated snapshot cannot hide hand-written source", (
   });
 
   it("generated files alone left out do not trigger the hand-written warning", () => {
-    const onlySourceAndSnap = files.filter((f) => f.path !== SOURCE_B);
-    const r = pageDiff({ diff: sourceA, files: [SOURCE_A, SNAP], truncated: true });
+    const r = pageDiff({ diff: "", files: [SNAP], truncated: true });
     expect(r.text).toContain(`${SNAP} (left out; generated)`);
-    expect(omittedHandWrittenFiles({ files: onlySourceAndSnap, diff: sourceA, truncated: true })).toEqual([]);
+    expect(omittedHandWrittenFiles({ files: [{ path: SNAP, added: 2, removed: 0 }], diff: "", truncated: true })).toEqual([]);
+  });
+
+  it("flags the old runner's last file as cut when its truncated slice ends exactly on a newline", () => {
+    // An older runner sends no cutFiles, so a slice ending on a newline can still stop mid-file.
+    expect(sourceA.endsWith("\n")).toBe(true);
+    expect(omittedHandWrittenFiles({ files: [{ path: SOURCE_A, added: 2, removed: 0 }], diff: sourceA, truncated: true })).toEqual([SOURCE_A]);
   });
 
   it("ends every section with a newline before reordering, so a trimmed last file doesn't glue to the snapshot", () => {
