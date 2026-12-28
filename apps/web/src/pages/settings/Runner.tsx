@@ -5,6 +5,7 @@ import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
 import { buildCsv, download } from "../../csv";
 import { spanText } from "../../components/TicketStateHistory";
+import { RetryClaudeCodeButton } from "../../components/StartBlock";
 import { when } from "../Runs";
 import { Section, useAction } from "./shared";
 import { GuideLink } from "../../guide-links";
@@ -13,7 +14,7 @@ import type { UpdateRow } from "./updates";
 const csvDay = () => new Date().toISOString().slice(0, 10);
 
 /** The runner's container when the launcher runs it (R55); null when the launcher is off. */
-type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string } } | null; error?: string } | null;
+type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean } } | null; error?: string } | null;
 /** BOS-382: "updating" is a planned runner swap; Start, Restart and Stop wait until it is over. */
 type RunnerLiveState = "connected" | "updating" | "paused" | "failed" | "offline" | "none";
 type CompanyReport = { live: { ok: boolean; text: string; state?: RunnerLiveState }; last: UpdateRow | null };
@@ -218,14 +219,24 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
 
 /**
  * BOS-3777: Claude Code couldn't be installed when this runner was last made. The launcher says why in a few words; the line says
- * what it means (Claude agents only) and the one thing to press. Reconnect runner is the button that tries the install again:
- * Restart only restarts the container. The launcher drops the note as soon as an install works, so the line goes by itself.
+ * what it means (Claude agents only) and the one thing to press. BOS-5077: Try again runs the installer beside the runner without
+ * recreating it, Boss Man retries by itself until it gives up, and only a download fault blames the internet.
  */
-export function ClaudeInstallLine({ reason }: { reason: string }) {
+export function ClaudeInstallLine({ reason, kind, gaveUp = false, companyId, onRetried }: { reason: string; kind?: string; gaveUp?: boolean; companyId?: string; onRetried?: () => void }) {
+  const download = kind === "network";
+  const advice =
+    kind === "installer"
+      ? "Boss Man has stopped trying by itself. Press Try again once the runner's program image has been updated."
+      : gaveUp
+        ? `Boss Man has stopped trying by itself.${download ? " It needs this host to reach the internet." : ""} Press Try again after fixing the cause.`
+        : `Press Try again to run the install again now; Boss Man also keeps trying by itself.${download ? " It needs this host to reach the internet." : ""}`;
   return (
-    <p className="error" role="alert" data-testid="runner-pack-fault">
-      Claude Code isn't installed on this runner ({reason}). Claude agents can't run here until it is; Codex and OpenCode agents are not affected. Press Reconnect runner to try the install again. It needs this host to reach the internet.
-    </p>
+    <div className="error" role="alert" data-testid="runner-pack-fault">
+      <span>
+        Claude Code isn't installed on this runner ({reason}). Claude agents can't run here until it is; Codex and OpenCode agents are not affected. {advice}
+      </span>
+      {companyId && <RetryClaudeCodeButton companyId={companyId} onDone={onRetried} />}
+    </div>
   );
 }
 
@@ -390,7 +401,18 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
         </dl>
         </div>
         {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && <GuardWarning guard={c.guard} />}
-        {c?.packFault && <ClaudeInstallLine reason={c.packFault.reason} />}
+        {c?.packFault && (
+          <ClaudeInstallLine
+            reason={c.packFault.reason}
+            kind={c.packFault.kind}
+            gaveUp={c.packFault.gaveUp}
+            companyId={company.id}
+            onRetried={() => {
+              status.reload();
+              onChanged?.();
+            }}
+          />
+        )}
         <SafetyCards companyId={company.id} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
         {launched.error && (
           <p className="error" role="alert">
