@@ -159,6 +159,17 @@ test("a change it cannot tie to files runs every browser test", () => {
   }
 });
 
+test("BOS-5015: a setupFile named in vite.config.ts still runs ALL browser tests even when a unit test imports it", () => {
+  const root = fixture();
+  try {
+    writeFileSync(path.join(root, "apps/web/vite.config.ts"), 'export default { test: { setupFiles: ["./test/browser-setup.ts"] } };\n');
+    writeFileSync(path.join(root, "apps/web/test/browser-setup-unit.test.ts"), 'import "./browser-setup";\nimport { chromium } from "playwright";\n');
+    assert.equal(names(affectedBrowserTests(root, ["apps/web/test/browser-setup.ts"], { sharedNames: "" })), "ALL");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the command line prints ALL, or one file per line", () => {
   const root = fixture();
   try {

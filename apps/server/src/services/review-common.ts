@@ -90,6 +90,9 @@ export const SETTLE_FREE_TRIES = 8;
 export let INFRA_RETRY_BASE_MS = 30_000;
 /** For tests. */
 export const setInfraRetryBase = (ms: number) => { INFRA_RETRY_BASE_MS = ms; };
+/** A branch that doesn't merge on main: the files, and why the gate couldn't renumber its migration when that was tried (BOS-4982). */
+export type MainClash = { files: string[]; why?: string };
+
 export type InfraCause = "timed_out" | "out_of_memory" | "killed" | "no_answer";
 export const INFRA_CAUSE_TEXT: Record<InfraCause, (ms: number) => string> = {
   timed_out: (ms) => `timed out after ${Math.max(1, Math.round(ms / 60_000))} min`,

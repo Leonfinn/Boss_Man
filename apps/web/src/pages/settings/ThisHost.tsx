@@ -54,7 +54,11 @@ export function reportedProblems(d: HostFactsView): { missing: string[]; failing
     else if (k.startsWith("addon.") && lv !== ADDON_RUNNING && lv !== ADDON_TAKEN_DOWN) addonsDown.push(k.slice("addon.".length));
     else if (isFailingCheck(k, v)) failing.push(k);
   }
-  for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
+  // BOS-4655: when there is no hostName (image-install container readings only, no host deployer),
+  // unanswered owner-only facts (such as the code-host deploy key) are not missing host warnings.
+  if (d.hostName) {
+    for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
+  }
   return { missing, failing, addonsDown };
 }
 
@@ -139,7 +143,9 @@ export function ThisHost() {
     <Section id="this-host-h" title="This host">
       <p className="muted" style={{ fontSize: 14 }}>
         {d.reportedAt
-          ? `What the host${d.hostName ? ` ${d.hostName}` : ""} last told Boss Man about itself, ${when(d.reportedAt)}. Agents' cards use these facts, so a card can't be raised while one it needs is missing.`
+          ? d.hostName
+            ? `What the host ${d.hostName} last told Boss Man about itself, ${when(d.reportedAt)}. Agents' cards use these facts, so a card can't be raised while one it needs is missing.`
+            : `Container memory and limit readings last reported by the updater, ${when(d.reportedAt)}. This install has no host deployer, so only its container readings show up here.`
           : "The host hasn't reported yet. Once its deployer runs, its facts show up here."}
       </p>
       {d.reportAge?.stale && (
@@ -203,7 +209,7 @@ export function ThisHost() {
                   <Fragment key={k}>
                     <dt className="mono">{k}</dt>
                     <dd>
-                      <span className="mono host-fact-value">{factDisplayValue(k, f.value)}</span> <span className="muted">({f.source === "host" ? "reported by the host" : "confirmed by you"})</span>
+                      <span className="mono host-fact-value">{factDisplayValue(k, f.value)}</span> <span className="muted">({f.source === "host" ? (d.hostName ? "reported by the host" : "reported by the updater") : "confirmed by you"})</span>
                       {f.conflict && (
                         <span className="error" role="alert">
                           {" "}

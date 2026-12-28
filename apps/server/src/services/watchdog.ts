@@ -6,7 +6,7 @@
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import { USED_UP_LIKE } from "./account-used-up.js";
 import { shareHeldAgentIds } from "./share-holds.js";
-import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, linkWords, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -31,6 +31,7 @@ import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { endedWaitsByTicket } from "./park-waits.js";
+import { openLinkSql } from "./blocker-sql.js";
 import { notOwnCheck, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
@@ -73,7 +74,7 @@ export class WatchdogError extends Error {
   }
 }
 
-type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; causedByRunId?: string | null }) => Promise<{ id: string; status: string; statusReason?: string | null }>;
+type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; causedByRunId?: string | null }) => Promise<{ id: string; status: string; outcome?: string; statusReason?: string | null }>;
 type Nudge = (input: { runId: string; fromAgentId: string; to: string; ticketId?: string | null; why: string }) => Promise<{ ok: true; delivered: string; wakeId: string } | { ok: false; error: string }>;
 
 export type WatchdogDeps = {
@@ -167,6 +168,25 @@ export function watchdogPausedUntil(c: { watchdog: unknown; watchdogTrippedAt: D
   if (!c.watchdogTrippedAt || !readWatchdogSettings(c.watchdog).enabled) return null;
   const until = new Date(c.watchdogTrippedAt.getTime() + H);
   return until > at ? until : null;
+}
+
+/**
+ * BOS-4702: why a watchdog re-wake (or a nudge via a wake) of a ticket's assignee would reach nobody new, or
+ * null when it is worth sending. Once the ticket is in Review, Watching or Done, or its assignee already has
+ * a wake queued (or held) for it, a new re-wake is dropped or merged into that one, so it must not be created
+ * or spend the hourly cap.
+ */
+export async function rewakeBlocked(db: Db, ticketId: string, agentId: string): Promise<string | null> {
+  const [t] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return "the ticket is gone";
+  if (t.state === "review" || t.state === "watching" || t.state === "done") return `the ticket is already in ${t.state}, so there was nothing to do`;
+  const [queued] = await db
+    .select({ id: wakes.id })
+    .from(wakes)
+    .where(and(eq(wakes.ticketId, ticketId), eq(wakes.agentId, agentId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+    .limit(1);
+  if (queued) return "its assignee already has a wake queued for it";
+  return null;
 }
 
 export function watchdogService(db: Db, deps: WatchdogDeps) {
@@ -341,7 +361,19 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const [row] = await db
       .select({ n: sql<number>`count(*)::int` })
       .from(watchdogActions)
-      .where(and(eq(watchdogActions.companyId, companyId), inArray(watchdogActions.kind, kinds), gt(watchdogActions.createdAt, sinceHours(now())), group === "runs" ? sql`${watchdogActions.after}->>'dropped' is null` : undefined, sql`coalesce(${watchdogActions.after} ? 'recorded', false) = false`, notInArray(watchdogActions.kind, [...WATCHDOG_NON_CAPPED_KINDS])));
+      .where(
+        and(
+          eq(watchdogActions.companyId, companyId),
+          inArray(watchdogActions.kind, kinds),
+          gt(watchdogActions.createdAt, sinceHours(now())),
+          group === "runs" ? sql`${watchdogActions.after}->>'dropped' is null` : undefined,
+          sql`coalesce(${watchdogActions.after} ? 'recorded', false) = false`,
+          notInArray(watchdogActions.kind, [...WATCHDOG_NON_CAPPED_KINDS]),
+          // BOS-4702: a re-wake whose wake was dropped later (the scheduler dropped it once the ticket moved to review)
+          // reached nobody, so it does not count. An undone wake still counts, as undo does not refill the cap.
+          sql`(${watchdogActions.after}->'wakeIds' is null or jsonb_array_length(${watchdogActions.after}->'wakeIds') = 0 or exists (select 1 from jsonb_array_elements_text(${watchdogActions.after}->'wakeIds') as elem(wake_id) join wakes dw on dw.id = elem.wake_id::uuid where dw.status <> 'dropped' or dw.status_reason = 'undone by the watchdog'))`,
+        ),
+      );
     if ((row?.n ?? 0) < max) return true;
     await trip(companyId, group === "runs" ? `it would have woken the Scrum Master more than ${max} times in an hour${detail ? ` (${detail})` : ""}` : `the Scrum Master would have taken more than ${max} actions that reach someone in an hour`);
     return false;
@@ -748,12 +780,20 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const to = step === "chase_review" ? reviewers[0]!.id : info!.assigneeAgentId!;
     const kind: WatchdogActionKind = step === "chase_review" ? "chase_review" : step === "wake" ? "rewake" : "nudge";
     const did = step === "chase_review" ? `chased the review (${reviewers.map((r) => names.get(r.id) ?? "a reviewer").join(", ")})` : `${step === "wake" ? "woke" : "nudged"} ${names.get(to) ?? "the assignee"}`;
+    // BOS-4702: a ticket no longer being worked on (review, watching, done) or one whose assignee already has a queued
+    // or held wake is not woken again: that wake would be dropped or merged and reach nobody new. Skipped before the
+    // cap is asked, so it spends nothing.
+    if (step !== "chase_review") {
+      const blocked = await rewakeBlocked(db, f.ticketId, to);
+      if (blocked) return "stepped";
+    }
     if (s.recordOnly) {
       await recordMove({ ...base, kind: "record_auto_step", targetAgentId: to, after: { step: kind, auto: true }, summary: `Record only: would have ${did} itself (${WATCHDOG_RULE_LABEL[rule]}). Nothing was sent.` });
       return "stepped";
     }
     if (!(await withinCap(c.id, "nudges", s))) return "tripped";
     const wakeIds: string[] = [];
+    let joinedExisting = false;
     if (step === "chase_review") {
       const read = reviewReadLine(await ticketHasRepo(db, f.ticketId));
       for (const r of reviewers) {
@@ -762,14 +802,17 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           priority: 3,
           note: `- ${f.ticketId} "${title(info?.title ?? "a ticket")}": Boss Man's watchdog is chasing your ${r.kind} review (round ${r.round}): it has had no movement in review for ${ago(d.idleMs ?? 0)}.\n  ${read}.`,
         });
-        if (w.status !== "dropped") wakeIds.push(w.id);
+        if (w.outcome === "merged") joinedExisting = true;
+        else if (w.status !== "dropped") wakeIds.push(w.id);
       }
     } else {
       const w = await deps.notify(to, { ticketId: f.ticketId, reason: WATCHDOG_REWAKE_REASON, note: fixedStepNote(rule, d) });
-      if (w.status !== "dropped") wakeIds.push(w.id);
+      if (w.outcome === "merged") joinedExisting = true;
+      else if (w.status !== "dropped") wakeIds.push(w.id);
     }
-    // Nobody reached (the wake was dropped): the Scrum Master gets it now. Nothing reached anyone, so nothing is logged against the cap.
-    if (!wakeIds.length) return "hand_off";
+    // Nobody reached: the wake was dropped, so the Scrum Master gets it now (nothing is logged against the cap), or it
+    // only joined a wake already queued, which is already the wake that reaches them.
+    if (!wakeIds.length) return joinedExisting ? "stepped" : "hand_off";
     await log({ ...base, kind, targetAgentId: to, after: { wakeIds, auto: true }, undoable: true, summary: `Boss Man ${did} itself: ${WATCHDOG_RULE_LABEL[rule]}${rule === "wait_already_ended" && d.ended ? ` (${d.ended})` : ""}` });
     return "stepped";
   }
@@ -983,7 +1026,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await db
           .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
           .from(tickets)
-          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
+          // BOS-3890: work that waits on something is not work to start, whichever of the two states it waits in.
+          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"]), sql`not ${openLinkSql(tickets.id)}`))
           .orderBy(desc(tickets.urgent), tickets.createdAt)
       ).filter(counts);
       const merging = (
@@ -1338,7 +1382,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // A recorded rehearsal counts as already paged too: live mode pages once per decision, so a second sweep must not record another (BOS-166).
       const [told] = await db.select({ id: watchdogActions.id }).from(watchdogActions).where(and(eq(watchdogActions.companyId, companyId), inArray(watchdogActions.kind, ["urgent_alert", "record_urgent_page"]), sql`${watchdogActions.after}->>'decisionId' = ${d.id}`)).limit(1);
       if (told) continue;
-      const q = d.question.replace(/\s+/g, " ").trim().slice(0, 140);
+      const q = linkWords(d.question).replace(/\s+/g, " ").trim().slice(0, 140);
       // Record only (BOS-166): no page. The entry is written down so the log and summary say it would have paged.
       if (readWatchdogSettings((await company(companyId)).watchdog).recordOnly) {
         await recordMove({ companyId, kind: "record_urgent_page", reason: `one decision holds ${d.blocks.length} tickets`, after: { decisionId: d.id, tickets: d.blocks }, summary: `Record only: would have paged the owner that one decision holds ${d.blocks.length} tickets (${d.blocks.join(", ")}). Nothing was sent.` });
@@ -1713,6 +1757,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const t = await ticketIn(companyId, input.ticketId);
       if (!t.assigneeAgentId) throw new WatchdogError(409, `${t.ref} has nobody assigned. Use assign instead.`);
       const f = await handedFlag(companyId, t.id, "rewake", ["run_crashed", "run_ended_unmoved"]);
+      // BOS-4702: no re-wake for a ticket in review, watching or done, or one whose assignee already has a wake queued.
+      const blocked = await rewakeBlocked(db, t.id, t.assigneeAgentId);
+      if (blocked) throw new WatchdogError(409, `No re-wake was sent: ${blocked}.`);
       await capOrFail(companyId, s);
       const base = { companyId, kind: "rewake" as const, ticketId: t.id, flagId: f.id, actorAgentId: sm.id, actorRunId: runId, targetAgentId: t.assigneeAgentId, reason };
       const d = f.detail as Trip["detail"];
@@ -1723,6 +1770,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         note: `Your last run on this ticket ${f.rule === "run_crashed" ? `crashed ("${(d.runOutcome ?? "").slice(0, 120)}")` : "ended without moving it"}, and nothing has picked it up since. The Scrum Master is waking you to carry on.\n${untrusted(`agent ${sm.name}`, `${sm.name} says: ${reason}`)}\nPick it up where it stopped, or set its state with a note saying why it's stuck.`,
       });
       if (w.status === "dropped") return refuse(base, w.statusReason ?? "The wake was dropped.");
+      if (w.outcome === "merged") throw new WatchdogError(409, "No re-wake was sent: its assignee already has a wake queued for it.");
       return log({ ...base, after: { wakeIds: [w.id] }, undoable: true, summary: `${sm.name} woke the assignee again: ${reason}` });
     },
 

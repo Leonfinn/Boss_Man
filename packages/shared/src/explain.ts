@@ -488,6 +488,8 @@ export type CleanupScope = { tmp: string[]; workingCopy: string[] };
  */
 export function cleanupScope(command: string): CleanupScope | null {
   if (!PLAIN.test(command)) return null;
+  // PLAIN rules out quotes and escapes, so no segment can match DELETE without one of these words (BOS-4995).
+  if (!/\b(?:rm|rmdir|unlink)\b/.test(command)) return null;
   if (/\(\)\s*\{|\bfunction\s|\balias\b|\bPATH\+?=/.test(command)) return null;
   if (new RegExp(PUSHING, "i").test(command)) return null;
   // PLAIN rules out quotes and heredocs, so this splits exactly where segments() does, keeping the separators.
@@ -717,6 +719,7 @@ const PUSH_VALUE_OPTS = new Set(["-o", "--push-option", "--repo"]);
 
 /** A bare word scan, ignoring quoted text (a commit message mentioning git push is not a push). */
 function mentionsPush(command: string): boolean {
+  if (!command.includes("'") && !command.includes('"')) return /\bgit\s+push\b/.test(command);
   let outside = "";
   let quote = "";
   for (const c of command) {
