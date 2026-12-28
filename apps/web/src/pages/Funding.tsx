@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
+import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
+import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -488,7 +489,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const [error, setError] = useState<string | null>(null);
   // The values as last saved (BOS-4144): anything different keeps the Hold settings fold open.
   const [savedValue, setSavedValue] = useState(() => JSON.stringify([String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)), s.source.quotaOverage ?? "pause", s.source.quotaDisabledWindows ?? [], s.source.fallbackRank ? String(s.source.fallbackRank) : "", s.source.secretId ?? ""]));
-  const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const rawWindows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const windows = google ? [...rawWindows].sort(compareAgyWindowKeys) : rawWindows;
   const save = async () => {
     setError(null);
     if (!holdAtOk || !rankOk) return;
@@ -558,13 +560,14 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           </legend>
           {windows.map((w) => {
             const latest = s.quota.find((q) => q.window === w);
+            const reset = latest ? (google ? agyRealResetDate(latest.resetsAt) : latest.resetsAt ? new Date(latest.resetsAt) : null) : null;
             return (
               <label key={w} className="window-hold">
                 <input type="checkbox" checked={!off.includes(w)} onChange={(e) => toggle(w, e.target.checked)} />
                 <span>
                   {windowLabel(w).name} <span className="mono">({w})</span>
                 </span>
-                {latest && <span className="mono muted pct">{pct(windowHasReset(latest.resetsAt ? new Date(latest.resetsAt) : null, new Date()) ? 0 : latest.utilization)}</span>}
+                {latest && <span className="mono muted pct">{pct(windowHasReset(reset, new Date()) ? 0 : latest.utilization)}</span>}
               </label>
             );
           })}
@@ -572,7 +575,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
             {s.source.provider === "synthetic"
               ? "These come from Synthetic's own usage reading, checked every 5 minutes. Infinite-mode agents are never held."
               : google
-                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held only by its own model's limits."
+                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held by its own model's limits. A model Boss Man can't match to a limit in the report is held by all of them."
                 : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
           </span>
         </fieldset>
@@ -854,9 +857,14 @@ function CardTokens({ s }: { s: FundingStatus }) {
   return (
     <div className="card-tokens" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
       <span style={{ fontSize: 15 }}>
-        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days
+        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days{s.source.provider === "google" ? " across all models" : ""}
         {runs > 0 ? <span className="muted"> · {runs.toLocaleString()} run{runs === 1 ? "" : "s"}</span> : null}
       </span>
+      {s.source.provider === "google" && s.byGroup && s.byGroup.length > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          By model group: {s.byGroup.map((g) => `${g.label}: ${shortTokens(g.tokens.total)} tokens (${g.runs.toLocaleString()} run${g.runs === 1 ? "" : "s"})`).join(" · ")}
+        </span>
+      )}
       {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
     </div>
   );
@@ -1534,8 +1542,31 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
   );
 }
 
+/** BOS-3590: the agents set to be paid from this account, named with a link even before any run has been charged. */
+function AssignedAgents({ s }: { s: FundingStatus }) {
+  const list = s.assignedAgents ?? [];
+  const manyCompanies = new Set(list.map((a) => a.companyId)).size > 1;
+  return (
+    <div className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }} data-testid={`funding-agents-${s.source.id}`}>
+      {list.length ? (
+        <>
+          Agents set to this account:{" "}
+          {list.map((a, i) => (
+            <span key={a.id}>
+              {i > 0 ? ", " : ""}
+              <a href={`#/agents/${a.id}`}>{a.name}</a>
+              {manyCompanies ? ` (${a.companyName})` : ""}
+            </span>
+          ))}
+        </>
+      ) : (
+        "No agents are set to be paid from this account yet."
+      )}
+    </div>
+  );
+}
+
 export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
-  const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
       <div className="source-head">
@@ -1545,10 +1576,12 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           {s.claudeActive ? <span className="pill" style={{ marginLeft: 8, fontSize: 12 }}>In use now</span> : null}
         </h2>
         <span className="muted">
-          {kind} · {s.source.provider}
+          {fundingKindLabel(s.source.kind)} · {providerLabel(s.source.provider)}
         </span>
       </div>
+      <AssignedAgents s={s} />
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
+      {s.source.provider === "openai" && s.source.kind === "subscription" && <ChatgptAccount source={s.source} />}
       <CardTokens s={s} />
       {allowanceUnknown(s) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
@@ -1562,21 +1595,26 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       ) : s.providerQuota ? (
         <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (
-        s.quota.map((q, _i, all) => {
+        (s.source.provider === "google" ? [...s.quota].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : s.quota).map((q, _i, all) => {
+          const isGoogle = s.source.provider === "google";
           const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });
           const newestReport = all.reduce((m, x) => (!isMadeUpReading(asReading(x)) && x.observedAt > m ? x.observedAt : m), "");
           const label = windowLabel(q.window);
           // A reading whose window has already reset says nothing about the window now (BOS-1409):
           // every limit reads as empty, the same rule the hold uses, so Fable and This week never show last week's figure.
-          const beforeReset = windowHasReset(q.resetsAt ? new Date(q.resetsAt) : null, new Date());
+          // BOS-4098: Google reports 1970-01-01 (normalized to null) when a model group has no window started yet;
+          // treat that as "Not used yet", never as a 1970 date or a reset window.
+          const resetDate = isGoogle ? agyRealResetDate(q.resetsAt) : q.resetsAt ? new Date(q.resetsAt) : null;
+          const beforeReset = windowHasReset(resetDate, new Date());
           const utilization = beforeReset ? 0 : q.utilization;
+          const notUsedYet = isGoogle && !resetDate && utilization === 0;
           const held = !beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95);
           const f = s.forecasts[q.window];
           // BOS-4144 (design BOS-4131 4.2): the limit note and a calm forecast join the reset line as one line:
           // "Up to 50% of the weekly limit · resets Thu 11 Dec, 13:00 · won't run out before then". An amber forecast
           // (running out, held, used up, the week first) keeps its own line below.
           const calm = isCalmForecast(f, held);
-          const resetJoined = !beforeReset && q.resetsAt;
+          const resetJoined = !beforeReset && !!resetDate;
           const calmJoined = calm && resetJoined;
           return (
           <div key={q.window} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1589,12 +1627,16 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             <div className={`bar${utilization >= 0.9 ? " warn" : ""}`} aria-hidden="true">
               <span style={{ width: pct(Math.min(1, utilization)) }} />
             </div>
-            {q.resetsAt || label.note ? (
+            {notUsedYet ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Not used yet
+              </span>
+            ) : resetDate || label.note ? (
               <span className="muted" style={{ fontSize: 12 }}>
                 {label.note ? shortLimitNote(label.note) : null}
-                {label.note && q.resetsAt ? " · " : null}
+                {label.note && resetDate ? " · " : null}
                 {/* BOS-4144: when the limit note leads the line, "resets" is lowercase to read as one sentence (4.2). */}
-                {beforeReset ? "No reading since its reset; updates on the next run" : q.resetsAt ? `${label.note ? "resets" : "Resets"} ${when(q.resetsAt)}` : null}
+                {beforeReset ? "No reading since its reset; updates on the next run" : resetDate ? `${label.note ? "resets" : "Resets"} ${when(resetDate.toISOString())}` : null}
                 {q.overageInUse ? " · using usage credits" : ""}
                 {calmJoined ? " · " : null}
                 {calmJoined ? <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} calm /> : null}
@@ -1605,7 +1647,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            {!calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
+            {!notUsedYet && !calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
           </div>
           );
         })
@@ -1644,11 +1686,18 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             )}
             {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
               <span className="muted" style={{ fontSize: 12 }}>
-                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
-                <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
-                  Console cost page
-                </a>
-                .
+                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included
+                {s.source.provider === "anthropic" ? (
+                  <>
+                    : see the{" "}
+                    <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
+                      Console cost page
+                    </a>
+                    .
+                  </>
+                ) : (
+                  "."
+                )}
               </span>
             )}
             {s.providerUsage && (

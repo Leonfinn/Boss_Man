@@ -1,7 +1,7 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, UncommittedFiles } from "@boss-man/shared";
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -105,7 +105,8 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
     throw went;
   }
   reportAnswered();
-  reportSlow(Date.now() - started);
+  // A write may legitimately take a long time (a company delete purges folders): the stall banner is for reads.
+  if (readOnly(init)) reportSlow(Date.now() - started);
   const text = await res.text();
   let data: Record<string, unknown> = {};
   try {
@@ -380,8 +381,8 @@ export type Ticket = {
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
-  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. */
-  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
+  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. BOS-4621 adds the host's own words for a refused push. */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
   build?: { state: "passed" | "failed" | "running" | "none" | "unavailable"; failing: string[] } | null;
   /** A reviewer passed it but holds the merge (BOS-808). */
@@ -397,7 +398,7 @@ export type Ticket = {
 /** A reviewer's "Passed, hold merge" (BOS-808): why, what it waits on, and the line the badge shows. */
 export type ReviewHold = { id: string; /** Boss Man placed it (no reviewer re-checks it): it releases itself. */ system?: boolean; reason: string; reviewer: string | null; releaseAt: string | null; ready: boolean; /** BOS-2870: when Boss Man first asked the holder to release it. */ readySince?: string | null; label: string; waits: Array<{ kind: "ticket" | "decision"; id: string; label: string; closed: boolean }> };
 export type TicketDetail = Ticket & { /** BOS-3077: when it went live and when it merged, for the "until" date of the wait line. */ liveAt?: string | null; mergedAt?: string | null;/** BOS-3076: set while its quick check is queued or running (Being checked); no reviewer is asked until it passes. */ checkHoldAt?: string | null;/** What the merged ticket's after-merge checks still wait for (BOS-1021). */ goLiveWait?: "server" | "runner" | "both" | "own" | null; hold?: ReviewHold | null; ref?: string | null; milestoneId: string | null; featureId: string | null; body: string | null; project: string; projectId: string; companyId: string; repoUrl: string | null; defaultBranch: string; assignee: string | null; mergeCommit: string | null; lastActivityAt: string; createdAt: string; landing: "merge" | "pull_request"; verifyCommand: string | null; ownerSignoff: boolean; pullRequestUrl: string | null; pullRequestNumber: number | null; pullRequestNote: string | null; watcherAgentId: string | null; watchEveryMinutes: number | null; watchedAt: string | null; monitorAt: string | null; monitorNote: string | null; monitorAttempts: number; monitorMax: number; acceptanceCriteria: Criterion[]; ownerSetup: string | null; /** The go-live card's opening lines (BOS-1650): what the setup changes, and what happens if it is skipped. */ ownerSetupWhy?: string | null; ownerSetupIfSkipped?: string | null; /** "Fixes live" (BOS-639): the live symptom this ticket fixes, set by the CEO, its author or a reviewer. */ fixesLive?: string | null; /** The CEO's plan and its deadline (BOS-1509). */ ceoPlan?: string | null; ceoPlanDeadline?: string | null; noCode: boolean; urgent: boolean; quotaHeldUntil?: string | null; quotaHeldReason?: string | null; /** The account the ticket's agent is paid from, by name (BOS-471). */ quotaHeldSource?: string | null; /** When another ticket really holds the agent, which one (BOS-471). */ quotaHeldOther?: { ref: string; title: string } | null; /** The owner's sign-off card for this ticket is open (BOS-471). */ signoffWaiting?: boolean; /** Where it stands on the owner's sign-off (BOS-503): waiting (card open), missing (owed, card being raised again), signed_off, or null when not needed. */ signoff?: "waiting" | "missing" | "signed_off" | null; stateNote: string | null; /** When an agent last posted on it, a reply or a state note (BOS-314). */ lastPostAt?: string | null; blockedUntil: string | null; blockedUntilReason: string | null; /** Other open tickets of the project changing the same files (BOS-2179); advisory. */ branchOverlaps?: Array<{ ticketId: string; ref: string | null; title: string; state: string; files: string[]; more: number }> };
-export type WorkspaceDiff = { baseCommit: string; head: string; commits: Array<{ sha: string; subject: string }>; files: Array<{ path: string; added: number; removed: number }>; diff: string; truncated: boolean; turn?: { number: number; at: string } };
+export type WorkspaceDiff = { baseCommit: string; head: string; commits: Array<{ sha: string; subject: string }>; files: Array<{ path: string; added: number; removed: number }>; diff: string; truncated: boolean; turn?: { number: number; at: string }; uncommitted?: UncommittedFiles };
 /** A run going now that no card on the board shows (BOS-155). */
 export type UnticketedRun = { id: string; agent: string | null; ticketId: string | null; ticket: string | null; purpose: string | null; origin: string | null; originFrom: string | null; originNote: string | null; wakeNote: string | null; runTicketId: string | null; startedAt: string };
 /** `workingAgents` is the number of agents with a run going, the Dashboard's figure. */
@@ -440,6 +441,8 @@ export type FundingSharesView = {
 };
 export type FundingStatus = {
   source: FundingSource;
+  /** BOS-3590: agents currently set to be paid from this account, listed by name with a link on its card. */
+  assignedAgents?: Array<{ id: string; name: string; companyId: string; companyName: string }>;
   credit: { grantMicros: number; spentMicros: number; remainingMicros: number; fractionUsed: number; cycleStart: string; cycleEnd: string } | null;
   quota: Array<{ window: string; utilization: number; resetsAt: string | null; status: string | null; overageInUse: boolean; observedAt: string }>;
   /** Every window name the adapter has reported for this source, for the hold switches. */
@@ -501,6 +504,8 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+  byGroup?: Array<{ group: string; label: string; runs: number; tokens: TokenBreakdown }>;
   /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
   /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
@@ -767,7 +772,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 export type TicketLinks = {
-  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
+  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string; /** BOS-4167: ticket references named on a decision card, resolved in its company. */ refs?: Record<string, { ticketId: string; ref: string; title: string }> }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
 };
 

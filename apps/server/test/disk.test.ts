@@ -44,6 +44,7 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
     opencodeDatabases?: Extract<RunnerEvent, { type: "runner.disk" }>["opencodeDatabases"],
     storeBytes?: number,
     scratch?: Array<{ ticketId: string; bytes: number }>,
+    opencodeTotal?: { maxBytes?: number; settled?: boolean },
   ) => {
     const event: RunnerEvent = {
       type: "runner.disk",
@@ -53,6 +54,8 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
       ...(storeBytes !== undefined ? { storeBytes } : {}),
       ...(folders ? { folders } : {}),
       ...(opencodeDatabases ? { opencodeDatabases } : {}),
+      ...(opencodeTotal?.maxBytes !== undefined ? { opencodeTotalMaxBytes: opencodeTotal.maxBytes } : {}),
+      ...(opencodeTotal?.settled !== undefined ? { opencodeTotalSettled: opencodeTotal.settled } : {}),
       ...(scratch ? { scratch } : {}),
       usedBytes: tickets.reduce((a, t) => a + t.bytes, 0) + extra,
       tickets: tickets.map((t) => ({ ...t, projectId: project.id })),
@@ -65,18 +68,19 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
   // for a fixed time) is what makes "nothing was released" mean the handler ran and released nothing. A handler that
   // throws fails the test here; one that was never started fails the count.
   const onReport = vi.spyOn(built.disk, "onReport");
-  const sendAndWait = async (entry: { seq: number; at: string; event: RunnerEvent }) => {
+  const ingestAndWait = async (targetRunner: typeof runnerRow, entry: { seq: number; at: string; event: RunnerEvent }) => {
     const before = onReport.mock.results.length;
-    await built.runners.ingest(runnerRow!, entry);
+    await built.runners.ingest(targetRunner!, entry);
     expect(onReport.mock.results.length, "the server handled the disk report").toBe(before + 1);
     await onReport.mock.results[before]!.value;
   };
+  const sendAndWait = (entry: { seq: number; at: string; event: RunnerEvent }) => ingestAndWait(runnerRow, entry);
   // A report from a runner built with BOS-3938 (it sends storeBytes).
   const reportNew = (tickets: Array<{ ticketId: string; bytes: number }>) => report(tickets, 0, undefined, undefined, undefined, 500);
   const advance = (ms: number) => (clock = new Date(clock.getTime() + ms));
   // A report as a real runner's clean-up made it.
   const hourly = (disk: DiskReport) => sendAndWait({ seq: ++seq, at: clock.toISOString(), event: { type: "runner.disk", ...disk } });
-  return { ...built, db, close, req, company, project, runnerRow: runnerRow!, sent, ticket, report, reportNew, hourly, advance };
+  return { ...built, db, close, req, company, project, runnerRow: runnerRow!, sent, ticket, report, reportNew, hourly, ingestAndWait, advance };
 }
 
 describe("workspace clean-up and disk caps (R54)", () => {
@@ -226,13 +230,18 @@ describe("workspace clean-up and disk caps (R54)", () => {
   });
 
   // BOS-3455: the whole size of the runner's folders is kept with the size of the disk they are on, and an older report that has none leaves them be.
-  it("keeps the runner's folder sizes with its disk size, and a report without them keeps the last ones", async () => {
+  // BOS-4721: the folder report keeps its own read time; a later report without folders leaves that time where it was.
+  it("keeps the runner's folder sizes with its disk size and read time, and a report without them keeps the last ones", async () => {
     const c = (ctx = await setup());
     const folders = [{ key: "opencode" as const, bytes: 80 * GB, inDockerVolume: false }, { key: "claude" as const, bytes: 3 * GB, inDockerVolume: true }];
     await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, folders);
-    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    const first = (await c.db.select().from(runners))[0]!;
+    expect(first.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
+    c.advance(3_600_000);
     await c.report([], 0, { freeBytes: 190 * GB, totalBytes: 500 * GB });
-    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    const second = (await c.db.select().from(runners))[0]!;
+    expect(second.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
+    expect(second.diskCheckedAt!.getTime()).toBeGreaterThan(first.diskCheckedAt!.getTime());
   });
 
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {
@@ -361,6 +370,23 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect((await c.db.select().from(companies).where(eq(companies.id, other.id)))[0]!.diskCapBytes).toBeNull();
   });
 
+  // BOS-4305: a clean-up pass never deletes the copy of a ticket with a run still going, however long it has been done;
+  // the first pass after the run ends does.
+  it("keeps a long-done ticket's workspace while a run is going on it (BOS-4305)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Long done, still running");
+    await c.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
+    c.advance(8 * DAY);
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, ticketId: t.id, startedAt: new Date() });
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toEqual([]);
+
+    await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, runId));
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: t.id }]);
+  });
+
   // BOS-4051: each ticket's kept scratch size is kept with the report, and all scratch over 30 GiB raises the disk alert card naming
   // the two biggest tickets by title, once a day, without releasing or deleting a live ticket's folder.
   it("keeps each ticket's scratch size, and all scratch over 30 GiB raises the disk alert card naming the two biggest tickets", async () => {
@@ -410,6 +436,195 @@ describe("workspace clean-up and disk caps (R54)", () => {
     await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, first!.id));
     await report();
     expect(await scratchCards()).toHaveLength(2);
+  });
+
+  it("sums kept scratch across runners sharing a disk, raises one card on the biggest holder without leaking other companies, and keeps it open while combined total stays over 30 GiB (BOS-4911)", async () => {
+    const c = (ctx = await setup());
+    const alphaBuild = await c.ticket("Alpha build");
+    const alphaProofs = await c.ticket("Alpha proofs");
+
+    const addCompany = async (name: string) => {
+      const { company } = (await c.req("POST", "/api/companies", { name })).json() as { company: { id: string } };
+      const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: `${name} app` })).json() as { id: string };
+      const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+      const [runnerRow] = await c.db.select().from(runners).where(eq(runners.id, reg.runnerId));
+      c.runners.connect(reg.runnerId, () => true);
+      let seq = 0;
+      const ticket = async (title: string) => (await c.req("POST", `/api/projects/${project.id}/tickets`, { title })).json() as { id: string };
+      const reportScratch = async (scratch: Array<{ ticketId: string; bytes: number }>, totalBytes = 500 * GB) => {
+        const event: RunnerEvent = {
+          type: "runner.disk",
+          ...(totalBytes > 0 ? { freeBytes: 200 * GB, totalBytes } : {}),
+          usedBytes: scratch.reduce((a, s) => a + s.bytes, 0),
+          tickets: [],
+          repos: [],
+          scratch,
+          removed: [],
+        };
+        await c.ingestAndWait(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
+      };
+      return { company, project, runnerRow: runnerRow!, ticket, reportScratch };
+    };
+
+    const beta = await addCompany("Beta Co");
+    const gamma = await addCompany("Gamma Co");
+    const betaSecret = await beta.ticket("Beta secret");
+    const betaAgentId = randomUUID();
+    await c.db.insert(agents).values({ id: betaAgentId, companyId: beta.company.id, name: "Beta Dev", role: "worker", agentKind: "claude_code" });
+    const gammaSecret = await gamma.ticket("Gamma secret");
+
+    const scratchCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("scratch:"));
+
+    // App Co (14 GB) + Beta Co (11 GB) on the same 500 GB disk = 25 GB <= 30 GB: no card yet.
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [
+      { ticketId: alphaBuild.id, bytes: 9 * GB },
+      { ticketId: alphaProofs.id, bytes: 5 * GB },
+    ]);
+    await beta.reportScratch([{ ticketId: betaSecret.id, bytes: 8 * GB }, { ticketId: betaAgentId, bytes: 3 * GB }], 505 * GB); // within 2% tolerance
+    expect(await scratchCards()).toHaveLength(0);
+
+    // Gamma Co (8 GB) on the same disk brings the combined total to 33 GB > 30 GB even though every runner is under 30 GB.
+    await gamma.reportScratch([{ ticketId: gammaSecret.id, bytes: 8 * GB }], 500 * GB);
+    const afterFirst = await scratchCards();
+    expect(afterFirst).toHaveLength(1);
+    const first = afterFirst[0]!;
+    // Raised once on the company holding the most scratch (App Co: 14 GB > 11 GB > 8 GB).
+    expect(first.companyId).toBe(c.company.id);
+    expect(first.status).toBe("open");
+    expect(first.question).toContain("across the 3 runners on this disk take 33.0 GB, and should stay under 30.0 GB (14.0 GB on App Co's runner)");
+    expect(first.question).toContain('The biggest in App Co belong to "Alpha build" (9.0 GB) and "Alpha proofs" (5.0 GB)');
+    // Privacy: never shows another company's name, tickets, or agents.
+    for (const forbidden of ["Beta Co", "Beta secret", "Beta Dev", "Gamma Co", "Gamma secret"]) {
+      expect(first.question).not.toContain(forbidden);
+    }
+
+    // Single runner reporting under 30 GB (and another runner overtaking as biggest) keeps the card open and raises no second card.
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [{ ticketId: alphaBuild.id, bytes: 10 * GB }]);
+    await beta.reportScratch([{ ticketId: betaSecret.id, bytes: 13 * GB }, { ticketId: betaAgentId, bytes: 3 * GB }], 505 * GB);
+    await gamma.reportScratch([{ ticketId: gammaSecret.id, bytes: 8 * GB }], 500 * GB);
+    expect(await scratchCards()).toHaveLength(1);
+    expect((await scratchCards())[0]!.status).toBe("open");
+
+    // Still open the next day: no second card.
+    c.advance(DAY);
+    await beta.reportScratch([{ ticketId: betaSecret.id, bytes: 13 * GB }, { ticketId: betaAgentId, bytes: 3 * GB }], 505 * GB);
+    expect(await scratchCards()).toHaveLength(1);
+
+    // Once the owner answers Day 1's card on Day 2, the next report raises one fresh card on Beta Co (now biggest: 16 GB).
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, first.id));
+    await gamma.reportScratch([{ ticketId: gammaSecret.id, bytes: 8 * GB }], 500 * GB);
+    const afterSecond = await scratchCards();
+    expect(afterSecond).toHaveLength(2);
+    const second = afterSecond.find((d) => d.id !== first.id)!;
+    expect(second.companyId).toBe(beta.company.id);
+    expect(second.question).toContain("across the 3 runners on this disk take 34.0 GB, and should stay under 30.0 GB (16.0 GB on Beta Co's runner)");
+    expect(second.question).toContain('The biggest in Beta Co belong to "Beta secret" (13.0 GB) and Beta Dev\'s runs with no ticket (3.0 GB)');
+    for (const forbidden of ["App Co", "Alpha build", "Alpha proofs", "Gamma Co", "Gamma secret"]) {
+      expect(second.question).not.toContain(forbidden);
+    }
+
+    // Answering Day 2's card and having another company overtake on the same day still raises no second card that day.
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, second.id));
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [{ ticketId: alphaBuild.id, bytes: 20 * GB }]);
+    expect(await scratchCards()).toHaveLength(2);
+  });
+
+  it("keeps runners on different disks separate and excludes stale runners, while falling back to diskFolders.totalBytes and scoping names to the card's company (BOS-4911)", async () => {
+    const c = (ctx = await setup());
+    const localTicket = await c.ticket("Local job");
+    const addCompany = async (name: string) => {
+      const { company } = (await c.req("POST", "/api/companies", { name })).json() as { company: { id: string } };
+      const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: `${name} app` })).json() as { id: string };
+      const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+      const [runnerRow] = await c.db.select().from(runners).where(eq(runners.id, reg.runnerId));
+      c.runners.connect(reg.runnerId, () => true);
+      const ticket = async (title: string) => (await c.req("POST", `/api/projects/${project.id}/tickets`, { title })).json() as { id: string };
+      return { company, runnerRow: runnerRow!, ticket };
+    };
+
+    const remote = await addCompany("Remote Co");
+    const remoteTicket = await remote.ticket("Remote job");
+    const stale = await addCompany("Stale Co");
+    const staleTicket = await stale.ticket("Stale job");
+    const scratchCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("scratch:"));
+
+    // Stale runner on the same 500 GB disk (> 3 days old) is ignored.
+    await c.db
+      .update(runners)
+      .set({
+        diskCheckedAt: new Date("2026-10-10T09:00:00Z"),
+        diskFolders: { totalBytes: 500 * GB, folders: [] },
+        diskScratch: [{ ticketId: staleTicket.id, bytes: 25 * GB }],
+      })
+      .where(eq(runners.id, stale.runnerRow.id));
+
+    // Remote runner on a different 900 GB disk has 20 GB; local runner on 500 GB disk has 20 GB: neither disk passes 30 GB.
+    await c.ingestAndWait(remote.runnerRow, {
+      seq: 1,
+      at: "2026-10-16T09:00:00.000Z",
+      event: { type: "runner.disk", freeBytes: 400 * GB, totalBytes: 900 * GB, usedBytes: 20 * GB, tickets: [], repos: [], scratch: [{ ticketId: remoteTicket.id, bytes: 20 * GB }], removed: [] },
+    });
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [{ ticketId: localTicket.id, bytes: 20 * GB }]);
+    expect(await scratchCards()).toHaveLength(0);
+
+    // Pre-existing runner with diskFolders.totalBytes = 500 GB (no runner_disk_total setting yet) counts when fresh.
+    const legacy = await addCompany("Legacy Co");
+    const legacyTicket = await legacy.ticket("Legacy job");
+    await c.db
+      .update(runners)
+      .set({
+        diskCheckedAt: new Date("2026-10-16T08:00:00Z"),
+        diskFolders: { totalBytes: 500 * GB, folders: [] },
+        diskScratch: [{ ticketId: legacyTicket.id, bytes: 15 * GB }],
+      })
+      .where(eq(runners.id, legacy.runnerRow.id));
+
+    // Even if App Co's runner reports a foreign ticket UUID in its scratch list, App Co's card never reveals Remote Co's ticket title.
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [
+      { ticketId: localTicket.id, bytes: 12 * GB },
+      { ticketId: remoteTicket.id, bytes: 8 * GB },
+    ]);
+    const localCards = await scratchCards();
+    expect(localCards).toHaveLength(1);
+    expect(localCards[0]!.companyId).toBe(c.company.id);
+    expect(localCards[0]!.question).toContain("take 35.0 GB, and should stay under 30.0 GB");
+    expect(localCards[0]!.question).toContain('"Local job" (12.0 GB)');
+    expect(localCards[0]!.question).not.toContain("Remote job");
+    expect(localCards[0]!.question).not.toContain("Legacy job");
+
+    // Remote disk (900 GB) crossing 30 GB raises its own separate card.
+    await c.ingestAndWait(remote.runnerRow, {
+      seq: 2,
+      at: "2026-10-16T10:00:00.000Z",
+      event: { type: "runner.disk", freeBytes: 400 * GB, totalBytes: 900 * GB, usedBytes: 35 * GB, tickets: [], repos: [], scratch: [{ ticketId: remoteTicket.id, bytes: 35 * GB }], removed: [] },
+    });
+    const allCards = await scratchCards();
+    expect(allCards).toHaveLength(2);
+    expect(allCards.map((d) => d.companyId).sort()).toEqual([c.company.id, remote.company.id].sort());
+  });
+
+  it("raises one alert for the combined 40.0 GB when two runners on one disk each hold 20 GiB of kept working files (BOS-4911)", async () => {
+    const c = (ctx = await setup());
+    const alpha = await c.ticket("Alpha proofs");
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Beta Co" })).json() as { company: { id: string } };
+    const otherProj = (await c.req("POST", `/api/companies/${other.id}/projects`, { name: "Beta app" })).json() as { id: string };
+    const otherReg = (await c.req("POST", `/api/companies/${other.id}/runner`)).json() as { runnerId: string };
+    const [otherRunner] = await c.db.select().from(runners).where(eq(runners.id, otherReg.runnerId));
+    c.runners.connect(otherReg.runnerId, () => true);
+    const beta = (await c.req("POST", `/api/projects/${otherProj.id}/tickets`, { title: "Beta proofs" })).json() as { id: string };
+    const scratchCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("scratch:"));
+
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [{ ticketId: alpha.id, bytes: 20 * GB }]);
+    expect(await scratchCards()).toHaveLength(0);
+
+    await c.ingestAndWait(otherRunner!, {
+      seq: 1,
+      at: "2026-10-16T09:05:00.000Z",
+      event: { type: "runner.disk", freeBytes: 200 * GB, totalBytes: 500 * GB, usedBytes: 20 * GB, tickets: [], repos: [], scratch: [{ ticketId: beta.id, bytes: 20 * GB }], removed: [] },
+    });
+    const cards = await scratchCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("across the 2 runners on this disk take 40.0 GB, and should stay under 30.0 GB");
   });
 
   it("persists per-database OpenCode readings and alerts once a day over 10 GB or on two consecutive prune failures (BOS-4049)", async () => {
@@ -577,5 +792,83 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const both = await card(over(randomUUID()), over(null));
     expect(both).toContain(own);
     expect(both).toContain(shared);
+  });
+
+  it("warns once a day when all OpenCode databases together are over 35 GB, naming the total, limit and largest agents (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const names = ["Big Agent", "Second Agent", "Third Agent", "Fourth Agent", "Fifth Agent"];
+    const agentIds = names.map((name) => randomUUID());
+    await c.db.insert(agents).values(agentIds.map((id, i) => ({ id, companyId: c.company.id, name: names[i]!, role: "worker" as const, agentKind: "opencode" })));
+    // Six databases, each under the 10 GB per-database cap, together 39 GB (over the 35 GB total).
+    const databases = [
+      ...agentIds.map((agentId, i) => ({ agentId, bytes: (9 - i) * GB, sessions: 100, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 })),
+      { agentId: null, bytes: 4 * GB, sessions: 50, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 },
+    ];
+    const totalCards = async () =>
+      (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+
+    const total = { maxBytes: 35 * GB, settled: true };
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, total);
+    let cards = await totalCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("39.0 GB together across 6 databases");
+    expect(cards[0]!.question).toContain("over the 35.0 GB total limit");
+    expect(cards[0]!.question).toContain("Big Agent (9.0 GB)");
+    expect(cards[0]!.question).toContain("Second Agent (8.0 GB)");
+    expect(cards[0]!.question).toContain("Fifth Agent (5.0 GB)");
+    expect(cards[0]!.question).toContain("lower BOSSMAN_OPENCODE_SESSION_DAYS");
+    // No per-database cap card: every database is under 10 GB.
+    const capCards = (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-db-cap:"));
+    expect(capCards).toHaveLength(0);
+
+    // The same day's later reading adds no second total card.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, total);
+    expect(await totalCards()).toHaveLength(1);
+
+    // The next day, still over, gives one more card.
+    c.advance(DAY);
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, total);
+    cards = await totalCards();
+    expect(cards).toHaveLength(2);
+  });
+
+  it("uses the runner's configured total limit and waits for a settled clean-up pass before warning (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const agentId = randomUUID();
+    await c.db.insert(agents).values({ id: agentId, companyId: c.company.id, name: "Big Agent", role: "worker" as const, agentKind: "opencode" });
+    // 50 GB across databases, each under the 10 GB per-database cap.
+    const databases = Array.from({ length: 10 }, () => ({ agentId, bytes: 5 * GB, sessions: 100, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 }));
+    const totalCards = async () =>
+      (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+
+    // Before a pass settles, or with the limit off, raised, or absent (older runner): no card.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 35 * GB, settled: false });
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 0, settled: true });
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 60 * GB, settled: true });
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
+    expect(await totalCards()).toHaveLength(0);
+
+    // Over the configured limit after a settled pass: one card naming that limit, the total and largest agents.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 35 * GB, settled: true });
+    const cards = await totalCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("50.0 GB together");
+    expect(cards[0]!.question).toContain("over the 35.0 GB total limit");
+    expect(cards[0]!.question).toContain("Big Agent (5.0 GB)");
+  });
+
+  it("names a damaged database on the total-over warning while still showing the full figure (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const agentId = randomUUID();
+    await c.db.insert(agents).values({ id: agentId, companyId: c.company.id, name: "Broken Agent", role: "worker" as const, agentKind: "opencode" });
+    const databases = [
+      { agentId, bytes: 40 * GB, sessions: 0, oldestSessionAgeMs: null, consecutiveFailures: 2, lastFailure: "couldn't read database for the total limit" },
+      { agentId: null, bytes: 2 * GB, sessions: 20, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 },
+    ];
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 35 * GB, settled: true });
+    const cards = (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("42.0 GB together");
+    expect(cards[0]!.question).toContain("Broken Agent (40.0 GB, couldn't read database for the total limit)");
   });
 });

@@ -28,6 +28,7 @@ import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
 import { blockedUntilWords, checkDeferredReason, checkDeferredStarts, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
+import { plainText } from "../components/MessageText";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
@@ -38,6 +39,7 @@ import { RecurringTag } from "../components/RecurringTag";
 import { RegularJob } from "../components/RegularJob";
 import { TicketDownloadButton } from "../components/TicketDownloadButton";
 import { holdWords } from "../hold-words";
+import { uncommittedNotice } from "../uncommitted-notice";
 import { ReviewHeldNote, ReviewHoldBanner } from "../components/ReviewHold";
 
 /** The mark for one verdict on a "Done when" checklist row. */
@@ -49,9 +51,15 @@ const MAX_DIFF_LINES = 4000;
 function DiffView({ diff }: { diff: WorkspaceDiff }) {
   const lines = diff.diff.split("\n");
   const shown = lines.slice(0, MAX_DIFF_LINES);
+  const notice = uncommittedNotice(diff.uncommitted);
   const cls = (l: string) => (l.startsWith("diff --git") ? "file" : l.startsWith("@@") ? "hunk" : l.startsWith("+") && !l.startsWith("+++") ? "add" : l.startsWith("-") && !l.startsWith("---") ? "del" : "");
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {notice && (
+        <p className="banner" role="alert" data-testid="diff-uncommitted" style={{ margin: 0, alignItems: "flex-start", overflowWrap: "anywhere" }}>
+          <span>{notice}</span>
+        </p>
+      )}
       <p className="muted" style={{ fontSize: 14 }}>
         {diff.turn ? "" : <>{diff.commits.length} commit{diff.commits.length === 1 ? "" : "s"} on top of <span className="mono">{diff.baseCommit.slice(0, 7)}</span>; </>}
         {diff.files.length} file{diff.files.length === 1 ? "" : "s"} changed.
@@ -448,8 +456,17 @@ function holdBanner(t: TicketDetail): { headline: string; detail: string } {
   // says it in words already ("waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC").
   const usedUp = t.quotaHeldReason?.match(/^subscription used up:\s*(waiting for .+)$/)?.[1];
   if (usedUp) {
+    // BOS-4630: with no reset time known the wait between tries grows to 12 hours, so the banner names the next one.
+    const noReset = usedUp.match(/^(.+?) \(no reset time given;(?:.* at (.+ UTC))?.*\)$/);
+    if (noReset) {
+      const [, waiting, nextTry] = noReset;
+      return {
+        headline: `${agent} is ${waiting}.${nextTry ? ` Next try: ${nextTry}.` : ""}`,
+        detail: `The account is used up and gave no reset time, so Boss Man tries one run on it and waits longer after each refused try, up to 12 hours. This work is held, not failed, and starts by itself once a try gets through. Nothing on the agent needs fixing. If the account has room again, Run now tries it at once; or move ${agent} to an account with room in Agents.`,
+      };
+    }
     return {
-      headline: `${agent} is ${usedUp.replace(/ \(no reset time given;.*$/, "")}.`,
+      headline: `${agent} is ${usedUp}.`,
       detail: `The account is used up, so this work is held, not failed, and starts by itself after the reset. Nothing on the agent needs fixing. To carry on sooner, move ${agent} to an account with room in Agents.`,
     };
   }
@@ -858,7 +875,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
     t,
     open.length > 0,
     (links.data?.waitsOn ?? []).map((w) => ({ ...w, ref: ticketRef(prefix, w.number) })),
-    openCard ? { id: openCard.id, question: openCard.title.split("\n")[0]!.trim() } : null,
+    openCard ? { id: openCard.id, question: plainText(openCard.title.split("\n")[0]!.trim()) } : null,
   );
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
@@ -1319,7 +1336,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
 
           {/* The pending decision box stays above the conversation (BOS-1159): it is the owner's main action
               on a ticket that waits on a card, and a long feed must not push it out of sight. */}
-          <TicketOpenCards ticketId={t.id} />
+          <TicketOpenCards ticketId={t.id} companyId={t.companyId} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
           <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <TicketRecord ticketId={t.id} />

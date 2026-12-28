@@ -5,7 +5,7 @@ import { openPglite } from "../src/db/client.js";
 import { settings } from "../src/db/schema.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling, kindRow } from "../src/services/alert-kinds.js";
-import { backupFreshReason, backupSteps, dailyBackupService, dailyBackupStatus, FAILED_KEY, LAST_KEY } from "../src/services/daily-backup.js";
+import { backupFreshReason, backupSteps, dailyBackupService, dailyBackupStatus, FAILED_KEY, LAST_KEY, trueNasProject } from "../src/services/daily-backup.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -77,6 +77,29 @@ describe("backupSteps", () => {
     );
     expect(backupSteps(cmd)).not.toContain("doesn't have this server's compose command");
     expect(backupSteps(cmd)).not.toContain("up -d backup");
+  });
+});
+
+describe("TrueNAS app (BOS-4545)", () => {
+  const env = (url: string) => ({ BOSSMAN_UPDATER_URL: url });
+
+  it("is told apart by TrueNAS's ix- project name in the updater's address", () => {
+    expect(trueNasProject(env("http://ix-boss-man-updater:3110"))).toBe("ix-boss-man");
+    expect(trueNasProject(env("http://boss-man-updater:3110"))).toBeNull();
+    expect(trueNasProject(env("http://updater:3110"))).toBeNull();
+    expect(trueNasProject({})).toBeNull();
+  });
+
+  it("raises the card with System → Shell steps and no folder, settings file or compose command", async () => {
+    const raised: Array<Record<string, unknown>> = [];
+    const s = dailyBackupService(db, { now: () => hours(37), homeCompany: async () => "co-1", isOpen: async () => false, raise: async (i) => (raised.push(i), { id: "c" }), composeCmd: async () => null, imageInstall: () => true, appProject: () => "ix-boss-man" });
+    await put(LAST_KEY, { at: T0.toISOString(), file: "f", bytes: 1 });
+    await s.check();
+    const q = String(raised[0]!.question);
+    expect(q).toContain("System → Shell");
+    expect(q).toContain("docker start ix-boss-man-backup-1");
+    expect(q).toContain("docker logs --tail 30 ix-boss-man-backup-1");
+    for (const absent of ["images.env", "docker-compose", "docker compose", "go to the folder"]) expect(q).not.toContain(absent);
   });
 });
 

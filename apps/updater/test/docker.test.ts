@@ -1,11 +1,13 @@
 // Design test 12 (part): the Docker client's allow-list. The list below is the whole of what the updater may ask Docker.
 // Adding a call to src/docker.ts without adding it here fails the first test: a new reach is a decision, not an accident.
+import http from "node:http";
+import path from "node:path";
 import { describe, expect, test } from "vitest";
 import type { UpdaterError } from "../src/config.js";
-import { ALLOWED_CALLS, assertSafeCreate, assertSafeServerCreate, demux, dockerClient, type ServerKind } from "../src/docker.js";
+import { ALLOWED_CALLS, assertSafeCreate, assertSafeServerCreate, demux, dockerClient, socketTransport, type ServerKind } from "../src/docker.js";
 import { packInstallerSpec } from "../src/pack.js";
-import { colourSpec, migrateSpec, updaterSpec, type SwapReady } from "../src/spec.js";
-import { swapConfig } from "./fake-daemon.js";
+import { colourSpec, migrateSpec, updaterSpec, UPDATER_TMPFS, type SwapReady } from "../src/spec.js";
+import { swapConfig, tmpDir } from "./fake-daemon.js";
 import { fakeTransport, framed, sha, testConfig } from "./helpers.js";
 
 const cfg = testConfig();
@@ -44,6 +46,7 @@ test("the allow-list is exactly these calls (941a)", () => {
     "POST create the fixed pg_dump command in the database container",
     "POST run that command",
     "GET read that command's exit code",
+    "GET read one container's memory usage once (BOS-4655)",
   ]);
 });
 
@@ -52,7 +55,7 @@ describe("calls outside the list never reach the socket", () => {
   const docker = dockerClient(transport, opts);
   test("every kind of reach the swap or an attacker would want is refused by the guard itself", async () => {
     // The guard function is not exposed: only these named methods exist, each of which goes through it.
-    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stop", "tagImage", "wait"]);
+    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "listOurs", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stats", "stop", "tagImage", "wait"]);
     for (const [m, p] of [
       ["POST", "/containers/abc/kill"],
       ["POST", "/containers/abc/kill?signal=SIGKILL"],
@@ -73,6 +76,9 @@ describe("calls outside the list never reach the socket", () => {
       ["POST", "/commit"],
       ["POST", "/containers/abc/restart"],
       ["POST", "/containers/abc/pause"],
+      ["GET", "/containers/abc/stats"],
+      ["GET", "/containers/abc/stats?stream=true"],
+      ["GET", "/containers/abc/stats?stream=false"],
     ] as const) {
       const ok = ALLOWED_CALLS.some((a) => a.method === m && a.pattern.test(p));
       expect(ok, `${m} ${p}`).toBe(false);
@@ -82,10 +88,10 @@ describe("calls outside the list never reach the socket", () => {
 });
 
 describe("the label check", () => {
-  test("a container without this install's label is refused for start, remove, logs and wait; nothing is sent after the inspect", async () => {
+  test("a container without this install's label is refused for start, remove, logs, stats and wait; nothing is sent after the inspect", async () => {
     const { calls, transport } = fakeTransport(() => ({ json: theirs }));
     const docker = dockerClient(transport, opts);
-    for (const fn of [() => docker.start("zzz"), () => docker.remove("zzz"), () => docker.logs("zzz"), () => docker.wait("zzz", 1, 1)]) {
+    for (const fn of [() => docker.start("zzz"), () => docker.remove("zzz"), () => docker.logs("zzz"), () => docker.stats("zzz"), () => docker.wait("zzz", 1, 1)]) {
       expect((await refuse(fn())).code).toBe("docker_refused");
     }
     expect(calls.every((c) => c.method === "GET" && c.path === "/containers/zzz/json")).toBe(true);
@@ -183,6 +189,7 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
     ["capabilities kept", (s) => ({ ...s, HostConfig: { ...s.HostConfig, CapDrop: [] } })],
     ["a device", (s) => ({ ...s, HostConfig: { ...s.HostConfig, Devices: [{ PathOnHost: "/dev/sda" }] } })],
     ["no restart policy", (s) => ({ ...s, HostConfig: { ...s.HostConfig, RestartPolicy: undefined } })],
+    ["a temporary folder, even the updater's own", (s) => ({ ...s, HostConfig: { ...s.HostConfig, Tmpfs: { ...UPDATER_TMPFS } } })],
   ])("a colour refuses %s", (_n, mutate) => {
     expect(() => assertSafeServerCreate(mutate(colour()), allow("colour"))).toThrowError(/refused an unsafe step/);
   });
@@ -193,6 +200,25 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
     expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: [...u.HostConfig.Binds, "/etc:/e"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
     expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, CapAdd: ["SETUID", "SETGID", "NET_ADMIN"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
     expect(() => assertSafeServerCreate({ ...u, User: "1000:1000" }, allow("updater"))).toThrowError(/refused an unsafe step/);
+  });
+
+  test("BOS-4805: the next updater keeps its read-only disk and has one temporary folder of 16 MB", () => {
+    const h = updaterSpec(sw, image, "0.2.0", sha("7")).HostConfig;
+    expect(h.ReadonlyRootfs).toBe(true);
+    expect(h.Tmpfs).toEqual({ "/tmp": "size=16m,mode=1777" });
+  });
+
+  test.each<[string, Record<string, unknown>]>([
+    ["a disk it can write to", { ReadonlyRootfs: false }],
+    ["a disk nobody said is read-only", { ReadonlyRootfs: undefined }],
+    ["a temporary folder with no size limit", { Tmpfs: { "/tmp": "" } }],
+    ["a bigger temporary folder", { Tmpfs: { "/tmp": "size=1g,mode=1777" } }],
+    ["a temporary folder somewhere else", { Tmpfs: { "/etc": UPDATER_TMPFS["/tmp"] } }],
+    ["a second temporary folder", { Tmpfs: { ...UPDATER_TMPFS, "/etc": UPDATER_TMPFS["/tmp"] } }],
+    ["no temporary folder where the field is there", { Tmpfs: null }],
+  ])("BOS-4805: the next updater refuses %s", (_n, over) => {
+    const u = updaterSpec(sw, image, "0.2.0", sha("7"));
+    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, ...over } }, allow("updater"))).toThrowError(/refused an unsafe step/);
   });
 
   test("a network that is not the install's is refused before anything is sent", async () => {
@@ -227,5 +253,92 @@ describe("BOS-2925: the tag call is pinned to this release's image names and the
     expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-runner")}&tag=latest`)).toBe(false);
     expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-runner")}&tag=current&force=1`)).toBe(false);
     expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-other")}&tag=current`)).toBe(false);
+  });
+});
+
+describe("BOS-4655: socketTransport timeouts (idle default vs per-call total limit)", () => {
+  test("a slow image pull that keeps sending progress past the default timeout finishes cleanly", async () => {
+    const dir = tmpDir("socket-slow-pull");
+    const sock = path.join(dir, "docker.sock");
+    let chunksSent = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.startsWith("/images/create?fromImage=")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        const timer = setInterval(() => {
+          chunksSent++;
+          res.write(`${JSON.stringify({ status: "Downloading", chunk: chunksSent })}\n`);
+          if (chunksSent >= 12) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 40);
+        res.on("close", () => clearInterval(timer));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      // Default idle timeout is 200 ms, while the pull streams for ~480 ms (one progress line every 40 ms).
+      const docker = dockerClient(socketTransport(sock, 200), opts);
+      await docker.pull(`ghcr.io/example/boss-man-server@${sha("a")}`);
+      expect(chunksSent).toBe(12);
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  test("a completely silent call still times out at the default idle limit", async () => {
+    const dir = tmpDir("socket-idle");
+    const sock = path.join(dir, "docker.sock");
+    const srv = http.createServer((_req, _res) => {
+      // Never responds.
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const transport = socketTransport(sock, 120);
+      await expect(transport("GET", "/info", undefined)).rejects.toThrow(/Docker did not answer GET \/info/);
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  test("a trickling /stats call with a per-call timeoutMs still ends at its own total limit", async () => {
+    const dir = tmpDir("socket-trickle-stats");
+    const sock = path.join(dir, "docker.sock");
+    let resolveClosed: () => void = () => undefined;
+    const closed = new Promise<void>((r) => (resolveClosed = r));
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/containers/abc/json") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(ours));
+        return;
+      }
+      if (req.url === "/containers/abc/stats?stream=false&one-shot=true") {
+        res.writeHead(200, { "content-type": "application/json" });
+        const timer = setInterval(() => {
+          res.write(" ");
+        }, 25);
+        req.on("close", () => {
+          clearInterval(timer);
+          resolveClosed();
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const docker = dockerClient(socketTransport(sock, 60_000), opts);
+      await expect(docker.stats("abc", { timeoutMs: 120 })).rejects.toThrow(/Docker did not answer GET \/containers\/abc\/stats/);
+      await closed;
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

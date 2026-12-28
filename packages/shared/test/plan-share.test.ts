@@ -8,7 +8,7 @@ const NOW = new Date("2031-03-14T12:00:00Z");
 const ago = (hours: number) => new Date(NOW.getTime() - hours * HOUR);
 const reading = (points: number, hoursAgo: number, resetsIn = 48, lastHoursAgo = hoursAgo): PlanReading => ({ utilization: points / 100, resetsAt: ago(-resetsIn), at: ago(hoursAgo), lastAt: ago(lastHoursAgo) });
 const use = (companyId: string | null, dollars: number, hoursAgo: number, model = "claude-opus-5-5"): PlanUse => ({ at: ago(hoursAgo), companyId, model, weight: dollars * 1e6 });
-const meter = (over: Partial<MeterInput>): MeterInput => ({ window: "seven_day", provider: "anthropic", readings: [], use: [], since: ago(30 * 24), now: NOW, ...over });
+const meter = (over: Partial<MeterInput>): MeterInput => ({ window: "seven_day", provider: "anthropic", readings: [], use: [], since: ago(30 * 24), now: NOW, reported: [over.window ?? "seven_day"], ...over });
 const sum = (s: { parts: Array<{ share: number }>; outside: number }) => s.parts.reduce((n, p) => n + p.share, s.outside);
 
 /** Full weeks before the current one: $10 a point, a reading and a cost every 5 points, up to 50%. */
@@ -40,14 +40,31 @@ describe("a meter's length", () => {
 });
 
 describe("which runs count", () => {
+  const google = ["gemini.weekly", "partner.weekly", "mistral_models.weekly"];
   it("a per-model week counts that model's runs, a Google group its own, and the free mode none", () => {
-    expect(countsOnMeter("seven_day", "claude-opus-5-5")).toBe(true);
-    expect(countsOnMeter("seven_day_opus", "claude-sonnet-5-5")).toBe(false);
-    expect(countsOnMeter("seven_day_overage_included", "claude-fable-5-1")).toBe(true);
-    expect(countsOnMeter("seven_day_overage_included", "claude-opus-5-5")).toBe(false);
-    expect(countsOnMeter("gemini.weekly", "gemini-3-pro")).toBe(true);
-    expect(countsOnMeter("partner.weekly", "gemini-3-pro")).toBe(false);
-    expect(countsOnMeter("synthetic_weekly", "synthetic/infinite:small:vision")).toBe(false);
+    const claude = ["seven_day", "seven_day_opus", "seven_day_overage_included"];
+    expect(countsOnMeter("seven_day", "claude-opus-5-5", claude)).toBe(true);
+    expect(countsOnMeter("seven_day_opus", "claude-sonnet-5-5", claude)).toBe(false);
+    expect(countsOnMeter("seven_day_overage_included", "claude-fable-5-1", claude)).toBe(true);
+    expect(countsOnMeter("seven_day_overage_included", "claude-opus-5-5", claude)).toBe(false);
+    expect(countsOnMeter("gemini.weekly", "gemini-3-pro", google)).toBe(true);
+    expect(countsOnMeter("partner.weekly", "gemini-3-pro", google)).toBe(false);
+    expect(countsOnMeter("synthetic_weekly", "synthetic/infinite:small:vision", ["synthetic_weekly"])).toBe(false);
+  });
+  it("a Google group added later counts none of the known groups' models, and a model with no known group counts on every group, as its hold does (BOS-4098)", () => {
+    expect(countsOnMeter("partner.weekly", "claude-sonnet-5-5", google)).toBe(true);
+    for (const known of ["gemini-3-pro", "claude-sonnet-5-5", "gpt-5"]) expect(countsOnMeter("mistral_models.weekly", known, google), known).toBe(false);
+    for (const key of google) for (const model of ["mistral-large", null]) expect(countsOnMeter(key, model, google), `${key} ${model}`).toBe(true);
+  });
+  it("a known model whose own Google group is not in the latest report counts on every group, and the others keep to their own (BOS-4098)", () => {
+    const renamed = ["gemini.weekly", "third_party_models.weekly"];
+    for (const key of renamed) expect(countsOnMeter(key, "claude-sonnet-5-5", renamed), key).toBe(true);
+    expect(countsOnMeter("gemini.weekly", "gemini-3-pro", renamed)).toBe(true);
+    expect(countsOnMeter("third_party_models.weekly", "gemini-3-pro", renamed)).toBe(false);
+    // The share of the week reads the same list: a Claude run counts on Gemini's week while its own group is missing.
+    const google = (reported: string[]) => shareMeter(meter({ window: "gemini.weekly", provider: "google", reported, readings: [reading(10, 100), reading(20, 2)], use: [use("a", 5, 50, "gemini-3-pro"), use("b", 5, 50, "claude-sonnet-5-5")] }))!.parts.map((p) => p.companyId).sort();
+    expect(google(["gemini.weekly", "partner.weekly"])).toEqual(["a"]);
+    expect(google(renamed)).toEqual(["a", "b"]);
   });
 });
 
