@@ -64,7 +64,7 @@ describe.skipIf(!browser)("Merge queue crowded blocker section (BOS-3715)", () =
         const got = await page.evaluate(read);
         expect(got.text).toContain("Finished work waiting on one ticket");
         expect(got.text).toContain("3 finished tickets wait on this one (APP-42, APP-43 and APP-44). It is in progress with Bartholomew Featherstonehaugh.");
-        expect(got.text).toContain("4 finished tickets wait on this one (APP-45, APP-46, APP-47 and APP-48). It is Blocked, with nobody assigned.");
+        expect(got.text).toContain("4 finished tickets wait on this one (APP-45, APP-46, APP-47 and APP-48). It is blocked, with nobody assigned.");
         expect(got.tags).toEqual(["urgent"]);
         expect(got.rowTexts[0]).toContain("urgent");
         expect(got.rowTexts[1]).not.toContain("urgent");

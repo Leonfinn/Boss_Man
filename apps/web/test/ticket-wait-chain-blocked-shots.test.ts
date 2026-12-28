@@ -59,7 +59,7 @@ const states = [
   {
     name: "approved",
     fixture: approved,
-    words: ["This approval did not put the work live", "approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh", "the list ends at APP-53 (Ready to start with Dana)"],
+    words: ["This approval did not put the work live", "approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh", "the list ends at APP-53 (ready with Dana)"],
     absent: [],
   },
   { name: "blocked", fixture: blocked, words: ["What it is waiting on, to the end", "APP-50", "APP-51", "APP-52", "APP-53"], absent: [] },

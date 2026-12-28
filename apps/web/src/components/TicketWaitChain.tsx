@@ -1,14 +1,5 @@
+import { boardLane, stateWords } from "@boss-man/shared";
 import type { TicketDetail, WaitChainLink } from "../api";
-
-const STATE_WORDS: Record<string, string> = {
-  backlog: "in Backlog",
-  ready: "Ready to start",
-  in_progress: "in progress",
-  blocked: "Blocked",
-  watching: "Watching",
-  review: "in review",
-  done: "Done",
-};
 
 /** A link's reference in plain words: "BOS-12", or a generic name for a card or another company's work. */
 const refOf = (l: WaitChainLink) => (l.kind === "ticket" ? (l.ref ?? "a task") : l.kind === "engagement" ? "another company's work" : "your decision");
@@ -16,7 +7,8 @@ const refOf = (l: WaitChainLink) => (l.kind === "ticket" ? (l.ref ?? "a task") :
 /** A link's state in words; a finished ticket whose state still says review is "merged" (its merge landed). */
 function stateWord(l: WaitChainLink): string {
   if (!l.open && l.kind === "ticket" && l.state !== "done") return "merged";
-  return STATE_WORDS[l.state] ?? l.state.replace(/_/g, " ");
+  if (l.kind === "ticket") return boardLane({ systemState: l.state }).words || stateWords(l.state);
+  return l.state === "signed_off" ? "signed off" : stateWords(l.state);
 }
 
 /** How a link reads in one line: "BOS-12 Build the card (in review, with X)". */

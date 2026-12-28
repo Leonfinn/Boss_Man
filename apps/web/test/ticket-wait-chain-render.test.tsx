@@ -122,8 +122,8 @@ describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () =
         expect(got.text).toContain("What it is waiting on, to the end");
         expect(got.text).toContain("APP-50 Plan the export job so it survives a restart mid-run (in progress, with Bartholomew Featherstonehaugh)");
         expect(got.text).toContain("APP-51 Decide the storage layout (in review, with Carl)");
-        expect(got.text).toContain("APP-52 Agree the data retention rule (Blocked)");
-        expect(got.text).toContain("APP-53 Approve the retention rule (Ready to start, with Dana)");
+        expect(got.text).toContain("APP-52 Agree the data retention rule (blocked)");
+        expect(got.text).toContain("APP-53 Approve the retention rule (ready, with Dana)");
         // Every link is a real, visible link to its own ticket page.
         expect(got.links.map((l) => l.href)).toEqual(["#/tickets/b", "#/tickets/c", "#/tickets/d", "#/tickets/e"]);
         expect(got.links.every((l) => l.visible)).toBe(true);
@@ -143,7 +143,7 @@ describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () =
         const got = await p.evaluate(read);
         expect(got.text).toContain("This approval did not put the work live");
         expect(got.text).toContain("approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh");
-        expect(got.text).toContain("the list ends at APP-53 (Ready to start with Dana)");
+        expect(got.text).toContain("the list ends at APP-53 (ready with Dana)");
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(await p.evaluate(contentEdgeProblems, { boxSelector: '[data-ticket-wait-chain="true"]' })).toEqual([]);
       } finally {

@@ -13,7 +13,7 @@ import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
 import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
 import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
-import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
+import { boardLane, figureText, lineEstimateText, stateWords, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
 import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTotalText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
@@ -35,8 +35,6 @@ export type ReleaseWindow = { projectId: string; project: string; label: string;
 /** BOS-3715: an open ticket three finished or more are waiting on, shown at the top of the Merge queue. */
 export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
-const BLOCKER_STATE: Record<string, string> = { backlog: "in Backlog", ready: "Ready to start", in_progress: "in progress", blocked: "Blocked", watching: "Watching", review: "in review", done: "Done" };
-
 function listWords(xs: string[]): string {
   if (xs.length <= 1) return xs[0] ?? "";
   return `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
@@ -57,7 +55,7 @@ export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
             </div>
             <p className="mq-line">
               {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}
-              {BLOCKER_STATE[r.state] ?? r.state.replace(/_/g, " ")}
+              {boardLane({ systemState: r.state }).words || stateWords(r.state)}
               {r.assignee ? ` with ${r.assignee}` : ", with nobody assigned"}.
             </p>
           </article>
