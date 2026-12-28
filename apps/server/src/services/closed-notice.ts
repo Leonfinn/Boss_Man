@@ -5,6 +5,7 @@
 // with it, and Decisions shows it for NOTICE_MS. An owner who was acting on the card in the last
 // ENGAGED_MS also gets a feed note, since they may not be looking at Decisions.
 import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { linkWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, notifications } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
@@ -237,7 +238,7 @@ export async function leaveClosedNotice(db: Db, id: string, notice: ClosedNotice
   await db.update(decisions).set({ context: sql`${decisions.context} || jsonb_build_object('closedNotice', ${JSON.stringify(notice)}::jsonb)` }).where(eq(decisions.id, id));
   if (!engagedRecently(row, now)) return false;
   const title = deps.title ?? (notice.stepsLeft ? "Part of that update is still to do" : notice.why === "live" ? "You can stop: that update is already live" : notice.why === "switched-back" ? "You can stop: that change was switched back off" : notice.why === "replaced" ? "You can stop: that update was replaced by a newer one" : "You can stop: a newer update card covers that one");
-  await deps.notify({ companyId: row.companyId, level: "flag", title, body: deps.title ? `"${row.question.split("\n")[0]!.slice(0, 120)}": ${notice.text}` : notice.text, link: "#/decisions" });
+  await deps.notify({ companyId: row.companyId, level: "flag", title, body: deps.title ? `"${linkWords(row.question).split("\n")[0]!.slice(0, 120)}": ${notice.text}` : notice.text, link: "#/decisions" });
   return true;
 }
 
