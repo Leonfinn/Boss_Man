@@ -5,6 +5,7 @@ export * from "./secrets.js";
 export * from "./protocol.js";
 export * from "./memory-bytes.js";
 export * from "./policy.js";
+export * from "./protected-files.js";
 export * from "./board.js";
 export * from "./acceptance.js";
 export * from "./usability-gate.js";

@@ -1867,8 +1867,15 @@
     {
       "idx": 285,
       "version": "7",
-      "when": 1798384218039,
-      "tag": "0285_thin_captain_cross",
+      "when": 1798383935450,
+      "tag": "0285_company_delete",
+      "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798445101871,
+      "tag": "0286_thin_captain_cross",
       "breakpoints": true
     }
   ]

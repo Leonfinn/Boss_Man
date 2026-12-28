@@ -31,6 +31,7 @@ import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { endedWaitsByTicket } from "./park-waits.js";
+import { openLinkSql } from "./blocker-sql.js";
 import { notOwnCheck, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
@@ -983,7 +984,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await db
           .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
           .from(tickets)
-          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
+          // BOS-3890: work that waits on something is not work to start, whichever of the two states it waits in.
+          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"]), sql`not ${openLinkSql(tickets.id)}`))
           .orderBy(desc(tickets.urgent), tickets.createdAt)
       ).filter(counts);
       const merging = (
