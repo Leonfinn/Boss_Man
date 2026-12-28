@@ -8,6 +8,7 @@ import { agents, companies, decisions, engagements, features, keyResults, milest
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
 import { linkFinished, openBlockers, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { waitChain } from "./wait-chain.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
 import { heldReadyTickets } from "./agent-wip.js";

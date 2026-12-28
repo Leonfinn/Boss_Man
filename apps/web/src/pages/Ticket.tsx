@@ -29,6 +29,7 @@ import { away } from "../server-watch";
 import { blockedUntilWords, checkDeferredReason, checkDeferredStarts, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
 import { plainText } from "../components/MessageText";
+import { TicketWaitChain } from "../components/TicketWaitChain";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
