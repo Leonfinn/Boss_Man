@@ -121,10 +121,9 @@ afterAll(async () => {
 });
 
 let current: Awaited<ReturnType<typeof buildApp>> | undefined;
-const loops: Array<() => void> = [];
+const loops: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  for (const stop of loops.splice(0)) stop();
-  await new Promise((r) => setTimeout(r, 50));
+  await Promise.all(loops.splice(0).map((stop) => stop()));
   await current?.app.close();
   current = undefined;
   resetTrains();
@@ -239,8 +238,8 @@ async function setupReplay(slots: number) {
     const violations: string[] = [];
     const started = new Set<string>();
     let stopped = false;
-    loops.push(() => (stopped = true));
-    void (async () => {
+    let wake: (() => void) | undefined;
+    const done = (async () => {
       while (!stopped) {
         await queue.claimNext(null, new Date(), company.id);
         const live = await db.select().from(checkJobs).where(inArray(checkJobs.state, ["queued", "running"]));
@@ -253,15 +252,30 @@ async function setupReplay(slots: number) {
           started.add(j.id);
           await db.update(checkJobs).set({ state: "passed", exitCode: 0, logTail: "ok", endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), eq(checkJobs.state, "running")));
         }
-        await new Promise((r) => setTimeout(r, 60)); // test-lines-ok: check-runner tick in merge-queue replay
+        if (stopped) break;
+        await new Promise<void>((r) => {
+          const t = setTimeout(() => {
+            wake = undefined;
+            r();
+          }, 60);
+          wake = () => {
+            clearTimeout(t);
+            wake = undefined;
+            r();
+          };
+        });
       }
     })();
+    const stop = async () => {
+      stopped = true;
+      wake?.();
+      await done;
+    };
+    loops.push(stop);
     return {
       violations,
       started,
-      stop: () => {
-        stopped = true;
-      },
+      stop,
     };
   };
 
@@ -303,7 +317,7 @@ describe("26-27 Dec 24h merge-queue arrivals replay (BOS-4262 / BOS-3955)", () =
 
       expect(await c.waitFor(() => c.git.pushes.length === arrivals.length, 60_000)).toBe(true);
       expect(await c.waitFor(async () => (await c.db.select().from(checkJobs).where(inArray(checkJobs.state, ["queued", "running"]))).length === 0, 15_000)).toBe(true);
-      runner.stop();
+      await runner.stop();
 
       expect(c.git.pushes).toEqual(arrivals);
       expect(runner.violations).toEqual([]);
@@ -356,7 +370,7 @@ describe("26-27 Dec 24h merge-queue arrivals replay (BOS-4262 / BOS-3955)", () =
 
       expect(await c.waitFor(() => c.git.pushes.length === arrivals.length, 60_000)).toBe(true);
       expect(await c.waitFor(async () => (await c.db.select().from(checkJobs).where(inArray(checkJobs.state, ["queued", "running"]))).length === 0, 15_000)).toBe(true);
-      runner.stop();
+      await runner.stop();
 
       expect(c.git.pushes).toEqual(arrivals);
       expect(runner.violations).toEqual([]);
