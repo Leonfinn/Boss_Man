@@ -220,6 +220,16 @@ Run these in the folder with the two files.
 
 Company data (workspaces, agent sessions) lives in Docker volumes created by Boss Man's launcher, not in a folder you choose. List them with `docker volume ls`.
 
+### Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, run this in a terminal on the machine Boss Man runs on (it works from any folder, and finds whichever server colour is live, including after in-app updates). If you set a custom `COMPOSE_PROJECT_NAME`, replace `boss-man` with your project name:
+
+```
+C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+```
+
+It prints your owner username, asks twice for a new password of at least 12 characters with terminal echo turned off (never pass a password as an argument on the command line), updates the password in place, ends every existing browser sign-in, and clears any login lockout from earlier wrong guesses without restarting the server. Your companies, agents, tickets, wiki pages, secrets, preferences and device profiles stay intact, and no network reset route is added. On TrueNAS SCALE, use the `ix-boss-man` command under [TrueNAS: reset a forgotten owner password](#truenas-reset-a-forgotten-owner-password). Not yet confirmed on a real host (28 Dec 2026); covered by unit/integration tests, clean-shell command tests, and the real-Docker install and post-update swap checks in `scripts/install-images.test.sh`.
+
 ### Updating to a new release
 
 Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Runners that are working are not touched; each one moves to the new runner and guard when it next restarts, and until then keeps the guard it has, so nothing opens up. Your data and keys stay, because they are in volumes.
@@ -603,6 +613,16 @@ docker start ix-boss-man-backup-1
 ```
 
 Not yet confirmed on a real TrueNAS machine (22 Dec 2026). The install test that runs after each release (`scripts/truenas-file-live.sh`) is written to run these commands as printed here, on a plain Docker host.
+
+#### TrueNAS: reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open **System → Shell** in the TrueNAS web page (`sudo -i` if Docker answers "permission denied") and run:
+
+```
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+```
+
+It finds whichever server container is live (including after in-app updates), shows your owner username, and asks twice for a new password of at least 12 characters without echoing it. All companies, work, secrets and settings stay intact, every existing browser sign-in is ended, and any earlier login lockout is cleared. Not yet confirmed on a real TrueNAS machine (28 Dec 2026).
 
 #### TrueNAS: remove Boss Man completely
 

@@ -249,6 +249,22 @@ log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:
   && ok "the guide's container log limit section has one command: up -d db backup proxy" \
   || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
 
+# BOS-4985: the guide's forgotten-password reset commands (default and TrueNAS), read out of their code blocks.
+reset_cmd="$(awk '/^### Reset a forgotten owner password/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+truenas_reset_cmd="$(awk '/^#### TrueNAS: reset a forgotten owner password/{s=1;next} /^#### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+[ "$(printf '%s\n' "$reset_cmd" | grep -c .)" = 1 ] \
+  && printf '%s\n' "$reset_cmd" | grep -qF 'label=com.bossman.install=boss-man' \
+  && printf '%s\n' "$reset_cmd" | grep -qF 'label=com.bossman.colour' \
+  && printf '%s\n' "$reset_cmd" | grep -qF 'node dist/reset-password.js' \
+  && ok "the guide's password-reset section has one label-filtered command for boss-man" \
+  || { bad "the guide's password-reset section is missing or invalid: $reset_cmd"; exit 1; }
+[ "$(printf '%s\n' "$truenas_reset_cmd" | grep -c .)" = 1 ] \
+  && printf '%s\n' "$truenas_reset_cmd" | grep -qF 'label=com.bossman.install=ix-boss-man' \
+  && printf '%s\n' "$truenas_reset_cmd" | grep -qF 'label=com.bossman.colour' \
+  && printf '%s\n' "$truenas_reset_cmd" | grep -qF 'node dist/reset-password.js' \
+  && ok "the guide's TrueNAS password-reset section has one label-filtered command for ix-boss-man" \
+  || { bad "the guide's TrueNAS password-reset section is missing or invalid: $truenas_reset_cmd"; exit 1; }
+
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
   echo "skip: real install (set INSTALL_RELEASE_JSON to run it)"
@@ -726,6 +742,63 @@ remove_third
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
 
+# BOS-4985: end-to-end host-only password reset on the live image install (blue live before update, then green live after swap).
+# Uses the exact guide command extracted from docs/35-install-from-images.md, with only the test project name ($P) and --stdin (no PTY in CI).
+echo "--- forgotten owner password reset on live install (BOS-4985, blue before swap)"
+base_url="http://127.0.0.1:${base_port}"
+extract_cookie() { awk 'BEGIN{IGNORECASE=1} /^set-cookie:[[:space:]]*bm_session=/{sub(/^[^=]+=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "$1"; }
+setup_code="$(grep -oE 'One-time setup code: [A-Z0-9-]+' "$T/inst1.log" | tail -n 1 | awk '{print $4}')"
+reset_pw1="initial-ci-password-123"
+reset_pw2="reset-on-blue-password-456"
+reset_pw3="reset-on-green-password-789"
+# shellcheck disable=SC2016 # $C is literal text in the guide command being rewritten for --stdin
+reset_cmd_ci="$(printf '%s' "$reset_cmd" | sed -e "s/label=com\.bossman\.install=boss-man/label=com.bossman.install=${P}/" -e 's#docker exec -it "\$C" node dist/reset-password\.js#docker exec -i "$C" node dist/reset-password.js --stdin#')"
+
+setup_rc="$(curl -sS -D "$T/reset-s1.hdr" -o "$T/reset-s1.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\",\"setupCode\":\"$setup_code\"}" "$base_url/api/setup")"
+s1_tok="$(extract_cookie "$T/reset-s1.hdr")"
+[ "$setup_rc" = 201 ] && [ -n "$s1_tok" ] && ok "BOS-4985: created owner account with setup code" || { bad "BOS-4985: setup failed ($setup_rc): $(cat "$T/reset-s1.body")"; exit 1; }
+
+login2_rc="$(curl -sS -D "$T/reset-s2.hdr" -o "$T/reset-s2.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")"
+s2_tok="$(extract_cookie "$T/reset-s2.hdr")"
+[ "$login2_rc" = 200 ] && [ -n "$s2_tok" ] && ok "BOS-4985: opened second browser session before reset" || { bad "BOS-4985: second login failed ($login2_rc)"; exit 1; }
+
+co_rc="$(curl -sS -o "$T/reset-co.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"name":"Reset Keep Co","mission":"Keep work across password reset"}' "$base_url/api/companies")"
+co_id="$(jq -r '.company.id // ""' "$T/reset-co.body")"
+[ "$co_rc" = 201 ] && [ -n "$co_id" ] && ok "BOS-4985: created company before reset" || { bad "BOS-4985: create company failed ($co_rc): $(cat "$T/reset-co.body")"; exit 1; }
+
+proj_rc="$(curl -sS -o "$T/reset-proj.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"name":"Keep Repo"}' "$base_url/api/companies/$co_id/projects")"
+proj_id="$(jq -r '.id // ""' "$T/reset-proj.body")"
+[ "$proj_rc" = 201 ] && [ -n "$proj_id" ] && ok "BOS-4985: created project before reset" || { bad "BOS-4985: create project failed ($proj_rc): $(cat "$T/reset-proj.body")"; exit 1; }
+
+tkt_rc="$(curl -sS -o "$T/reset-tkt.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"title":"Keep Me","body":"Must stay intact after password reset."}' "$base_url/api/projects/$proj_id/tickets")"
+tkt_id="$(jq -r '.id // ""' "$T/reset-tkt.body")"
+[ "$tkt_rc" = 201 ] && [ -n "$tkt_id" ] && ok "BOS-4985: created ticket before reset" || { bad "BOS-4985: create ticket failed ($tkt_rc): $(cat "$T/reset-tkt.body")"; exit 1; }
+
+reset_blue_out="$(printf '%s\n' "$reset_pw2" | bash -c "$reset_cmd_ci" 2>&1)" && reset_blue_rc=0 || reset_blue_rc=$?
+echo "--- reset on blue output:"; echo "$reset_blue_out"
+if [ "$reset_blue_rc" = 0 ] && printf '%s' "$reset_blue_out" | grep -qF 'Password updated for owner "ci-owner".' && printf '%s' "$reset_blue_out" | grep -qF 'Ended 2 existing sign-in sessions.'; then
+  ok "BOS-4985: guide reset command updated password on blue and ended both sessions"
+else
+  bad "BOS-4985: guide reset command on blue failed (rc=$reset_blue_rc): $reset_blue_out"
+fi
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s1_tok" "$base_url/api/me")" = 401 ] \
+  && [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s2_tok" "$base_url/api/me")" = 401 ] \
+  && ok "BOS-4985: both old sessions immediately return 401 after reset on blue" \
+  || bad "BOS-4985: an old session stayed valid after reset on blue"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")" = 401 ] \
+  && ok "BOS-4985: old password refused (401) after reset on blue" \
+  || bad "BOS-4985: old password still accepted after reset on blue"
+login3_rc="$(curl -sS -D "$T/reset-s3.hdr" -o "$T/reset-s3.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")"
+s3_tok="$(extract_cookie "$T/reset-s3.hdr")"
+[ "$login3_rc" = 200 ] && [ -n "$s3_tok" ] && ok "BOS-4985: new password signs in (200) after reset on blue" || bad "BOS-4985: new password login failed ($login3_rc)"
+if curl -fsS -H "cookie: bm_session=$s3_tok" "$base_url/api/companies" | jq -e --arg id "$co_id" 'any(.[]; .id == $id and .name == "Reset Keep Co")' >/dev/null \
+  && curl -fsS -H "cookie: bm_session=$s3_tok" "$base_url/api/projects/$proj_id/board" | jq -e --arg tid "$tkt_id" '[.columns[].tickets[]] | any(.[]; .id == $tid and .title == "Keep Me")' >/dev/null; then
+  ok "BOS-4985: company and ticket intact after reset on blue"
+else
+  bad "BOS-4985: company or ticket missing after reset on blue"
+fi
+call DELETE /runners/reset-keep-co >"$T/reset-co-del.log" 2>&1 || true
+
 # BOS-4285 (BOS-1225 criterion 7, BOS-1226 criteria 15-17): real blue/green swap under a request loop, blue/green spec parity
 # with compose, and real updater self-update against the local registry. Same opt-in rule as INSTALL_HELPER_MOVE above: on by
 # default for a local registry (so GitHub's pre-review run exercises it on both amd64 and arm64), INSTALL_UPDATER_LIVE=0 opts out,
@@ -740,6 +813,36 @@ esac
 if [ "$run_updater_live" = 1 ]; then
   echo "--- updater live swap and self-update (BOS-4285: BOS-1225#7, BOS-1226#15-17)"
   scripts/updater-live.sh "$P" "$T/run.env" || bad "updater live swap and self-update"
+
+  # BOS-4985 post-update check: green (standby) is now in charge and blue is stopped. Run the exact same guide command again.
+  echo "--- forgotten owner password reset after in-app update swap (BOS-4985, green in charge)"
+  live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour)"
+  live_name="$(docker inspect --format '{{.Name}}' "$live_cid" | sed 's#^/##')"
+  [ "$live_name" = "${P}-server-green" ] \
+    && ok "BOS-4985: label filter resolves to standby server ${P}-server-green after swap" \
+    || bad "BOS-4985: expected ${P}-server-green after swap, got '$live_name'"
+  reset_green_out="$(printf '%s\n' "$reset_pw3" | bash -c "$reset_cmd_ci" 2>&1)" && reset_green_rc=0 || reset_green_rc=$?
+  echo "--- reset on green output:"; echo "$reset_green_out"
+  if [ "$reset_green_rc" = 0 ] && printf '%s' "$reset_green_out" | grep -qF 'Password updated for owner "ci-owner".' && printf '%s' "$reset_green_out" | grep -qF 'Ended 1 existing sign-in session.'; then
+    ok "BOS-4985: guide reset command updated password on green after swap and ended previous session"
+  else
+    bad "BOS-4985: guide reset command on green failed (rc=$reset_green_rc): $reset_green_out"
+  fi
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s3_tok" "$base_url/api/me")" = 401 ] \
+    && ok "BOS-4985: previous session returns 401 after reset on green" \
+    || bad "BOS-4985: previous session stayed valid after reset on green"
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")" = 401 ] \
+    && ok "BOS-4985: previous password refused (401) after reset on green" \
+    || bad "BOS-4985: previous password still accepted after reset on green"
+  login4_rc="$(curl -sS -D "$T/reset-s4.hdr" -o "$T/reset-s4.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw3\"}" "$base_url/api/login")"
+  s4_tok="$(extract_cookie "$T/reset-s4.hdr")"
+  [ "$login4_rc" = 200 ] && [ -n "$s4_tok" ] && ok "BOS-4985: new password signs in (200) after reset on green" || bad "BOS-4985: new password login failed on green ($login4_rc)"
+  if curl -fsS -H "cookie: bm_session=$s4_tok" "$base_url/api/companies" | jq -e --arg id "$co_id" 'any(.[]; .id == $id and .name == "Reset Keep Co")' >/dev/null \
+    && curl -fsS -H "cookie: bm_session=$s4_tok" "$base_url/api/projects/$proj_id/board" | jq -e --arg tid "$tkt_id" '[.columns[].tickets[]] | any(.[]; .id == $tid and .title == "Keep Me")' >/dev/null; then
+    ok "BOS-4985: company and ticket intact after post-update reset on green"
+  else
+    bad "BOS-4985: company or ticket missing after post-update reset on green"
+  fi
 fi
 
 exit "$fail"

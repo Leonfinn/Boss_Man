@@ -120,6 +120,16 @@ docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker s
 docker start ix-boss-man-backup-1
 ```
 
+## Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open **System → Shell** (`sudo -i` if needed) and run:
+
+```sh Run in the TrueNAS shell
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+```
+
+The command finds whichever Boss Man server container is currently running (including after in-app updates), shows your owner username, and prompts twice for a new password of at least 12 characters with nothing echoed to the screen. All companies, work, secrets and settings stay intact, every existing browser sign-in is ended, and any earlier login lockout is cleared. Not yet confirmed on a real TrueNAS machine.
+
 ## Remove Boss Man completely
 
 **This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough, because Boss Man's server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed), remove the containers:

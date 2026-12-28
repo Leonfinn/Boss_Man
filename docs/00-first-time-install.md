@@ -280,6 +280,14 @@ You see "Create the owner account. There's only one, and it controls every compa
 
 You are logged in and the **setup wizard** opens. It has eight steps, each skippable. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 
+**If you forget the owner password later:** there is no reset email. In `$B/src`, run:
+
+```sh
+docker compose exec server node dist/reset-password.js
+```
+
+It shows your owner username, asks twice for a new password of at least 12 characters without echoing it, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host.
+
 ## 7. Wizard step "Your company"
 
 1. **Company name:** for example "Boss Man Co".

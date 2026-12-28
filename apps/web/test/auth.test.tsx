@@ -42,7 +42,9 @@ describe("first run (BOS-2826)", () => {
     expect(screen.getByText(/about 15 minutes/)).toBeTruthy();
     expect(screen.getByText(/every company in this Boss Man/)).toBeTruthy();
     const box = screen.getByLabelText("Password", { selector: "input" });
-    expect(document.getElementById(box.getAttribute("aria-describedby")!)!.textContent).toBe("At least 12 characters. Write it down: there is no reset email.");
+    expect(document.getElementById(box.getAttribute("aria-describedby")!)!.textContent).toBe(
+      "At least 12 characters. Write it down: there is no reset email (if you forget it, reset it from the machine Boss Man runs on).",
+    );
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
     fireEvent.change(box, { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("Type the password again"), { target: { value: "correct horse batterx" } });
@@ -107,6 +109,20 @@ describe("first run refusals (BOS-3640)", () => {
     ]);
     rerender(<Auth firstRun={false} onDone={() => {}} />);
     expect(screen.queryByText("Can't find the code?")).toBeNull();
+  });
+
+  it("says how to reset a forgotten password on sign-in, for each kind of install, and not on first run (BOS-4985)", () => {
+    const { rerender } = render(<Auth firstRun={false} onDone={() => {}} />);
+    const help = screen.getByText("Forgot your password?").closest("details")!;
+    expect(help.textContent).toContain("There is no reset email.");
+    expect(help.textContent).toContain("your companies and work stay intact");
+    expect([...help.querySelectorAll("pre code")].map((c) => c.textContent)).toEqual([
+      'C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
+      'C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
+      "docker compose exec server node dist/reset-password.js",
+    ]);
+    rerender(<Auth firstRun={true} onDone={() => {}} />);
+    expect(screen.queryByText("Forgot your password?")).toBeNull();
   });
 
   it("shows the server's own sentence for a refused input, not the fixed 12-character line", async () => {

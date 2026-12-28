@@ -70,10 +70,29 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
         <div className="field">
           <label htmlFor="password">Password</label>
           <input id="password" type="password" autoComplete={firstRun ? "new-password" : "current-password"} required minLength={12} aria-describedby={firstRun ? "password-hint" : undefined} value={password} onChange={(e) => setPassword(e.target.value)} />
-          {firstRun && (
+          {firstRun ? (
             <small id="password-hint" className="muted">
-              At least 12 characters. Write it down: there is no reset email.
+              At least 12 characters. Write it down: there is no reset email (if you forget it, reset it from the machine Boss Man runs on).
             </small>
+          ) : (
+            <details>
+              <summary>Forgot your password?</summary>
+              <p className="muted">There is no reset email. Reset it from a terminal on the machine Boss Man runs on; your companies and work stay intact.</p>
+              <p>If you installed from ready-made images (Linux or Proxmox), run this on the machine:</p>
+              <pre className="chapter-text">
+                <code>{`C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi`}</code>
+              </pre>
+              <p>
+                If you installed it as an app on TrueNAS, open <strong>System → Shell</strong> (<code>sudo -i</code> if needed) and run:
+              </p>
+              <pre className="chapter-text">
+                <code>{`C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi`}</code>
+              </pre>
+              <p>If you built Boss Man from its code, run this in its folder:</p>
+              <pre className="chapter-text">
+                <code>docker compose exec server node dist/reset-password.js</code>
+              </pre>
+            </details>
           )}
         </div>
         {firstRun && (

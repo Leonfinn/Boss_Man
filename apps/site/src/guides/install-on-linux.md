@@ -73,6 +73,8 @@ Skip this step only if you will open Boss Man in a browser on this same machine.
 
 {{> install/after-the-install}}
 
+{{> install/forgot-password}}
+
 ### If something goes wrong
 
 {{> install/if-something-goes-wrong}}

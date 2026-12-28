@@ -70,6 +70,30 @@ A new install needs a one-time setup code to create the owner account. To see th
 
 From: [Install Boss Man](/guides/install-boss-man).
 
+### I forgot my owner password.
+
+There is no reset email. You can set a new owner password from a terminal on the machine Boss Man runs on; all companies, tickets, wiki pages, secrets and settings stay intact, every existing browser sign-in is ended at once, and any login lockout from earlier wrong guesses is cleared.
+
+- **Image install (Linux or Proxmox):** run this on the machine (works from any folder, and finds whichever server container is live, including after in-app updates; if you set a custom `COMPOSE_PROJECT_NAME`, change `boss-man` to your project name). Not yet confirmed on a real host:
+
+  ```sh Run on the machine Boss Man runs on
+  C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+  ```
+
+- **TrueNAS app:** open **System → Shell** (`sudo -i` if needed) and run this. Not yet confirmed on a real TrueNAS machine:
+
+  ```sh Run in the TrueNAS shell
+  C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+  ```
+
+- **Build-from-source install:** in `$B/src`, run this. Not yet confirmed on a real host:
+
+  ```sh Run in the boss-man source folder
+  docker compose exec server node dist/reset-password.js
+  ```
+
+From: [Install Boss Man](/guides/install-boss-man).
+
 ### I want to reach Boss Man from outside my home.
 
 Do not forward the web port on your router. Use the Tailscale add-on, which gives Boss Man an HTTPS address that only your own devices can reach.

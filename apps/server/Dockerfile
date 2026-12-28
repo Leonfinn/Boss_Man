@@ -19,7 +19,8 @@ COPY packages/shared packages/shared
 COPY assets/brand assets/brand
 RUN pnpm --filter @boss-man/web build
 
-# dist/migrate.js: the separate migration step (`node dist/migrate.js`). dist/main.js: the server itself (BOS-410 step 3),
+# dist/migrate.js: the separate migration step (`node dist/migrate.js`). dist/reset-password.js: host-only owner password
+# reset (`node dist/reset-password.js`, BOS-4985). dist/main.js: the server itself (BOS-410 step 3),
 # plain JS so the running server carries no tsx loader thread or transform cache. Bundled here so the runtime image
 # needs no build tools. npm packages stay external (loaded from node_modules); the workspace's shared package is TS
 # source, so it is bundled in through the alias.
@@ -30,6 +31,8 @@ COPY packages/shared/src packages/shared/src
 COPY apps/server/src apps/server/src
 WORKDIR /app/apps/server
 RUN esbuild src/migrate.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/migrate.js \
+ && esbuild src/reset-password.ts --bundle --platform=node --format=esm --packages=external \
+      --alias:@boss-man/shared=../../packages/shared/src/index.ts --outfile=dist/reset-password.js \
  && esbuild src/main.ts --bundle --platform=node --format=esm --packages=external \
       --alias:@boss-man/shared=../../packages/shared/src/index.ts --outfile=dist/main.js
 

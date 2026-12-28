@@ -13,6 +13,7 @@ import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, p
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
+import { OWNER_PASSWORD_RESET_KEY } from "./reset-password-lib.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
@@ -2287,9 +2288,23 @@ export async function buildApp(opts: AppOptions) {
       if (home) await record(db, { companyId: home.id, kind: "security", summary: `Sign-in locked after ${limits.maxFailures} failed attempts from ${address} at ${at.toISOString()}`, detail: { address, at: at.toISOString(), byAddress: e.byAddress, byUsername: e.byUsername, held: gate.held }, at });
     })().catch((err) => app.log.warn({ err }, "sign-in lockout alert failed"));
   });
+  // shortcut: lost on restart, harmless because a restart already clears the in-memory login limiter above (BOS-4985).
+  let lastResetClearedAt = 0;
   app.post("/api/login", async (req, reply) => {
     const body = Credentials.parse(req.body);
-    const wait = logins.retryAfter(req.ip, body.username);
+    let wait = logins.retryAfter(req.ip, body.username);
+    if (wait > 0) {
+      // BOS-4985: a host-side password reset writes its timestamp to settings so a locked-out owner can sign in
+      // straight away without restarting the server; failures after that timestamp still lock out.
+      const [resetRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, OWNER_PASSWORD_RESET_KEY));
+      const resetAt = (resetRow?.value as { at?: unknown } | undefined)?.at;
+      const resetMs = typeof resetAt === "string" ? Date.parse(resetAt) : Number.NaN;
+      if (Number.isFinite(resetMs) && resetMs > lastResetClearedAt) {
+        lastResetClearedAt = resetMs;
+        logins.clearBefore(resetMs);
+        wait = logins.retryAfter(req.ip, body.username);
+      }
+    }
     if (wait > 0) {
       const minutes = Math.ceil(wait / 60_000);
       return reply

@@ -33,6 +33,7 @@ needed_path() {
     apps/launcher/src/launcher.ts) return 0 ;; # scripts/install-images.test.sh checks its guard-missing compose command
     CHANGELOG.md) return 0 ;; # scripts/changelog-label.test.sh reads the real changelog's label rules
     docs/21-move-to-new-host.md | apps/server/src/services/moved-away.ts) return 0 ;; # scripts/move-guide-commands.test.sh runs the guide's commands and checks the key the server reads
+    apps/site/src/guides/troubleshooting.md | apps/web/src/pages/Auth.tsx) return 0 ;; # scripts/reset-password-command.test.sh checks their password-reset commands match docs/35 (BOS-4985)
   esac
   return 1
 }
