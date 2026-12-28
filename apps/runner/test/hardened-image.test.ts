@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CODEX_PROGRAM, HARDENED_ENV, HARDENED_ROOT, OPENCODE_PROGRAM, PRIVATE_NODE } from "../src/program-launch.js";
+import { CODEX_PROGRAM, HARDENED_ENV, HARDENED_ROOT, HARDENED_STRIP_ENV_SHELL, OPENCODE_PROGRAM, PRIVATE_NODE, PRIVATE_SH } from "../src/program-launch.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dockerfile = readFileSync(path.join(here, "..", "Dockerfile"), "utf8");
@@ -23,11 +23,24 @@ describe("the runner image's hardened agent programs (BOS-4449)", () => {
     expect(step).toMatch(/^RUN /);
     expect(step).toContain(`install -o root -g root -m 0111 /usr/local/bin/node "$h/node-private/node"`);
     expect(`/usr/local/lib/bossman/node-private/node`).toBe(PRIVATE_NODE);
+    expect(step).toContain(`install -o root -g root -m 0111 "$(readlink -f /bin/sh)" "$h/sh-private/sh"`);
+    expect(`/usr/local/lib/bossman/sh-private/sh`).toBe(PRIVATE_SH);
     expect(step).toContain(`oc="$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe"`);
     expect(`${HARDENED_ROOT}/opencode/lib/node_modules/opencode-ai/bin/opencode.exe`).toBe(OPENCODE_PROGRAM);
     expect(step).toContain(`chmod 0111 "$oc"`);
     // Only with WITH_HARNESS=1; a check worker asserts it has none of it.
-    expect(step).toMatch(/if \[ "\$WITH_HARNESS" = 1 \]; then .*node-private.*opencode-ai.* else .*! test -e "\$h\/node-private"; fi/);
+    expect(step).toMatch(/if \[ "\$WITH_HARNESS" = 1 \]; then .*node-private.*sh-private.*opencode-ai.* else .*! test -e "\$h\/sh-private" && ! test -e "\$h\/node-private"; fi/);
+  });
+
+  it("installs OpenCode's hardened command wrapper on the execute-only shell, smoke-tests it, and leaves it out of check workers (BOS-5032)", () => {
+    const step = steps.find((s) => s.includes("strip-env-shell.sh"))!;
+    expect(step).toMatch(/^RUN /);
+    expect(`${HARDENED_ROOT}/strip-env-shell.sh`).toBe(HARDENED_STRIP_ENV_SHELL);
+    expect(step).toContain(`{ printf '#!%s\\n' "$h/sh-private/sh"; tail -n +2 "$src"; } > "$h/strip-env-shell.sh"`);
+    expect(step).toContain(`chown root:root "$h/strip-env-shell.sh"; chmod 0755 "$h/strip-env-shell.sh"`);
+    expect(step).toContain(`else ! test -e "$h/strip-env-shell.sh"; fi`);
+    const user = indexOf(/^USER node$/);
+    expect(user).toBeGreaterThan(indexOf(/strip-env-shell\.sh/));
   });
 
   it("never sets a program's mode in a later step (that would store the 125 to 289 MB files twice)", () => {
@@ -86,5 +99,30 @@ describe("the runner image's hardened agent programs (BOS-4449)", () => {
     const lines = r.stdout.trimEnd().split("\n");
     expect(lines.map((l) => l.trim().split("\t")[0])).toEqual([3000, 2999, 2998, 2997, 2996, 2995, 2994, 2993].map((n) => `${n}MB`).concat("finished"));
     expect(Math.max(...lines.map((l) => l.length))).toBe(164); // 4 spaces, then the layer cut to 160
+  });
+
+  // BOS-5032: when sessions.codex passes and a later session fails, canary-main.ts's single JSON line is truncated in CI logs
+  // before reaching the failure; canary_failure_summary extracts every failing section and its names-only report.
+  it("image-tests.sh canary_failure_summary names failing sessions after a passing Codex session (BOS-5032)", () => {
+    const scriptPath = path.join(here, "..", "..", "..", "scripts", "image-tests.sh");
+    const payload = JSON.stringify({
+      ok: false,
+      managedPolicies: { ok: true, errors: [] },
+      sessions: {
+        codex: { ok: true, detail: "all checks passed", report: ["processes: 2 refused"] },
+        opencode: { ok: false, detail: "failed: noProcessShowsLogin", report: ["readable with a login name: 42(strip-env-shell):OPENCODE_CONFIG_CONTENT"] },
+      },
+      fenceOff: {
+        codex: { ok: true, detail: "all checks passed", report: [] },
+        opencode: { ok: false, detail: "failed: projectProcessesSeen", report: ["process names seen: opencode.exe"] },
+      },
+      addons: { ok: true, failures: [] },
+    });
+    const r = spawnSync("bash", ["-c", `set -euo pipefail; source "$1"; canary_failure_summary "$2"`, "_", scriptPath, payload], { encoding: "utf8" });
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(r.stdout.trim()).toContain("sessions.opencode: failed: noProcessShowsLogin");
+    expect(r.stdout.trim()).toContain("42(strip-env-shell):OPENCODE_CONFIG_CONTENT");
+    expect(r.stdout.trim()).toContain("fenceOff.opencode: failed: projectProcessesSeen");
+    expect(r.stdout.trim()).not.toContain("sessions.codex");
   });
 });
