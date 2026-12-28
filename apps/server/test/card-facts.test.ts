@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runs, tickets, wakes } from "../src/db/schema.js";
+import { decisions, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { markStaleCards } from "../src/services/card-facts.js";
 
 // BOS-5038: an open card whose ticket has moved on since the card was written says "may be out of date" and what changed.
@@ -17,7 +17,8 @@ afterEach(async () => {
 });
 
 async function setup() {
-  const { db, close } = await openPglite();
+  const statements: string[] = [];
+  const { db, close } = await openPglite(undefined, { logQuery: (q) => statements.push(q) });
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
@@ -44,7 +45,7 @@ async function setup() {
     const queue = (await req("GET", "/api/decisions")) as Array<{ id: string; staleReason: string | null; staleAt: string | null }>;
     return queue.find((d) => d.id === id)!;
   };
-  return { ...built, db, close, req, company, project, worker, at, ticket, move, card, shown };
+  return { ...built, db, close, statements, req, company, project, worker, at, ticket, move, card, shown };
 }
 
 describe("open cards whose facts have changed (BOS-5038)", () => {
@@ -137,6 +138,54 @@ describe("open cards whose facts have changed (BOS-5038)", () => {
     await c.move(t.id, "backlog", 20);
     await c.sweeps.run();
     expect((await c.shown(d.id)).staleReason).toMatch(/was moved to Backlog\.$/);
+  });
+
+  it("makes the same number of reads however many cards are open, raw statements included, and still judges each card by itself", async () => {
+    const c = (ctx = await setup());
+    // One of each kind of card that needs a read of its own: a plain question, one that only holds its ticket up, and a permission card whose run is over.
+    const [over] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, status: "ended", startedAt: c.at(-60), endedAt: c.at(-50) } as typeof runs.$inferInsert).returning();
+    const batch = async (n: number) => {
+      const t = await c.ticket(`Named ${n}`);
+      const held = await c.ticket(`Held ${n}`);
+      const asked = await c.ticket(`Asked ${n}`);
+      const named = await c.card(t.id, `Question ${n}?`);
+      const holds = await c.card(held.id, `Holding ${n}?`, { ticketId: undefined });
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: held.id, blockerDecisionId: holds.id });
+      const permission = await c.card(asked.id, `May I ${n}?`, { type: "permission", runId: over!.id });
+      return { t, held, asked, cards: [named, holds, permission] };
+    };
+    const pass = async () => {
+      c.statements.length = 0;
+      const wrote = await markStaleCards(c.db);
+      return { wrote, statements: c.statements.length };
+    };
+    const first = await batch(0);
+    const one = await pass();
+    expect(one.wrote).toBe(0);
+    expect(one.statements).toBeGreaterThan(0);
+    const rest = [];
+    for (let n = 1; n <= 6; n++) rest.push(await batch(n));
+    expect(await pass()).toEqual(one);
+
+    // Only the tickets that moved mark their own cards.
+    for (const id of [first.held.id, rest[2]!.t.id, rest[4]!.asked.id]) await c.move(id, "review", 20);
+    expect((await pass()).wrote).toBe(3);
+    const marked = (await c.db.select().from(decisions)).filter((d) => d.staleReason).map((d) => d.id).sort();
+    expect(marked).toEqual([first.cards[1]!.id, rest[2]!.cards[0]!.id, rest[4]!.cards[2]!.id].sort());
+    expect(await pass()).toEqual(one);
+  });
+
+  it("checks the other cards when one card's stored details can't be read", async () => {
+    const c = (ctx = await setup());
+    const [t, other] = [await c.ticket("Fix the footer"), await c.ticket("Fix the header")];
+    const broken = await c.card(t.id, "Broken?", { items: "not a list" });
+    const good = await c.card(other.id, "Should the header be blue?");
+    await c.move(t.id, "review", 20);
+    await c.move(other.id, "review", 20);
+    const logged: string[] = [];
+    expect(await markStaleCards(c.db, { log: (line) => logged.push(line) })).toBe(1);
+    expect((await c.shown(good.id)).staleReason).toMatch(/is now in review\.$/);
+    expect(logged).toEqual([expect.stringContaining(broken.id)]);
   });
 
   it("marks a card the team still holds, on the page's team list too", async () => {

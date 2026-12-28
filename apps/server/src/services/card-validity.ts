@@ -9,7 +9,7 @@
 //   3. a plan card, and the ticket is in review (clearsWhen, row 6, stays in alert-clearing.ts)
 // Closing never counts as an answer, never touches an approval already given (BOS-371, `planApprovedAt` is only
 // read), and is conditional on the card still being open, so an owner answer that races it leaves one outcome.
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { linkWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, runs, ticketDependencies, tickets } from "../db/schema.js";
@@ -41,10 +41,19 @@ export function isCheckableCard(d: { raisedByAgentId: string | null; context: un
 
 /** True when this plan or permission card's run is still alive: that run is waiting on the answer, so only its own end closes the card. */
 export async function holdsLiveRun(db: Db, context: unknown): Promise<boolean> {
-  const c = context as Ctx;
-  if (c.type !== "permission" || typeof c.runId !== "string" || !UUID_RE.test(c.runId)) return false;
-  const [run] = await db.select({ endedAt: runs.endedAt }).from(runs).where(eq(runs.id, c.runId));
-  return !!run && !run.endedAt;
+  return (await cardsHoldingLiveRun(db, [{ id: "", context }])).size > 0;
+}
+
+/** The ids of the cards for which holdsLiveRun is true, in one read however many cards there are. */
+export async function cardsHoldingLiveRun(db: Db, cards: Array<Pick<CardRow, "id" | "context">>): Promise<Set<string>> {
+  const runOf = new Map<string, string>();
+  for (const d of cards) {
+    const c = d.context as Ctx;
+    if (c.type === "permission" && typeof c.runId === "string" && UUID_RE.test(c.runId)) runOf.set(d.id, c.runId.toLowerCase());
+  }
+  if (!runOf.size) return new Set();
+  const live = new Set((await db.select({ id: runs.id }).from(runs).where(and(inArray(runs.id, [...new Set(runOf.values())]), isNull(runs.endedAt)))).map((r) => r.id));
+  return new Set([...runOf].filter(([, runId]) => live.has(runId)).map(([id]) => id));
 }
 
 /**
@@ -58,12 +67,33 @@ export function isOwnerOnly(c: { type?: string; ownerOnly?: unknown; ownerMustDo
 
 /** The tickets a card is about: the one it names, else the ones it holds up. */
 export async function cardTickets(db: Db, d: CardRow) {
-  const named = (d.context as Ctx).ticketId ?? (d.context as Ctx).ladder?.ticketId;
-  const ids = typeof named === "string" && UUID_RE.test(named)
-    ? [named]
-    : (await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id))).map((r) => r.id);
-  if (!ids.length) return [];
-  return db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, d.companyId)));
+  return (await ticketsOfCards(db, [d])).get(d.id) ?? [];
+}
+
+/** cardTickets for many cards, in at most two reads however many there are. A card about no ticket has no entry. */
+export async function ticketsOfCards(db: Db, cards: Array<Pick<CardRow, "id" | "companyId" | "context">>) {
+  const idsOf = new Map<string, Set<string>>();
+  const unnamed: string[] = [];
+  for (const d of cards) {
+    const named = (d.context as Ctx).ticketId ?? (d.context as Ctx).ladder?.ticketId;
+    if (typeof named === "string" && UUID_RE.test(named)) idsOf.set(d.id, new Set([named.toLowerCase()]));
+    else unnamed.push(d.id);
+  }
+  if (unnamed.length) {
+    const held = await db.select({ card: ticketDependencies.blockerDecisionId, id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(inArray(ticketDependencies.blockerDecisionId, unnamed));
+    for (const h of held) if (h.card && h.id) idsOf.set(h.card, (idsOf.get(h.card) ?? new Set<string>()).add(h.id));
+  }
+  const ids = [...new Set([...idsOf.values()].flatMap((s) => [...s]))];
+  const rows = ids.length
+    ? await db.select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(inArray(tickets.id, ids)).orderBy(tickets.number)
+    : [];
+  const out = new Map<string, typeof rows>();
+  for (const d of cards) {
+    const mine = idsOf.get(d.id);
+    const about = mine ? rows.filter((t) => mine.has(t.id) && t.companyId === d.companyId) : [];
+    if (about.length) out.set(d.id, about);
+  }
+  return out;
 }
 
 /**
