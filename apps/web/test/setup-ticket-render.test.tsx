@@ -6,8 +6,9 @@ import { API, launch, startVite } from "./real-page";
 
 // BOS-5073: the first-task wizard step at 1440 and 390 px in every state Soo reads: empty,
 // filled in (ticked and not ticked), description only, left and come back to, added (ticked and
-// not ticked), failed, and with no project. The real app and styles.css load through Vite; the
-// API answers with fixtures. Skipped, not failed, where no browser or Vite is installed.
+// not ticked), failed, and with no project. The real app and styles.css load through Vite in
+// headless Chromium (Playwright through real-page.ts); the API answers with fixtures. Skipped,
+// not failed, where no browser or Vite is installed.
 // Besides the states, it measures geometry in the browser: controls and buttons do not overlap,
 // button labels stay on one line, every line stays inside the card's padding, and a long project
 // or CEO name wraps instead of running off the step.
