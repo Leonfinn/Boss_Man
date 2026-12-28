@@ -56,18 +56,18 @@ done
 # Verify real compose layouts (single-server vs blue/green overlay): the guide command must not hardcode `server`,
 # which deploy/truenas-bluegreen.yml parks behind a profile.
 single_svcs="$(POSTGRES_PASSWORD=example docker compose -f docker-compose.yml config --services 2>"$T/single.err")" \
-  && printf '%s\n' "$single_svcs" | grep -qx 'server' \
+  && grep -qx 'server' <<<"$single_svcs" \
   && ok "real docker compose config (single-server) declares service 'server'" \
   || { bad "single-server compose services unexpected: $single_svcs ($(cat "$T/single.err"))"; exit 1; }
 
 bg_svcs="$(POSTGRES_PASSWORD=example BOSSMAN_DATA=/tmp/example BOSSMAN_DEPLOYER=/tmp/example docker compose -f docker-compose.yml -f deploy/truenas.yml -f deploy/truenas-bluegreen.yml config --services 2>"$T/bg.err")" \
-  && ! printf '%s\n' "$bg_svcs" | grep -qx 'server' \
-  && printf '%s\n' "$bg_svcs" | grep -qx 'server-blue' \
-  && printf '%s\n' "$bg_svcs" | grep -qx 'server-green' \
+  && ! grep -qx 'server' <<<"$bg_svcs" \
+  && grep -qx 'server-blue' <<<"$bg_svcs" \
+  && grep -qx 'server-green' <<<"$bg_svcs" \
   && ok "real docker compose config (blue/green) parks 'server' and exposes server-blue and server-green" \
   || { bad "blue/green compose services unexpected: $bg_svcs ($(cat "$T/bg.err"))"; exit 1; }
 
-if printf '%s\n' "$cmd_source" | grep -Eq 'docker compose exec[[:space:]]+(-[A-Za-z]+[[:space:]]+)*server([[:space:]]|$)'; then
+if grep -Eq 'docker compose exec[[:space:]]+(-[A-Za-z]+[[:space:]]+)*server([[:space:]]|$)' <<<"$cmd_source"; then
   bad "build-from-source reset command hardcodes service 'server', which does not exist in blue/green overlay"
 else
   ok "build-from-source reset command does not hardcode service 'server'"
@@ -260,7 +260,7 @@ fi
 run_case sh "$cmd_default" \
   "cid-blue-1|boss-man|blue|exited
 cid-db-1|boss-man||running" 0 ""
-if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && printf '%s' "$LAST_OUT" | grep -qF "No running Boss Man server container was found. Start Boss Man first."; then
+if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && grep -qF "No running Boss Man server container was found. Start Boss Man first." <<<"$LAST_OUT"; then
   ok "no running server: prints plain error, runs no docker exec, exits non-zero ($LAST_RC)"
 else
   bad "no running server: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -269,7 +269,7 @@ fi
 # 7. docker exec fails (e.g. cancelled / mismatched passwords): exit code preserved, no false "not found" message.
 run_case sh "$cmd_default" \
   "cid-blue-1|boss-man|blue|running" 1 "The two passwords do not match. Password was not changed."
-if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "-it cid-blue-1 node dist/reset-password.js" ] && ! printf '%s' "$LAST_OUT" | grep -qF "No running Boss Man server container was found"; then
+if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "-it cid-blue-1 node dist/reset-password.js" ] && ! grep -qF "No running Boss Man server container was found" <<<"$LAST_OUT"; then
   ok "docker exec failure: preserves exit code 1 with no false not-found message"
 else
   bad "docker exec failure: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -336,7 +336,7 @@ run_compose_case sh "$cmd_source" "$bg_svcs" \
 backup
 proxy
 server-blue" "" 1 "Error: Cannot find module '/app/apps/server/dist/reset-password.js'"
-if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "compose exec server-blue node dist/reset-password.js" ] && printf '%s' "$LAST_OUT" | grep -qF "Cannot find module"; then
+if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "compose exec server-blue node dist/reset-password.js" ] && grep -qF "Cannot find module" <<<"$LAST_OUT"; then
   ok "build-from-source blue/green older build: runs against live colour so Cannot find module is reported"
 else
   bad "build-from-source blue/green older build: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -346,7 +346,7 @@ fi
 run_compose_case sh "$cmd_source" "$bg_svcs" \
   "db
 proxy" "" 0 ""
-if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && printf '%s' "$LAST_OUT" | grep -qF "No running Boss Man server container was found. Start Boss Man first."; then
+if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && grep -qF "No running Boss Man server container was found. Start Boss Man first." <<<"$LAST_OUT"; then
   ok "build-from-source no running server: prints plain error, runs no exec, exits non-zero ($LAST_RC)"
 else
   bad "build-from-source no running server: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -357,7 +357,7 @@ run_compose_case sh "$cmd_source" "$bg_svcs" \
   "db
 proxy
 server-green" "server-green" 1 "The two passwords do not match. Password was not changed."
-if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "compose exec server-green node dist/reset-password.js" ] && ! printf '%s' "$LAST_OUT" | grep -qF "No running Boss Man server container was found"; then
+if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "compose exec server-green node dist/reset-password.js" ] && ! grep -qF "No running Boss Man server container was found" <<<"$LAST_OUT"; then
   ok "build-from-source exec failure: preserves exit code 1 with no false not-found message"
 else
   bad "build-from-source exec failure: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"

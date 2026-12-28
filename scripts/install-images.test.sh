@@ -266,15 +266,15 @@ log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:
 reset_cmd="$(awk '/^### Reset a forgotten owner password/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
 truenas_reset_cmd="$(awk '/^#### TrueNAS: reset a forgotten owner password/{s=1;next} /^#### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
 [ "$(printf '%s\n' "$reset_cmd" | grep -c .)" = 1 ] \
-  && printf '%s\n' "$reset_cmd" | grep -qF 'label=com.bossman.install=boss-man' \
-  && printf '%s\n' "$reset_cmd" | grep -qF 'label=com.bossman.colour' \
-  && printf '%s\n' "$reset_cmd" | grep -qF 'node dist/reset-password.js' \
+  && grep -qF 'label=com.bossman.install=boss-man' <<<"$reset_cmd" \
+  && grep -qF 'label=com.bossman.colour' <<<"$reset_cmd" \
+  && grep -qF 'node dist/reset-password.js' <<<"$reset_cmd" \
   && ok "the guide's password-reset section has one label-filtered command for boss-man" \
   || { bad "the guide's password-reset section is missing or invalid: $reset_cmd"; exit 1; }
 [ "$(printf '%s\n' "$truenas_reset_cmd" | grep -c .)" = 1 ] \
-  && printf '%s\n' "$truenas_reset_cmd" | grep -qF 'label=com.bossman.install=ix-boss-man' \
-  && printf '%s\n' "$truenas_reset_cmd" | grep -qF 'label=com.bossman.colour' \
-  && printf '%s\n' "$truenas_reset_cmd" | grep -qF 'node dist/reset-password.js' \
+  && grep -qF 'label=com.bossman.install=ix-boss-man' <<<"$truenas_reset_cmd" \
+  && grep -qF 'label=com.bossman.colour' <<<"$truenas_reset_cmd" \
+  && grep -qF 'node dist/reset-password.js' <<<"$truenas_reset_cmd" \
   && ok "the guide's TrueNAS password-reset section has one label-filtered command for ix-boss-man" \
   || { bad "the guide's TrueNAS password-reset section is missing or invalid: $truenas_reset_cmd"; exit 1; }
 # BOS-4985: a release made before the host password-reset tool has no dist/reset-password.js. install-test.yml sets
@@ -769,7 +769,7 @@ call DELETE /runners/smoke >/dev/null 2>&1 || true
 # Uses the exact guide command extracted from docs/35-install-from-images.md, with only the test project name ($P) and --stdin (no PTY in CI).
 # Releases predating the tool (INSTALL_BEFORE_RESET_PASSWORD=1 from install-test.yml) that lack dist/reset-password.js skip both blocks;
 # any newer release that loses dist/reset-password.js fails here.
-reset_live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | head -n 1)"
+reset_live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
 reset_has_tool=0
 if [ -n "$reset_live_cid" ] && docker exec "$reset_live_cid" test -f dist/reset-password.js; then reset_has_tool=1; fi
 run_reset_check=0
@@ -811,7 +811,7 @@ if [ "$run_reset_check" = 1 ]; then
 
   reset_blue_out="$(printf '%s\n' "$reset_pw2" | bash -c "$reset_cmd_ci" 2>&1)" && reset_blue_rc=0 || reset_blue_rc=$?
   echo "--- reset on blue output:"; echo "$reset_blue_out"
-  if [ "$reset_blue_rc" = 0 ] && printf '%s' "$reset_blue_out" | grep -qF 'Password updated for owner "ci-owner".' && printf '%s' "$reset_blue_out" | grep -qF 'Ended 2 existing sign-in sessions.'; then
+  if [ "$reset_blue_rc" = 0 ] && grep -qF 'Password updated for owner "ci-owner".' <<<"$reset_blue_out" && grep -qF 'Ended 2 existing sign-in sessions.' <<<"$reset_blue_out"; then
     ok "BOS-4985: guide reset command updated password on blue and ended both sessions"
   else
     bad "BOS-4985: guide reset command on blue failed (rc=$reset_blue_rc): $reset_blue_out"
@@ -853,7 +853,7 @@ if [ "$run_updater_live" = 1 ]; then
   # BOS-4985 post-update check: green (standby) is now in charge and blue is stopped. Run the exact same guide command again.
   if [ "$run_reset_check" = 1 ]; then
     echo "--- forgotten owner password reset after in-app update swap (BOS-4985, green in charge)"
-    live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | head -n 1)"
+    live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
     live_name=""
     if [ -n "$live_cid" ]; then
       live_name="$(docker inspect --format '{{.Name}}' "$live_cid" | sed 's#^/##')"
@@ -863,7 +863,7 @@ if [ "$run_updater_live" = 1 ]; then
       || bad "BOS-4985: expected ${P}-server-green after swap, got '${live_name:-none}'"
     reset_green_out="$(printf '%s\n' "$reset_pw3" | bash -c "$reset_cmd_ci" 2>&1)" && reset_green_rc=0 || reset_green_rc=$?
     echo "--- reset on green output:"; echo "$reset_green_out"
-    if [ "$reset_green_rc" = 0 ] && printf '%s' "$reset_green_out" | grep -qF 'Password updated for owner "ci-owner".' && printf '%s' "$reset_green_out" | grep -qF 'Ended 1 existing sign-in session.'; then
+    if [ "$reset_green_rc" = 0 ] && grep -qF 'Password updated for owner "ci-owner".' <<<"$reset_green_out" && grep -qF 'Ended 1 existing sign-in session.' <<<"$reset_green_out"; then
       ok "BOS-4985: guide reset command updated password on green after swap and ended previous session"
     else
       bad "BOS-4985: guide reset command on green failed (rc=$reset_green_rc): $reset_green_out"

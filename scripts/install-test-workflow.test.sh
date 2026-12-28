@@ -290,7 +290,7 @@ EOF
     grep -q '^::warning::' "$t/stdout" || fail "an unclear answer must warn: $err"
   done
   # shellcheck disable=SC2016 # the text searched for holds a literal ${{ }}
-  a_step 'Install from the images' | grep -qF 'INSTALL_BEFORE_RESET_PASSWORD: ${{ env.BEFORE_RESET_PASSWORD == '"'yes' && '1' || ''"' }}' \
+  a_step 'Install from the images' | grep -F 'INSTALL_BEFORE_RESET_PASSWORD: ${{ env.BEFORE_RESET_PASSWORD == '"'yes' && '1' || ''"' }}' >/dev/null \
     || fail "the install step must tell the test when the release was made before the password-reset tool"
 fi
 
