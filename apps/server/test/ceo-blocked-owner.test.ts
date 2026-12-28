@@ -69,6 +69,15 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(ownerTier).toHaveLength(1);
   });
 
+  it("the same failure repeated, or another failure kind with the same cause, keeps one open owner card", async () => {
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-1`);
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-2`);
+    await failCard("repeated_failure", `repeat:${ctx.ceo.id}:1`);
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(1);
+    expect((cards[0]!.context as { ladder: Ladder }).ladder.groupBy).toBe(`ceo-blocked:${ctx.companyId}:funding`);
+  });
+
   it("a refused Claude token on the CEO opens the account_limit owner card on the first failure, once", async () => {
     const source = await workingFunding();
     const makeRun = async () => {
