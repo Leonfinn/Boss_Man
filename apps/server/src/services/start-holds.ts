@@ -1,0 +1,235 @@
+// BOS-5074: one server answer to "can this start, and if not, why?".
+// The company answer (companyGateHolds) is read by setup.startBlock and the per-task check; the per-task answer
+// (ticketStartHolds) adds the task's own waits and the wake's stored reason, mapped to the same codes shared with the web.
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { WORKING_HOURS_REASON, SHARE_HELD_PREFIX, readShareHold, shareHoldEnds, type SandboxReport, type StartHold, type StartHoldCode } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { activity, agents, companies, decisions, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
+import { USED_UP_PREFIX } from "./account-used-up.js";
+import { agentWipHold } from "./agent-wip.js";
+import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_COMPANY } from "./fair-share.js";
+import { agentHold, FENCE_HELD, FENCE_KEEP_STOPPED, fenceUnavailableKey, GUARD_HELD, GUARD_KEEP_STOPPED, guardUnavailableKey, REPORT_STALE_MS, UNPROVEN_HELD } from "./fence-default.js";
+import { getHold, HOLD_REASON, holdBlocksStarts, WRAPUP_HOLD_REASON } from "./maintenance.js";
+import { openBlockers } from "./ticket-links.js";
+
+export type StartHoldDeps = { isConnected: (runnerId: string) => boolean; requireProof: boolean; now: Date };
+
+/** What setup.startBlock returns for a company; the per-task check reads its legacy account/funding facts too. */
+export type CompanyStartBlock = { holds: StartHold[]; noFunding: string[]; ceoId: string | null; ceoNeedsFunding: boolean; ceoName: string | null; companyName: string | null };
+
+/** The stored wake reason (scheduler status_reason) as a shared hold code, or null when it is not a hold. */
+export function holdFromWakeReason(reason: string | null | undefined): StartHoldCode | null {
+  if (!reason) return null;
+  const r = reason.trim();
+  if (r === FENCE_HELD) return "fence";
+  if (r === GUARD_HELD) return "guard";
+  if (r === UNPROVEN_HELD) return "unproven";
+  if (r === "company paused") return "company_paused";
+  if (r === "agent paused") return "agent_paused";
+  if (r === HOLD_REASON) return "update";
+  if (r === WRAPUP_HOLD_REASON) return "wrapup";
+  if (r === "quiet hours") return "quiet_hours";
+  if (r === WORKING_HOURS_REASON) return "working_hours";
+  if (r === HELD_AGENT) return "slots_agent";
+  if (r === HELD_BACKGROUND) return "slots_background";
+  if (r === HELD_COMPANY) return "slots_company";
+  if (r === HELD_ALL_COMPANIES) return "slots_all";
+  if (r === "budget limit reached") return "budget";
+  if (r === "budget check failed") return "budget_check";
+  if (r === "project monthly cap reached") return "project_cap";
+  if (r === "ticket cost cap reached") return "ticket_cap";
+  if (r.startsWith("waiting briefly for more")) return "starting";
+  if (r.startsWith(SHARE_HELD_PREFIX)) return "share";
+  if (r.startsWith(USED_UP_PREFIX)) return "used_up";
+  if (r.startsWith("subscription ")) return "quota";
+  if (r.startsWith("Google sign-in needed")) return "google_signin";
+  return null;
+}
+
+async function openChoiceCards(db: Db, companyId: string): Promise<{ fence?: string; guard?: string }> {
+  const keys = [fenceUnavailableKey(companyId), guardUnavailableKey(companyId)];
+  const rows = await db
+    .select({ id: decisions.id, dedupeKey: decisions.dedupeKey })
+    .from(decisions)
+    .where(and(inArray(decisions.dedupeKey, keys), eq(decisions.status, "open")));
+  const out: { fence?: string; guard?: string } = {};
+  for (const r of rows) {
+    if (r.dedupeKey === keys[0]) out.fence = r.id;
+    if (r.dedupeKey === keys[1]) out.guard = r.id;
+  }
+  return out;
+}
+
+/** True when the owner already chose to keep agents stopped on this machine: an answered card saying so, or the Settings choice. */
+async function choseKeepStopped(db: Db, companyId: string, feature: "fence" | "guard", c: { fenceMode: string; fenceModeChosenAt: Date | null }): Promise<boolean> {
+  const key = feature === "fence" ? fenceUnavailableKey(companyId) : guardUnavailableKey(companyId);
+  const [card] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "answered"), eq(decisions.answer, feature === "fence" ? FENCE_KEEP_STOPPED : GUARD_KEEP_STOPPED)))
+    .limit(1);
+  if (card) return true;
+  if (feature === "fence" && c.fenceModeChosenAt && c.fenceMode !== "off") return true;
+  // Settings' "Keep agents stopped" for the network guard records the choice in the activity log (no column holds it).
+  const summary = feature === "fence" ? "Owner chose to keep agents stopped until the fence works" : "Owner chose to keep agents stopped until the network guard is proven";
+  const [logged] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, companyId), eq(activity.kind, "settings"), eq(activity.summary, summary))).limit(1);
+  return !!logged;
+}
+
+/**
+ * The company-wide holds besides the setup checklist's account, funding and runner facts: the runner's safety gate
+ * (fence, network guard, no report yet), all work stopped, the company paused, and an update or wrap-up hold.
+ * Uses the same facts and the same agentHold rule as the scheduler's tickOnce.
+ */
+export async function companyGateHolds(db: Db, companyId: string, deps: StartHoldDeps): Promise<{ holds: StartHold[]; companyName: string | null }> {
+  const [row] = await db
+    .select({
+      id: companies.id,
+      name: companies.name,
+      paused: companies.paused,
+      fenceMode: companies.fenceMode,
+      fenceModeChosenAt: companies.fenceModeChosenAt,
+      fenceOffFingerprint: companies.fenceOffFingerprint,
+      guardOffChosenAt: companies.guardOffChosenAt,
+      guardOffFingerprint: companies.guardOffFingerprint,
+      runnerId: runners.id,
+      sandbox: runners.sandbox,
+      sandboxCheckedAt: runners.sandboxCheckedAt,
+    })
+    .from(companies)
+    .leftJoin(runners, eq(runners.companyId, companies.id))
+    .where(eq(companies.id, companyId));
+  if (!row) return { holds: [], companyName: null };
+  const holds: StartHold[] = [];
+  if (row.runnerId && deps.isConnected(row.runnerId)) {
+    const sandbox = (row.sandbox as SandboxReport | null) ?? null;
+    const checkedAt = row.sandboxCheckedAt ?? null;
+    const why = agentHold(row, sandbox, checkedAt, { requireProof: deps.requireProof, now: deps.now });
+    if (why === FENCE_HELD) {
+      const stopped = await choseKeepStopped(db, companyId, "fence", row);
+      holds.push(stopped ? { code: "fence", variant: "stopped", companyName: row.name } : { code: "fence", cardId: (await openChoiceCards(db, companyId)).fence ?? null, companyName: row.name });
+    } else if (why === GUARD_HELD) {
+      const stopped = await choseKeepStopped(db, companyId, "guard", row);
+      holds.push(stopped ? { code: "guard", variant: "stopped", companyName: row.name } : { code: "guard", cardId: (await openChoiceCards(db, companyId)).guard ?? null, companyName: row.name });
+    } else if (why === UNPROVEN_HELD) {
+      const stale = !!checkedAt && deps.now.getTime() - checkedAt.getTime() >= REPORT_STALE_MS;
+      holds.push({ code: "unproven", ...(stale ? { variant: "stale" as const } : {}), companyName: row.name });
+    }
+  }
+  const [pausedRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "paused"));
+  if (pausedRow?.value === true) holds.push({ code: "all_paused", companyName: row.name });
+  if (row.paused) holds.push({ code: "company_paused", companyName: row.name });
+  const hold = await getHold(db);
+  if (hold && holdBlocksStarts(hold, deps.now)) holds.push({ code: hold.kind === "wrapup" ? "wrapup" : "update", companyName: row.name });
+  return { holds, companyName: row.name };
+}
+
+export type TicketRow = { id: string; companyId?: string; projectName?: string | null; systemState: string; assigneeAgentId: string | null; planFirst: boolean; planApprovedAt: Date | string | null; plan?: string | null; hasPlan?: boolean };
+
+/**
+ * The shared answer for one task given to an agent that has not started: the first hold that applies, or the momentary
+ * "starting" line when its run is queued, the no-start line when nothing is queued, or the unknown-reason line when the
+ * stored reason is not one we know. Null for a task that is not a fresh assigned task (done, in progress, in review,
+ * unassigned, or one that has already run).
+ */
+export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRow[], block: CompanyStartBlock, deps: StartHoldDeps): Promise<Map<string, StartHold>> {
+  const out = new Map<string, StartHold>();
+  const candidates = rows.filter((t) => (t.systemState === "backlog" || t.systemState === "ready") && t.assigneeAgentId);
+  if (!candidates.length) return out;
+  const ids = candidates.map((t) => t.id);
+  const ran = new Set((await db.selectDistinct({ ticketId: runsTable.ticketId }).from(runsTable).where(inArray(runsTable.ticketId, ids))).map((r) => r.ticketId));
+  const fresh = candidates.filter((t) => !ran.has(t.id));
+  if (!fresh.length) return out;
+  const agentIds = [...new Set(fresh.map((t) => t.assigneeAgentId!))];
+  const people = new Map((await db.select({ id: agents.id, name: agents.name, paused: agents.paused }).from(agents).where(inArray(agents.id, agentIds))).map((a) => [a.id, a]));
+  const blockIds = new Set(block.noFunding);
+  const gate = block.holds.filter((h) => h.code !== "account" && h.code !== "funding" && h.code !== "runner");
+  const runnerHeld = block.holds.some((h) => h.code === "runner");
+  const companyName = block.companyName ?? null;
+  for (const t of fresh) {
+    const person = people.get(t.assigneeAgentId!);
+    const agentName = person?.name ?? null;
+    const projectName = t.projectName ?? null;
+    const hold = (code: StartHoldCode, extra: Partial<StartHold> = {}): StartHold => ({ code, agentName, agentId: t.assigneeAgentId, companyName, projectName, ...extra });
+    // 1. The company-wide holds that stop this assignee.
+    if (blockIds.has(t.assigneeAgentId!)) {
+      out.set(t.id, hold("account", { ceoBlocked: t.assigneeAgentId === block.ceoId, workerOnly: t.assigneeAgentId !== block.ceoId }));
+      continue;
+    }
+    if (block.ceoNeedsFunding && t.assigneeAgentId === block.ceoId) {
+      out.set(t.id, hold("funding", { ceoBlocked: true }));
+      continue;
+    }
+    if (runnerHeld) {
+      out.set(t.id, hold("runner"));
+      continue;
+    }
+    const gateHit = gate[0];
+    if (gateHit) {
+      out.set(t.id, hold(gateHit.code, { cardId: gateHit.cardId ?? null, variant: gateHit.variant ?? null }));
+      continue;
+    }
+    if (person?.paused) {
+      out.set(t.id, hold("agent_paused"));
+      continue;
+    }
+    // 2. The task's own waits: blockers (or an open owner question), an unapproved plan (once one exists), then the
+    // start limits (WIP, next up, the queue).
+    const blockers = await openBlockers(db, t.id);
+    if (blockers.length) {
+      out.set(t.id, hold("blocked", { variant: blockers.some((b) => b.kind === "decision") ? "question" : null }));
+      continue;
+    }
+    if (t.planFirst && !t.planApprovedAt && (t.plan || t.hasPlan)) {
+      out.set(t.id, hold("plan"));
+      continue;
+    }
+    const full = (await db.select().from(tickets).where(eq(tickets.id, t.id)))[0];
+    const wip = full ? (await agentWipHold(db, full)).hold : null;
+    if (wip) {
+      const code: StartHoldCode = wip.scope === "queue" ? "queue" : wip.scope === "next_up" ? "next_up" : wip.scope === "company" ? "wip_company" : "wip_agent";
+      out.set(t.id, hold(code, code === "queue" && /need you/.test(wip.reason) ? { variant: "ownerQueue" } : {}));
+      continue;
+    }
+    // 3. The task's own wake and its stored reason (account holds, slots, quiet/working hours, update, budget, share...).
+    const [wake] = await db
+      .select({ status: wakes.status, statusReason: wakes.statusReason })
+      .from(wakes)
+      .where(and(inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(wakes.ticketId, t.id)))
+      .orderBy(desc(wakes.createdAt))
+      .limit(1);
+    if (!wake) {
+      out.set(t.id, hold("no_start"));
+      continue;
+    }
+    const wakeCode = holdFromWakeReason(wake.statusReason);
+    // A stored gate reason can outlive the state it named (an owner's choice or a working fence clears the gate at once,
+    // before the scheduler rewrites the wake): the live company answer above wins, so show the task starting instead.
+    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "update", "wrapup"];
+    if (wakeCode && gateCodes.includes(wakeCode)) {
+      out.set(t.id, hold("starting"));
+      continue;
+    }
+    if (wakeCode === "starting" || (wake.status === "queued" && !wake.statusReason)) {
+      out.set(t.id, hold("starting"));
+      continue;
+    }
+    if (wakeCode) {
+      let variant: StartHold["variant"] = null;
+      if (wakeCode === "share") {
+        const h = readShareHold(wake.statusReason);
+        if (h && !shareHoldEnds(h)) variant = "firm";
+      }
+      if (wakeCode === "queue" && /need you/.test(wake.statusReason ?? "")) variant = "ownerQueue";
+      out.set(t.id, hold(wakeCode, { variant }));
+      continue;
+    }
+    // A stored reason we do not recognise: say so, with the reason itself, rather than claiming it is starting.
+    if (wake.statusReason) {
+      out.set(t.id, hold("unknown_reason", { reason: wake.statusReason }));
+      continue;
+    }
+    out.set(t.id, hold("starting"));
+  }
+  return out;
+}

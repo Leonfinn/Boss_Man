@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, startHoldShort, startHoldTone, startPromise, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -42,6 +42,8 @@ import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
+import { StartHoldAction } from "../components/StartHoldAction";
+import { useStartBlock } from "../components/StartBlock";
 
 const DONE_SHOWN = 8;
 const PARKED_SHOWN = 4;
@@ -206,8 +208,9 @@ type Adding = { mode: "feature" | "task"; featureId: string };
 type FormDraft = { mode: "feature" | "task"; title: string; body: string; risk: Risk | "none"; assignee: string; feature: string; plan: boolean; goal: GoalLink; criteria: string; after: number[]; attached: string[] };
 
 /** Add form: a new feature (the top-level card) or a new task, optionally part of a feature. */
-function AddForm({ companyId, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
+function AddForm({ companyId, companyName, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; companyName: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
   const hasCode = useHasCode();
+  const startBlock = useStartBlock(companyId);
   const blank = { title: "", body: "", risk: "none" as Risk | "none", assignee: "", feature: initial.featureId, plan: hasCeo, goal: { objectiveId: null, milestoneId: null } as GoalLink, criteria: "", after: new Set<number>() };
   const draftKey = (mode: "feature" | "task") => `new-${mode}/${companyId}/${projectId}`;
   // Restoring is worked out once, before the first save, or the save would write the blank form over it.
@@ -337,6 +340,8 @@ function AddForm({ companyId, projectId, initial, agents, features, goals, tiers
     }
   };
   const agentChosen = !isFeature && !!form.assignee && form.assignee !== "owner";
+  const chosenAgent = agents.find((a) => a.id === form.assignee);
+  const startText = agentChosen && chosenAgent ? startPromise({ block: startBlock, assigneeId: chosenAgent.id, assigneeName: chosenAgent.name, companyName: companyName || startBlock?.companyName || "the company", companyId, mode: "board" }) : null;
   return (
     <form
       className="card"
@@ -485,9 +490,9 @@ function AddForm({ companyId, projectId, initial, agents, features, goals, tiers
           </div>
         </div>
       )}
-      {agentChosen && (
+      {agentChosen && startText && (
         <p role="note" style={{ fontSize: 14, margin: 0 }}>
-          <strong>Starts straight away:</strong> {agents.find((a) => a.id === form.assignee)?.name ?? "The agent"} begins as soon as you add the task.
+          {startText.text} {startText.link && <a href={startText.link.href}>{startText.link.label}</a>}
         </p>
       )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -849,6 +854,14 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         <span className="state-line" data-testid="board-next-up-note">
           <span className="ico" aria-hidden="true">→</span>
           <span>Starts by itself when {first} finishes what they are running. Counts toward no limit until then.</span>
+        </span>
+      )}
+      {/* BOS-5074: why a task given to an agent has not started yet, in the shared words, with its fix button. */}
+      {t.startHold && !(t.startHold.code === "next_up" && t.nextUp) && (
+        <span className={`state-line start-hold${startHoldTone(t.startHold) === "act" ? " act" : ""}`} data-testid="board-start-hold">
+          <span className="ico" aria-hidden="true">{t.startHold.code === "starting" ? "…" : "○"}</span>
+          <span>{startHoldShort(t.startHold)}</span>
+          <StartHoldAction hold={t.startHold} companyId={companyId ?? ""} className="btn small" />
         </span>
       )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
@@ -1465,6 +1478,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         <AddForm
           key={adding.n}
           companyId={current.companyId}
+          companyName={company?.name ?? ""}
           projectId={current.id}
           initial={adding}
           agents={company?.agents ?? []}

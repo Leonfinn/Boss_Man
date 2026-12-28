@@ -4,8 +4,10 @@ import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizz
 import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
+import { type StartHold } from "@boss-man/shared";
 import { record } from "./activity.js";
 import { usableFundingSources } from "./company-funding.js";
+import { companyGateHolds } from "./start-holds.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -50,7 +52,7 @@ type AccountContext = {
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date }) {
   /**
    * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
@@ -132,7 +134,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
      * nothing paying for them. Both empty means every agent can start.
      */
     async startBlock(companyId: string) {
-      const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+      const [c] = await db.select({ id: companies.id, name: companies.name }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
       const [[runner], [runnerAgy], grants, usable] = await Promise.all([
         db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
@@ -159,12 +161,25 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         items.push({ id: "funding", label: "what pays for the CEO", reason: `${displayName(ceo)} has no account to run on yet` });
       }
       if (runnerMissing) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
+      // BOS-5074: one shared list of holds, starting with these setup facts and adding the runner's safety gate,
+      // the pauses and an update hold. The old fields stay for older clients and the checklist.
+      const holds: StartHold[] = [];
+      if (shown) holds.push({ code: "account", agentId: shown.agent.id, agentName: displayName(shown.agent), ceoBlocked: shown.agent.id === ceo?.id, workerOnly: shown.agent.id !== ceo?.id, companyName: c.name });
+      if (ceo && !ceo.fundingSourceId) holds.push({ code: "funding", agentId: ceo.id, agentName: displayName(ceo), ceoBlocked: true, companyName: c.name });
+      if (runnerMissing) holds.push({ code: "runner", companyName: c.name });
+      const gate = await companyGateHolds(db, companyId, { isConnected: deps.isConnected, requireProof: !!deps.requireRunnerProof, now: deps.now?.() ?? new Date() });
+      holds.push(...gate.holds);
       return {
         items,
         noFunding: blocked.map(({ agent }) => agent.id),
         blockedNames: blocked.map(({ agent }) => displayName(agent)),
         ceoBlocked: blocked.some(({ agent }) => agent.id === ceo?.id),
         someCanStart,
+        holds,
+        ceoId: ceo?.id ?? null,
+        ceoNeedsFunding: !!ceo && !ceo.fundingSourceId,
+        ceoName: ceo?.name ?? null,
+        companyName: c.name,
       };
     },
 

@@ -1,7 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, dashboardTokensBreakdown, ownerTerm, providerLabel } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, dashboardTokensBreakdown, isActHold, ownerTerm, providerLabel } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
@@ -250,7 +250,9 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   // The Merges line and the banner share one read of the Merge queue; a failed read leaves the line "couldn't check".
   const merges = usePoll((signal) => (company ? api<MergeHealthView>(`/api/companies/${company.id}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)), 20_000, `dash-merges-${company?.id ?? "none"}`);
   const startBlock = useStartBlock(company?.id);
-  const startBlocked = !!startBlock && startBlock.items.length > 0;
+  // BOS-5074: the bar and the calm lines read the same holds as the wizard (fence choice, pauses, update hold).
+  const actHolds = (startBlock?.holds ?? []).filter((h) => isActHold(h));
+  const startBlocked = !!startBlock && (startBlock.items.length > 0 || actHolds.length > 0);
   const cantStart = startBlocked && !startBlock.someCanStart;
   const hasCode = useHasCode();
   if (!company) return <NoCompany />;
@@ -276,7 +278,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
         </div>
       </header>
 
-      <StartBlockBar block={startBlock} />
+      <StartBlockBar block={startBlock} page="dashboard" />
 
       <ImportChecklist companyId={company.id} />
 

@@ -16,7 +16,9 @@ import { outcomeTag, when } from "../pages/Runs";
 import { STATUS, type TicketReview } from "./TicketReviews";
 import { describe, useTranscript } from "../transcript";
 import { Loader } from "./Loader";
+import { startHoldFull, startHoldTone, type StartHold } from "@boss-man/shared";
 import { notStartedReason, useStartBlock } from "./StartBlock";
+import { StartHoldAction } from "./StartHoldAction";
 import { LoadError } from "./LoadError";
 import { stopRun } from "../stop-run";
 import { copyText } from "../clipboard";
@@ -163,7 +165,7 @@ function reviewMarks(reviews: TicketReview[]) {
   return marks;
 }
 
-export function TicketActivity({ ticketId, companyId, assignee, assigneeId = null, agents = [], reviews = null, ticketNumber = null, prefix = null }: { ticketId: string; companyId?: string; assignee: string | null; assigneeId?: string | null; agents?: Agent[]; reviews?: TicketReview[] | null; ticketNumber?: number | null; prefix?: string | null }) {
+export function TicketActivity({ ticketId, companyId, assignee, assigneeId = null, agents = [], reviews = null, ticketNumber = null, prefix = null, startHold }: { ticketId: string; companyId?: string; assignee: string | null; assigneeId?: string | null; agents?: Agent[]; reviews?: TicketReview[] | null; ticketNumber?: number | null; prefix?: string | null; /** BOS-5074: the server's shared answer for this task, or null for none; undefined falls back to the older local check. */ startHold?: StartHold | null }) {
   // Ticket references in the feed link to their ticket; this ticket is BOS-n (BOS-358).
   const refCtx = { prefix, selfId: ticketId, tickets: ticketNumber ? [{ id: ticketId, number: ticketNumber, prefix }] : [] };
   const [busy, setBusy] = useState(false);
@@ -179,9 +181,12 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
   const end = useRef<HTMLDivElement>(null);
   const live = convo.data?.live ?? null;
   const other = agents.find((a) => a.id === to) ?? null;
-  // BOS-2814: an assignee that can't run yet, and no run has ever started: say why, with the button to the fix.
+  // BOS-2814 / BOS-5074: an assignee that can't run yet, and no run has ever started: say why, with the button to the fix.
   const startBlock = useStartBlock(companyId);
-  const notStarted = !live && runs.data !== null && runs.data.length === 0 && companyId ? notStartedReason(startBlock, assigneeId, assignee, companyId) : null;
+  const freshNotStarted = !live && runs.data !== null && runs.data.length === 0;
+  const holdNotStarted = freshNotStarted && startHold !== undefined ? startHold : null;
+  const oldNotStarted = freshNotStarted && startHold === undefined && companyId ? notStartedReason(startBlock, assigneeId, assignee, companyId) : null;
+  const notStarted = !!(holdNotStarted || oldNotStarted);
   const working = live?.agent ?? assignee;
   useEffect(() => setBusy(live !== null), [live]);
 
@@ -549,10 +554,16 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
           Find
         </button>
       </div>
-      {notStarted && (
+      {holdNotStarted && (
+        <p className={`banner ${startHoldTone(holdNotStarted) === "act" ? "start-block" : "start-wait"}`} role="status" data-testid="not-started">
+          <span>{startHoldFull(holdNotStarted)}</span>
+          <StartHoldAction hold={holdNotStarted} companyId={companyId ?? ""} className={`btn${startHoldTone(holdNotStarted) === "act" ? " primary" : ""}`} />
+        </p>
+      )}
+      {oldNotStarted && (
         <p className="banner start-block" role="status" data-testid="not-started">
-          <span>{notStarted.text}</span>
-          <a className="btn primary" href={notStarted.link}>{notStarted.linkText}</a>
+          <span>{oldNotStarted.text}</span>
+          <a className="btn primary" href={oldNotStarted.link}>{oldNotStarted.linkText}</a>
         </p>
       )}
       {findOpen && (

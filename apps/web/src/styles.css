@@ -212,6 +212,15 @@ p { margin: 0; }
 /* BOS-2814: "Your agents can't start yet" and a task's "Not started" line: red, text beside a button, wrapping on a phone. */
 .banner.start-block { background: var(--red-soft); color: var(--red-ink); flex-wrap: wrap; justify-content: space-between; margin: 0 0 12px; }
 .banner.start-block .btn { flex: none; }
+/* BOS-5074: a task that is only waiting a moment (or starts by itself) uses the calm amber banner, not red. */
+.banner.start-wait { background: var(--amber-soft); color: var(--amber-ink); flex-wrap: wrap; justify-content: space-between; margin: 0 0 12px; }
+.banner.start-wait .btn { flex: none; }
+.start-hold-list { display: flex; flex-direction: column; gap: 8px; flex: 1 1 320px; min-width: 0; }
+.start-hold-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: space-between; }
+.start-hold-row > span { flex: 1 1 220px; min-width: 0; }
+.ticket .state-line.start-hold { align-items: center; flex-wrap: wrap; }
+.ticket .state-line.start-hold.act { color: var(--red-ink); }
+.ticket .state-line.start-hold .btn.small { flex: none; min-height: 32px; padding: 2px 10px; }
 .error { color: var(--red-ink); font-size: 14px; }
 .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }

@@ -1,7 +1,9 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, UncommittedFiles } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, StartHold, UncommittedFiles } from "@boss-man/shared";
+
+export type { StartHold };
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -304,6 +306,8 @@ export type Ticket = {
   busyOnNumber?: number | null;
   /** BOS-1910: the watchdog's verdict, set once it has handed the ticket to the Scrum Master; never for Being checked, Merged watching or Next up. */
   looksStuck?: { rule: string; idleMs: number; since: string; /** BOS-2737: actionClaim's "who acts on it" line; absent from an older server. */ claim?: string } | null;
+  /** BOS-5074: why a task given to an agent has not started yet (the shared answer), or null when that does not apply. */
+  startHold?: StartHold | null;
   /** BOS-1908: in Ready, the agent's one "Next up": starts by itself when the agent finishes what it is running. */
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
