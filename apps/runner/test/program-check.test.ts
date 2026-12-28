@@ -5,14 +5,14 @@
 // process readable to the runner; that is simulated by a /proc source that reads everything.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { checkRunPrograms, programCheckMessage, programNotCheckedMessage, realProc, type ProcSource } from "../src/program-check.js";
-import { adapterCommand, HARDENED_MISSING, HARDENED_STRIP_ENV_SHELL, NO_SIGNAL_DEBUGGER, programLaunchFromEnv, programProcessNames, type ProgramLaunch } from "../src/program-launch.js";
+import { adapterCommand, HARDENED_MISSING, NO_SIGNAL_DEBUGGER, programProcessNames, type ProgramLaunch } from "../src/program-launch.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -194,42 +194,7 @@ describe("adapters start through the private execute-only Node (BOS-4449)", () =
   it("a missing private Node or program is refused, never a fallback to the readable Node or a name on PATH", () => {
     expect(() => adapterCommand("codex", FAKE, [], { privateNode: path.join(dir, "missing"), opencode: sleepXo })).toThrow(HARDENED_MISSING);
     expect(() => adapterCommand("opencode", "opencode", ["acp"], { privateNode, opencode: path.join(dir, "missing") })).toThrow(HARDENED_MISSING);
-    expect(() => adapterCommand("opencode", "opencode", ["acp"], { privateNode, opencode: sleepXo, stripEnvShell: path.join(dir, "missing-wrapper") })).toThrow(/protected OpenCode command wrapper/);
     expect(() => adapterCommand("codex", FAKE, [], { privateNode, opencode: sleepXo, codex: path.join(dir, "missing") })).toThrow(/no Codex program/);
-    expect(programLaunchFromEnv({ BOSSMAN_HARDENED_PROGRAMS: "1" })?.stripEnvShell).toBe(HARDENED_STRIP_ENV_SHELL);
-    expect(programLaunchFromEnv({ BOSSMAN_HARDENED_PROGRAMS: "0" })).toBeNull();
-  });
-
-  // BOS-5032: OpenCode's strip-env-shell.sh ran on readable /bin/sh, so /proc/<pid>/environ stayed readable with
-  // OPENCODE_CONFIG_CONTENT until `exec "$real"`, causing intermittent canary noProcessShowsLogin failures. Running the
-  // wrapper on an execute-only copy of /bin/sh keeps /proc/<pid>/environ refused for its entire pre-exec lifetime.
-  it("a shell wrapper started through an execute-only sh refuses /proc environ while holding a login, unlike readable /bin/sh (BOS-5032)", async () => {
-    const shXo = path.join(dir, "sh-private");
-    copyFileSync(realpathSync("/bin/sh"), shXo);
-    chmodSync(shXo, 0o111);
-    const body = 'printf "ready\\n"\nread _hold\n';
-    const xoWrapper = path.join(dir, "strip-xo.sh");
-    const plainWrapper = path.join(dir, "strip-plain.sh");
-    writeFileSync(xoWrapper, `#!${shXo}\n${body}`, { mode: 0o755 });
-    writeFileSync(plainWrapper, `#!/bin/sh\n${body}`, { mode: 0o755 });
-    const startReady = async (script: string) => {
-      const c = spawn(script, [], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", OPENCODE_CONFIG_CONTENT: '{"dummy":"secret"}' }, stdio: ["pipe", "pipe", "pipe"] });
-      started.push(c);
-      await new Promise<void>((resolve, reject) => {
-        c.stdout!.once("data", () => resolve());
-        c.once("exit", (code) => reject(new Error(`${script} exited early (${code})`)));
-      });
-      return c;
-    };
-    const xo = await startReady(xoWrapper);
-    const plain = await startReady(plainWrapper);
-    try {
-      expect(realProc.environ(xo.pid!)).toEqual({ state: "refused" });
-      expect(realProc.environ(plain.pid!)).toMatchObject({ state: "readable", names: expect.arrayContaining(["OPENCODE_CONFIG_CONTENT"]) });
-    } finally {
-      xo.stdin!.end();
-      plain.stdin!.end();
-    }
   });
 
   it("a program started execute-only can't read even its own /proc/self/environ (what OpenCode's own read tool does), a readable one can", () => {

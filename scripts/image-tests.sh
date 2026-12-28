@@ -266,11 +266,12 @@ test_hardened() {
     for f in "$h"/app/node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/*; do files+=("$f"); done
     test "${#files[@]}" -ge 5 || bad "expected the private Node, private sh, OpenCode and at least two Codex programs, found ${#files[@]}"
     # BOS-5032: OpenCode'\''s command wrapper is root-owned 0755 and runs on the execute-only shell above.
-    test "$(stat -c "%a %U %G" "$h/strip-env-shell.sh")" = "755 root root" || bad "$h/strip-env-shell.sh is $(stat -c "%a %U %G" "$h/strip-env-shell.sh"), not 755 root root"
-    test "$(head -n 1 "$h/strip-env-shell.sh")" = "#!$h/sh-private/sh" || bad "$h/strip-env-shell.sh shebang is $(head -n 1 "$h/strip-env-shell.sh"), not #!$h/sh-private/sh"
-    if chmod 0700 "$h/strip-env-shell.sh" 2> /dev/null; then bad "$h/strip-env-shell.sh mode could be changed"; fi
-    if (: > "$h/strip-env-shell.sh") 2> /dev/null; then bad "$h/strip-env-shell.sh could be overwritten"; fi
-    if mv "$h/strip-env-shell.sh" "$h/strip-env-shell.sh.x" 2> /dev/null; then bad "$h/strip-env-shell.sh could be renamed"; fi
+    wrap="$h/app/apps/runner/src/fence/strip-env-shell.sh"
+    test "$(stat -c "%a %U %G" "$wrap")" = "755 root root" || bad "$wrap is $(stat -c "%a %U %G" "$wrap"), not 755 root root"
+    test "$(head -n 1 "$wrap")" = "#!$h/sh-private/sh" || bad "$wrap shebang is $(head -n 1 "$wrap"), not #!$h/sh-private/sh"
+    if chmod 0700 "$wrap" 2> /dev/null; then bad "$wrap mode could be changed"; fi
+    if (: > "$wrap") 2> /dev/null; then bad "$wrap could be overwritten"; fi
+    if mv "$wrap" "$wrap.x" 2> /dev/null; then bad "$wrap could be renamed"; fi
     # The link codex-acp is pointed at (CODEX_PATH): root-owned, and it leads to one of the execute-only Codex programs above.
     test "$(stat -c %U "$h/codex")" = root || bad "$h/codex is not root-owned"
     case "$(readlink -f "$h/codex")" in "$h"/app/node_modules/.pnpm/*/vendor/"$t"/bin/codex) ;; *) bad "$h/codex does not lead to Codex'"'"'s program for $t" ;; esac
@@ -312,7 +313,7 @@ test_hardened() {
     if (exec < "/proc/$p/mem") 2> /dev/null; then bad "the private sh'\''s memory can be opened"; fi
     kill "$p" 2> /dev/null || true
     wait "$p" 2> /dev/null || true
-    stripped="$(BOSSMAN_REAL_SHELL=/bin/bash BOSSMAN_STRIP_NAMES=FAKE_LOGIN FAKE_LOGIN=dummy "$h/strip-env-shell.sh" -c '\''printf "%s:%s" "${FAKE_LOGIN:-gone}" "$SHELL"'\'')"
+    stripped="$(BOSSMAN_REAL_SHELL=/bin/bash BOSSMAN_STRIP_NAMES=FAKE_LOGIN FAKE_LOGIN=dummy "$wrap" -c '\''printf "%s:%s" "${FAKE_LOGIN:-gone}" "$SHELL"'\'')"
     test "$stripped" = "gone:/bin/bash" || bad "strip-env-shell.sh did not strip FAKE_LOGIN and exec /bin/bash (got: $stripped)"
     # 3: the private Node as the runner starts an adapter (--disable-sigusr1) opens no debugger on SIGUSR1 (the signal then
     # ends it, which is fine: no login leaves it). Node opens a debugger within milliseconds; the watch is 3 s. The control,

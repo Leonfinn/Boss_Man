@@ -186,18 +186,20 @@ RUN --mount=type=secret,id=extra_ca,required=false \
 COPY packages/shared/src packages/shared/src
 COPY apps/runner/src apps/runner/src
 # BOS-5032: OpenCode's command wrapper runs on the execute-only shell above so Linux keeps /proc/<pid>/environ
-# refused while strip-env-shell.sh unsets model login names before exec'ing the real shell.
+# refused while strip-env-shell.sh unsets model login names before exec'ing the real shell. Rewritten in place at
+# STRIP_ENV_SHELL's own path in the image so every caller uses it without touching runtime source files.
 RUN set -eu; \
     h=/usr/local/lib/bossman; \
+    src=apps/runner/src/fence/strip-env-shell.sh; \
     if [ "$WITH_HARNESS" = 1 ]; then \
-      src=apps/runner/src/fence/strip-env-shell.sh; \
       test "$(head -n 1 "$src")" = '#!/bin/sh' || { echo "BOS-5032: unexpected shebang in $src" >&2; exit 1; }; \
-      { printf '#!%s\n' "$h/sh-private/sh"; tail -n +2 "$src"; } > "$h/strip-env-shell.sh"; \
-      chown root:root "$h/strip-env-shell.sh"; chmod 0755 "$h/strip-env-shell.sh"; \
-      test "$(head -n 1 "$h/strip-env-shell.sh")" = "#!$h/sh-private/sh"; \
-      test "$(stat -c '%a %U' "$h/strip-env-shell.sh")" = "755 root"; \
-      test "$(BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES=DUMMY_LOGIN DUMMY_LOGIN=x "$h/strip-env-shell.sh" -c 'printf %s "${DUMMY_LOGIN:-gone}"')" = gone; \
-    else ! test -e "$h/strip-env-shell.sh"; fi
+      { printf '#!%s\n' "$h/sh-private/sh"; tail -n +2 "$src"; } > "$src.tmp"; \
+      mv "$src.tmp" "$src"; \
+      chown root:root "$src"; chmod 0755 "$src"; \
+      test "$(head -n 1 "$src")" = "#!$h/sh-private/sh"; \
+      test "$(stat -c '%a %U' "$src")" = "755 root"; \
+      test "$(BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES=DUMMY_LOGIN DUMMY_LOGIN=x "./$src" -c 'printf %s "${DUMMY_LOGIN:-gone}"')" = gone; \
+    else test "$(head -n 1 "$src")" = '#!/bin/sh'; fi
 # The Claude pack (DR-050): the pinned package.json and its lockfile, the only input to the
 # first-start installer (src/claude-pack-main.ts). Root-owned and read-only to the runner user,
 # so no session can change what gets installed (npm ci checks each package's integrity hash).

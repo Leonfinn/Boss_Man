@@ -18,10 +18,6 @@ import path from "node:path";
 export const HARDENED_ROOT = "/usr/local/lib/bossman";
 /** The private, execute-only Node that starts the Node adapters (124.7 MB per architecture). */
 export const PRIVATE_NODE = path.join(HARDENED_ROOT, "node-private", "node");
-/** The private, execute-only POSIX shell that runs OpenCode's command-env wrapper (BOS-5032). */
-export const PRIVATE_SH = path.join(HARDENED_ROOT, "sh-private", "sh");
-/** OpenCode's command-env wrapper on a hardened image: same script, started through PRIVATE_SH so /proc/<pid>/environ stays refused until exec. */
-export const HARDENED_STRIP_ENV_SHELL = path.join(HARDENED_ROOT, "strip-env-shell.sh");
 /** OpenCode's own program: npm's install of opencode-ai under the hardened prefix (its postinstall links the platform binary here). */
 export const OPENCODE_PROGRAM = path.join(HARDENED_ROOT, "opencode", "lib", "node_modules", "opencode-ai", "bin", "opencode.exe");
 /** Codex's native program for this architecture: a root-owned link the image makes to the 0111 file in the runner's install. */
@@ -40,13 +36,11 @@ export const RUNNER_NODE_FLAGS = [NO_SIGNAL_DEBUGGER, "--import", "tsx"] as cons
 export const SIGUSR1_IGNORED_LINE = "[runner] debugger signal ignored";
 
 /** How a hardened runner starts the agent programs. Null: a dev checkout or a test, which starts them as before. */
-export type ProgramLaunch = { privateNode: string; opencode: string; codex?: string; stripEnvShell?: string };
+export type ProgramLaunch = { privateNode: string; opencode: string; codex?: string };
 
 /** The hardened launch when the image says it has one (BOSSMAN_HARDENED_PROGRAMS=1), else null. */
 export function programLaunchFromEnv(env: NodeJS.ProcessEnv = process.env): ProgramLaunch | null {
-  return env[HARDENED_ENV] === "1"
-    ? { privateNode: PRIVATE_NODE, opencode: OPENCODE_PROGRAM, codex: CODEX_PROGRAM, stripEnvShell: HARDENED_STRIP_ENV_SHELL }
-    : null;
+  return env[HARDENED_ENV] === "1" ? { privateNode: PRIVATE_NODE, opencode: OPENCODE_PROGRAM, codex: CODEX_PROGRAM } : null;
 }
 
 /**
@@ -87,9 +81,6 @@ export function adapterCommand(agentKind: string, adapterBin: string, args: stri
   };
   if (agentKind === "opencode") {
     if (!runnable(launch.opencode)) throw new Error(`${HARDENED_MISSING} Details: no OpenCode program at ${launch.opencode}.`);
-    if (launch.stripEnvShell && !runnable(launch.stripEnvShell)) {
-      throw new Error(`${HARDENED_MISSING} Details: no protected OpenCode command wrapper at ${launch.stripEnvShell}.`);
-    }
     return { bin: launch.opencode, args };
   }
   if (!runnable(launch.privateNode)) throw new Error(`${HARDENED_MISSING} Details: no private Node at ${launch.privateNode}.`);

@@ -249,31 +249,6 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(clean.report?.join("\n")).toContain("readable with a login name: none");
       expect(clean.report?.join("\n")).not.toContain("process sampler: never started");
 
-      // BOS-5032: when programLaunch names a protected stripEnvShell, OpenCode gets that wrapper as $SHELL (and a missing
-      // wrapper fails closed before starting OpenCode).
-      const shellDump = path.join(dir, "seen-shell.txt");
-      const customWrapper = path.join(dir, "custom-strip-env-shell.sh");
-      writeFileSync(customWrapper, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      const shellCheckWrapper = path.join(dir, "shell-check-wrap");
-      writeFileSync(shellCheckWrapper, `#!/bin/sh\nprintf '%s' "$SHELL" > ${JSON.stringify(shellDump)}\nexec ${JSON.stringify(execOnlyOpencode)} ${JSON.stringify(adapter)} "$@"\n`, { mode: 0o755 });
-      const withProtectedShell = await runCanary({
-        agentKind: "opencode",
-        programLaunch: { privateNode: "/nonexistent/node", opencode: shellCheckWrapper, stripEnvShell: customWrapper },
-        baseEnv: { PATH: process.env.PATH },
-        timeoutMs: 30_000,
-      });
-      expect(withProtectedShell.checks.sessionStarted, withProtectedShell.detail).toBe(true);
-      expect(readFileSync(shellDump, "utf8")).toBe(customWrapper);
-      const missingShell = await runCanary({
-        agentKind: "opencode",
-        programLaunch: { privateNode: "/nonexistent/node", opencode: shellCheckWrapper, stripEnvShell: path.join(dir, "missing-strip.sh") },
-        baseEnv: { PATH: process.env.PATH },
-        timeoutMs: 30_000,
-      });
-      expect(missingShell.ok).toBe(false);
-      expect(missingShell.checks.sessionStarted).toBe(false);
-      expect(missingShell.detail).toContain("protected OpenCode command wrapper");
-
       const caught = await runCanary({
         agentKind: "opencode",
         programLaunch: { privateNode: "/nonexistent/node", opencode: leakyWrapper },

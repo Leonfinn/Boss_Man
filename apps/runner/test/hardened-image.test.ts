@@ -1,12 +1,14 @@
 // BOS-4449: the runner image puts the agent programs where no command can read or change them, and the runner starts them
 // from exactly there. This file reads the Dockerfile only (a check has no Docker daemon); scripts/image-tests.sh `hardened`
 // proves the built image for real on each architecture in CI's images job.
-import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CODEX_PROGRAM, HARDENED_ENV, HARDENED_ROOT, HARDENED_STRIP_ENV_SHELL, OPENCODE_PROGRAM, PRIVATE_NODE, PRIVATE_SH } from "../src/program-launch.js";
+import { realProc } from "../src/program-check.js";
+import { CODEX_PROGRAM, HARDENED_ENV, HARDENED_ROOT, OPENCODE_PROGRAM, PRIVATE_NODE } from "../src/program-launch.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dockerfile = readFileSync(path.join(here, "..", "Dockerfile"), "utf8");
@@ -24,7 +26,6 @@ describe("the runner image's hardened agent programs (BOS-4449)", () => {
     expect(step).toContain(`install -o root -g root -m 0111 /usr/local/bin/node "$h/node-private/node"`);
     expect(`/usr/local/lib/bossman/node-private/node`).toBe(PRIVATE_NODE);
     expect(step).toContain(`install -o root -g root -m 0111 "$(readlink -f /bin/sh)" "$h/sh-private/sh"`);
-    expect(`/usr/local/lib/bossman/sh-private/sh`).toBe(PRIVATE_SH);
     expect(step).toContain(`oc="$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe"`);
     expect(`${HARDENED_ROOT}/opencode/lib/node_modules/opencode-ai/bin/opencode.exe`).toBe(OPENCODE_PROGRAM);
     expect(step).toContain(`chmod 0111 "$oc"`);
@@ -32,15 +33,50 @@ describe("the runner image's hardened agent programs (BOS-4449)", () => {
     expect(step).toMatch(/if \[ "\$WITH_HARNESS" = 1 \]; then .*node-private.*sh-private.*opencode-ai.* else .*! test -e "\$h\/sh-private" && ! test -e "\$h\/node-private"; fi/);
   });
 
-  it("installs OpenCode's hardened command wrapper on the execute-only shell, smoke-tests it, and leaves it out of check workers (BOS-5032)", () => {
+  it("rewrites OpenCode's strip-env-shell.sh in place onto the execute-only shell in hardened images and leaves /bin/sh on workers (BOS-5032)", () => {
     const step = steps.find((s) => s.includes("strip-env-shell.sh"))!;
     expect(step).toMatch(/^RUN /);
-    expect(`${HARDENED_ROOT}/strip-env-shell.sh`).toBe(HARDENED_STRIP_ENV_SHELL);
-    expect(step).toContain(`{ printf '#!%s\\n' "$h/sh-private/sh"; tail -n +2 "$src"; } > "$h/strip-env-shell.sh"`);
-    expect(step).toContain(`chown root:root "$h/strip-env-shell.sh"; chmod 0755 "$h/strip-env-shell.sh"`);
-    expect(step).toContain(`else ! test -e "$h/strip-env-shell.sh"; fi`);
+    expect(step).toContain(`src=apps/runner/src/fence/strip-env-shell.sh;`);
+    expect(step).toContain(`{ printf '#!%s\\n' "$h/sh-private/sh"; tail -n +2 "$src"; } > "$src.tmp";`);
+    expect(step).toContain(`chown root:root "$src"; chmod 0755 "$src";`);
+    expect(step).toContain(`else test "$(head -n 1 "$src")" = '#!/bin/sh'; fi`);
     const user = indexOf(/^USER node$/);
     expect(user).toBeGreaterThan(indexOf(/strip-env-shell\.sh/));
+  });
+
+  // BOS-5032: OpenCode's strip-env-shell.sh ran on readable /bin/sh, so /proc/<pid>/environ stayed readable with
+  // OPENCODE_CONFIG_CONTENT until `exec "$real"`, causing intermittent canary noProcessShowsLogin failures. Running the
+  // wrapper on an execute-only copy of /bin/sh keeps /proc/<pid>/environ refused for its entire pre-exec lifetime.
+  it("a shell wrapper started through an execute-only sh refuses /proc environ while holding a login, unlike readable /bin/sh (BOS-5032)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-sh-xo-"));
+    const shXo = path.join(dir, "sh-private");
+    copyFileSync(realpathSync("/bin/sh"), shXo);
+    chmodSync(shXo, 0o111);
+    const body = 'printf "ready\\n"\nread _hold\n';
+    const xoWrapper = path.join(dir, "strip-xo.sh");
+    const plainWrapper = path.join(dir, "strip-plain.sh");
+    writeFileSync(xoWrapper, `#!${shXo}\n${body}`, { mode: 0o755 });
+    writeFileSync(plainWrapper, `#!/bin/sh\n${body}`, { mode: 0o755 });
+    const startReady = async (script: string) => {
+      const c = spawn(script, [], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", OPENCODE_CONFIG_CONTENT: '{"dummy":"secret"}' }, stdio: ["pipe", "pipe", "pipe"] });
+      await new Promise<void>((resolve, reject) => {
+        c.stdout!.once("data", () => resolve());
+        c.once("exit", (code) => reject(new Error(`${script} exited early (${code})`)));
+      });
+      return c;
+    };
+    const xo = await startReady(xoWrapper);
+    const plain = await startReady(plainWrapper);
+    try {
+      expect(realProc.environ(xo.pid!)).toEqual({ state: "refused" });
+      expect(realProc.environ(plain.pid!)).toMatchObject({ state: "readable", names: expect.arrayContaining(["OPENCODE_CONFIG_CONTENT"]) });
+    } finally {
+      xo.stdin!.end();
+      plain.stdin!.end();
+      xo.kill("SIGKILL");
+      plain.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("never sets a program's mode in a later step (that would store the 125 to 289 MB files twice)", () => {

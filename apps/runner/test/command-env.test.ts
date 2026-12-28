@@ -70,9 +70,5 @@ describe("what commands are kept from", () => {
     expect(env.BOSSMAN_STRIP_NAMES?.split(" ")).toEqual(commandStripNames("opencode"));
     // A $SHELL that is the wrapper itself, a relative path or a missing file is never chosen as the real shell.
     for (const bad of [STRIP_ENV_SHELL, "sh", "/nonexistent/shell", undefined, ""]) expect(openCodeShellEnv(bad).BOSSMAN_REAL_SHELL, String(bad)).not.toBe(STRIP_ENV_SHELL);
-    // BOS-5032: a hardened image supplies its own protected wrapper path; SHELL uses it and BOSSMAN_REAL_SHELL never loops back to it.
-    const hardened = openCodeShellEnv("/bin/sh", "/bin/sh");
-    expect(hardened.SHELL).toBe("/bin/sh");
-    expect(hardened.BOSSMAN_REAL_SHELL).not.toBe("/bin/sh");
   });
 });

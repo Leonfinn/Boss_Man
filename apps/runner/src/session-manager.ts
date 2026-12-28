@@ -1850,9 +1850,8 @@ export class SessionManager {
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") {
       Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
-      // BOS-4439, BOS-5032: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
-      // On a hardened image the wrapper runs on the execute-only shell so /proc/<pid>/environ stays refused until exec.
-      Object.assign(env, openCodeShellEnv(base.SHELL, this.programLaunch?.stripEnvShell));
+      // BOS-4439: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
+      Object.assign(env, openCodeShellEnv(base.SHELL));
     }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
     // BOS-4616: and its local server answers only a caller with this run's own token. Both after the secrets, so none overrides them.

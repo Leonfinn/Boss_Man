@@ -46,16 +46,16 @@ export function commandStripNames(agentKind: string): string[] {
 export const STRIP_ENV_SHELL = fileURLToPath(new URL("./fence/strip-env-shell.sh", import.meta.url));
 
 /** The real shell the wrapper starts: the runner's own $SHELL when it is an absolute, existing path (and not the wrapper), else bash, else sh. */
-export function realCommandShell(baseShell: string | undefined, wrapper: string = STRIP_ENV_SHELL): string {
-  const usable = (p: string | undefined): p is string => !!p && path.isAbsolute(p) && p !== STRIP_ENV_SHELL && p !== wrapper && existsSync(p);
+export function realCommandShell(baseShell: string | undefined): string {
+  const usable = (p: string | undefined): p is string => !!p && path.isAbsolute(p) && p !== STRIP_ENV_SHELL && existsSync(p);
   const found = [baseShell, "/bin/bash", "/usr/bin/bash", "/bin/sh"].find(usable);
   if (!found) throw new CommandEnvError("this machine has no shell Boss Man can start the agent's commands with");
   return found;
 }
 
 /** The environment that makes OpenCode start its commands through the wrapper, with the names the wrapper takes out. */
-export function openCodeShellEnv(baseShell: string | undefined, wrapper: string = STRIP_ENV_SHELL): NodeJS.ProcessEnv {
-  return { SHELL: wrapper, BOSSMAN_REAL_SHELL: realCommandShell(baseShell, wrapper), BOSSMAN_STRIP_NAMES: commandStripNames("opencode").join(" ") };
+export function openCodeShellEnv(baseShell: string | undefined): NodeJS.ProcessEnv {
+  return { SHELL: STRIP_ENV_SHELL, BOSSMAN_REAL_SHELL: realCommandShell(baseShell), BOSSMAN_STRIP_NAMES: commandStripNames("opencode").join(" ") };
 }
 
 /** Codex's own setting for the environment of the commands it runs: the model login names are excluded, whatever else the config already says. */
