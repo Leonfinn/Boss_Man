@@ -66,6 +66,21 @@ async function cardTickets(db: Db, d: CardRow) {
 }
 
 /**
+ * BOS-4818: why a plan card is dead because a later plan was sent on its ticket, or null. It holds even while the older
+ * card's run is still going, so an older plan never becomes the approved one over a newer one.
+ */
+export async function replacedPlanReason(db: Db, d: CardRow): Promise<string | null> {
+  const c = d.context as Ctx;
+  if (c.plan !== true || typeof c.ticketId !== "string") return null;
+  const [newer] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(and(eq(decisions.companyId, d.companyId), inArray(decisions.status, ["open", "answered"]), ne(decisions.id, d.id), sql`${decisions.createdAt} > ${d.createdAt}`, sql`${decisions.context}->>'ticketId' = ${c.ticketId}`, sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' in ('permission', 'question')`))
+    .limit(1);
+  return newer ? `superseded by ${newer.id}` : null;
+}
+
+/**
  * Why this card is dead, in plain words, or null while it is valid. `skipLive` leaves out a permission card whose run is alive.
  * A question card that is how the owner checks a merged ticket (a criterion, steps or an add-on setup) outlives its ticket's merge by design.
  */
@@ -77,7 +92,7 @@ export async function cardInvalidReason(db: Db, d: CardRow): Promise<string | nu
     const [e] = await db.select({ status: engagements.status }).from(engagements).where(eq(engagements.id, c.engagementId));
     return !e || e.status === "requested" || e.status === "countered" ? null : `the engagement is ${e.status.replace("_", " ")}`;
   }
-  if (await holdsLiveRun(db, d.context)) return null;
+  if (await holdsLiveRun(db, d.context)) return replacedPlanReason(db, d);
   const ts = await cardTickets(db, d);
   const afterMerge = !isPlan && (c.criterionIndexes !== undefined || c.steps !== undefined || c.setsUp !== undefined);
   // BOS-1755: a card only the owner can answer is never closed because its ticket finished: the owner may be reading it
@@ -92,12 +107,7 @@ export async function cardInvalidReason(db: Db, d: CardRow): Promise<string | nu
   const t = ts[0]!;
   if (t.state === "review") return `work already built without this plan: "${t.title}" is in review`;
   if (t.planApprovedAt && t.planApprovedAt.getTime() > d.createdAt.getTime()) return "the plan was already approved on another card";
-  const [newer] = await db
-    .select({ id: decisions.id })
-    .from(decisions)
-    .where(and(eq(decisions.companyId, d.companyId), eq(decisions.status, "open"), ne(decisions.id, d.id), sql`${decisions.createdAt} > ${d.createdAt}`, sql`${decisions.context}->>'ticketId' = ${t.id}`, sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' in ('permission', 'question')`))
-    .limit(1);
-  return newer ? `superseded by ${newer.id}` : null;
+  return replacedPlanReason(db, d);
 }
 
 export type CloseDeps = {

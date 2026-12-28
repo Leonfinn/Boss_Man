@@ -1,0 +1,21 @@
+# The image install as one file for TrueNAS SCALE's Apps screen (BOS-4545, docs/35-install-from-images.md "TrueNAS SCALE").
+# Used only by scripts/render-truenas-compose.sh, which lays this over docker-compose.images.yml and writes the release's
+# docker-compose.truenas.yml: every image digest and setting written out, no ${...} left, so TrueNAS's own `docker compose config`
+# accepts it with no settings file. Nobody loads this file by hand.
+#
+# One change: the one-off `setup` (it makes the master key and the database password in their volumes) is not behind a profile any
+# more, so the app starts it by itself, and the database and the updater wait for it to finish. It never overwrites a key that exists
+# (apps/launcher/src/setup.ts: writeOnce), so running it at every start, and at every Redeploy of the app card, changes nothing the
+# second time. It ends with exit 0 and stays "Exited (0)" in the container list: that is how the one-off step looks.
+services:
+  setup:
+    profiles: !reset []
+    restart: "no"
+  db:
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+  updater:
+    depends_on:
+      setup:
+        condition: service_completed_successfully

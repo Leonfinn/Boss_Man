@@ -7,6 +7,18 @@ import { openPglite } from "../src/db/client.js";
 import { runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
 
+/** The wrap-up request a live run on a ticket that went done gets (BOS-2309); the text is the scheduler's own. */
+const finishedMessage = (sent: RunnerCommand[], runId: string) => sent.some((x) => x.type === "run.message" && x.runId === runId && x.text.includes("ticket finished") && x.interrupt === false);
+
+/** The run.ended handling runs after the ingest commits, so a test waits for its effect rather than assuming it. */
+async function waitFor(ok: () => boolean, ms = 5_000) {
+  const until = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > until) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -53,8 +65,13 @@ describe("git workspaces on the server (R38)", () => {
     expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ branch: `bossman/${t.id}`, baseCommit: "abc123" });
 
     await c.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
-    // The release must be sent; the "ticket finished" message to the live run (BOS-2309) may come before or after it.
-    expect(c.sent).toContainEqual({ type: "workspace.release", projectId: c.project.id, ticketId: t.id });
+    // BOS-4305: the live run's working copy is kept until that run ends; its wrap-up request goes out all the same.
+    expect(finishedMessage(c.sent, start.runId)).toBe(true);
+    expect(c.sent).not.toContainEqual({ type: "workspace.release", projectId: c.project.id, ticketId: t.id });
+
+    // Once the last run on the done ticket ends, the working copy is freed (its branch kept).
+    await c.runners.ingest(c.runnerRow, { seq: 2, at: new Date().toISOString(), event: { type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null } });
+    await waitFor(() => c.sent.some((x) => x.type === "workspace.release" && x.ticketId === t.id));
   });
 
   it("tells a live run its ticket is finished when it goes done, but not the run that finished it (BOS-2309)", async () => {

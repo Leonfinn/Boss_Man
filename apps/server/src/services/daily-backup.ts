@@ -64,11 +64,23 @@ export type DailyBackupDeps = {
   composeCmd?: () => Promise<string | null>;
   /** True on an install from ready-made images (BOSSMAN_IMAGE_INSTALL=1, set by the updater for each server it makes): the steps then name its files. */
   imageInstall?: () => boolean;
+  /** The Compose project of an image install that is a TrueNAS app (see `trueNasProject`), else null. */
+  appProject?: () => string | null;
   log?: (m: string) => void;
 };
 
+/** TrueNAS names an app's Compose project `ix-<app>`; the server learns it from the updater's address, `<project>-updater`. */
+export function trueNasProject(env: Record<string, string | undefined>): string | null {
+  return /^http:\/\/(ix-[A-Za-z0-9_-]+)-updater:\d+\/?$/.exec(env.BOSSMAN_UPDATER_URL?.trim() ?? "")?.[1] ?? null;
+}
+
 /** The owner's steps for a stopped backup service, built from host facts. `--no-deps` so the database is not recreated. */
-export function backupSteps(cmd: string | null, imageInstall = false): string {
+export function backupSteps(cmd: string | null, imageInstall = false, appProject: string | null = null): string {
+  if (imageInstall && appProject) {
+    // BOS-4545: a TrueNAS app has no folder and no settings file, so the containers are named directly.
+    const c = `${appProject}-backup-1`;
+    return `What to do: Boss Man runs here as a TrueNAS app. In the TrueNAS web page open System → Shell (if Docker answers "permission denied", type sudo -i first), and run these one at a time:\n1. docker start ${c}\n2. docker ps -a --filter name=${c}\n3. docker logs --tail 30 ${c}\nDo not use the app card's buttons for this. If the disk is full, free some space; the backups restart by themselves (a pass runs every 15 minutes). These steps are not yet confirmed on a real TrueNAS machine.`;
+  }
   if (imageInstall) {
     // BOS-2817: an install from ready-made images has no checkout and no host deployer; its files are the two downloaded ones.
     const c = "docker compose --env-file images.env -f docker-compose.images.yml";
@@ -100,7 +112,7 @@ export function dailyBackupService(db: Db, deps: DailyBackupDeps) {
       const why = s.failed ? `The last attempt failed: ${s.failed.message}${/[.!?]$/.test(s.failed.message) ? "" : "."}` : "The backup service may not be running.";
       const question = [
         `Boss Man's daily database backup is overdue. ${age} ${why}`,
-        backupSteps(await deps.composeCmd?.().catch(() => null) ?? null, deps.imageInstall?.() ?? false),
+        backupSteps(await deps.composeCmd?.().catch(() => null) ?? null, deps.imageInstall?.() ?? false, deps.appProject?.() ?? null),
         "This card closes by itself once a new backup has been saved. You get one card, not one every day.",
       ].join("\n\n");
       const card = await deps.raise({

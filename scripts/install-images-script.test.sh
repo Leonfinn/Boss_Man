@@ -66,7 +66,18 @@ while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) u
 case "$url" in
   https://api.github.com/*) echo "curl: (22) The requested URL returned error: 403" >&2; exit 22 ;;
   https://github.com/*/releases.atom) [ -f "$FAKE_DIR/web/releases.atom" ] || exit 22; cat "$FAKE_DIR/web/releases.atom" ;;
-  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; if [ -n "$out" ]; then cp "$FAKE_DIR/web/$f" "$out"; else cat "$FAKE_DIR/web/$f"; fi ;;
+  https://github.com/*/releases/download/*)
+    f="${url##*/}"
+    if [ "$f" = install-images.sh ] && [ -n "${FAKE_SCRIPT_FAIL:-}" ]; then
+      case "$FAKE_SCRIPT_FAIL" in
+        dns) echo "curl: (6) Could not resolve host: github.com" >&2; exit 6 ;;
+        404) echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
+        partial) printf 'touch "%s/partial-ran"\necho PARTIAL_SCRIPT_RAN\n' "$FAKE_DIR"; echo "curl: (18) transfer closed with 12345 bytes remaining to read" >&2; exit 18 ;;
+        empty) exit 0 ;;
+      esac
+    fi
+    [ -f "$FAKE_DIR/web/$f" ] || exit 22
+    if [ -n "$out" ]; then cp "$FAKE_DIR/web/$f" "$out"; else cat "$FAKE_DIR/web/$f"; fi ;;
   http://*/api/health)
     prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
     n=$((prev + 1)); echo "$n" >"$FAKE_DIR/health-calls"
@@ -255,20 +266,21 @@ grep -q 'install-images.sh install-images.sh.sigstore.json' "$repo_root/scripts/
 grep -q 'scripts/release-publish.sh prepare' "$rel" || fail "release.yml does not run release-publish.sh prepare, which builds the file list"
 grep -q 'scripts/release-publish.sh public' "$rel" || fail "release.yml does not run release-publish.sh public, which creates the release"
 grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
-# The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
-for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
-  # shellcheck disable=SC2016 # the text searched for holds a literal $V
-  grep -qF '/install-images.sh" | bash -s -- --version "$V"' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
-  grep -qF "V=\$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n \"\$V\" ]; then" "$repo_root/$g" || fail "$g's command does not find the newest release first"
-done
-# BOS-4825: each pasted command, run exactly as written while the API refuses, installs the newest release; when no release can be
-# found it downloads nothing, starts nothing, says so and ends with an error.
+# BOS-4825, BOS-4828: each pasted command, run in a plain shell (no pipefail, as on a user's terminal) while the API refuses,
+# installs the newest release; when the release or script cannot be downloaded (or is cut off part-way), it runs nothing, writes
+# nothing, says nothing was installed and what to do next, and ends with a non-zero exit code.
 cp "$S" "$T/web/install-images.sh"
 printf '#!/usr/bin/env bash\necho "192.168.7.9 172.17.0.1"\n' >"$T/bin/hostname"; chmod +x "$T/bin/hostname"
 echo "" >"$T/answer"
-paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="${PASTE_TTY:-$T/answer}" bash -o pipefail -c "$1") >"$T/out" 2>&1 </dev/null; }
-nothing_downloaded() {
+paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls" "$T/partial-ran"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="${PASTE_TTY:-$T/answer}" bash -c "$1") >"$T/out" 2>&1 </dev/null; }
+nothing_installed() {
+  said "Nothing was installed: the Boss Man installer could not be downloaded. Wait a few minutes and paste the command again." || fail "a failed install download was not said in plain words: $1"
+  grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran after a failed download: $1"
+  [ ! -e "$T/partial-ran" ] || fail "a cut-off download ran a partial script: $1"
+  said "PARTIAL_SCRIPT_RAN" && fail "a cut-off download ran a partial script: $1"
+  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 | head -n 1)" ] || fail "something was written after a failed download: $1"
+}
+nothing_downloaded_by_hand() {
   said "Nothing was downloaded: the newest Boss Man release could not be found." || fail "a release that could not be found was not said in plain words: $1"
   logged "releases/download" && fail "something was downloaded with no release found: $1"
   grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran with no release found: $1"
@@ -283,16 +295,52 @@ for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one
     logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the pasted command did not install the newest release"
     logged "api.github.com" && fail "$g: the pasted command asked GitHub's limited API"
     [ "$(grep -c 'releases\.atom' "$FAKE_LOG")" = 1 ] || fail "$g: the release was looked up again after the command had found it"
+    for mode in dns 404 partial empty; do
+      if FAKE_SCRIPT_FAIL="$mode" paste "$cmd"; then fail "$g: the pasted command ended well when install-images.sh download failed ($mode)"; fi
+      nothing_installed "$cmd ($mode)"
+    done
     mv "$T/web/releases.atom" "$T/web/releases.atom.off"
     if paste "$cmd"; then fail "$g: the pasted command ended well with no release found"; fi
-    nothing_downloaded "$cmd"
+    nothing_installed "$cmd (no feed)"
+    logged "releases/download" && fail "$g: something was downloaded with no release found: $cmd"
     echo "<html>no releases here</html>" >"$T/web/releases.atom"
     if paste "$cmd"; then fail "$g: the pasted command ended well with a feed that names no release"; fi
-    nothing_downloaded "$cmd"
+    nothing_installed "$cmd (empty feed)"
+    logged "releases/download" && fail "$g: something was downloaded with no release in feed: $cmd"
     mv "$T/web/releases.atom.off" "$T/web/releases.atom"
   done < <(grep '^V=.*/install-images\.sh"' "$repo_root/$g")
 done
 [ "$commands" = 5 ] || fail "expected the 5 pasted commands (2 on the website, 3 in docs/35), ran $commands"
+# The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
+  # shellcheck disable=SC2016 # the text searched for holds literal $V and $S
+  grep -qF 'printf '\''%s\n'\'' "$S" | bash -s -- --version "$V"' "$repo_root/$g" || fail "$g does not show the one pasted command"
+  # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
+  # BOS-4828: download the script into $S before piping to bash so a failed or cut-off download never runs a partial script or exits 0.
+  grep -qF "V=\$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n \"\$V\" ] && S=\$(curl -fsSL \"https://github.com/Leonfinn/Boss_Man/releases/download/\$V/install-images.sh\") && [ -n \"\$S\" ]; then" "$repo_root/$g" || fail "$g's command does not download install-images.sh before running bash"
+done
+# BOS-4828: the two public website commands match docs/35 line for line.
+diff -u <(grep '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md") <(grep '^V=.*/install-images\.sh"' "$repo_root/docs/35-install-from-images.md" | head -n 2) \
+  || fail "the website's two one-command lines differ from docs/35"
+# BOS-4828: the first form still asks its address question on a real terminal (no BOSSMAN_INSTALL_TTY hook),
+# and works under POSIX /bin/sh as well as bash.
+one="$(grep -m1 '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md")"
+: >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"
+printf '%s\n' "$one" >"$T/one-cmd.sh"
+(cd "$T/paste" && printf '192.168.8.8\n' | env -u BOSSMAN_INSTALL_TTY script -qefc "bash '$T/one-cmd.sh'" /dev/null) >"$T/out" 2>&1 \
+  || fail "the first form failed on a real pseudo-terminal"
+said "Which address should the Boss Man web page listen on?" || fail "the first form did not ask its address question on a real terminal"
+grep -qxF "BOSSMAN_BIND=192.168.8.8" "$T/home/boss-man/images.env" || fail "the address typed on the real terminal was not written to images.env"
+# POSIX sh check (dash on Debian/Ubuntu): succeeds normally and fails cleanly on cut-off partial download.
+: >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls" "$T/partial-ran"; mkdir -p "$T/paste" "$T/home"
+(cd "$T/paste" && BOSSMAN_INSTALL_TTY="$T/answer" sh -c "$one") >"$T/out" 2>&1 </dev/null \
+  || fail "the first form failed under /bin/sh"
+said "Boss Man is running" || fail "the first form did not finish under /bin/sh"
+: >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls" "$T/partial-ran"; mkdir -p "$T/paste" "$T/home"
+if (cd "$T/paste" && FAKE_SCRIPT_FAIL=partial BOSSMAN_INSTALL_TTY="$T/answer" sh -c "$one") >"$T/out" 2>&1 </dev/null; then
+  fail "the first form ended well on partial download under /bin/sh"
+fi
+nothing_installed "$one (sh partial)"
 # BOS-4825: with no terminal, what the refusal says to type, typed into the pasted command where it says, is accepted.
 follow() { # follow <command> <placeholder> <value>: sets $followed
   local option anchor
@@ -303,7 +351,6 @@ follow() { # follow <command> <placeholder> <value>: sets $followed
   option=${option//"$2"/$3}
   followed=${1/"$anchor"/$anchor $option}
 }
-one="$(grep -m1 '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md")"
 if PASTE_TTY="$T/no-such-terminal" paste "$one"; then fail "the pasted command went on with no address and no terminal"; fi
 follow "$one" "<address>" 192.168.7.9
 PASTE_TTY="$T/no-such-terminal" paste "$followed" || fail "the address advice, followed, was not accepted: $followed"
@@ -325,7 +372,7 @@ for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/get
   logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the by-hand lines did not fetch the newest release"
   mv "$T/web/releases.atom" "$T/web/releases.atom.off"
   paste "$by_hand" || fail "$g: the by-hand lines ended the reader's shell with an error"
-  nothing_downloaded "$g by hand"
+  nothing_downloaded_by_hand "$g by hand"
   mv "$T/web/releases.atom.off" "$T/web/releases.atom"
 done
 rm -f "$T/bin/hostname" "$T/web/install-images.sh"; rm -rf "$T/paste" "${T:?}/home"
@@ -353,14 +400,14 @@ tn="$repo_root/apps/site/src/guides/install-on-truenas.md"
 grep -qF 'Install via YAML' "$tn" || fail "the TrueNAS guide does not lead with the Apps screen (Install via YAML)"
 grep -q 'Why an app on the Apps screen' "$tn" || fail "the TrueNAS guide does not say why it uses the Apps screen"
 grep -q 'Not yet confirmed on a real TrueNAS' "$tn" || fail "the TrueNAS guide does not say it is not yet confirmed on a real machine"
-if grep -q 'install-images.sh" | bash' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
+if grep -q 'install-images\.sh' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
 grep -q '^#### Preview: the one command' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not label the TrueNAS one command as a preview"
-# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
-grep -qF '/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# shellcheck disable=SC2016 # the text searched for holds literal $S, $V and $PWD
+grep -qF 'printf '\''%s\n'\'' "$S" | bash -s -- --version "$V" --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
 # BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
 # shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
 for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do
-  if grep 'install-images.sh" | bash' "$repo_root/$g" | grep -q '<[^<>]*>'; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
+  if grep 'install-images\.sh' "$repo_root/$g" | grep '| bash' | grep -q '<[^<>]*>'; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
 done
 if grep -qE '^(cd|mkdir -p) <' "$repo_root/docs/35-install-from-images.md" "$tn"; then fail "docs/35 or the TrueNAS guide has a cd or mkdir command with a <placeholder>"; fi
 # The guides name the same two Proxmox settings the script's sentence names.

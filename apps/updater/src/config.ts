@@ -28,7 +28,11 @@ export type SwapConfig = {
   selfMounts: { source: string; target: string; readOnly: boolean }[];
   /** The updater's own private network (the server calls it there). */
   selfNetwork: string;
-  /** Optional dedicated non-internal network attached only to the updater (for HEARTBEAT_URL / external alerts). */
+  /**
+   * The updater's one way out: a dedicated non-internal network attached only to it (release downloads, HEARTBEAT_URL, external
+   * alerts). From UPDATER_EGRESS_NETWORK, or worked out from the project's other names when that is unset (BOS-4805); an install may
+   * not have it, so a failed join never stops anything.
+   */
   egressNetwork: string | null;
   /** This updater's own container name (the next updater takes it over at the hand-over). */
   selfName: string;
@@ -263,14 +267,22 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
         watchWarnings.push("UPDATER_EGRESS_NETWORK is not a valid Docker network name and was ignored.");
       }
     }
+    const frontNetwork = need("UPDATER_FRONT_NETWORK", NAME_RE, "the private network the proxy and the colours share");
+    const selfNetwork = need("UPDATER_SELF_NETWORK", NAME_RE, "the updater's own network");
+    // BOS-4805: an updater made by an older one keeps that one's settings, which may not name the way out. Compose calls a project's
+    // networks <project>_<name>; two of them must agree on the project before a third is worked out.
+    if (!egressNetwork) {
+      const project = /^(.+)_updater$/.exec(selfNetwork)?.[1];
+      if (project && frontNetwork === `${project}_front`) egressNetwork = `${project}_egress`;
+    }
     swap = {
-      frontNetwork: need("UPDATER_FRONT_NETWORK", NAME_RE, "the private network the proxy and the colours share"),
+      frontNetwork,
       launcherNetwork: need("UPDATER_LAUNCHER_NETWORK", NAME_RE, "the network the server shares with the launcher"),
       dbContainer: need("UPDATER_DB_CONTAINER", NAME_RE, "the database container's name"),
       serverEnv,
       serverMounts: mounts("UPDATER_SPEC_MOUNTS"),
       selfMounts: mounts("UPDATER_SELF_MOUNTS"),
-      selfNetwork: need("UPDATER_SELF_NETWORK", NAME_RE, "the updater's own network"),
+      selfNetwork,
       egressNetwork,
       selfName: env["UPDATER_SELF_NAME"]?.trim() || projectName(nameProject, "updater"),
       selfAlias: env["UPDATER_SELF_ALIAS"]?.trim() || "updater",
