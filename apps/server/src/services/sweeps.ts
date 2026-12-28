@@ -28,6 +28,7 @@ import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { planLiveNote, notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { agentWipHold, anyCandidateStartOpen, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { openLinkSql } from "./blocker-sql.js";
 import { startIdleMergeFixes } from "./merge-check-fix.js";
 import { blockedHolds, notOwnCheck, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
@@ -527,6 +528,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (gateHeldBlockers.has(b.t.id)) continue;
         // BOS-4588: a blocker parked in Backlog with a stored re-check date still ahead is waiting on purpose, not stalled.
         if (b.t.systemState === "backlog" && b.t.blockedUntil && b.t.blockedUntil.getTime() > t.getTime()) continue;
+        // BOS-4909: a blocker with a CEO plan whose deadline (plus grace) is still ahead is on plan, not stalled.
+        if (planHoldsAlerts(b.t, t, limits.planGraceMs)) continue;
         // BOS-4275: a blocker in review with an open merge card or owner sign-off card is waiting on that, not stalled.
         if (b.t.systemState === "review" && mergeOrSignoffCard.has(b.t.id)) continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
@@ -1612,8 +1615,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         or(isNull(tickets.blockedUntil), lte(tickets.blockedUntil, t)),
         isNull(tickets.goLiveWait),
         sql`not exists (select 1 from decisions d where d.status = 'open' and d.context->>'ticketId' = ${tickets.id}::text)`,
-        sql`not exists (select 1 from ticket_dependencies td left join tickets b on b.id = td.blocker_ticket_id left join engagements e on e.id = td.blocker_engagement_id left join decisions dd on dd.id = td.blocker_decision_id
-          where td.blocked_ticket_id = ${tickets.id} and ((b.id is not null and ${ticketBlockerOpenSql("td", "b")}) or (e.id is not null and e.status <> 'signed_off') or dd.status = 'open'))`));
+        sql`not ${openLinkSql(tickets.id)}`));
     let released = 0;
     for (const r of rows) {
       // The one "held in Blocked" rule (DR-061 Q2a, BOS-1532), the same one Blocked is accepted by.
