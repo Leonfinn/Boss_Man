@@ -912,15 +912,17 @@ export function copyNeedsNoMend(dir: string): boolean {
     const gitSt = lstatSync(gitDir, { throwIfNoEntry: false });
     if (!gitSt?.isDirectory() || (gitSt.mode & 0o700) !== 0o700) return false;
     // Mirrors openCopy: entries directly in .git are opened (files get 0600), and folders down to GIT_FOLDER_DEPTH get 0700.
+    // Below depth 0 only folders are opened, and a folder at GIT_FOLDER_DEPTH has nothing opened inside it.
     const walk = (at: string, depth: number): boolean => {
       for (const entry of readdirSync(at, { withFileTypes: true })) {
+        if (depth > 0 && !entry.isDirectory()) continue;
         const child = path.join(at, entry.name);
         const st = lstatSync(child, { throwIfNoEntry: false });
         if (!st) continue;
         if (depth === 0 && st.isFile() && (st.mode & 0o600) !== 0o600) return false;
         if (!st.isDirectory() || depth + 1 > GIT_FOLDER_DEPTH) continue;
         if ((st.mode & 0o700) !== 0o700) return false;
-        if (!walk(child, depth + 1)) return false;
+        if (depth + 1 < GIT_FOLDER_DEPTH && !walk(child, depth + 1)) return false;
       }
       return true;
     };

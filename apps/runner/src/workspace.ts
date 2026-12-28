@@ -800,8 +800,12 @@ export class Workspaces {
           () => false,
         );
         if (guardOk) {
-          if (lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false })?.isFile()) await this.ensureIndexReadable(repo, dir);
-          return;
+          const index = lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false });
+          if (!index) return;
+          if (index.isFile()) {
+            await this.ensureIndexReadable(repo, dir);
+            return;
+          }
         }
       }
       const mended = await runFencedCleanup<MendCopyResult>({
