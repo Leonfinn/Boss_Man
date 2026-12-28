@@ -1,6 +1,6 @@
 // The menu icon for each pinnable page, by the icon name the shared list (packages/shared shortcuts.ts) carries.
 // Named imports, so only these icons reach the bundle (not lucide's whole name table).
-import { Activity, ArrowLeftRight, Bell, CheckCheck, Cpu, Dog, Download, Gauge, Handshake, IdCard, Key, ListChecks, Mail, Map, MessageCircle, Plug, Puzzle, Server, Shield, ShieldCheck, Smartphone, Sparkles, UserCog, Users, Wallet, Workflow, type LucideIcon } from "lucide-react";
+import { Activity, ArrowLeftRight, Bell, CheckCheck, Cpu, Dog, Download, Gauge, Handshake, IdCard, Key, ListChecks, Mail, Map, MessageCircle, Plug, Puzzle, Server, Shield, ShieldCheck, Smartphone, Sparkles, Trash2, UserCog, Users, Wallet, Workflow, type LucideIcon } from "lucide-react";
 
 export const SHORTCUT_ICONS: Record<string, LucideIcon> = {
   map: Map,
@@ -29,4 +29,5 @@ export const SHORTCUT_ICONS: Record<string, LucideIcon> = {
   server: Server,
   smartphone: Smartphone,
   "arrow-left-right": ArrowLeftRight,
+  "trash-2": Trash2,
 };

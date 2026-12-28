@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_NOT_REMOVED, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_NOT_REMOVED, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, workspaceGoneError, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
@@ -36,6 +36,7 @@ import { PlainGitError } from "./git-config-guard.js";
 import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
+type ReleaseCommand = Extract<RunnerCommand, { type: "workspace.release" }>;
 
 /**
  * A merge request's step. A step named without what it needs is "invalid" and refused: before BOS-1070 a "finish" with
@@ -804,6 +805,10 @@ type RunState = {
   openCalls: Set<string>;
   /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
   nextStepPoll?: ReturnType<typeof setInterval>;
+  /** BOS-4305: the ticket workspace this run works in (absent for a run with none), so a copy that vanished is noticed. */
+  workspace?: Pick<NonNullable<Extract<RunnerCommand, { type: "run.start" }>["workspace"]>, "projectId" | "ticketId" | "review">;
+  /** BOS-4305: the run's working folder (the ticket's checkout, or the reviewer's copy), looked for before a message, after a turn and on a failed tool call. */
+  cwd?: string;
   /** BOS-4755: this run's emit wrapper, so steered messages flush pending reasoning before themselves. */
   emit?: (event: RunnerEvent) => void;
 };
@@ -852,8 +857,42 @@ export class SessionManager {
   private readonly liveTmpNames = new Set<string>();
   /** The model list last reported per agent kind, so it's sent only when it changes. */
   private readonly reportedModels = new Map<string, string>();
+  /** BOS-4305: the ticket whose copy each run uses (by run id), from its start command until its agent has exited: deleting a copy under a run breaks it for good (a fenced run can't be given a rebuilt one). */
+  private readonly copyUsers = new Map<string, { ticketId: string; agentStarted: boolean }>();
+  /** BOS-4305: releases that arrived while a run was still using the ticket's copy, sent out as they came (keepScratch too) once the last such run has left it. */
+  private readonly pendingReleases = new Map<string, ReleaseCommand>();
 
   constructor(private readonly opts: SessionManagerOptions) {}
+
+  /** BOS-4305: whether a run is starting on, working in or still stopping in ticket `ticketId`'s copy (the author's or the reviewer's: a release deletes both). */
+  private copyInUse(ticketId: string): boolean {
+    return [...this.copyUsers.values()].some((u) => u.ticketId === ticketId);
+  }
+
+  /** BOS-4305: this run no longer uses its ticket's copy. If it was the last one there, a release held back for it goes out now. */
+  private leaveCopy(runId: string) {
+    const ticketId = this.copyUsers.get(runId)?.ticketId;
+    if (!ticketId) return;
+    this.copyUsers.delete(runId);
+    const held = this.pendingReleases.get(ticketId);
+    if (!held || this.copyInUse(ticketId)) return;
+    this.pendingReleases.delete(ticketId);
+    this.releaseWorkspaceNow(held);
+  }
+
+  private releaseWorkspaceNow({ projectId, ticketId, keepScratch }: ReleaseCommand) {
+    void this.opts.workspaces
+      ?.release({ projectId, ticketId }, { keepScratch })
+      .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${ticketId}: ${String((err as Error)?.message ?? err)}` }));
+  }
+
+  /**
+   * BOS-4305 test seam: the tickets whose copy a release has already been asked to free but is still kept because a run
+   * works them. Empty once the last such run has ended and the release has gone out.
+   */
+  releasesHeldBack(): string[] {
+    return [...this.pendingReleases.keys()];
+  }
 
   /**
    * After a restart: every run the last process left unfinished is reported as interrupted,
@@ -1252,11 +1291,19 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
+        if (command.workspace) {
+          this.copyUsers.set(command.runId, { ticketId: command.workspace.ticketId, agentStarted: false });
+          // BOS-4305: a new run takes the ticket up, so a release still held for the older ones no longer applies. If the
+          // ticket is done, the server asks again when this run ends; if it is only merged, the hourly clean-up does.
+          this.pendingReleases.delete(command.workspace.ticketId);
+        }
         this.startingAgents.set(command.runId, { agentId: command.agentId, resumeSessionId: command.resumeSessionId ?? null });
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
           this.startingAgents.delete(command.runId);
           this.setupDone(command.runId);
+          // BOS-4305: a run that ended during its setup has no agent whose exit would free the copy.
+          if (!this.copyUsers.get(command.runId)?.agentStarted) this.leaveCopy(command.runId);
         });
         return;
       case "check.run":
@@ -1319,9 +1366,13 @@ export class SessionManager {
         } else this.opts.emit({ type: "runner.log", level: "warn", message: `A "${command.verdict}" verdict for permission request ${command.requestId} of run ${command.runId} arrived, but nothing is waiting for it.` });
         return;
       case "workspace.release":
-        void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
-          .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
+        // BOS-4305: never delete a working folder a live run is using; keep the release for when that run ends.
+        if (this.copyInUse(command.ticketId)) {
+          this.pendingReleases.set(command.ticketId, command);
+          return;
+        }
+        this.pendingReleases.delete(command.ticketId);
+        this.releaseWorkspaceNow(command);
         return;
       case "workspace.file": {
         const reply = this.opts.reply ?? (() => {});
@@ -1642,6 +1693,9 @@ export class SessionManager {
           this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${command.runId} arrived after it ended.` });
           return;
         }
+        // BOS-4305: before anything goes to the agent, notice a working copy that went missing: a run that goes on can only
+        // have every read and write refused, so it ends now with a clear reason and a fresh run starts from the branch.
+        if (this.workspaceGone(command.runId, run)) return;
         if (command.steer && run.steer && !command.interrupt) {
           if (run.planWaits.size) run.planHeld.push(command.text);
           else if (run.planCut) run.queued.push(command.text);
@@ -1669,6 +1723,24 @@ export class SessionManager {
         this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${runId} arrived after it ended.` });
       }
     });
+  }
+
+  /**
+   * BOS-4305: ends the run (and says so) when its ticket's working folder is no longer there: every tool call would fail from
+   * then on, and a fenced run can't be given a rebuilt folder. Returns whether the run was ended.
+   */
+  private workspaceGone(runId: string, run: RunState): boolean {
+    const spec = run.workspace;
+    const workspaces = this.opts.workspaces;
+    if (!spec || !workspaces) return false;
+    const dir = run.cwd ?? (spec.review ? workspaces.reviewDir(spec.ticketId) : workspaces.ticketDir(spec.ticketId));
+    if (!this.runs.has(runId)) return true;
+    if (existsSync(dir)) return false;
+    this.opts.log?.(`run ${runId}: ticket ${spec.ticketId}'s working folder is gone (${dir}); ending the run.`);
+    if (run.end) run.end(workspaceGoneError(spec.ticketId));
+    else if (run.abort) run.abort();
+    else run.cancel();
+    return true;
   }
 
   /**
@@ -2265,10 +2337,37 @@ export class SessionManager {
       gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), planWaits: new Set(), lapsedPlans: new Set(), planHeld: [], queued: [], openCalls: new Set(), emit };
+    const state: RunState = {
+      child,
+      mark,
+      agentId: cmd.agentId,
+      agentKind: cmd.agentKind,
+      fenced: fenced === true,
+      sessionId: null,
+      resumeSessionId: cmd.resumeSessionId ?? null,
+      cancel: () => {},
+      pendingPermissions: new Map(),
+      planWaits: new Set(),
+      lapsedPlans: new Set(),
+      planHeld: [],
+      queued: [],
+      openCalls: new Set(),
+      emit,
+      ...(cmd.workspace ? { workspace: { projectId: cmd.workspace.projectId, ticketId: cmd.workspace.ticketId, ...(cmd.workspace.review ? { review: true } : {}) }, cwd: cmd.cwd } : {}),
+    };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
+    // BOS-4305: this run is through with its ticket's copy once it has ended and its agent has exited. The server asks for a
+    // release as soon as it hears run.ended, while the agent still has its few seconds to stop.
+    const leaveCopy = () => {
+      if (this.runs.has(cmd.runId)) return;
+      if (child.pid && child.exitCode === null && child.signalCode === null) return;
+      this.leaveCopy(cmd.runId);
+    };
+    child.once("exit", leaveCopy);
+    const copyUser = this.copyUsers.get(cmd.runId);
+    if (copyUser) copyUser.agentStarted = true;
 
     const onPermission = async (req: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
       const requestId = randomUUID();
@@ -2398,6 +2497,9 @@ export class SessionManager {
               ...(fenced === true && u.status === "failed" && FENCE_DENIED_PATTERN.test(textOf(u.content as ToolCallContent[] | undefined) || (id ? (toolCalls.get(id)?.text ?? "") : "")) ? { fenceDenied: true } : {}),
             },
           });
+          // BOS-4305: a failed tool call may be the first sign that the working copy went missing mid-turn; end the run
+          // now rather than let it go on with every later call refused.
+          if (u.status === "failed") this.workspaceGone(cmd.runId, state);
           return;
         }
         case "agent_thought_chunk": {
@@ -2577,6 +2679,7 @@ export class SessionManager {
       });
       connection.close();
       killGroup(child, 5000, mark);
+      leaveCopy();
       dropSkills();
       dropTmp();
       dropMcp();
@@ -2856,6 +2959,9 @@ export class SessionManager {
       turnEnded();
       await countTokens(result);
       await checkpoint("after a turn");
+      // BOS-4305: the copy may have vanished during the turn (a checkpoint failure is only a warning): end the run here, before
+      // the agent reads a queued message. Checked again after each later turn below.
+      this.workspaceGone(cmd.runId, state);
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
         const held = state.queued.splice(0);
@@ -2874,6 +2980,7 @@ export class SessionManager {
         turnEnded();
         await countTokens(result);
         await checkpoint("after a turn");
+        this.workspaceGone(cmd.runId, state);
       }
       // A run that stopped waiting for its plan finished what it could: nobody stopped it.
       finish(state.planCut && !state.stopped ? "end_turn" : result.stopReason, null);

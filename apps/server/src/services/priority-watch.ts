@@ -147,7 +147,7 @@ export function judge(f: Facts, now: Date): Verdict {
     under.push(`${f.openCards} open owner card${f.openCards === 1 ? "" : "s"}`);
     if (f.openCards > (f.permissionCards ?? 0)) waiting = true;
   }
-  if (f.state === "blocked" && f.openWaitsOn) step(`waiting on ${f.openWaitsOn} open blocker${f.openWaitsOn === 1 ? "" : "s"}`);
+  if ((f.state === "blocked" || f.state === "backlog") && f.openWaitsOn) step(`waiting on ${f.openWaitsOn} open blocker${f.openWaitsOn === 1 ? "" : "s"}`);
   if (f.bookedUntil && f.bookedUntil > now) {
     under.push(`a check or date is booked for ${f.bookedUntil.toISOString()}`);
     if (!f.carryOn) waiting = true;
