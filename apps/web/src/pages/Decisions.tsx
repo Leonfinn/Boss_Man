@@ -397,7 +397,8 @@ function StepText({ text, refs, companyId, stored }: { text: string; refs?: Deci
  * turned into a ticket. It reads the card's own resolved tickets (`refs`), which keep the server's wording exactly,
  * and the company, so [[slug]] names a page in this company's wiki. A new report card writes each page as a
  * Markdown link carrying the page's stored address, so that link opens it. Old cards that still carry the plain
- * "(page <slug>)" text are left as plain text; links are made when shown, never guessed into a slug (BOS-4167).
+ * "(page <slug>)" text link that literal address too (BOS-4494); links are made when shown, never guessed from
+ * ordinary text into a slug.
  */
 export function Linked({ text, refs, companyId }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links. */ companyId?: string }) {
   const ctx = linkContext(companyId, refs ? Object.values(refs).find((t) => t.ref)?.ref.replace(/-\d+$/, "") : null, { tickets: refs ? Object.values(refs).map((t) => ({ id: t.ticketId, number: Number(t.ref.replace(/^.*-/, "")), prefix: t.ref.replace(/-\d+$/, "") })) : undefined });
