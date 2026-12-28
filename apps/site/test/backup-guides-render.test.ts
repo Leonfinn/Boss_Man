@@ -305,6 +305,9 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
           expect(goBack.text).toContain("Go back to the previous release after the 15 minutes");
           expect(goBack.text).toContain("run them there as root");
           expect(goBack.text).not.toContain("$D/host-deployer.sh");
+          expect(goBack.text).toContain("stopping an old 0.1.0-beta.7 install with the four commands");
+          expect(goBack.text).toContain("throwaway Debian 12 container");
+          expect(goBack.text).toContain("old owner password (not tried)");
           expect(goBack.text).toContain("not yet confirmed");
           expect(goBack.links).toEqual(
             expect.arrayContaining([
@@ -350,6 +353,7 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
           expect(damaged.text).toContain("confirmed on a Debian 12 machine with Docker on 20 December 2026");
           expect(damaged.text).toContain("loses everything Boss Man recorded after the backup");
           expect(damaged.text).toContain("holds only the database");
+          expect(damaged.text).toContain("throwaway Debian 12 container");
           expect(damaged.text).toContain("not yet confirmed");
           expect(damaged.links).toEqual(
             expect.arrayContaining([
