@@ -25,7 +25,9 @@ Release publishes a version only when QA has walked through that exact version a
 - A line `- [pass] <step>` for each of `install`, `first-run`, `add-subscription`, `task`, `update` and `screens`. An unticked, failed or missing step is not a pass. Any other `- [...]` line added to the record must be `[pass]` too.
 - The last commit that changed the file must be QA's: its git author name ends in ` - QA`. Anyone else editing the record takes the pass away. This stops mistakes; it is not proof against someone who commits under a QA name on purpose.
 
-**Which commit is released.** The record reaches `main` after the walked commit, so the weekly run, and a press with the commit box blank, release the commit the record names, not the newest one. A typed commit must be that one. Walk a commit named in a rehearsal's PASSED line, so its docs check and labels are already in order.
+**Which commit is released.** The record reaches `main` after the walked commit, so the weekly run, and a press with the commit box blank, release the commit the record names, not the newest one. A typed commit must be that one. Walk a commit named in a rehearsal's PASSED line, so its docs check and labels are already in order. A docs check recorded after the walk does not take the walked commit away; if no check covers it, record one for that commit, not for a newer one.
+
+**No workflow-file change may merge from the start of a walk until the release is out.** GitHub refuses a release from a commit whose `.github/workflows/` files differ from `main`'s, so QA would have to walk a newer commit.
 
 **Installing a candidate that is not published.** Each rehearsal keeps the signed files of the version it rehearsed as a small image, `<first registry>/boss-man-updater:candidate-<version>-<first 12 characters of the commit>`; the rehearsal's run page names it. On a test machine with Docker and no Boss Man on it (not yet confirmed on a real machine):
 

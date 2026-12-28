@@ -90,7 +90,8 @@ permissions: {}
 # It picks the commit and the version, runs the docs and label gates, checks every image's signature, SBOM and provenance in
 # every registry, signs release.json and the install files and checks the signatures, builds the install files (install-images.sh
 # too), writes the release notes and, in place of the public release, makes a throwaway DRAFT release with all the files and
-# deletes it again (scripts/release-publish.sh). It adds no tag, no image tag and no public release. The steps are one list for
+# deletes it again (scripts/release-publish.sh). It adds no release tag and no public release; the one image it pushes is the
+# candidate's signed files for QA, tagged candidate-<version>-<sha> (BOS-5090). The steps are one list for
 # both: a step is skipped in a rehearsal only where this file says so (REHEARSAL), and a test (apps/server/test/release-rehearsal.test.ts)
 # fails when a step is skipped there that is not on its short list. The one thing it cannot do is a real publish, which the
 # first press proves. A run is a rehearsal unless it is a weekly line or a Run workflow press without the tick, so a
@@ -602,7 +603,7 @@ jobs:
           # BOS-3203 (RCA-012 L2): `resolve` checked this, but the add-ons build can take an hour, and a workflow change that
           # merges meanwhile makes GitHub refuse the release (HTTP 403) after the version tags are on the images (BOS-2602).
           if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
-            echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: once the Release Manager has recorded its docs check, run Release again with the same version and the commit box blank."; exit 1
+            echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: the Release Manager records its docs check and QA walks it and records the pass, then run Release again with the same version and the commit box blank."; exit 1
           fi
       - name: Say plainly when the release has no add-ons runner image
         if: ${{ needs.addons.result != 'success' && needs.resolve.outputs.rehearsal != '1' }}

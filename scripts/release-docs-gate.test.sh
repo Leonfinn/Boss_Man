@@ -235,9 +235,9 @@ run 0.1.0-beta.4 "$X2" "$PREV" >/dev/null || fail "X2 must pass the whole gate: 
 # The line's own commit and later commits are not covered (code merged before them), and that is correct.
 out="$(cd "$G" && "$GATE" covered "$L2" 2>&1)" && fail "L2 follows unchecked code and must not be covered"
 grep -q "a later commit changed apps/server/src/a.ts" <<<"$out" || fail "L2's reason should name the unchecked code: $out"
-# A commit older than the checked one: refused, with a reason that says so.
-out="$(cd "$G" && "$GATE" covered "$PREV" 2>&1)" && fail "a commit before the checked one is not covered"
-grep -q "newer than ${PREV:0:12}" <<<"$out" || fail "should say the check is newer than the commit: $out"
+# A commit older than every recorded check it holds: refused, with a reason that says so. (PREV itself was recorded in
+# case 5, so it stays covered: BOS-5090, section 11.)
+out="$(cd "$G" && "$GATE" covered "$PREV^{commit}" 2>&1)" || fail "PREV was recorded as checked once, so it is covered: $out"
 # RCA-012 G3: the check still counts when far more than 30 commits have merged after it (main merges 30 in about 9 hours;
 # the 30 Nov check was 58 merges back by the 1 Dec weekly run). Before, only main's newest 30 were looked at.
 for i in $(seq 1 35); do echo "code 4.$i" >"$G/apps/server/src/a.ts"; commit "code merge $i after the check" >/dev/null; done
@@ -332,5 +332,36 @@ Z_KI="$(commit "a stale known issues list on main")"
 git -C "$G" update-ref refs/remotes/origin/main "$Z_KI"
 out="$(run 0.1.0-beta.3 "$X_KI" "$PREV")" && fail "a stale known issues list on main must fail: $out"
 tail -n 1 <<<"$out" | grep "known issues list is older than the previous release (2020-01-01 before " >/dev/null || fail "the stale main refusal should name both dates: $out"
+
+# --- 11. BOS-5090: a check recorded after QA walked a commit does not take that commit away -----------------------------
+G="$S/repo11"; mkdir -p "$G/apps/server/src" "$G/apps/site/src/guides" "$G/docs/qa-passes"
+git -C "$G" init -q -b main
+git -C "$G" config user.email t@example.com; git -C "$G" config user.name t
+echo "Status: beta." >"$G/README.md"; known_issues "$(date -u +%F)"; echo "code 1" >"$G/apps/server/src/a.ts"
+changelog "" ""; P11="$(commit "the last release")"; echo "$P11" >"$S/fake/target"
+echo "code 2" >"$G/apps/server/src/a.ts"; C11="$(commit "code")"
+changelog "$C11" "- A new thing you will notice."; W="$(commit "docs checked: the commit QA walks")"
+echo "code 3" >"$G/apps/server/src/a.ts"; C12="$(commit "code after the walk")"
+git -C "$G" update-ref refs/remotes/origin/main "$C12"
+out="$(cd "$G" && "$GATE" covered "$C12" 2>&1)" && fail "code after the check is still not covered: $out"
+# The newer check lands through a merge commit, as the merge queue lands it.
+git -C "$G" checkout -q -b docs-check
+changelog "$C12" "- A new thing you will notice."; commit "a newer docs check" >/dev/null
+git -C "$G" checkout -q main
+git -C "$G" merge -q --no-ff -m "merge the docs check" docs-check
+git -C "$G" update-ref refs/remotes/origin/main "$(git -C "$G" rev-parse HEAD)"
+out="$(cd "$G" && "$GATE" covered "$W" 2>&1)" || fail "the walked commit stays covered after a newer check: $out"
+out="$(run 0.1.0-beta.3 "$W" "$P11")" || fail "the walked commit still passes the whole gate: $out"
+# A walked commit that no check ever covered: the refusal asks for a check of that commit, never offers a newer one.
+for step in install first-run add-subscription task update screens; do echo "- [pass] $step"; done >"$S/steps"
+{ printf 'Version: 0.1.0-beta.3\nCommit: %s\n\n' "$C12"; cat "$S/steps"; } >"$G/docs/qa-passes/0.1.0-beta.3.md"
+echo "code 4" >"$G/apps/server/src/a.ts"; changelog "$C11" "- A new thing you will notice."
+git -C "$G" add -A; git -C "$G" commit -qm "QA's pass" --author="Test - QA <t@example.com>"
+git -C "$G" update-ref refs/remotes/origin/main "$(git -C "$G" rev-parse HEAD)"
+out="$(run 0.1.0-beta.3 "$C12" "$P11")" && fail "an unchecked walked commit is refused: $out"
+tail -n 1 <<<"$out" | grep "compare the docs with ${C12:0:12} itself" >/dev/null || fail "should ask for a check of the walked commit: $out"
+tail -n 1 <<<"$out" | grep "newer main commit" >/dev/null && fail "must not ask for a check of a newer commit: $out"
+out="$(run 0.1.0-beta.3 "$(git -C "$G" rev-parse HEAD)" "$P11")" && fail "main's head is refused: $out"
+tail -n 1 <<<"$out" | grep "QA passed ${C12:0:12} for 0.1.0-beta.3" >/dev/null || fail "should point at the walked commit: $out"
 
 echo "release-docs-gate.test.sh: ok"

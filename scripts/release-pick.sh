@@ -146,7 +146,7 @@ cmd_pick() {
   list="$("$GATE" candidates "$DEPTH")" || die "could not list main's commits"
   # BOS-5090: QA's record lands on main after the commit QA walked, so a real run that walked newest first would always
   # take a commit QA never saw. With a pass for this version, only the passed commit is judged; a rehearsal ignores it.
-  local walked
+  local walked=""
   if [ "$REHEARSAL" != 1 ] && walked="$("$QA" commit "$version")"; then
     say "QA passed ${walked:0:12} for $version, so only that commit is looked at"
     list="$walked"
@@ -216,6 +216,15 @@ cmd_pick() {
   fi
 
   if [ -z "$chosen" ]; then
+    # BOS-5090: with a QA pass no other commit will do, so the advice is about that one.
+    if [ -n "$walked" ] && [ "$uncovered" = "$walked" ]; then
+      if ! git diff --quiet "$walked" origin/main -- .github/workflows/; then
+        echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but main's workflow files changed after it, and GitHub refuses a release there. QA must walk a newer commit and record that pass."
+      else
+        echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but no docs check covers it. The Release Manager must compare the docs with that commit itself, record it in the \"Docs checked up to\" line in CHANGELOG.md and land that on main."
+      fi
+      return 0
+    fi
     # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow
     # files differ from main's), not a blanket "no commit has a recorded docs check" that hid why run #11 (10 Dec 2026)
     # refused. release-candidate.sh is the one command that judges a commit the way Release needs; it runs here over the

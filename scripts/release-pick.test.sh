@@ -493,4 +493,36 @@ rm "$S/fake/img/boss-man-server_$(tagof "$C3")"
 out="$(qa_pick 0)"
 [ -z "$(field "$out" sha)" ] || fail "no other commit may stand in for the one QA passed, got: $out"
 
+# 17. BOS-5090, with the real docs and QA gates: QA walks X17, its pass lands, then a newer docs check is recorded. The
+# weekly run still releases X17. A walked commit no check covers is refused with advice about that commit.
+G17="$S/repo17"; mkdir -p "$G17/apps/server/src" "$G17/docs/qa-passes"
+git -C "$G17" init -q -b main
+git -C "$G17" config user.email t@example.com; git -C "$G17" config user.name t
+c17() { git -C "$G17" add -A; git -C "$G17" commit -qm "$@"; git -C "$G17" rev-parse HEAD; }
+log17() { printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$1" >"$G17/CHANGELOG.md"; }
+pass17() { { printf 'Version: 0.1.0-beta.11\nCommit: %s\n\n' "$1"; for step in install first-run add-subscription task update screens; do echo "- [pass] $step"; done; } >"$G17/docs/qa-passes/0.1.0-beta.11.md"; }
+pick17() { (cd "$G17" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
+echo one >"$G17/apps/server/src/a.ts"; printf "# What's new\n\n## 1 January 2026\n\n- Old line.\n" >"$G17/CHANGELOG.md"
+R17="$(c17 "the last release")"
+echo two >"$G17/apps/server/src/a.ts"; C17="$(c17 "code")"
+log17 "$C17"; X17="$(c17 "docs checked: the commit QA walks")"
+pass17 "$X17"; P17="$(c17 "QA's pass" --author="Test - QA <t@example.com>")"
+echo three >"$G17/apps/server/src/a.ts"; D17="$(c17 "code after the walk")"
+log17 "$D17"; L17="$(c17 "a newer docs check")"
+git -C "$G17" update-ref refs/remotes/origin/main "$L17"
+reset; echo "$R17" >"$S/fake/target"; for c in "$X17" "$P17" "$D17" "$L17"; do good "$c"; done
+out="$(pick17)"
+[ "$(field "$out" sha)" = "$X17" ] || fail "a newer docs check must not take the walked commit away, got: $out ($(cat "$S/err"))"
+# QA walked the code commit after the walk instead, and the line on main names neither it nor anything it holds after C17.
+log17 "$C17"; pass17 "$D17"; L18="$(c17 "QA's pass for an unchecked commit" --author="Test - QA <t@example.com>")"
+git -C "$G17" update-ref refs/remotes/origin/main "$L18"
+out="$(pick17)"
+case "$out" in refuse=*"QA passed ${D17:0:12}"*"compare the docs with that commit itself"*) ;; *) fail "an unchecked walked commit needs its own check, got: $out ($(cat "$S/err"))" ;; esac
+[ "$(echo "$out" | wc -l)" = 1 ] || fail "the refusal is exactly one line, got: $out"
+mkdir -p "$G17/.github/workflows"; echo "on: push" >"$G17/.github/workflows/release.yml"; W17="$(c17 "workflow change")"
+git -C "$G17" update-ref refs/remotes/origin/main "$W17"
+out="$(pick17)"
+case "$out" in refuse=*"workflow files changed after it"*"QA must walk a newer commit"*) ;; *) fail "a walked commit behind a workflow change needs a new walk, got: $out" ;; esac
+
 echo "release-pick.test.sh: ok"
