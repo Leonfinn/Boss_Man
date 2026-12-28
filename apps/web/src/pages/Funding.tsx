@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
+import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
@@ -1542,8 +1542,31 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
   );
 }
 
+/** BOS-3590: the agents set to be paid from this account, named with a link even before any run has been charged. */
+function AssignedAgents({ s }: { s: FundingStatus }) {
+  const list = s.assignedAgents ?? [];
+  const manyCompanies = new Set(list.map((a) => a.companyId)).size > 1;
+  return (
+    <div className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }} data-testid={`funding-agents-${s.source.id}`}>
+      {list.length ? (
+        <>
+          Agents set to this account:{" "}
+          {list.map((a, i) => (
+            <span key={a.id}>
+              {i > 0 ? ", " : ""}
+              <a href={`#/agents/${a.id}`}>{a.name}</a>
+              {manyCompanies ? ` (${a.companyName})` : ""}
+            </span>
+          ))}
+        </>
+      ) : (
+        "No agents are set to be paid from this account yet."
+      )}
+    </div>
+  );
+}
+
 export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
-  const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
       <div className="source-head">
@@ -1553,9 +1576,10 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           {s.claudeActive ? <span className="pill" style={{ marginLeft: 8, fontSize: 12 }}>In use now</span> : null}
         </h2>
         <span className="muted">
-          {kind} · {s.source.provider}
+          {fundingKindLabel(s.source.kind)} · {providerLabel(s.source.provider)}
         </span>
       </div>
+      <AssignedAgents s={s} />
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
       {s.source.provider === "openai" && s.source.kind === "subscription" && <ChatgptAccount source={s.source} />}
       <CardTokens s={s} />
@@ -1662,11 +1686,18 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             )}
             {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
               <span className="muted" style={{ fontSize: 12 }}>
-                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
-                <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
-                  Console cost page
-                </a>
-                .
+                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included
+                {s.source.provider === "anthropic" ? (
+                  <>
+                    : see the{" "}
+                    <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
+                      Console cost page
+                    </a>
+                    .
+                  </>
+                ) : (
+                  "."
+                )}
               </span>
             )}
             {s.providerUsage && (

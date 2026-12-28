@@ -80,7 +80,7 @@ for attempt in 1 2 3 4 5; do
   deadline=$((SECONDS + 90)) proxied="" taken=""
   until curl -fs -m 5 -o /dev/null --interface 127.0.0.3 "http://127.0.0.1:$ui/api/ready" 2>/dev/null; do
     if ! kill -0 "$caddy_pid" 2>/dev/null; then
-      taken="$(grep -o 'listen tcp [^ ]*:[0-9]*: bind: address already in use' "$T/caddy.log" | head -n 1 || true)"
+      taken="$(grep -m 1 -o 'listen tcp [^ ]*:[0-9]*: bind: address already in use' "$T/caddy.log" || true)"
       [[ -n $taken ]] && break
       cat "$T/caddy.log"; fail "Caddy exited before it proxied to the backend (ports ui $ui, portal $portal, admin $admin)"
     fi

@@ -11,6 +11,7 @@ export const SCREEN_SPEED_ROWS = 10;
 const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/me": "The dashboard (your sign-in)",
   "/api/companies": "Your companies list",
+  "/api/company-deletes": "Companies being deleted",
   "/api/companies/:id/dashboard": "The dashboard",
   "/api/companies/:id/chat": "Chat with the CEO",
   "/api/companies/:id/chat/threads": "Chat with the CEO (thread list)",
