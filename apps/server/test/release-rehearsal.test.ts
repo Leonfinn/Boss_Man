@@ -223,6 +223,9 @@ function runStep(dir: string, name: string, env: Record<string, string>) {
   return { status: r.status, out: `${r.stdout}${r.stderr}`, githubEnv: readFileSync(join(dir, "github-env"), "utf8"), githubOutput: readFileSync(join(dir, "github-output"), "utf8") };
 }
 
+const QA_GATE = fileURLToPath(new URL("../../../scripts/release-qa-gate.sh", import.meta.url));
+const passedWalk = (version: string, sha: string) => execFileSync(QA_GATE, ["template", version, sha], { encoding: "utf8" }).replaceAll("- [ ] ", "- [pass] ");
+
 function sandbox(commands: Record<string, string[]>) {
   const dir = mkdtempSync(join(tmpdir(), "rehearsal-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
@@ -330,8 +333,8 @@ describe("a rehearsal's steps, run", () => {
       return { run, sha };
     }
 
-    const template = (sha: string) => execFileSync(join(root, "scripts/release-qa-gate.sh"), ["template", version, sha], { encoding: "utf8" });
-    const passed = (sha: string) => template(sha).replaceAll("- [ ] ", "- [pass] ");
+    const template = (sha: string) => execFileSync(QA_GATE, ["template", version, sha], { encoding: "utf8" });
+    const passed = (sha: string) => passedWalk(version, sha);
 
     it.each([["schedule", "the weekly timed run"], ["workflow_dispatch", "a run started by hand or by Boss Man"]])("refuses %s (%s) without a pass", (event) => {
       const r = walk().run("0", event);
@@ -413,7 +416,8 @@ describe("a pressed Release on a commit whose CI run skipped its tests", () => {
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const skipped = '{"jobs":{"changes":"success","check":"skipped"}}';
 
-  function press(earlier: string, own = skipped) {
+  /** With `walked`, main also holds a docs check and QA's pass for the commit, one commit later, and the box is blank. */
+  function press(earlier: string, own = skipped, walked = false) {
     const dir = sandbox({
       "bin/curl": ["cat > /dev/null", 'url="${@: -1}"', 'exec "$HOME/scripts/fake-github-ci.sh" "${url#*/repos/acme/boss-man}"'],
       "bin/docker": ['echo "$*" >> "$HOME/docker-calls"', 'echo "ERROR: not found" >&2', "exit 1"],
@@ -429,10 +433,19 @@ describe("a pressed Release on a commit whose CI run skipped its tests", () => {
     mkdirSync(join(dir, "ci"));
     writeFileSync(join(dir, "ci", before), `${earlier}\n`);
     writeFileSync(join(dir, "ci", sha), `${own}\n`);
+    if (walked) {
+      mkdirSync(join(dir, "docs/qa-passes"), { recursive: true });
+      writeFileSync(join(dir, "docs/qa-passes/0.1.0-beta.9.md"), passedWalk("0.1.0-beta.9", sha));
+      writeFileSync(join(dir, "CHANGELOG.md"), `<!-- Docs checked up to ${sha} -->\n`);
+      git("add", "docs", "CHANGELOG.md");
+      git("commit", "-q", "--author=Quinn - QA <qa@example.com>", "-m", "the walk");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+    }
     const r = runStep(dir, "Pick the commit to release", {
       VERSION: "0.1.0-beta.9",
-      COMMIT_INPUT: sha,
-      GITHUB_SHA: sha,
+      COMMIT_INPUT: walked ? "" : sha,
+      REHEARSAL: "0",
+      GITHUB_SHA: git("rev-parse", "HEAD"),
       GITHUB_REPOSITORY: "acme/boss-man",
       GH_TOKEN: "made-up",
       IMAGE_PREFIXES: "ghcr.io/me",
@@ -460,6 +473,15 @@ describe("a pressed Release on a commit whose CI run skipped its tests", () => {
     const r = press('{"jobs":{"changes":"success","check":"success"}}');
     expect(r.status, r.out).toBe(0);
     expect(r.githubOutput).toContain(`sha=${r.sha}\n`);
+  });
+
+  // BOS-5090: the record's own commit is newer and docs-only, so without the pass a blank box would take that one.
+  it("takes the commit QA passed when the commit box is blank", { timeout: 60_000 }, () => {
+    const passing = '{"jobs":{"changes":"success","check":"success"}}';
+    const r = press(passing, passing, true);
+    expect(r.status, r.out).toBe(0);
+    expect(r.githubOutput).toContain(`sha=${r.sha}\n`);
+    expect(r.out).toContain("the commit QA passed for 0.1.0-beta.9");
   });
 
   // The advice comes last, so a cut meant for short reasons would drop it and leave only the list of failures.

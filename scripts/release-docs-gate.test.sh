@@ -235,8 +235,8 @@ run 0.1.0-beta.4 "$X2" "$PREV" >/dev/null || fail "X2 must pass the whole gate: 
 # The line's own commit and later commits are not covered (code merged before them), and that is correct.
 out="$(cd "$G" && "$GATE" covered "$L2" 2>&1)" && fail "L2 follows unchecked code and must not be covered"
 grep -q "a later commit changed apps/server/src/a.ts" <<<"$out" || fail "L2's reason should name the unchecked code: $out"
-# A commit older than every recorded check it holds: refused, with a reason that says so. (PREV itself was recorded in
-# case 5, so it stays covered: BOS-5090, section 11.)
+# PREV is older than the newest check but was itself recorded as checked in case 5, so it stays covered (BOS-5090). A
+# commit older than every recorded check is refused: section 11.
 out="$(cd "$G" && "$GATE" covered "$PREV^{commit}" 2>&1)" || fail "PREV was recorded as checked once, so it is covered: $out"
 # RCA-012 G3: the check still counts when far more than 30 commits have merged after it (main merges 30 in about 9 hours;
 # the 30 Nov check was 58 merges back by the 1 Dec weekly run). Before, only main's newest 30 were looked at.
@@ -352,6 +352,9 @@ git -C "$G" merge -q --no-ff -m "merge the docs check" docs-check
 git -C "$G" update-ref refs/remotes/origin/main "$(git -C "$G" rev-parse HEAD)"
 out="$(cd "$G" && "$GATE" covered "$W" 2>&1)" || fail "the walked commit stays covered after a newer check: $out"
 out="$(run 0.1.0-beta.3 "$W" "$P11")" || fail "the walked commit still passes the whole gate: $out"
+# P11 holds none of the commits ever recorded as checked, so no earlier check may stand in for it.
+out="$(cd "$G" && "$GATE" covered "$P11" 2>&1)" && fail "a commit older than every recorded check is refused: $out"
+grep -q "newer than ${P11:0:12}" <<<"$out" || fail "should say the check is newer than the commit: $out"
 # A walked commit that no check ever covered: the refusal asks for a check of that commit, never offers a newer one.
 for step in install first-run add-subscription task update screens; do echo "- [pass] $step"; done >"$S/steps"
 { printf 'Version: 0.1.0-beta.3\nCommit: %s\n\n' "$C12"; cat "$S/steps"; } >"$G/docs/qa-passes/0.1.0-beta.3.md"

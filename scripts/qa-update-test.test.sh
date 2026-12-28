@@ -56,6 +56,11 @@ case "$out" in *"BOSSMAN_INSTALL_FILES=\"$W/previous\" bash \"$W/install-images.
 # It never writes over an earlier run.
 if out="$(run 0.1.0-beta.9 "$S/candidate" 0.1.0-beta.8 192.0.2.10)"; then fail "should not write over a run: $out"; fi
 
+# A host name with capitals is allowed in the form the updater compares.
+rm -rf "$W"
+out="$(run 0.1.0-beta.9 "$S/candidate" 0.1.0-beta.8 QA-Box.Example.com)" || fail "should take a host name: $out"
+grep -qxF '      UPDATER_ALLOWED_HOSTS: "qa-box.example.com"' "$C" || fail "the allowed host should be lower case: $(grep ALLOWED "$C")"
+
 # A previous release whose updater has no temporary folder gets one, in the updater only, and the run says so.
 rm -rf "$W"
 grep -v '^    tmpfs: \["/tmp:' "$REPO_ROOT/docker-compose.images.yml" >"$S/published/docker-compose.images.yml"

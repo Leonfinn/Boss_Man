@@ -146,7 +146,7 @@ cmd_pick() {
   list="$("$GATE" candidates "$DEPTH")" || die "could not list main's commits"
   # BOS-5090: QA's record lands on main after the commit QA walked, so a real run that walked newest first would always
   # take a commit QA never saw. With a pass for this version, only the passed commit is judged; a rehearsal ignores it.
-  local walked=""
+  local walked="" why_not=""
   if [ "$REHEARSAL" != 1 ] && walked="$("$QA" commit "$version")"; then
     say "QA passed ${walked:0:12} for $version, so only that commit is looked at"
     list="$walked"
@@ -157,6 +157,7 @@ cmd_pick() {
     # The newest green commit that fails it is remembered.
     if ! why="$("$GATE" covered "$sha" 2>&1)"; then
       say "${sha:0:12}: $why"
+      why_not="$why"
       if [ -z "$uncovered" ] && ci_passed "$sha"; then uncovered="$sha"; fi
       continue
     fi
@@ -165,6 +166,7 @@ cmd_pick() {
     # the workflow check below says so.
     if [ "$rc" = 1 ] || { [ "$rc" = 3 ] && git diff --quiet "$sha" origin/main -- .github/workflows/; }; then
       say "${sha:0:12}: main CI has not passed on it: $CI_WHY"
+      why_not="main CI has not passed on it: $CI_WHY"
       # A commit with no finished green run is waited for, as before. The newest other one is remembered for the end of the
       # walk: someone must act when its tests really failed (or never really ran), and it is waited for when nothing failed.
       case "$CI_WHY" in
@@ -182,7 +184,7 @@ cmd_pick() {
       [ -n "$wf_old" ] || wf_old="$sha"
       continue
     fi
-    images_ready "$sha" || continue
+    images_ready "$sha" || { why_not="its images are not all published and signed"; continue; }
     chosen="$sha"
     break
   done <<< "$list"
@@ -223,6 +225,10 @@ cmd_pick() {
       else
         echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but no docs check covers it. The Release Manager must compare the docs with that commit itself, record it in the \"Docs checked up to\" line in CHANGELOG.md and land that on main."
       fi
+      return 0
+    fi
+    if [ -n "$walked" ]; then
+      echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but it cannot be released: ${why_not%.}."
       return 0
     fi
     # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow

@@ -492,6 +492,7 @@ out="$(qa_pick 0)"
 rm "$S/fake/img/boss-man-server_$(tagof "$C3")"
 out="$(qa_pick 0)"
 [ -z "$(field "$out" sha)" ] || fail "no other commit may stand in for the one QA passed, got: $out"
+case "$out" in refuse=*"QA passed ${C3:0:12}"*"images are not all published"*) ;; *) fail "a passed commit that cannot go fails the run and says why, got: $out" ;; esac
 
 # 17. BOS-5090, with the real docs and QA gates: QA walks X17, its pass lands, then a newer docs check is recorded. The
 # weekly run still releases X17. A walked commit no check covers is refused with advice about that commit.

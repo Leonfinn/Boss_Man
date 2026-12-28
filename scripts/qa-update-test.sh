@@ -10,6 +10,7 @@ set -euo pipefail
 die() { echo "qa-update-test: $*" >&2; exit 1; }
 if [ $# -lt 4 ] || [ $# -gt 5 ]; then die "usage: qa-update-test.sh <candidate-version> <candidate-files-folder> <previous-version> <this-machine's-address> [port]"; fi
 version="${1#v}" candidate="$2" previous="${3#v}" address="$4" port="${5:-8765}"
+address="${address,,}" # the updater lower-cases a host name before it looks it up in UPDATER_ALLOWED_HOSTS
 semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 [[ $version =~ $semver ]] || die "'$version' is not a version such as 0.1.0-beta.8"
 [[ $previous =~ $semver ]] || die "'$previous' is not a version such as 0.1.0-beta.7"
