@@ -4,6 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -11,8 +12,6 @@ afterEach(() => {
   window.location.hash = "";
   document.body.innerHTML = "";
 });
-
-const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 
 describe("BOS-4987: sidebar setup count follows a saved wizard step", () => {
   it("shows the new setup count after a step saves a purpose, before the 60 s poll", { timeout: 180_000 }, async () => {
@@ -31,39 +30,35 @@ describe("BOS-4987: sidebar setup count follows a saved wizard step", () => {
         { id: "merged", label: "First task finished", done: false },
       ];
     };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        const method = init?.method ?? "GET";
-        if (url === "/api/setup") return json({ needsSetup: false });
-        if (url === "/api/me") return json({ username: "leon" });
-        if (url === "/api/preferences") return json({ singleLetterKeys: true, pinnedPages: [], keyboardTipSeen: true });
-        if (url === "/api/companies" && method === "GET") return json([company()]);
-        if (url === "/api/companies/c1" && method === "PATCH") {
-          purpose = (JSON.parse(String(init!.body)) as { purpose?: string }).purpose ?? purpose;
-          return json(company());
-        }
-        if (url === "/api/setup-progress") return json({ dismissed: false, left: false, step: 1, companyId: "c1", work: "docs", firstMerge: null });
-        if (url === "/api/companies/c1/setup-checklist") return json(checklist());
-        if (url === "/api/companies/c1/projects") return json([project]);
-        if (url === "/api/companies/c1/grants") return json([]);
-        if (url === "/api/decisions") return json([]);
-        if (url === "/api/decisions/advised") return json([]);
-        if (url === "/api/decisions/with-team") return json([]);
-        if (url === "/api/decisions/closed-notices") return json([]);
-        if (url.startsWith("/api/decisions/tally")) return json({ open: 0, waiting: 0 });
-        if (url === "/api/runs") return json([]);
-        if (url === "/api/notifications") return json({ items: [], unread: 0 });
-        if (url === "/api/maintenance") return json({ on: false });
-        if (url === "/api/feedback/unprocessed") return json({});
-        if (url === "/api/companies/c1/merge-queue") return json({ waitingCount: 0 });
-        if (url === "/api/companies/c1/starter-team") return json({ purpose, roles: [], hired: false });
-        if (url === "/api/hold") return json({ paused: false });
-        if (url === "/api/kill-switch") return json({ paused: false });
-        throw new Error(`no stub for ${method} ${url}`);
-      }),
-    );
+    stubFetchByUrl({
+      "/api/setup": { needsSetup: false },
+      "/api/me": { username: "leon" },
+      "/api/preferences": { singleLetterKeys: true, pinnedPages: [], keyboardTipSeen: true },
+      "/api/companies": () => [company()],
+      // The step's save. Only a PATCH is expected here, so anything else is refused rather than answered.
+      "/api/companies/c1": (url: string, init?: RequestInit) => {
+        if (init?.method !== "PATCH") throw new Error(`no stub for ${init?.method ?? "GET"} ${url}`);
+        purpose = (JSON.parse(String(init.body)) as { purpose?: string }).purpose ?? purpose;
+        return company();
+      },
+      "/api/setup-progress": { dismissed: false, left: false, step: 1, companyId: "c1", work: "docs", firstMerge: null },
+      "/api/companies/c1/setup-checklist": () => checklist(),
+      "/api/companies/c1/projects": [project],
+      "/api/companies/c1/grants": [],
+      "/api/decisions": [],
+      "/api/decisions/advised": [],
+      "/api/decisions/with-team": [],
+      "/api/decisions/closed-notices": [],
+      "/api/decisions/tally": { open: 0, waiting: 0 },
+      "/api/runs": [],
+      "/api/notifications": { items: [], unread: 0 },
+      "/api/maintenance": { on: false },
+      "/api/feedback/unprocessed": {},
+      "/api/companies/c1/merge-queue": { waitingCount: 0 },
+      "/api/companies/c1/starter-team": () => ({ purpose, roles: [], hired: false }),
+      "/api/hold": { paused: false },
+      "/api/kill-switch": { paused: false },
+    });
     window.location.hash = "#/setup";
     render(<App />);
     await screen.findByRole("navigation", { name: "Main" }, { timeout: 90_000 });
