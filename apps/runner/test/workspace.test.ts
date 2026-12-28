@@ -731,6 +731,7 @@ describe("kept scratch per ticket (BOS-592)", () => {
 
     expect(await ws.release({ projectId: ids.project, ticketId: ids.a })).toEqual({ savedPatch: false });
     // Releasing it is not a write: the folder's quiet time still counts from the last one.
+    // test-lines-ok: compares two stored file times, not how long anything took
     expect(Math.abs(statSync(dir).mtimeMs - lastWrite.getTime())).toBeLessThan(2000);
     const soon = await ws.housekeeping(lastWrite.getTime() + RELEASED_SCRATCH_KEEP_MS - 1000);
     expect(soon.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
