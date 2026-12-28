@@ -58,6 +58,7 @@ export * from "./self-set-variable.js";
 export * from "./shell-file-write.js";
 export { ENV_PRINT_HINT, ENV_PRINT_RULE } from "./env-print.js";
 export * from "./inline-code.js";
+export * from "./unreadable-command.js";
 export * from "./devices.js";
 export * from "./shortcuts.js";
 export { SavedShortcut } from "./shortcut-shape.js";

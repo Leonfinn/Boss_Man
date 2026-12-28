@@ -28,6 +28,8 @@ export type Risk = {
   text: string;
   /** A top-level command written as plain words: no quotes, escapes, expansions or wrappers, so `text` is what runs. */
   plain: boolean;
+  /** True when Boss Man flagged this only because it couldn't read part or all of the command (BOS-5036). */
+  unreadable?: boolean;
 };
 
 // The old text patterns, kept as a second net under commandRisks (BOS-116): anything they caught is still caught.
@@ -987,6 +989,26 @@ const GIT_WORD_RE = /\bgit\b/gi;
 const BRANCH_DELETE_FLAG = /(?:^|\s)(?:-[dD]|--delete)\b/;
 const CODE_SECRETS_ENV = /\bprocess\s*(?:\.\s*env\b|\[\s*["']env["']\s*\])|\bos\s*\.\s*(?:environ\w*|getenv\w*)\b|\b(?:Deno|Bun)\s*\.\s*env\b|\bimport\.meta\.env\b|\bENV\s*\[|\$(?:_ENV\b|ENV\s*\{)|\b(?:(?=[A-Z0-9_]+\b)[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL|PRIVATE_KEY)|DATABASE_URL\b)/;
 const CODE_SECRETS_PATH = /\/run\/secrets\b|\.git-credentials\b|\.netrc\b|(?:^|[\s"'`(\[/])\.(?:ssh|aws)(?:\/|$|["'])|(?<![\w.])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s"'`),;:\]}])|\/environ\b|\/api\/secrets\b|\.config\/(?:gh|gcloud|hub)\b|\.docker\/config\.json\b|(?<![\w.])\.(?:npmrc|pgpass)\b|\.kube\/config\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i;
+
+// BOS-5036: fixed-name reads of BOSSMAN_SCRATCH or TMPDIR in inline code are not secret reads;
+// any other name, a computed key, or an alias/whole-env read stays a secret read.
+const SAFE_SCRATCH_ENV_READ = new RegExp(
+  [
+    String.raw`\b(?:process|Bun)\s*\.\s*env\s*(?:(?:\?\.\s*|\.\s*)(?:BOSSMAN_SCRATCH|TMPDIR)(?![\w$])|(?:\?\.\s*)?\[\s*(?:'(?:BOSSMAN_SCRATCH|TMPDIR)'|"(?:BOSSMAN_SCRATCH|TMPDIR)")\s*\])`,
+    String.raw`\bDeno\s*\.\s*env\s*\.\s*get\s*\(\s*(?:'(?:BOSSMAN_SCRATCH|TMPDIR)'|"(?:BOSSMAN_SCRATCH|TMPDIR)")\s*\)`,
+    String.raw`\bos\s*\.\s*environ\s*\[\s*(?:'(?:BOSSMAN_SCRATCH|TMPDIR)'|"(?:BOSSMAN_SCRATCH|TMPDIR)")\s*\]`,
+    String.raw`\bENV\s*\[\s*(?:'(?:BOSSMAN_SCRATCH|TMPDIR)'|"(?:BOSSMAN_SCRATCH|TMPDIR)")\s*\]`,
+    String.raw`\$ENV\s*\{\s*(?:'(?:BOSSMAN_SCRATCH|TMPDIR)'|"(?:BOSSMAN_SCRATCH|TMPDIR)"|(?:BOSSMAN_SCRATCH|TMPDIR))\s*\}`,
+  ].join("|"),
+  "g",
+);
+// Python os.environ.get("BOSSMAN_SCRATCH"[, default]) / os.getenv("BOSSMAN_SCRATCH"[, default]):
+// strip only the call head and fixed name so any default argument is still scanned for secret reads.
+const SAFE_PY_ENV_GET = /\bos\s*\.\s*(?:environ\s*\.\s*get|getenv)\s*\(\s*(?:'(?:BOSSMAN_SCRATCH|TMPDIR)'|"(?:BOSSMAN_SCRATCH|TMPDIR)")(?=\s*[,)])/g;
+
+function stripSafeScratchEnvReads(code: string): string {
+  return code.replace(SAFE_SCRATCH_ENV_READ, "__safe_env").replace(SAFE_PY_ENV_GET, "__safe_env(");
+}
 
 /**
  * Advances past git global options (`-C dir`, `-c k=v`, `--git-dir[= ]x`, `--work-tree[= ]x`)
@@ -2697,7 +2719,7 @@ function readCommand(
     // Every word of the command as one text: joined only when code can't be read on its own, as few commands need it (BOS-4917).
     let joined: string | null = null;
     const flat = (): string => (joined ??= top.cmds.flatMap((c) => [...c.words, ...c.stdin].map((w) => w.text)).join(" "));
-    if (top.unparsed) risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: whole, plain: false });
+    if (top.unparsed) risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: whole, plain: false, unreadable: true });
     // Words judged inside containers, where every position is tried: a cap keeps nested `docker exec` cheap.
     let containerWords = 0;
     // Package-runner commands being read a second way (BOS-4568): how deep in a chain of them, whether that limit or the one
@@ -2812,11 +2834,12 @@ function readCommand(
       }
     };
 
-    const add = (kind: Risk["kind"], why: string, words: Word[], plain: boolean) => risks.push({ kind, why, text: words.map((w) => w.text).join(" "), plain });
+    const add = (kind: Risk["kind"], why: string, words: Word[], plain: boolean, unreadable = false) =>
+      risks.push(unreadable ? { kind, why, text: words.map((w) => w.text).join(" "), plain, unreadable: true } : { kind, why, text: words.map((w) => w.text).join(" "), plain });
     const readScript = (script: string, depth: number, elsewhere?: boolean) => {
-      if (depth > MAX_DEPTH) return add("destroys", "commands nested too deeply to read", [], false);
+      if (depth > MAX_DEPTH) return add("destroys", "commands nested too deeply to read", [], false, true);
       const p = parse(script);
-      if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false);
+      if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false, true);
       if (p.unparsed) unread = true;
       collectVars(p.cmds);
       looseReads(p.loose);
@@ -2884,10 +2907,11 @@ function readCommand(
         };
         const isPlain = () => !cmd.nested && !wrapped && !bulk && allWords().every((x) => !x.dynamic && !x.quoted);
         const destroys = (why: string) => add("destroys", why, allWords(), isPlain());
+        const unreadable = (why: string) => add("destroys", why, allWords(), isPlain(), true);
         const pushes = (why: string) => add("pushes", why, allWords(), isPlain());
         // BOS-4027: $BOSSMAN_SCRATCH/<file> as the program runs a file in the ticket's scratch folder; still judge its basename below.
         const trustedScratchProgram = scratch && !cmd.elsewhere && safeScratchPath(first.text);
-        if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
+        if (first.dynamic && !trustedScratchProgram) return unreadable("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         let argsCache: Word[] | null = null;
         const getArgs = (): Word[] => {
@@ -2945,7 +2969,7 @@ function readCommand(
         const readStream = () => {
           if (cmd.procIn) return destroys("runs code made when it runs (< <( ))");
           for (const body of cmd.stdin) {
-            if (body.dynamic) return destroys("runs a script only known when it runs");
+            if (body.dynamic) return unreadable("runs a script only known when it runs");
             readScript(body.text, depth + 1, cmd.elsewhere);
           }
           if (!cmd.stdin.length && cmd.piped) destroys("runs commands piped into it");
@@ -3006,7 +3030,7 @@ function readCommand(
             for (const x of envPrefix) envChars += x.text.length + 1;
             const chars = readingDepth >= 11 ? 0 : envChars + tailChars(tail);
             if (readingDepth >= 11 || rereadChars + chars > MAX_REREAD_CHARS) {
-              if (!readingsCut) destroys("commands nested too deeply to read");
+              if (!readingsCut) unreadable("commands nested too deeply to read");
               readingsCut = true;
               unfinished++;
               return goOnWith(extraOnly || i > 0 ? undefined : todo[0]);
@@ -3029,7 +3053,7 @@ function readCommand(
         const compose = (words: Word[], name: string) => {
           const cw = afterOptions(words, ["-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--ansi", "--progress", "--parallel"]);
           const verb = cw[0];
-          if (verb?.dynamic) return destroys(`runs a ${name} command only known when it runs`);
+          if (verb?.dynamic) return unreadable(`runs a ${name} command only known when it runs`);
           if (verb?.text === "rm") destroys(`removes containers (${name} rm)`);
           if (verb?.text === "down" && cw.slice(1).some((o) => shortHas(o.text, "v") || longOf(o.text, ["volumes", "rmi"]) || mayBeOption(o))) destroys(`deletes the project's volumes or images (${name} down)`);
           const runAt = words.findIndex((x) => x.text === "exec" || x.text === "run");
@@ -3128,7 +3152,7 @@ function readCommand(
           if (call >= 0) {
             const a = w[call]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : w[call + 1];
-            if (script?.dynamic) return destroys("runs a script only known when it runs");
+            if (script?.dynamic) return unreadable("runs a script only known when it runs");
             const key = [wordId(a), depth, !!cmd.elsewhere, scriptEnv.length, roots, scratch].join("/");
             if (script && !scriptsRead.has(key)) readScript(script.text, depth + 1, cmd.elsewhere);
             scriptsRead.add(key);
@@ -3148,7 +3172,7 @@ function readCommand(
         if (prog === "entr" && args.some((a) => /^-[a-zA-Z]*s/.test(a.text))) {
           // entr -s 'cmd' hands its one argument to a shell.
           const script = afterOptions(args)[0];
-          if (script?.dynamic) return destroys("runs a script only known when it runs");
+          if (script?.dynamic) return unreadable("runs a script only known when it runs");
           return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
         }
         if (prog === "bwrap") {
@@ -3229,29 +3253,29 @@ function readCommand(
           if (at >= 0) {
             const a = args[at]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : args[at + 1];
-            if (script?.dynamic) return destroys("runs a script only known when it runs");
+            if (script?.dynamic) return unreadable("runs a script only known when it runs");
             return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
           }
-          if (args.some(mayBeOption)) return destroys("may be given a script by an option only known when it runs");
+          if (args.some(mayBeOption)) return unreadable("may be given a script by an option only known when it runs");
           w = scriptOption(args);
           wFrom = 0;
           wrapped = true;
           continue;
         }
         if (prog === "trap") {
-          if (args[0]?.dynamic) return destroys("runs a script only known when it runs");
+          if (args[0]?.dynamic) return unreadable("runs a script only known when it runs");
           return args[0] && !args[0].text.startsWith("-") ? readScript(args[0].text, depth + 1, cmd.elsewhere) : undefined;
         }
         if (prog === "ssh") {
           const remote = afterOptions(args, SSH_VALUED).slice(1);
-          if (remote.some((a) => a.dynamic)) return destroys("runs a remote command only known when it runs");
+          if (remote.some((a) => a.dynamic)) return unreadable("runs a remote command only known when it runs");
           return remote.length ? readScript(remote.map((a) => a.text).join(" "), depth + 1, true) : undefined;
         }
         if (prog === "rimraf") return destroys("deletes folders (rimraf)");
         if (prog === "rsync") {
           if (args.some((a) => /^--(del|delete[\w-]*|remove-source-files)(=|$)/.test(a.text))) return destroys("deletes files (rsync --delete)");
           // rsync reads options after its paths too, so any word can be the --delete.
-          if (args.some(mayBeOption)) return destroys("rsync with an option only known when it runs");
+          if (args.some(mayBeOption)) return unreadable("rsync with an option only known when it runs");
           return;
         }
         if (prog === "tar") {
@@ -3299,13 +3323,13 @@ function readCommand(
             return !!joinedC && safeScratchPath(joinedC[1]!, true);
           };
           if ((args[0] && bundled(args[0].text)) || args.some((a) => run(a.text) || dashed(a.text))) return destroys("runs a command while it archives (tar --to-command)");
-          if (args.some((a, i) => mayBeOption(a) && !(valued(i) && !a.split && !a.many) && !scratchDirArg(a, i))) return destroys("tar with an option only known when it runs");
+          if (args.some((a, i) => mayBeOption(a) && !(valued(i) && !a.split && !a.many) && !scratchDirArg(a, i))) return unreadable("tar with an option only known when it runs");
           return;
         }
         if (prog === "zip") {
           if (args.some((a) => /^-[a-zA-Z]*m/.test(a.text) || longOf(a.text, ["move"]))) return destroys("deletes the files it archives (zip -m)");
           // zip reads options after its paths too, like rsync.
-          if (args.some(mayBeOption)) return destroys("zip with an option only known when it runs");
+          if (args.some(mayBeOption)) return unreadable("zip with an option only known when it runs");
           return;
         }
 
@@ -3314,7 +3338,7 @@ function readCommand(
           for (const a of args) {
             const t = a.text;
             if (t === "--") break;
-            if (mayBeOption(a)) return destroys("rm with an option only known when it runs");
+            if (mayBeOption(a)) return unreadable("rm with an option only known when it runs");
             // GNU rm accepts any unambiguous start of a long option: --rec is --recursive.
             if (t.startsWith("--") ? longOf(t, ["recursive", "force", "no-preserve-root"]) : /^-[a-zA-Z]*[rRf]/.test(t)) return destroys("deletes folders or forces deletes (rm -r/-f)");
           }
@@ -3341,7 +3365,7 @@ function readCommand(
             // BOS-4667: "$BOSSMAN_SCRATCH" or $BOSSMAN_SCRATCH/<path> expands to one absolute path with no spaces (the
             // runner sets it, and `scratch` guarantees it wasn't changed or IFS-split), so it is a path, never an option.
             const scratchPath = scratch && !cmd.elsewhere && !a.many && scratchRootOrPath(a.text);
-            if (mayBeOption(a) && !value && !scratchPath) return destroys("find with an option only known when it runs");
+            if (mayBeOption(a) && !value && !scratchPath) return unreadable("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
               // From here on, not from the first word: a find can hold thousands of these.
               let end = i + 1;
@@ -3419,9 +3443,9 @@ function readCommand(
             const value = envValues.get(n);
             applySet(`${key.text}=${value?.text ?? ""}`, key.dynamic || !!value?.dynamic);
           }
-          if (configError) return destroys(configError);
+          if (configError) return unreadable(configError);
           const rest = afterOptions(args, valued);
-          if (rest[0]?.dynamic) return destroys("runs a git command only known when it runs");
+          if (rest[0]?.dynamic) return unreadable("runs a git command only known when it runs");
           const sub = rest[0]?.text;
           // An alias set with -c is read with the words given after it: `!rm` + ` -rf x` runs `rm -rf x`; `push` + ` -f` is git push -f.
           // The -c is dropped, so the alias isn't expanded twice. (Aliases already in the repo's config can't be seen.)
@@ -3536,7 +3560,7 @@ function readCommand(
           const rest = afterOptions(args, prog === "nerdctl" || prog === "finch" ? NERDCTL_VALUED : DOCKER_VALUED);
           const [a, b] = [rest[0]?.text, afterOptions(rest.slice(1))[0]?.text];
           const group = /^(system|volume|container|image|network|builder)$/.test(a ?? "");
-          if (rest[0]?.dynamic || (group && afterOptions(rest.slice(1))[0]?.dynamic)) return destroys(`runs a ${prog} command only known when it runs`);
+          if (rest[0]?.dynamic || (group && afterOptions(rest.slice(1))[0]?.dynamic)) return unreadable(`runs a ${prog} command only known when it runs`);
           if (a === "rm" || a === "rmi" || (/^(system|volume|container|image|network|builder)$/.test(a ?? "") && (b === "prune" || b === "rm"))) destroys(`removes containers, images or volumes (${prog} ${a})`);
           if (a === "push" || (a === "image" && b === "push")) pushes(`publishes an image (${prog} push)`);
           if (a === "compose") return compose(rest.slice(1), `${prog} compose`);
@@ -3551,7 +3575,7 @@ function readCommand(
         // oc is OpenShift's kubectl: the same verbs, plus `oc rsh pod cmd` (BOS-4034).
         if (prog === "kubectl" || prog === "oc") {
           const cmdWords = afterOptions(args, KUBE_VALUED);
-          if (cmdWords[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          if (cmdWords[0]?.dynamic) return unreadable(`runs a ${prog} command only known when it runs`);
           const at = args.findIndex((a) => a.text === "exec" || a.text === "delete" || (prog === "oc" && a.text === "rsh"));
           if (args[at]?.text === "delete") return destroys(`deletes cluster resources (${prog} delete)`);
           // BOS-571: --prune deletes what the manifests no longer list; replace --force deletes and recreates an object.
@@ -3573,7 +3597,7 @@ function readCommand(
         // lxc/incus/crictl `exec`, and lxc-attach/lxc-execute (`lxc-attach -n c -- cmd`): the command runs in the
         // container, judged with `inside` like docker exec (BOS-4034).
         if (Object.hasOwn(EXEC_TOOLS, prog)) {
-          if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return unreadable(`runs a ${prog} command only known when it runs`);
           const at = args.findIndex((a) => a.text === "exec");
           if (at >= 0) {
             showsInside("lxc", args.slice(at + 1));
@@ -3592,7 +3616,7 @@ function readCommand(
         // Other tools that sync a folder to cloud storage and delete what the source lacks (BOS-1064).
         if (prog === "rclone" || prog === "azcopy" || prog === "mc" || prog === "s3cmd") {
           const verb = afterOptions(args)[0];
-          if (verb?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          if (verb?.dynamic) return unreadable(`runs a ${prog} command only known when it runs`);
           const v = verb?.text ?? "";
           const delOpt = args.some((a) => /^--(delete|remove|purge)/.test(a.text) || mayBeOption(a));
           if (prog === "rclone" && /^(sync|delete|deletefile|purge|rmdirs|move|moveto|cleanup|dedupe|bisync)$/.test(v)) return destroys(`deletes in the cloud (rclone ${v})`);
@@ -3604,7 +3628,7 @@ function readCommand(
         if (prog === "terraform" || prog === "tofu" || prog === "terragrunt") {
           // terragrunt passes its verb to terraform/tofu, behind options and wrappers like run-all, --all and `run --`.
           if (prog === "terragrunt") {
-            if (args.some((a) => a.dynamic)) return destroys("runs a terragrunt command only known when it runs");
+            if (args.some((a) => a.dynamic)) return unreadable("runs a terragrunt command only known when it runs");
             const names = args.map((a) => a.text);
             if (names.includes("destroy")) return destroys("destroys the infrastructure it manages (terragrunt destroy)");
             if (names.includes("state") && names.includes("push")) return destroys("overwrites the stored infrastructure state (terragrunt state push)");
@@ -3614,18 +3638,18 @@ function readCommand(
           // terraform destroy, and apply/plan -destroy, delete the infrastructure the state describes (BOS-571).
           const cmdWords = afterOptions(args, ["-chdir", "-var", "-var-file", "--var", "--var-file"]);
           const verb = cmdWords[0];
-          if (verb?.dynamic) return destroys("runs a terraform command only known when it runs");
+          if (verb?.dynamic) return unreadable("runs a terraform command only known when it runs");
           if (verb?.text === "destroy") return destroys("destroys the infrastructure it manages (terraform destroy)");
           if (verb?.text === "apply" && args.some((a) => /^-{1,2}destroy(=true)?$/.test(a.text))) return destroys("destroys the infrastructure it manages (terraform apply -destroy)");
           // BOS-856: -replace destroys and recreates a resource. An unquoted $FLAGS (or a -… word holding one) may
           // become -destroy or -replace; a quoted "$PLAN" stays one plan-file operand, so it is left alone.
           if (verb?.text === "apply" && args.some((a) => /^-{1,2}replace(=|$)/.test(a.text))) return destroys("destroys and recreates resources (terraform apply -replace)");
-          if (verb?.text === "apply" && cmdWords.slice(1).some((a) => a.dynamic && (a.split || a.text.startsWith("-")))) return destroys("terraform apply with an option only known when it runs");
+          if (verb?.text === "apply" && cmdWords.slice(1).some((a) => a.dynamic && (a.split || a.text.startsWith("-")))) return unreadable("terraform apply with an option only known when it runs");
           // BOS-856: state rm makes terraform forget resources (a later apply recreates them beside the old ones), and
           // workspace delete drops a workspace's state. state push overwrites the remote state with a local file, with
           // -force even when the lineage or serial is older (BOS-1061).
           const sub = verb?.text === "state" || verb?.text === "workspace" ? afterOptions(cmdWords.slice(1))[0] : undefined;
-          if (sub?.dynamic) return destroys(`runs a terraform ${verb!.text} command only known when it runs`);
+          if (sub?.dynamic) return unreadable(`runs a terraform ${verb!.text} command only known when it runs`);
           if (verb?.text === "state" && sub?.text === "rm") return destroys("makes terraform forget resources (terraform state rm)");
           if (verb?.text === "state" && sub?.text === "push") return destroys("overwrites the stored infrastructure state (terraform state push)");
           if (verb?.text === "workspace" && sub?.text === "delete") return destroys("deletes a workspace's state (terraform workspace delete)");
@@ -3636,12 +3660,12 @@ function readCommand(
           const rest = afterOptions(args, ["-C", "--cwd", "--stack", "-s", "--color", "-v", "--verbose"]);
           const at = rest.findIndex((a) => !a.text.startsWith("-"));
           const verb = rest[at];
-          if (verb?.dynamic) return destroys("runs a pulumi command only known when it runs");
+          if (verb?.dynamic) return unreadable("runs a pulumi command only known when it runs");
           if (verb?.text === "destroy" || verb?.text === "down" || verb?.text === "dn") return destroys("destroys the infrastructure it manages (pulumi destroy)");
           // BOS-856: stack rm (alias of stack remove) deletes a stack's state and history; state delete (now state
           // remove) drops resources from the state, so pulumi no longer manages them.
           const sub = verb?.text === "stack" || verb?.text === "state" ? afterOptions(rest.slice(at + 1), ["-s", "--stack"])[0] : undefined;
-          if (sub?.dynamic) return destroys(`runs a pulumi ${verb!.text} command only known when it runs`);
+          if (sub?.dynamic) return unreadable(`runs a pulumi ${verb!.text} command only known when it runs`);
           if (verb?.text === "stack" && (sub?.text === "rm" || sub?.text === "remove")) return destroys("deletes a stack and its state (pulumi stack rm)");
           if (verb?.text === "state" && (sub?.text === "delete" || sub?.text === "remove")) return destroys("drops resources from the stack's state (pulumi state delete)");
           return;
@@ -3649,14 +3673,14 @@ function readCommand(
         if (prog === "helm") {
           // uninstall (and its aliases del, delete, un) deletes the release's resources (BOS-571).
           const verb = afterOptions(args, ["-n", "--namespace", "--kube-context", "--kubeconfig"]).find((a) => !a.text.startsWith("-"));
-          if (verb?.dynamic) return destroys("runs a helm command only known when it runs");
+          if (verb?.dynamic) return unreadable("runs a helm command only known when it runs");
           if (verb && ["uninstall", "del", "delete", "un"].includes(verb.text)) return destroys("deletes a release's resources (helm uninstall)");
           return;
         }
         if (prog === "gcloud") {
           // gcloud GROUP … delete: strip the global options and look for `delete` among the command's own words (BOS-571).
           const words = gcloudWords(args);
-          if (words.some((a) => a.dynamic)) return destroys("runs a gcloud command only known when it runs");
+          if (words.some((a) => a.dynamic)) return unreadable("runs a gcloud command only known when it runs");
           // A bare `delete` anywhere (even where an option was thought to take it as a value) is never a value in
           // gcloud, so flag it: a wrong entry in the value list can then only over-flag, never miss a delete.
           // `rm` is gcloud storage's delete (BOS-856).
@@ -3674,7 +3698,7 @@ function readCommand(
           // rb is left alone: gsutil only removes an empty bucket.
           const cmdWords = afterOptions(args, ["-h", "-o", "-u", "-i"]);
           const verb = cmdWords[0];
-          if (verb?.dynamic) return destroys("runs a gsutil command only known when it runs");
+          if (verb?.dynamic) return unreadable("runs a gsutil command only known when it runs");
           if (verb && ["rm", "del", "delete", "remove"].includes(verb.text)) return destroys("deletes in the cloud (gsutil rm)");
           if (verb?.text === "mv") return destroys("removes the source after copying (gsutil mv)");
           // gsutil rsync -d deletes destination objects the source doesn't have (BOS-856, BOS-1064); -d may sit in a cluster (-dr, -mdr).
@@ -3685,7 +3709,7 @@ function readCommand(
           // az GROUP … delete: same shape as gcloud (BOS-571). BOS-856 adds the other delete-* verbs (delete-batch),
           // purge (a soft-deleted key vault or secret, gone for good) and az storage remove.
           const words = gcloudWords(args);
-          if (words.some((a) => a.dynamic)) return destroys("runs an az command only known when it runs");
+          if (words.some((a) => a.dynamic)) return unreadable("runs an az command only known when it runs");
           // Any delete-* among the command's words, but only exact verbs anywhere else, so a value such as
           // `-n delete-me` after an option this list doesn't know doesn't raise a card.
           if (words.some((a) => /^(delete(-|$)|purge$)/.test(a.text)) || args.some((a) => !a.dynamic && /^(delete|delete-batch|purge)$/.test(a.text))) return destroys("deletes cloud resources (az … delete)");
@@ -3712,12 +3736,12 @@ function readCommand(
           const cmdWords = afterOptions(args, AWS_VALUED);
           const service = cmdWords[0];
           const op = afterOptions(cmdWords.slice(1), AWS_VALUED)[0];
-          if (service?.dynamic || op?.dynamic) return destroys("runs an aws command only known when it runs");
+          if (service?.dynamic || op?.dynamic) return unreadable("runs an aws command only known when it runs");
           const has = (o: string) => cmdWords.some((x) => x.text === o);
           // An S3 object delete can't be undone unless the bucket keeps versions, so every `s3 rm` goes to the owner.
           // s3 mv copies, then deletes the source object (BOS-1061).
           if (service?.text === "s3" && (op?.text === "rm" || op?.text === "mv" || (op?.text === "rb" && has("--force")) || (op?.text === "sync" && has("--delete")))) return destroys(`deletes in the cloud (aws s3 ${op.text})`);
-          if (service?.text === "s3" && /^(rb|sync)$/.test(op?.text ?? "") && cmdWords.some(mayBeOption)) return destroys("aws s3 with an option only known when it runs");
+          if (service?.text === "s3" && /^(rb|sync)$/.test(op?.text ?? "") && cmdWords.some(mayBeOption)) return unreadable("aws s3 with an option only known when it runs");
           if (op && /^(delete|terminate)-/.test(op.text)) return destroys(`deletes in the cloud (aws ${service!.text} ${op.text})`);
           return;
         }
@@ -3725,7 +3749,7 @@ function readCommand(
           const words = afterOptions(args, ["-R", "--repo", "--hostname"]);
           const group = words[0];
           const op = afterOptions(words.slice(1), ["-R", "--repo"])[0];
-          if (group?.dynamic || op?.dynamic) return destroys("runs a gh command only known when it runs");
+          if (group?.dynamic || op?.dynamic) return unreadable("runs a gh command only known when it runs");
           // gh repo delete, gh release delete(-asset), gh gist delete, gh secret delete…
           if (op && /^delete(-|$)/.test(op.text)) return destroys(`deletes on GitHub (gh ${group!.text} ${op.text})`);
           if (group?.text === "api") {
@@ -3788,14 +3812,14 @@ function readCommand(
         }
         if (prog === "redis-cli") {
           const op = afterOptions(args, REDIS_VALUED)[0];
-          if (op?.dynamic) return destroys("runs a redis command only known when it runs");
+          if (op?.dynamic) return unreadable("runs a redis command only known when it runs");
           const piped = !op && !cmd.stdin.length && (cmd.piped || cmd.procIn);
           const text = piped || cmd.stdin.some((a) => a.dynamic) ? flat() : [...args, ...cmd.stdin].map((a) => a.text).join(" ");
           if (/\bflush(all|db)\b/i.test(text)) return destroys("empties a redis database (FLUSHALL/FLUSHDB)");
           return;
         }
         if ((prog === "zfs" || prog === "zpool") && args.some((a) => a.text === "destroy")) return destroys(`destroys a dataset or pool (${prog} destroy)`);
-        if ((prog === "zfs" || prog === "zpool") && afterOptions(args)[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+        if ((prog === "zfs" || prog === "zpool") && afterOptions(args)[0]?.dynamic) return unreadable(`runs a ${prog} command only known when it runs`);
         if (/^(npm|pnpm|yarn)$/.test(prog) && args.some((a) => a.text === "publish")) return pushes(`publishes a package (${prog} publish)`);
 
         if (prog === "sed") {
@@ -3911,11 +3935,12 @@ function readCommand(
           const script = args[i];
           if (inline) {
             if (!script) return;
-            if (script.dynamic) return destroys("runs a script only known when it runs");
+            if (script.dynamic) return unreadable("runs a script only known when it runs");
             return readScript(script.text, depth + 1, cmd.elsewhere);
           }
+          if (script && PROC_SUB.test(script.text)) return destroys("runs code made when it runs (<( ))");
           // x=-c; bash $x 'rm -rf /x'
-          if (unknownMode(args, roots)) return destroys("runs a shell whose options are only known when it runs");
+          if (unknownMode(args, roots)) return unreadable("runs a shell whose options are only known when it runs");
           if (script && streamed(script)) return;
           if (script && !stdin) return; // runs a script file (see the shortcut at the top)
           return readStream();
@@ -3927,7 +3952,7 @@ function readCommand(
           return; // otherwise a script file (see the shortcut at the top)
         }
         if (prog === "eval") {
-          if (args.some((a) => a.dynamic)) return destroys("runs text only known when it runs (eval)");
+          if (args.some((a) => a.dynamic)) return unreadable("runs text only known when it runs (eval)");
           return readScript(args.map((a) => a.text).join(" "), depth + 1, cmd.elsewhere);
         }
         if (prog === "alias") {
@@ -3944,8 +3969,9 @@ function readCommand(
             const found = (check: (code: string) => boolean) => check(text) || (spelled !== text && check(spelled));
             if (found((t) => CODE_PUSHES.test(t) || hasInlineGitPush(t))) { pushes(`runs ${prog} code that pushes or publishes`); return true; }
             if (found((t) => CODE_BRANCH_DELETE_ARGV.test(t) || hasInlineBranchDelete(t))) { destroys(`runs ${prog} code that deletes a git branch`); return true; }
-            if (found((t) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog))) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
-            if (isEvalInline && hasDynamicInlineCode(prog, args)) { destroys(`runs ${prog} code only known when it runs`); return true; }
+            const hasSecret = (t: string) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog);
+            const rawSecret = found(hasSecret);
+            if (rawSecret && found((t) => hasSecret(stripSafeScratchEnvReads(t)))) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
             if (isJsInlineProgram(prog) && hasDynamicJsImport(text)) { destroys(`runs ${prog} code that loads a dynamic module`); return true; }
             if (found((t) => hasHiddenInlineExecution(prog, t))) { destroys(`runs ${prog} code that hides what it runs`); return true; }
             if (writesOutsideInline(prog, text)) { destroys(`runs ${prog} code that writes outside its checkout or /tmp`); return true; }
@@ -3957,6 +3983,18 @@ function readCommand(
                 return true;
               }
               destroys(`runs ${prog} code that deletes files or hides what it runs`);
+              return true;
+            }
+            // Checked after readable deletes/pushes/secrets/hidden execution so `node -e "fs.rmSync('$D')"` keeps its owner card (BOS-5036).
+            if (isEvalInline && hasDynamicInlineCode(prog, args)) { unreadable(`runs ${prog} code only known when it runs`); return true; }
+            // BOS-5036: fixed-name reads of only BOSSMAN_SCRATCH or TMPDIR get the BOS-4329 inline-code refusal, never an allow.
+            if (rawSecret) {
+              const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isEvalInline || (!cmd.piped && cmd.stdin.length > 0));
+              if (canBeBenignInline) {
+                destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
+                return true;
+              }
+              destroys(`runs ${prog} code that reads secrets or environment values`);
               return true;
             }
             return false;
@@ -3978,7 +4016,7 @@ function readCommand(
               checkInlineCode(text, hasDynamic, true, hasLoaderFlag);
               return;
             }
-            if (tsParsed.dynamicOption) return destroys(`runs ${prog} with options only known when they run`);
+            if (tsParsed.dynamicOption) return unreadable(`runs ${prog} with options only known when they run`);
             const scriptWord = tsParsed.scriptIndex >= 0 ? args[tsParsed.scriptIndex] : undefined;
             if (scriptWord && PROC_SUB.test(scriptWord.text)) return destroys(`runs ${prog} code made when it runs (<( ))`);
             const readsStream = !scriptWord || STREAM_PATH.test(scriptWord.text);
@@ -3992,13 +4030,12 @@ function readCommand(
           }
 
           const isInline = prog.endsWith("awk") ? !args.some((a) => /^-[a-zA-Z]*f/.test(a.text)) : opts.some((a) => inline.test(a.text));
-          // x=-c; python3 $x '…'
-          if (!isInline && unknownMode(args, roots)) return destroys(`runs ${prog} with options only known when they run`);
           // BOS-393: python3 /dev/stdin <<< '…' or python3 <(curl …) reads its code from the input stream or from code
-          // made when it runs. Any such word counts, since which word is the script can't be told for every
-          // interpreter: `python3 x.py <(git log)` asks needlessly.
+          // made when it runs. Check <( ) before unknownMode so process substitution is never downgraded to unreadable (BOS-5036).
           const stream = isInline ? undefined : args.find((a) => PROC_SUB.test(a.text) || STREAM_PATH.test(a.text));
           if (stream && PROC_SUB.test(stream.text)) return destroys(`runs ${prog} code made when it runs (<( ))`);
+          // x=-c; python3 $x '…'
+          if (!isInline && unknownMode(args, roots)) return unreadable(`runs ${prog} with options only known when they run`);
           const reads = isInline || !!stream || !args.some((a) => !a.text.startsWith("-"));
           if (!reads) return; // runs a script file
           if (!isInline && cmd.procIn) return destroys(`runs ${prog} code made when it runs (< <( ))`);
@@ -4016,13 +4053,13 @@ function readCommand(
       unfinished++;
       const tail = wFrom ? w.slice(wFrom) : w;
       if (wFrom) work.wordsCopied += tail.length;
-      add("destroys", "too many wrapping programs to read", tail, false);
+      add("destroys", "too many wrapping programs to read", tail, false, true);
     }
 
     judgeList(top.cmds, 0, false);
   } catch {
     unread = true;
-    risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false });
+    risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false, unreadable: true });
   }
   return { risks, printsEnv: printsEnv && !unread, rereadChars, work };
 }
