@@ -5,11 +5,11 @@ seoTitle: Known issues in Boss Man: beta limits
 description: What still does not work as you might expect in Boss Man's beta, who each known issue affects, and what you can do about it.
 group: Questions
 order: 20
-checked: 2026-12-19
+checked: 2026-12-28
 lead: The problems we know about in Boss Man's beta, and what you can do about each one.
 ---
 
-Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and changes often. If you meet a problem that is not listed here, [tell us on GitHub](@repo/issues).
+Checked against Boss Man's code on 28 December 2026. Boss Man is in beta and changes often. If you meet a problem that is not listed here, [tell us on GitHub](@repo/issues).
 
 ## Only one person can log in
 
@@ -45,6 +45,14 @@ Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and cha
 - Do this about once a week as well, for new Claude Code releases.
 
 See [How updates work](/guides/how-updates-work).
+
+## Ready-made images installs from 0.1.0-beta.5, beta.6 or beta.7: the Install button cannot work until you paste one block
+
+**What you see:** you press **Install** on **Settings → Server and runner → Updates**, and after about ten seconds it stops and says "no answer in time", that the updater cannot reach GitHub, that its list of trusted signers is out of date, or that it could not write a temporary file. Your server stays on the version it had.
+
+**Who it affects:** installs made from the ready-made images, using 0.1.0-beta.5, beta.6 or beta.7. Installs built from source are not affected, and installs made from 0.1.0-beta.8 or later have the fix.
+
+**What to do:** follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). You paste one block, once. It was run on plain Linux x86_64 (Debian 12) and 64-bit ARM (a Raspberry Pi 4, Debian 13) on 26 December 2026; 0.1.0-beta.7, TrueNAS and Proxmox are not yet confirmed.
 
 ## Agents cannot reach other machines on your home network until you open them
 
