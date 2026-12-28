@@ -73,6 +73,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   scratch: "a card dedupe key, not a setting (BOS-4051)",
   "opencode-db-cap": "a card dedupe key, not a setting",
   "opencode-prune-fail": "a card dedupe key, not a setting",
+  "opencode-total-over": "a card dedupe key, not a setting (BOS-4776)",
   "queue-growing": "a stuck-work ledger expectation key, not a setting",
   "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
   "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",

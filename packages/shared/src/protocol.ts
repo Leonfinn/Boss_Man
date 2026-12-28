@@ -217,6 +217,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
         z.object({
           /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
           agentId: z.string().max(120).nullable(),
+          /** Real disk bytes used by the database and its WAL (allocated blocks), so figures match `df` and the total-limit clean-up (BOS-4776). */
           bytes: z.number().nonnegative(),
           /** BOS-3475: empty pages inside the file (freelist_count * page_size); absent from an older runner. */
           freeBytes: z.number().nonnegative().optional(),
@@ -230,6 +231,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
       )
       .max(200)
       .optional(),
+    /** BOS-4776: the runner's effective combined OpenCode database limit in bytes (0 = off); absent from an older runner. */
+    opencodeTotalMaxBytes: z.number().nonnegative().optional(),
+    /** BOS-4776: true when the runner's latest full clean-up pass finished with no deferred opencode work, so a total over the limit means trimming could not get it under; absent from an older runner. */
+    opencodeTotalSettled: z.boolean().optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),
@@ -270,6 +275,8 @@ export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "ty
 export type OpencodeDatabaseReport = NonNullable<DiskReport["opencodeDatabases"]>[number];
 /** BOS-4049: per-database OpenCode session DB ceiling (10 GB). Prune trims oldest idle sessions above this and the server alerts the owner. */
 export const OPENCODE_DB_MAX_BYTES = 10 * 1024 ** 3;
+/** BOS-4776: the combined ceiling for all OpenCode session databases on one runner (the 10 GB per-database cap still applies too). */
+export const OPENCODE_TOTAL_MAX_BYTES = 35 * 1024 ** 3;
 
 export const JournalEntry = z.object({ seq: z.number().int().positive(), at: z.string(), event: RunnerEvent });
 export type JournalEntry = z.infer<typeof JournalEntry>;
