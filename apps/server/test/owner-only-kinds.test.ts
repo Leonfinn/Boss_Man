@@ -22,6 +22,7 @@ const ALERTS: Partial<Record<AlertKind, Reason | null>> = {
   server_freezes: "host step",
   runner_memory_over: "host step",
   google_signin: "secret",
+  chatgpt_signin: "secret",
   google_agy_stopped_owner: null,
   idle_slots_owner: null,
   daily_backup_stale: "host step",
@@ -109,7 +110,8 @@ const DIRECT_INSERTS: Listed = [
   ["services/decisions.ts raise", "per card"],
   // `store.insert(entry)` writes the permission log; what it writes to can't be read from the call.
   ["services/permission-log.ts decision", "not a card"],
-  ...Array<Listed[number]>(5).fill(["services/disk.ts onReport", "host step"]),
+  // Disk cap, low host disk, scratch-total, OpenCode over-cap, prune-failure and combined total-over cards: each warns about host disk use and names the runner settings to change.
+  ...Array<Listed[number]>(6).fill(["services/disk.ts onReport", "host step"]),
   // The repeated-failure and review-loop fallbacks (null) and the account-limit one: used only with no alert ladder.
   ["services/loop-guards.ts failure", "secret"],
   ["services/loop-guards.ts failure", null],
@@ -128,6 +130,7 @@ const OWNER_STARTS: string[] = [
   "app.ts google_agy_stopped_owner",
   "app.ts google_signin",
   "services/account-used-up.ts account_used_up_owner",
+  "services/chatgpt-signin.ts chatgpt_signin",
   "services/daily-backup.ts daily_backup_stale",
   "services/host-warnings.ts host_warning_owner",
   "services/idle-slots-alert.ts idle_slots_owner",

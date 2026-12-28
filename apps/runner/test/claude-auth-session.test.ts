@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
+import { standingFilesReviewed } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { SessionManager } from "../src/session-manager.js";
 
@@ -323,6 +324,9 @@ async function runSession(opts: {
     adapterBins: { claude: adapter },
     baseEnv: { PATH: process.env.PATH, HOME: root, NO_PROXY: "127.0.0.1,localhost", ...(opts.extraBaseEnv ?? {}) },
     resolveEnv: async () => ({ NO_PROXY: "127.0.0.1,localhost", ...opts.secrets }),
+    // BOS-4417: keep the fixture's `.claude/settings.json` in place across run-start reset so the stand-in adapter
+    // exercises PreToolUse hooks and the hostile SessionStart race (defense-in-depth).
+    reviewed: standingFilesReviewed(cwd),
     ...(opts.fenced ? { fence: { level: fenceLevel, agentsRoot: path.join(root, "agents") } } : {}),
     emit: (e) => {
       events.push(e);

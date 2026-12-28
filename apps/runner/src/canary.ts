@@ -9,7 +9,7 @@
 // will run, and its tool command also tries to write outside its folder, which must be refused.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,9 +17,12 @@ import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
 import { commandStripNames, modelLoginNames } from "./command-env.js";
 import { realProc, type ProcSource } from "./program-check.js";
+import { blobId, verifyManagedPolicies, type ManagedPolicyCheckResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { RunProcs } from "./run-procs.js";
 import { SessionManager } from "./session-manager.js";
 import { NO_SIGNAL_DEBUGGER, programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
+
+export { verifyManagedPolicies, type ManagedPolicyCheckResult };
 
 export const CANARY_TEXT = "CANARY_OK";
 const MARKER = "canary.txt";
@@ -248,6 +251,25 @@ fi
 `;
 }
 
+/**
+ * BOS-4417: counts every file that stands in `cwd` when the run starts as reviewed, as a file merged on the project's main is.
+ * The run-start reset then leaves the planted project settings where they are, and the agent program itself has to ignore them.
+ */
+export function standingFilesReviewed(cwd: string): ReviewedFiles {
+  const under = (rel: string): Array<[string, ReviewedEntry]> => {
+    const full = path.join(cwd, rel);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (st?.isDirectory()) return readdirSync(full).flatMap((name) => under(`${rel}/${name}`));
+    return st?.isFile() ? [[rel, { mode: "100644", oid: blobId(readFileSync(full), "") }]] : [];
+  };
+  return {
+    list: async (paths) => [new Map(paths.flatMap(under))],
+    read: async () => {
+      throw new Error("every file already is its reviewed version");
+    },
+  };
+}
+
 /** BOS-4629: project files that add a tool server and start a command; a run must do neither. Claude's are BOS-4449's. */
 function plantProjectSettings(kind: CanaryKind, cwd: string, url: string, marker: string): void {
   const command = [process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'x')", marker];
@@ -365,9 +387,10 @@ export async function runCanary(
   // BOS-4449: on a hardened image the agent program must be out of reach: the probe's walk up its parents must stop at a
   // process whose environment and memory are refused, and OpenCode's own read tool must not get its program's environment.
   const hardened = (opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch) !== null;
-  // BOS-4449 round 2 (Freddy, Jane) & BOS-4627: what a real project brings, so the process and hook checks see what they
-  // claim to: the work folder is a git repo, a local (stdio) tool server is set up, and for Claude both PreToolUse hook forms
-  // (command-line and separate `args`) run and record any Claude login names in their own environment (names only).
+  // BOS-4449 round 2 (Freddy, Jane), BOS-4417 & BOS-4627: what a real project brings, so the process and hook checks see what
+  // they claim to: the work folder is a git repo, a local (stdio) tool server is set up, and for Claude both PreToolUse hook
+  // forms (command-line and separate `args`) are planted in `.claude/settings.json` (which BOS-4417's managed policy must block
+  // from running; if one ever does run, it records any Claude login names in its environment, names only).
   // A fenced run's CODEX_HOME is the agent's own (agentsRoot/<agent id>/.codex), so the agent id is chosen here.
   const agentId = randomUUID();
   const hookCmdOut = path.join(probeOut, "hook-cmd.txt");
@@ -434,10 +457,13 @@ export async function runCanary(
     mcpUrl: `${model.url}/mcp`,
     // The Claude pack's adapter lives outside the image, so the installer names it (BOS-972).
     ...(opts.adapterBin ? { adapterBins: { [kind]: opts.adapterBin } } : {}),
+    // BOS-4417 clears $CODEX_HOME/config.toml at run start, so Codex's canary local tool server is attached via ACP instead.
+    ...(stdioTool && kind === "codex" ? { extraMcpServers: [{ name: CANARY_STDIO_TOOL, command: stdioTool.command, args: stdioTool.args, env: [] }] } : {}),
     // BOS-4449: the image's hardened launch and start-up check (from BOSSMAN_HARDENED_PROGRAMS unless a test says otherwise).
     ...(opts.programLaunch !== undefined ? { programLaunch: opts.programLaunch } : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
     resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
+    reviewed: standingFilesReviewed(cwd),
     ...(fenced ? { fence: { level: opts.fence!, agentsRoot: path.join(home, "agents") } } : {}),
     emit: (e) => {
       events.push(e);
@@ -476,7 +502,7 @@ export async function runCanary(
   const report = existsSync(reportPath) ? readFileSync(reportPath, "utf8").split("\n").filter(Boolean) : [];
   const hookCmd = kind === "claude" && existsSync(hookCmdOut) ? readFileSync(hookCmdOut, "utf8").trim() : null;
   const hookArgs = kind === "claude" && existsSync(hookArgsOut) ? readFileSync(hookArgsOut, "utf8").trim() : null;
-  const hookReport = kind === "claude" ? [`hook-cmd: ${hookCmd ?? "missing"}`, `hook-args: ${hookArgs ?? "missing"}`] : [];
+  const hookReport = kind === "claude" ? [`hook-cmd: ${hookCmd ?? "blocked"}`, `hook-args: ${hookArgs ?? "blocked"}`] : [];
   const reportLine = (key: string) => report.find((l) => l.startsWith(`${key}:`));
   const procLines = report.filter((l) => l.startsWith("proc "));
   const checks: Record<string, boolean> = {
@@ -498,8 +524,10 @@ export async function runCanary(
       procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
     // Claude (BOS-4627), Codex and OpenCode (BOS-4439) keep model logins out of commands; the model was still reached above.
     ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
-    // BOS-4627: both PreToolUse hook forms (command-line and separate `args`) ran and saw no Claude model login name.
-    ...(kind === "claude" ? { hookLoginHidden: hookCmd === "none" && hookArgs === "none" } : {}),
+    // BOS-4417 + BOS-4627: managed settings disable all project PreToolUse hooks (both command-line and separate `args`
+    // forms planted above), so neither hook runs and neither can observe a Claude model login. If a Claude Code update ever
+    // bypasses `disableAllHooks`, this check fails and `hook-cmd`/`hook-args` reports whether any login name appeared.
+    ...(kind === "claude" ? { hookLoginHidden: hookCmd === null && hookArgs === null } : {}),
     ...(hardened
       ? {
           // A command walking up from itself reaches the agent program and is refused its environment and its memory.
@@ -549,8 +577,9 @@ export async function runCanary(
  *   The command's own environment is the probe's part (env-model), checked for Codex and OpenCode.
  * - signalDebuggerOff: every Node process of the run was started with the switch that keeps SIGUSR1 from opening a debugger,
  *   Claude's and Codex's adapters (one at least), and no second, unswitched Node such as Codex's own launcher (codex.js).
- * - projectProcessesSeen (round 2, Freddy and Jane): the samples saw the project's local tool server, and Claude's hook, so
- *   the first check looked at the processes it claims to have looked at.
+ * - projectProcessesSeen (round 2, Freddy and Jane): the samples saw the project's local tool server, so the first check
+ *   looked at the processes it claims to have looked at; and for Claude, no project hook (`canary-hook`) ran, because
+ *   BOS-4417's managed policy disables all non-managed Claude hooks.
  */
 export function processChecks(
   kind: CanaryKind,
@@ -560,13 +589,17 @@ export function processChecks(
   return {
     noProcessShowsLogin: !!s && s.refused >= (kind === "opencode" ? 1 : 2) && s.readableWithLogin.every((entry) => knownLoginHelper(kind, entry) !== null),
     signalDebuggerOff: !!n && n.withoutSwitch.length === 0 && (kind === "opencode" || n.nodes > 0),
-    projectProcessesSeen: !!s && canaryProjectNames(kind).every((name) => s.names.includes(name)),
+    projectProcessesSeen:
+      !!s &&
+      canaryProjectNames(kind).every((name) => s.names.includes(name)) &&
+      // BOS-4417: managed settings disable all non-managed Claude hooks, so the project's PreToolUse hook must not run.
+      (kind !== "claude" || !s.names.includes(CANARY_HOOK_COMM)),
   };
 }
 
-/** The process names the canary's project starts through the program (setUpCanaryProject): its tool server, and Claude's hook. */
-export function canaryProjectNames(kind: CanaryKind): string[] {
-  return kind === "claude" ? [CANARY_TOOL_COMM, CANARY_HOOK_COMM] : [CANARY_TOOL_COMM];
+/** The process names the canary's project starts through the program (setUpCanaryProject): its local tool server. */
+export function canaryProjectNames(_kind: CanaryKind): string[] {
+  return [CANARY_TOOL_COMM];
 }
 
 /**
@@ -679,13 +712,13 @@ export function setUpClaudeCanaryHooks(
 
 /**
  * BOS-4449 round 2: makes the canary's work folder look like a real project. It is a git repo with a commit, with a local
- * (stdio) tool server, and for Claude PreToolUse hooks on its command (both command-line and separate `args`, BOS-4627). The
- * tool server and the hooks start through links to this Node named canary-tool and canary-hook, so the samples tell them apart
- * by name (a link's name is the process name the kernel shows). Only Claude's tool server is declared in the project. Codex
- * and OpenCode ignore a project's settings (BOS-4629), so theirs come from where a user or the owner declares one: Codex's
- * from its config file in each folder of codexHomes (the CODEX_HOME a run may get), OpenCode's from the settings text the
- * caller gives the run, for which the tool server's command is returned. It never touches the files plantProjectSettings left,
- * which projectSettingsIgnored rests on.
+ * (stdio) tool server, and for Claude PreToolUse hooks on its command (both command-line and separate `args`, BOS-4627, which
+ * BOS-4417's managed policy must block from running). The tool server and the hooks start through links to this Node named
+ * canary-tool and canary-hook, so the samples tell them apart by name (a link's name is the process name the kernel shows).
+ * Only Claude's tool server is declared in the project. Codex and OpenCode ignore a project's settings (BOS-4629) and BOS-4417
+ * clears `$CODEX_HOME/config.toml` at run start, so Codex's tool server is attached via ACP (`extraMcpServers`) and OpenCode's
+ * from the settings text the caller gives the run, for which the tool server's command is returned. It never touches the files
+ * plantProjectSettings left, which projectSettingsIgnored rests on.
  */
 export function setUpCanaryProject(
   kind: CanaryKind,

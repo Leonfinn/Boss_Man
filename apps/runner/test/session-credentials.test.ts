@@ -19,7 +19,12 @@ describe("an agent session's environment", () => {
     const blob = JSON.stringify(env);
     expect(env.GIT_TOKEN).toBeUndefined();
     expect(env.GIT_USERNAME).toBeUndefined();
-    expect(env.GIT_CONFIG_COUNT).toBeUndefined();
+    // BOS-4417 adds git hardening entries (core.hooksPath, core.fsmonitor, credential.helper, commit.gpgSign), never auth headers.
+    const configKeys = Object.entries(env).filter(([k]) => k.startsWith("GIT_CONFIG_KEY_")).map(([, v]) => v);
+    expect(configKeys).not.toContain("http.extraHeader");
+    expect(configKeys).toContain("core.hooksPath");
+    expect(env.GIT_CONFIG_GLOBAL).toBe("/dev/null");
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
     expect(blob).not.toContain("ghp_secret_token");
     expect(blob).not.toContain(Buffer.from("bot:ghp_secret_token").toString("base64"));
   });

@@ -6,10 +6,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CANARY_HOOK_COMM, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, setUpClaudeCanaryHooks } from "../src/canary.js";
+import { CANARY_HOOK_COMM, CANARY_STDIO_TOOL, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, setUpClaudeCanaryHooks, standingFilesReviewed, startCanaryModel } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { realProc } from "../src/program-check.js";
-import type { SessionManager } from "../src/session-manager.js";
+import { SessionManager } from "../src/session-manager.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
 const level = levelFor(probeLandlock().abi).level;
@@ -97,7 +97,7 @@ describe("image canary (R52)", () => {
 });
 
 describe("the hardened canary's process checks, per agent kind (BOS-4449)", () => {
-  const procs = (refused: number, readableWithLogin: string[] = [], names: string[] = [CANARY_TOOL_COMM, CANARY_HOOK_COMM]) => ({ refused, readable: readableWithLogin.length, readableWithLogin, names });
+  const procs = (refused: number, readableWithLogin: string[] = [], names: string[] = [CANARY_TOOL_COMM]) => ({ refused, readable: readableWithLogin.length, readableWithLogin, names });
   const nodes = (n: number, withoutSwitch: number[] = []) => ({ nodes: n, withoutSwitch });
   const allPass = { noProcessShowsLogin: true, signalDebuggerOff: true, projectProcessesSeen: true };
 
@@ -119,9 +119,11 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     expect(processChecks("claude", null, null)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: false, projectProcessesSeen: false });
   });
 
-  it("fails when the samples never saw the project's tool server (or Claude's hook): the check would not have looked at them (Freddy, round 2)", () => {
+  it("fails when the samples never saw the project's tool server, or when a Claude project hook ran despite BOS-4417's lock", () => {
     expect(processChecks("opencode", procs(1, [], ["opencode"]), nodes(0)).projectProcessesSeen).toBe(false);
-    expect(processChecks("claude", procs(2, [], ["claude", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(false);
+    expect(processChecks("claude", procs(2, [], ["claude"]), nodes(1)).projectProcessesSeen).toBe(false);
+    expect(processChecks("claude", procs(2, [], ["claude", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(true);
+    expect(processChecks("claude", procs(2, [], ["claude", CANARY_TOOL_COMM, CANARY_HOOK_COMM]), nodes(1)).projectProcessesSeen).toBe(false);
     expect(processChecks("codex", procs(2, [], ["codex", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(true);
   });
 
@@ -253,6 +255,82 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // BOS-4417 + BOS-4449: resetProtectedFiles removes $CODEX_HOME/config.toml at run start, so Codex's canary local
+  // tool server is attached via extraMcpServers; and Claude's managed policy disables project hooks so canary-hook
+  // never runs while .mcp.json's canary-tool still does.
+  it("real Codex starts canary-tool via extraMcpServers after run-start reset, and real Claude starts canary-tool without canary-hook", async () => {
+    const sampleNames = async (kind: "codex" | "claude") => {
+      const dir = mkdtempSync(path.join(tmpdir(), `bm-canary-real-${kind}-`));
+      const cwd = path.join(dir, "work");
+      mkdirSync(cwd, { recursive: true });
+      const stdioTool = setUpCanaryProject(kind, cwd, [path.join(dir, ".codex")]);
+      const model = await startCanaryModel("echo ok > canary.txt");
+      const seen = new Set<string>();
+      const local = "127.0.0.1,localhost";
+      let finish!: () => void;
+      const ended = new Promise<void>((r) => (finish = r));
+      const manager = new SessionManager({
+        mcpUrl: `${model.url}/mcp`,
+        ...(kind === "claude" ? { adapterBins: { claude: claudeAdapterBin()! } } : {}),
+        ...(kind === "codex" ? { extraMcpServers: [{ name: CANARY_STDIO_TOOL, command: stdioTool.command, args: stdioTool.args, env: [] }] } : {}),
+        programLaunch: null,
+        reviewed: standingFilesReviewed(cwd),
+        baseEnv: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          NO_PROXY: local,
+          NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
+          ...(kind === "codex"
+            ? {
+                CODEX_HOME: path.join(dir, ".codex"),
+                CODEX_CONFIG: JSON.stringify({
+                  model_provider: "canary",
+                  model_providers: { canary: { name: "canary", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY" } },
+                }),
+              }
+            : { CLAUDE_CONFIG_DIR: path.join(dir, ".claude"), CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE }),
+        },
+        resolveEnv: async (): Promise<Record<string, string>> =>
+          kind === "codex"
+            ? { OPENAI_API_KEY: "sk-canary-not-a-real-key", NO_PROXY: local }
+            : { ANTHROPIC_BASE_URL: model.url, ANTHROPIC_API_KEY: "sk-ant-canary-not-a-real-key", NO_PROXY: local },
+        emit: (e) => {
+          if (e.type === "run.permission_request") {
+            for (const name of runProcessLogins(manager, []).names) seen.add(name);
+            manager.handle({ type: "permission.decide", runId: e.runId, requestId: e.requestId, verdict: "allow" });
+          }
+          if (e.type === "run.ended") finish();
+        },
+      });
+      const sampler = setInterval(() => {
+        for (const name of runProcessLogins(manager, []).names) seen.add(name);
+      }, 100);
+      try {
+        manager.handle({ type: "run.start", runId: "11111111-1111-4111-8111-111111111111", agentId: "22222222-2222-4222-8222-222222222222", agentKind: kind, model: kind === "codex" ? "canary" : null, fundingSourceId: "33333333-3333-4333-8333-333333333333", cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers: [] });
+        await ended;
+        return { names: [...seen], configLeft: existsSync(path.join(dir, ".codex", "config.toml")) };
+      } finally {
+        clearInterval(sampler);
+        manager.shutdown();
+        for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
+        await model.close();
+        try {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        } catch {
+          // ignore late child flush
+        }
+      }
+    };
+    const codex = await sampleNames("codex");
+    expect(codex.configLeft).toBe(false);
+    expect(codex.names).toContain(CANARY_TOOL_COMM);
+    if (hasClaude) {
+      const claude = await sampleNames("claude");
+      expect(claude.names).toContain(CANARY_TOOL_COMM);
+      expect(claude.names).not.toContain(CANARY_HOOK_COMM);
+    }
+  }, 150_000);
 });
 
 const fencedKinds: Array<"claude" | "codex" | "opencode"> = (["claude", "codex", ...(hasOpencode ? (["opencode"] as const) : [])] as const).filter((k) => k !== "claude" || hasClaude);
