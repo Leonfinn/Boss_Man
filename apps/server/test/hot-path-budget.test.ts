@@ -430,23 +430,23 @@ describe("hot-path budget (BOS-653)", () => {
     expect(COUNTS.runs * 250_000).toBe(spanMs);
     const hits = (nowMs: number, stepMs: number, count: number, aMs: number, bMs: number) =>
       Math.max(1, Math.ceil((nowMs - bMs) / stepMs)) <= Math.min(count, Math.floor((nowMs - aMs) / stepMs));
-    for (const iso of [
-      "2026-12-01T00:00:00Z",
-      "2026-12-15T12:00:00Z",
-      "2026-12-28T18:41:00Z",
-      "2026-12-28T20:46:40Z",
-      "2026-12-31T23:59:00Z",
-      "2027-01-01T00:00:00Z",
-      "2027-01-15T12:00:00Z",
-      "2027-01-28T19:00:00Z",
-      "2027-01-31T23:59:00Z",
-      "2027-02-28T23:59:00Z",
+    for (const now of [
+      new Date("2026-12-01T00:00:00Z"),
+      new Date("2026-12-15T12:00:00Z"),
+      new Date("2026-12-28T18:41:00Z"),
+      new Date("2026-12-28T20:46:40Z"),
+      new Date("2026-12-31T23:59:00Z"),
+      new Date("2027-01-01T00:00:00Z"),
+      new Date("2027-01-15T12:00:00Z"),
+      new Date("2027-01-28T19:00:00Z"),
+      new Date("2027-01-31T23:59:00Z"),
+      new Date("2027-02-28T23:59:00Z"),
     ]) {
-      const nowMs = Date.parse(iso);
-      for (const m of monthsToCheck(new Date(nowMs))) {
+      const nowMs = now.getTime();
+      for (const m of monthsToCheck(now)) {
         const a = Math.max(m.since.getTime(), nowMs - spanMs);
         const b = Math.min(m.until.getTime() - 1, nowMs);
-        if (hits(nowMs, 100_000, COUNTS.costEvents, a, b)) expect(hits(nowMs, 250_000, COUNTS.runs, a, b), `${iso} ${m.month}`).toBe(true);
+        if (hits(nowMs, 100_000, COUNTS.costEvents, a, b)) expect(hits(nowMs, 250_000, COUNTS.runs, a, b), `${now.toISOString()} ${m.month}`).toBe(true);
       }
     }
   });
