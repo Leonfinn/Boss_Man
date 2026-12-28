@@ -8,6 +8,8 @@ import {
   CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT,
   CHATGPT_PLAN_FORBIDDEN_PORTAL,
   CHATGPT_PLAN_OLD_RUNNER,
+  CHATGPT_PLAN_RATE_LIMIT_PREFIX,
+  CHATGPT_PLAN_REFUSED_PREFIX,
   CHATGPT_PLAN_USAGE_LIMIT_PREFIX,
   CHATGPT_RENEWAL_WAIT,
   CHATGPT_SIGNIN_FEATURE,
@@ -20,7 +22,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, engagements, fundingSources, quotaSamples, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { FEEDBACK_NOTE_REASON } from "../src/services/feedback-wake.js";
-import { CHATGPT_RENEWAL_WAIT_RESUMES_PER_HOUR } from "../src/services/run-error-retry.js";
+import { CHATGPT_RATE_LIMIT_RESUMES_PER_HOUR, CHATGPT_RENEWAL_WAIT_RESUMES_PER_HOUR } from "../src/services/run-error-retry.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -290,22 +292,108 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     await c.db.update(tickets).set({ assigneeAgentId: dev, systemState: "in_progress" }).where(eq(tickets.id, t.id));
     await c.db.delete(wakes);
 
-    // 1. Run ends with the runner's ChatGPT usage-limit message: marks the plan used up, requeues with plain reason, never uses apiKey.
+    // 1. Run ends with the runner's real Codex ChatGPT usage-limit message ("Try again at HH:MM AM/PM"):
+    //    marks the plan used up with the exact parsed reset time (known: true), raises one alert card, requeues, never uses apiKey.
     await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: t.id, reason: "assigned", note: "Do work" });
     await c.scheduler.tick();
     expect(c.starts()).toHaveLength(1);
     const runId = c.starts()[0]!.runId;
     c.sent.length = 0;
 
-    await c.emit({ type: "run.ended", runId, stopReason: null, error: `${CHATGPT_PLAN_USAGE_LIMIT_PREFIX} · resets in 2 hours` });
+    const twoHoursAhead = new Date(Date.now() + 2 * 3_600_000);
+    const hh24 = twoHoursAhead.getUTCHours();
+    const mm = String(twoHoursAhead.getUTCMinutes()).padStart(2, "0");
+    const ampm = hh24 >= 12 ? "PM" : "AM";
+    const hh12 = hh24 % 12 === 0 ? 12 : hh24 % 12;
+    const codexUsageErr = `${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}, so work on it is paused until the limit resets (Boss Man never switches to a paid key by itself). You’ve hit your usage limit. Try again at ${hh12}:${mm} ${ampm}.`;
+    await c.emit({ type: "run.ended", runId, stopReason: null, error: codexUsageErr });
     await vi.waitFor(
       async () => {
         const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.plan.id));
         expect(src!.usedUpUntil).not.toBeNull();
+        expect(src!.usedUpResetKnown).toBe(true);
       },
       { timeout: 10_000, interval: 25 },
     );
+    const [usedSrc] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.plan.id));
+    const expectedReset = new Date(twoHoursAhead);
+    expectedReset.setUTCSeconds(0, 0);
+    expect(usedSrc!.usedUpUntil!.toISOString()).toBe(expectedReset.toISOString());
     await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+
+    // 1b. Rate-limit / concurrent-run refusal (429 rate_limit_exceeded): queues a short deferred retry with plain words (never drops work or uses apiKey) and caps retries per hour.
+    await c.db.update(fundingSources).set({ usedUpUntil: null, usedUpSince: null, usedUpResetKnown: false }).where(eq(fundingSources.id, c.plan.id));
+    await c.db.delete(wakes);
+    await c.db.delete(decisions);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: t.id, reason: "assigned", note: "Parallel run" });
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(1);
+    const rateRun1 = c.starts()[0]!.runId;
+    c.sent.length = 0;
+    const beforeRate = Date.now();
+    await c.emit({
+      type: "run.ended",
+      runId: rateRun1,
+      stopReason: null,
+      error: `${CHATGPT_PLAN_RATE_LIMIT_PREFIX} (Boss Man never switches to a paid key by itself). exceeded retry limit, last status: 429 Too Many Requests`,
+    });
+    await vi.waitFor(async () => expect((await c.db.select().from(wakes).where(eq(wakes.reason, "resume"))).length).toBe(1), { timeout: 10_000, interval: 25 });
+    const [rateDeferred] = await c.db.select().from(wakes).where(eq(wakes.reason, "resume"));
+    expect(rateDeferred!.status).toBe("deferred");
+    expect(rateDeferred!.notBefore!.getTime()).toBeGreaterThan(beforeRate + 30_000);
+    expect(rateDeferred!.statusReason).toContain(CHATGPT_PLAN_RATE_LIMIT_PREFIX);
+    // Does NOT mark the plan as used up for hours.
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.plan.id)))[0]!.usedUpUntil).toBeNull();
+    expect(c.starts()).toEqual([]);
+
+    // Repeated 429 rate-limits past the per-hour cap raise one CEO card instead of looping.
+    for (let i = 1; i <= CHATGPT_RATE_LIMIT_RESUMES_PER_HOUR; i++) {
+      await c.db.update(wakes).set({ status: "queued", notBefore: null, statusReason: null }).where(eq(wakes.reason, "resume"));
+      c.sent.length = 0;
+      await c.scheduler.tick();
+      expect(c.starts()).toHaveLength(1);
+      const rId = c.starts()[0]!.runId;
+      c.sent.length = 0;
+      await c.emit({
+        type: "run.ended",
+        runId: rId,
+        stopReason: null,
+        error: `${CHATGPT_PLAN_RATE_LIMIT_PREFIX} (Boss Man never switches to a paid key by itself). exceeded retry limit, last status: 429 Too Many Requests`,
+      });
+      if (i < CHATGPT_RATE_LIMIT_RESUMES_PER_HOUR) {
+        await vi.waitFor(async () => expect((await c.db.select().from(wakes).where(eq(wakes.reason, "resume"))).length).toBe(i + 1), { timeout: 10_000, interval: 25 });
+      }
+    }
+    await vi.waitFor(
+      async () => {
+        const cards = (await c.db.select().from(decisions)).filter((d) => d.question.includes("rate-limited by OpenAI"));
+        expect(cards).toHaveLength(1);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
+
+    // 1c. 403 forbidden refusal: raises a CEO error card immediately instead of silently succeeding or switching to apiKey.
+    await c.db.delete(wakes);
+    await c.db.delete(decisions);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, ticketId: t.id, reason: "assigned", note: "Forbidden test" });
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(1);
+    const forbiddenRun = c.starts()[0]!.runId;
+    c.sent.length = 0;
+    await c.emit({
+      type: "run.ended",
+      runId: forbiddenRun,
+      stopReason: null,
+      error: `${CHATGPT_PLAN_REFUSED_PREFIX} (Boss Man never switches to a paid key by itself). unexpected status 403 Forbidden: Access forbidden for this model`,
+    });
+    await vi.waitFor(
+      async () => {
+        const cards = (await c.db.select().from(decisions)).filter((d) => d.question.includes(CHATGPT_PLAN_REFUSED_PREFIX));
+        expect(cards).toHaveLength(1);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
     expect(c.starts()).toEqual([]);
 
     // 2. Full quota window also pauses without switching to apiKey.

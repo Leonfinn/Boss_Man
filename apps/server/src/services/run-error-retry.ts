@@ -4,7 +4,7 @@
 // the CEO gets one card naming the error. A run killed for memory (BOS-4036) is resumed under the same cap. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, CHATGPT_ERRORS, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, isAgentProcessOomError, WORKSPACE_GONE_PREFIX } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, CHATGPT_ERRORS, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, isAgentProcessOomError, WORKSPACE_GONE_PREFIX } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -28,6 +28,10 @@ export const CHATGPT_RENEWAL_WAIT_RESUME_KIND = "chatgpt_renewal_wait_resume";
 /** BOS-4886: delayed retries allowed per ticket in an hour when OpenAI's token renewal endpoint has a transient outage (try_later). */
 export const CHATGPT_RENEWAL_WAIT_RESUMES_PER_HOUR = 6;
 const CHATGPT_RENEWAL_WAIT_MAX_MS = 30 * 60_000;
+export const CHATGPT_RATE_LIMIT_RESUME_KIND = "chatgpt_rate_limit_resume";
+/** BOS-4886: delayed retries allowed per ticket in an hour when OpenAI rate-limits a ChatGPT plan run (429 / concurrent-run refusal). */
+export const CHATGPT_RATE_LIMIT_RESUMES_PER_HOUR = 4;
+const CHATGPT_RATE_LIMIT_MAX_MS = 10 * 60_000;
 
 /** The wording of errors that pass by themselves: stream and SSE read timeouts, resets, 5xx and overloaded (529). */
 const TRANSIENT =
@@ -190,6 +194,43 @@ export function runErrorRetry(db: Db, deps: Deps) {
         const woke = (await deps.resume(runId)) as { outcome?: string } | null;
         if (!woke || woke.outcome === "dropped") return "skipped";
         await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: CHATGPT_SIGNIN_RESUME_KIND, summary: `A ChatGPT plan run needs a working ChatGPT sign-in; put it back to wait: ${error}`, detail: { runId, error }, at });
+        return "resumed";
+      }
+      // BOS-4886: a ChatGPT plan run was rate-limited (HTTP 429 rate_limit_exceeded / concurrent-run refusal).
+      // Queue it to retry shortly with backoff and a plain reason instead of dropping the wake or switching to a paid key.
+      if (run.outcome.includes(CHATGPT_PLAN_RATE_LIMIT_PREFIX)) {
+        const deployOutcome = await checkDeploy();
+        if (deployOutcome) return deployOutcome;
+        const recentRateLimit = await db
+          .select({ id: activity.id })
+          .from(activity)
+          .where(and(eq(activity.kind, CHATGPT_RATE_LIMIT_RESUME_KIND), scope, gt(activity.at, new Date(at.getTime() - WINDOW_MS))));
+        if (recentRateLimit.length >= CHATGPT_RATE_LIMIT_RESUMES_PER_HOUR) {
+          await card(
+            `ChatGPT plan runs on this ticket were rate-limited by OpenAI ${recentRateLimit.length + 1} times in the last hour, so Boss Man paused it instead of retrying further (Boss Man never switches to a paid key by itself). Latest error: ${error}`,
+            `chatgpt-ratelimit-limit:${run.ticketId ?? run.agentId}:${Math.floor(at.getTime() / WINDOW_MS)}`,
+          );
+          return "card";
+        }
+        const delayMs = Math.min(CHATGPT_RATE_LIMIT_MAX_MS, 60_000 * 2 ** recentRateLimit.length);
+        const until = new Date(at.getTime() + delayMs);
+        const woke = (await deps.resume(runId, {
+          defer: {
+            until,
+            why: `${CHATGPT_PLAN_RATE_LIMIT_PREFIX} (too many requests or concurrent runs); queued to retry in ${Math.round(delayMs / 60_000)} minute(s) without switching to a paid key.`,
+            keepWhenUrgent: true,
+          },
+        })) as { outcome?: string } | null;
+        if (!woke || woke.outcome === "dropped") return "skipped";
+        await record(db, {
+          companyId: run.companyId,
+          agentId: run.agentId,
+          ticketId: run.ticketId,
+          kind: CHATGPT_RATE_LIMIT_RESUME_KIND,
+          summary: `ChatGPT plan run was rate-limited; queued to retry in ${Math.round(delayMs / 60_000)} minute(s).`,
+          detail: { runId, error, retryAt: until.toISOString() },
+          at,
+        });
         return "resumed";
       }
       const kind = classifyRunError(run.outcome);

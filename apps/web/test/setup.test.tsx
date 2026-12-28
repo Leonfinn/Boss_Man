@@ -749,8 +749,14 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     fireEvent.click(await screen.findByText("ChatGPT plan"));
     const chatgptDetail = screen.getByTestId("setup-connect-row-chatgpt-plan").querySelector(".connect-detail")!;
     const chatgptItems = Array.from(chatgptDetail.querySelectorAll("ol li")).map((li) => li.textContent!);
-    expect(chatgptItems[0]).toContain("Settings → Funding");
-    expect(chatgptItems[0]).toContain("Continue with ChatGPT");
+    expect(chatgptItems[0]).toContain("Pay for the CEO with ChatGPT plan");
+    expect(chatgptItems[1]).toContain("Settings → Funding");
+    expect(chatgptItems[1]).toContain("Continue with ChatGPT");
+    expect(chatgptDetail.querySelector('a[href="#/settings/c1/funding"]')).toBeTruthy();
+    expect(chatgptDetail.querySelector('a[href="#/settings/c1/permissions"]')).toBeTruthy();
+    expect(chatgptDetail.textContent).toContain("built-in sandbox (the agent fence)");
+    expect(chatgptDetail.textContent).not.toContain("Site steps not yet confirmed");
+    expect(chatgptDetail.textContent).not.toContain("checked against ChatGPT's page");
     expect(chatgptDetail.textContent).not.toContain("Install ChatGPT on the computer the runner runs on");
     expect(screen.getByRole("button", { name: "Pay for the CEO with ChatGPT plan" })).toBeTruthy();
 

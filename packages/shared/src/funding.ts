@@ -299,7 +299,7 @@ export type ConnectOption = {
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
-  signIn: { tool: string; installUrl: string; noInstall?: boolean; site: string; url: string; checked: string; note: string } | null;
+  signIn: { tool: string; installUrl: string; noInstall?: boolean; needsFence?: boolean; site: string; url: string; checked: string | null; note: string } | null;
   /** Where the website explains it. */
   guide: string;
 };
@@ -356,10 +356,11 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
       tool: "ChatGPT",
       installUrl: "https://chatgpt.com/",
       noInstall: true,
-      site: "Open Settings → Funding, open your ChatGPT account (or add Subscription + OpenAI), tick \"Agents may use my ChatGPT plan when I'm not here\", press Continue with ChatGPT, approve in your browser and paste back the address of the page that didn't load",
+      needsFence: true,
+      site: "tick \"Agents may use my ChatGPT plan when I'm not here\", press Continue with ChatGPT, approve in your browser, and paste back the address of the page that didn't load",
       url: "https://chatgpt.com/",
-      checked: "not yet confirmed",
-      note: "Boss Man keeps and renews the sign-in only on the runner (needs the agent fence on); nothing is pasted into Secrets.",
+      checked: null,
+      note: "Boss Man keeps and renews your sign-in only on the runner; nothing is pasted into Secrets.",
     },
     guide: "agents-and-models",
   },

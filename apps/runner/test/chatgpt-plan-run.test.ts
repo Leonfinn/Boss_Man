@@ -16,6 +16,8 @@ import {
   CHATGPT_PLAN_BASE_URL,
   CHATGPT_PLAN_ENV_NAME,
   CHATGPT_PLAN_PROVIDER_ID,
+  CHATGPT_PLAN_RATE_LIMIT_PREFIX,
+  CHATGPT_PLAN_REFUSED_PREFIX,
   CHATGPT_PLAN_USAGE_LIMIT_PREFIX,
   CHATGPT_RENEWAL_WAIT,
   CHATGPT_SIGNIN_NEEDED,
@@ -44,7 +46,7 @@ function makeTempDir(prefix: string): string {
 }
 
 /** A minimal stand-in Codex ACP adapter that records its env and RPC methods to dumpPath (baked in so launchEnv filtering doesn't drop it). */
-function makeFakeCodexAdapter(dir: string, opts: { dumpPath?: string; mode?: "ok" | "rate_limit" | "auth_401" | "hang" } = {}): string {
+function makeFakeCodexAdapter(dir: string, opts: { dumpPath?: string; mode?: "ok" | "rate_limit" | "disk_quota" | "auth_401" | "hang" } = {}): string {
   const file = path.join(dir, "fake-codex-acp.mjs");
   const script = `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
@@ -74,6 +76,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const tok = process.env.CHATGPT_PLAN_ACCESS_TOKEN || "";
       process.stderr.write("HTTP 429 rate_limit_exceeded token=" + tok + " resets in 2 hours\\n");
       send({ id: msg.id, error: { code: -32000, message: "429 usage limit exceeded (token " + tok + ") · resets in 2 hours" } });
+    } else if (mode === "disk_quota") {
+      send({ id: msg.id, error: { code: -32000, message: "ENOSPC: disk quota exceeded while writing temp file" } });
     } else if (mode === "auth_401") {
       const tok = process.env.CHATGPT_PLAN_ACCESS_TOKEN || "";
       send({ id: msg.id, error: { code: -32000, message: "HTTP 401 Unauthorized: invalid_token " + tok } });
@@ -278,7 +282,26 @@ describe.skipIf(level === "unavailable")("SessionManager ChatGPT plan Codex runs
     expect(endEvent.error).toContain(CHATGPT_PLAN_USAGE_LIMIT_PREFIX);
     expect(endEvent.error).toContain("resets in 2 hours");
     expect(JSON.stringify(events)).not.toContain(secret);
-  });
+
+    // Narrow usage-limit matching (Rod's round 2 optional 1): bare "quota" (e.g. disk quota) must NOT be misclassified as the plan's usage limit.
+    const dir2 = makeTempDir("bm-diskquota-codex-");
+    const cwd2 = path.join(dir2, "work");
+    mkdirSync(cwd2, { recursive: true });
+    const events2: RunnerEvent[] = [];
+    const manager2 = new SessionManager({
+      mcpUrl: "http://127.0.0.1:1/mcp",
+      adapterBins: { codex: makeFakeCodexAdapter(cwd2, { mode: "disk_quota" }) },
+      programLaunch: null,
+      fence: { level, agentsRoot: path.join(dir2, "agents") },
+      chatgpt,
+      baseEnv: { PATH: process.env.PATH },
+      resolveEnv: async () => ({}),
+      emit: (e) => events2.push(e),
+    });
+    const end2 = await runWithManager(manager2, events2, { cwd: cwd2, planAuth: "chatgpt" }).ended;
+    expect(end2.error).toContain("disk quota exceeded");
+    expect(end2.error).not.toContain(CHATGPT_PLAN_USAGE_LIMIT_PREFIX);
+  }, 15_000);
 
   it("stops a long-running plan session cleanly before the 1-hour access token expires (criterion 2)", async () => {
     const dir = makeTempDir("bm-expiry-codex-");
@@ -447,7 +470,7 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
           emit("response.output_item.added", { output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } });
           emit("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: reply });
           emit("response.output_item.done", { output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: reply }] } });
-          emit("response.completed", { response: { id: `resp_${seenAuth.length}`, status: "completed", usage: { input_tokens: 40, output_tokens: 10 } } });
+          emit("response.completed", { response: { id: `resp_${seenAuth.length}`, status: "completed", usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 } } });
           res.end();
         });
         return;
@@ -537,7 +560,7 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
           emit("response.output_item.added", { output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } });
           emit("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: "OK" });
           emit("response.output_item.done", { output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "OK" }] } });
-          emit("response.completed", { response: { id: "resp_1", status: "completed", usage: { input_tokens: 20, output_tokens: 5 } } });
+          emit("response.completed", { response: { id: "resp_1", status: "completed", usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 } } });
           res.end();
         });
         return;
@@ -586,4 +609,107 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
     expect(end).toMatchObject({ stopReason: "end_turn", error: null });
     expect(existsSync(leakFile)).toBe(false);
   }, 150_000);
+
+  it("criterion 4: real Codex refusal shapes (usage_limit_reached, insufficient_quota, rate_limit_exceeded, 403, 401) and ordinary prose", async () => {
+    const dir = makeTempDir("bm-codex-refusals-");
+    const { chatgpt } = await makeSignedIn(dir);
+    const tok = await chatgpt.accessToken();
+    const secret = tok.ok ? tok.token : "";
+    const resetsAt = Math.floor(Date.now() / 1000) + 7200;
+    let mode: "usage_limit" | "insufficient_quota" | "rate_limit" | "forbidden_403" | "auth_401" | "ordinary_prose" = "usage_limit";
+    const server = createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/responses") {
+        req.resume();
+        req.on("end", () => {
+          if (mode === "usage_limit") {
+            res.writeHead(429, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached", resets_at: resetsAt } }));
+          } else if (mode === "insufficient_quota") {
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_q" } })}\n\n`);
+            res.write(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "resp_q", status: "failed", error: { code: "insufficient_quota", message: "You exceeded your current quota, please check your plan and billing details." } } })}\n\n`);
+            res.end();
+          } else if (mode === "rate_limit") {
+            res.writeHead(429, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { type: "rate_limit_exceeded", message: "Too many concurrent requests" } }));
+          } else if (mode === "forbidden_403") {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { code: "forbidden", message: "Access forbidden for this model" } }));
+          } else if (mode === "auth_401") {
+            res.writeHead(401, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { code: "invalid_api_key", message: "Incorrect API key provided" } }));
+          } else {
+            const reply = "I checked the error log: You’ve hit your usage limit. Try again at 7:09 PM. exceeded retry limit, last status: 429 Too Many Requests. unexpected status 403 Forbidden.";
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            const emitSse = (type: string, body: Record<string, unknown>) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`);
+            emitSse("response.created", { response: { id: "resp_prose" } });
+            emitSse("response.output_item.added", { output_index: 0, item: { type: "message", id: "msg_prose", role: "assistant", status: "in_progress", content: [] } });
+            emitSse("response.output_text.delta", { item_id: "msg_prose", output_index: 0, content_index: 0, delta: reply });
+            emitSse("response.output_item.done", { output_index: 0, item: { type: "message", id: "msg_prose", role: "assistant", status: "completed", content: [{ type: "output_text", text: reply }] } });
+            emitSse("response.completed", { response: { id: "resp_prose", status: "completed", usage: { input_tokens: 20, output_tokens: 25, total_tokens: 45 } } });
+            res.end();
+          }
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanup.push(() => new Promise<void>((r) => server.close(() => r())));
+    const port = (server.address() as { port: number }).port;
+
+    const runCase = async (m: typeof mode) => {
+      mode = m;
+      const agentsRoot = path.join(dir, `agents-${m}`);
+      const cwd = path.join(dir, `work-${m}`);
+      mkdirSync(cwd, { recursive: true });
+      const events: RunnerEvent[] = [];
+      const manager = new SessionManager({
+        mcpUrl: `http://127.0.0.1:${port}/mcp`,
+        programLaunch: null,
+        fence: { level, agentsRoot },
+        chatgpt,
+        chatgptPlanBaseUrl: `http://127.0.0.1:${port}/v1`,
+        baseEnv: { PATH: process.env.PATH, NO_PROXY: "127.0.0.1,localhost" },
+        resolveEnv: async () => ({ NO_PROXY: "127.0.0.1,localhost" }),
+        emit: (e) => events.push(e),
+      });
+      const end = await runWithManager(manager, events, { cwd, prompt: "Say hello", model: "gpt-5", planAuth: "chatgpt" }).ended;
+      expect(JSON.stringify(events)).not.toContain(secret);
+      return end;
+    };
+
+    // 1. 429 usage_limit_reached (with resets_at): real Codex throws "Internal error" + agent_message; runner reports plain usage limit with reset time.
+    const usageEnd = await runCase("usage_limit");
+    expect(usageEnd.stopReason).toBeNull();
+    expect(usageEnd.error).toMatch(new RegExp(`^${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}`));
+    expect(usageEnd.error).toMatch(/try again at \d{1,2}:\d{2}\s*(?:am|pm)/i);
+
+    // 2. SSE response.failed insufficient_quota: real Codex throws "Internal error" + "Quota exceeded..."; runner reports plain usage limit.
+    const quotaEnd = await runCase("insufficient_quota");
+    expect(quotaEnd.stopReason).toBeNull();
+    expect(quotaEnd.error).toMatch(new RegExp(`^${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}`));
+    expect(quotaEnd.error).toMatch(/quota exceeded/i);
+
+    // 3. 429 rate_limit_exceeded ("Too many concurrent requests"): real Codex ends end_turn with adapter error chunk; runner fails with rate-limit prefix (never end_turn).
+    const rateEnd = await runCase("rate_limit");
+    expect(rateEnd.stopReason).toBeNull();
+    expect(rateEnd.error).toMatch(new RegExp(`^${CHATGPT_PLAN_RATE_LIMIT_PREFIX}`));
+    expect(rateEnd.error).toMatch(/429 Too Many Requests/i);
+
+    // 4. 403 forbidden: real Codex ends end_turn with adapter error chunk; runner fails with refused prefix (never end_turn).
+    const forbiddenEnd = await runCase("forbidden_403");
+    expect(forbiddenEnd.stopReason).toBeNull();
+    expect(forbiddenEnd.error).toMatch(new RegExp(`^${CHATGPT_PLAN_REFUSED_PREFIX}`));
+    expect(forbiddenEnd.error).toMatch(/403 Forbidden/i);
+
+    // 5. 401 unauthorized: real Codex throws Authentication required; runner prefixes CHATGPT_SIGNIN_NEEDED.
+    const authEnd = await runCase("auth_401");
+    expect(authEnd.stopReason).toBeNull();
+    expect(authEnd.error).toMatch(new RegExp(`^${CHATGPT_SIGNIN_NEEDED}`));
+
+    // 6. Ordinary agent prose quoting all three refusal phrases: real model output carries messageId, so the run finishes cleanly.
+    const proseEnd = await runCase("ordinary_prose");
+    expect(proseEnd).toMatchObject({ stopReason: "end_turn", error: null });
+  }, 180_000);
 });

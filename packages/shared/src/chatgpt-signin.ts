@@ -128,6 +128,10 @@ export const CHATGPT_SIGNIN_NEEDED = "ChatGPT sign-in needed:";
 export const CHATGPT_RENEWAL_WAIT = "ChatGPT token renewal waiting:";
 /** Prefix for a ChatGPT plan run that hit a usage limit (429 / quota / usage limit), paused without switching to a paid key. */
 export const CHATGPT_PLAN_USAGE_LIMIT_PREFIX = "The ChatGPT plan hit its usage limit";
+/** Prefix for a ChatGPT plan run that hit an OpenAI rate limit or concurrent-run refusal (429); queued to retry briefly without switching to a paid key. */
+export const CHATGPT_PLAN_RATE_LIMIT_PREFIX = "The ChatGPT plan was rate-limited";
+/** Prefix for a ChatGPT plan run refused by OpenAI (e.g. 403 Forbidden), reported plainly without switching to a paid key. */
+export const CHATGPT_PLAN_REFUSED_PREFIX = "OpenAI refused this ChatGPT plan request";
 /** Held reason when the company's runner predates BOS-4886 and cannot supply the ChatGPT plan access token. */
 export const CHATGPT_PLAN_OLD_RUNNER =
   "The runner is too old to run agents on your ChatGPT plan: update it from Settings → Server and runner → Updates → Build and update runners.";

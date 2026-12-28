@@ -28,7 +28,9 @@ describe("ChatGPT plan shared contract (BOS-4886)", () => {
     expect(row.harness).toBe("codex");
     expect(row.model).toBeNull();
     expect(connectSetsUpElsewhere(row)).toBe(true);
-    expect(row.signIn?.site).toContain("Settings → Funding");
+    expect(row.signIn?.noInstall).toBe(true);
+    expect(row.signIn?.needsFence).toBe(true);
+    expect(row.signIn?.checked).toBeNull();
     expect(row.signIn?.site).toContain("Continue with ChatGPT");
     expect(harnessForProvider("openai", "claude", "subscription")).toBe("codex");
     expect(harnessReadsAccount("openai", "subscription", "codex")).toBe(true);
