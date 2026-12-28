@@ -125,7 +125,7 @@ export const CHATGPT_TOKEN_EXPIRED_STOP = "The ChatGPT plan sign-in's one-hour p
 /** Prefix for a ChatGPT plan run that could not start or continue because the runner has no working ChatGPT sign-in. */
 export const CHATGPT_SIGNIN_NEEDED = "ChatGPT sign-in needed:";
 /** Prefix for a ChatGPT plan run whose token renewal failed transiently (e.g. OpenAI unreachable); retried with backoff, not sign-in loss. */
-export const CHATGPT_RENEWAL_WAIT = "ChatGPT token renewal waiting:";
+export const CHATGPT_RENEWAL_WAIT = "Waiting for ChatGPT:";
 /** Prefix for a ChatGPT plan run that hit a usage limit (429 / quota / usage limit), paused without switching to a paid key. */
 export const CHATGPT_PLAN_USAGE_LIMIT_PREFIX = "The ChatGPT plan hit its usage limit";
 /** Prefix for a ChatGPT plan run that hit an OpenAI rate limit or concurrent-run refusal (429); queued to retry briefly without switching to a paid key. */

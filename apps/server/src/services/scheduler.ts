@@ -3276,14 +3276,14 @@ export function schedulerService(
               const noPaidKey = "Boss Man won't switch to a paid key by itself.";
               // A machine that can't fence agents is refused a sign-in, so neither signing in nor turning the fence on helps: this goes first.
               if (runner?.sandbox?.level === "unavailable") {
-                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} can't be used on this company's runner, because its computer can't fence agents. Settings → Permissions says what the fence needs. ${noPaidKey}`, null);
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} can't be used on this company's runner, because its computer can't fence agents and one could read your sign-in. Settings → Permissions says what the fence needs, or you can move this agent to another account on the Agents page. ${noPaidKey}`, null);
               }
               const fenceFirst = passCompanies.get(w.companyId)?.fenceMode === "off" ? "Turn the agent fence on in Settings → Permissions, then sign in" : "Sign in";
               if (mine?.state === "sign_in_again") {
                 const why = chatgptWords(mine);
                 return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner. ${why ? `${why} ` : ""}${fenceFirst} again under Settings → Funding. ${noPaidKey}`, null);
               }
-              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner yet. ${fenceFirst} under Settings → Funding. ${noPaidKey}`, null);
+              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner. ${fenceFirst} under Settings → Funding. ${noPaidKey}`, null);
             }
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so a run on an infinite model never waits for the

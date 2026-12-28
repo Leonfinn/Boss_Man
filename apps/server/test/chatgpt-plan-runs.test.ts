@@ -48,7 +48,7 @@ async function setup(features: string[] = [CHATGPT_SIGNIN_FEATURE, CHATGPT_PLAN_
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
 
-  const plan = (await req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string };
+  const plan = (await req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string; name: string };
   const apiKey = (await req("POST", "/api/funding-sources", { name: "OpenAI API", kind: "api_payg", provider: "openai" })).json() as { id: string };
   const secret = ((await req("POST", "/api/secrets", { name: "OpenAI Key", kind: "openai_api_key", value: "sk-test-paid-key" })).json() as { secret: { id: string } }).secret;
   await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENAI_API_KEY" });
@@ -476,7 +476,9 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     for (const state of ["signed_out", "sign_in_again"] as const) {
       // With the fence chosen off, only the ChatGPT hold stops the work; with it on, the company-wide fence hold speaks first.
       const chosenOff = await held(state, "unavailable", "off");
-      expect(chosenOff.startsWith(CHATGPT_SIGNIN_NEEDED)).toBe(true);
+      expect(chosenOff).toBe(
+        `${CHATGPT_SIGNIN_NEEDED} ${c.plan.name} can't be used on this company's runner, because its computer can't fence agents and one could read your sign-in. Settings → Permissions says what the fence needs, or you can move this agent to another account on the Agents page. Boss Man won't switch to a paid key by itself.`,
+      );
       for (const reason of [chosenOff, await held(state, "unavailable", "watch")]) {
         expect(reason).toContain("can't fence agents");
         expect(reason).not.toMatch(/sign in|turn the agent fence on/i);
@@ -489,6 +491,12 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
         expect(on).not.toContain("fence");
       }
     }
+    // No "yet": the owner may have signed in before and pressed Disconnect.
+    const notSignedIn = `${CHATGPT_SIGNIN_NEEDED} ${c.plan.name} is not signed in on this company's runner.`;
+    expect(await held("signed_out", "full", "watch")).toBe(`${notSignedIn} Sign in under Settings → Funding. Boss Man won't switch to a paid key by itself.`);
+    expect(await held("signed_out", "full", "off")).toBe(
+      `${notSignedIn} Turn the agent fence on in Settings → Permissions, then sign in under Settings → Funding. Boss Man won't switch to a paid key by itself.`,
+    );
   }, 30_000);
 
   it("criterion 4: a usage limit pauses work in plain words and never falls back to the OpenAI API key", async () => {
@@ -718,7 +726,7 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     const [deferred] = await c.db.select().from(wakes).where(eq(wakes.reason, "resume"));
     expect(deferred!.status).toBe("deferred");
     expect(deferred!.notBefore!.getTime()).toBeGreaterThan(before + 30_000);
-    expect(deferred!.statusReason).toContain(CHATGPT_RENEWAL_WAIT);
+    expect(deferred!.statusReason).toContain("Waiting for ChatGPT: The ChatGPT sign-in can't be renewed right now. The runner keeps trying.");
     expect(c.starts()).toEqual([]);
     expect((await c.db.select().from(decisions)).filter((d) => /sign-in|renewal/i.test(d.question))).toEqual([]);
 
