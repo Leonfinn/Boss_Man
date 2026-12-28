@@ -203,15 +203,17 @@ There is only one owner account, and it controls every company on the server. Th
 
 ### Reset a forgotten owner password
 
-There is no reset email. If you forget the owner password on a build-from-source install, run this in `$B/src`:
+There is no reset email. If you forget the owner password on a build-from-source install (single-server or blue/green), run this in `$B/src`:
 
 ```sh Run in the boss-man source folder
-docker compose exec server node dist/reset-password.js
+S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
 ```
 
-It prints your owner username, prompts twice for a new password of at least 12 characters with nothing echoed, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host.
+It finds whichever server container is running (including `server-blue` or `server-green` on a blue/green install, preferring the one with the reset tool during an update), prints your owner username, prompts twice for a new password of at least 12 characters with nothing echoed, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host.
 
-If it stops with `Cannot find module`, your build predates the reset tool: run `cd $B/src && scripts/deploy.sh` from the terminal (no browser sign-in needed; skip any browser wrap-up steps in [Updating and backups](/guides/updates-and-backups#update-the-server) and wait until the script reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
+If it stops with `Cannot find module`, your build predates the reset tool. You do not need to sign in to update first:
+- **Single-server install:** run `cd $B/src && scripts/deploy.sh` from the terminal (skip any browser wrap-up steps in [Updating and backups](/guides/updates-and-backups#update-the-server) and wait until the script reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
+- **Blue/green install** (`deploy/truenas-bluegreen.yml` in `COMPOSE_FILE`, where `scripts/deploy.sh` refuses to run): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh` from the terminal (it backs up the database, rebuilds the live colour in place with about 20–30 seconds of downtime, and waits until it reports in charge — see [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md#9d-switch-to-bluegreen-optional)), then run the reset command again.
 
 ### If the build install goes wrong
 

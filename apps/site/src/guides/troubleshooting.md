@@ -86,16 +86,17 @@ There is no reset email. You can set a new owner password from a terminal on the
   C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
   ```
 
-- **Build-from-source install:** in `$B/src`, run this. Not yet confirmed on a real host:
+- **Build-from-source install (single-server or blue/green):** in `$B/src`, run this (it finds whichever server container is running, including `server-blue` or `server-green`, preferring the one with the reset tool during an update). Not yet confirmed on a real host:
 
   ```sh Run in the boss-man source folder
-  docker compose exec server node dist/reset-password.js
+  S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
   ```
 
 - **If it stops with `Cannot find module`:** your install runs `0.1.0-beta.7` or another release made before this reset tool was added (check [What's new](/whats-new) for which release first includes it). You do not need to sign in to update first:
   - **Image install (Linux or Proxmox):** follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails) (or [Install a release by hand](/guides/install-a-release-by-hand) for installs from before `0.1.0-beta.5`). That paste block applies even though you never pressed **Install**; skip step 1 under "Before you start" (which reads Settings), copy off your keys and backups from the terminal as step 3 shows, and paste the block in the folder with `images.env`. To see when the update has finished without signing in, run `docker logs --tail 20 boss-man-updater` (replace `boss-man` with your project name if you set `COMPOSE_PROJECT_NAME`) and wait for a line containing `The server was moved to the release` (about 15–20 minutes including the safety watch), then run the reset command again.
   - **TrueNAS app:** copy your keys and daily database backups off the machine, install a newer release that includes the tool, restore onto it ([Install on TrueNAS SCALE](/guides/install-on-truenas#restore-onto-a-fresh-install)), and then run the reset command there.
-  - **Build-from-source install:** run `cd $B/src && scripts/deploy.sh` from the terminal (skip any browser steps in the update guide; wait until it reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
+  - **Build-from-source install (single-server):** run `cd $B/src && scripts/deploy.sh` from the terminal (skip any browser steps in the update guide; wait until it reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
+  - **Build-from-source install (blue/green, with `deploy/truenas-bluegreen.yml` in `COMPOSE_FILE`):** `scripts/deploy.sh` refuses to run on blue/green. Run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh` from the terminal (no browser sign-in needed; it backs up the database, rebuilds the live colour in place with about 20–30 seconds of downtime, and waits until it reports in charge — see [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md#9d-switch-to-bluegreen-optional)), then run the reset command again.
 
 From: [Install Boss Man](/guides/install-boss-man).
 

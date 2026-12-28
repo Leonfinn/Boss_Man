@@ -90,7 +90,7 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
               </pre>
               <p>If you built Boss Man from its code, run this in its folder:</p>
               <pre className="chapter-text">
-                <code>docker compose exec server node dist/reset-password.js</code>
+                <code>{`S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi`}</code>
               </pre>
             </details>
           )}

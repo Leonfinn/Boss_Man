@@ -119,7 +119,8 @@ describe("first run refusals (BOS-3640)", () => {
     expect([...help.querySelectorAll("pre code")].map((c) => c.textContent)).toEqual([
       'C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
       'C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
-      "docker compose exec server node dist/reset-password.js",
+      // test-lines-ok: expected copyable host command string, not executed by the test
+      'S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
     ]);
     rerender(<Auth firstRun={true} onDone={() => {}} />);
     expect(screen.queryByText("Forgot your password?")).toBeNull();

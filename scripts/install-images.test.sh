@@ -768,7 +768,7 @@ esac
 if [ "$run_reset_check" = 1 ]; then
   echo "--- forgotten owner password reset on live install (BOS-4985, blue before swap)"
   base_url="http://127.0.0.1:${base_port}"
-  extract_cookie() { awk 'BEGIN{IGNORECASE=1} /^set-cookie:[[:space:]]*bm_session=/{sub(/^[^=]+=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "$1"; }
+  extract_cookie() { awk 'tolower($0) ~ /^set-cookie:[[:space:]]*bm_session=/{sub(/^[^=]+=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "$1"; }
   setup_code="$(grep -oE 'One-time setup code: [A-Z0-9-]+' "$T/inst1.log" | tail -n 1 | awk '{print $4}')"
   reset_pw1="initial-ci-password-123"
   reset_pw2="reset-on-blue-password-456"
@@ -840,11 +840,14 @@ if [ "$run_updater_live" = 1 ]; then
   # BOS-4985 post-update check: green (standby) is now in charge and blue is stopped. Run the exact same guide command again.
   if [ "$run_reset_check" = 1 ]; then
     echo "--- forgotten owner password reset after in-app update swap (BOS-4985, green in charge)"
-    live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour)"
-    live_name="$(docker inspect --format '{{.Name}}' "$live_cid" | sed 's#^/##')"
+    live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | head -n 1)"
+    live_name=""
+    if [ -n "$live_cid" ]; then
+      live_name="$(docker inspect --format '{{.Name}}' "$live_cid" | sed 's#^/##')"
+    fi
     [ "$live_name" = "${P}-server-green" ] \
       && ok "BOS-4985: label filter resolves to standby server ${P}-server-green after swap" \
-      || bad "BOS-4985: expected ${P}-server-green after swap, got '$live_name'"
+      || bad "BOS-4985: expected ${P}-server-green after swap, got '${live_name:-none}'"
     reset_green_out="$(printf '%s\n' "$reset_pw3" | bash -c "$reset_cmd_ci" 2>&1)" && reset_green_rc=0 || reset_green_rc=$?
     echo "--- reset on green output:"; echo "$reset_green_out"
     if [ "$reset_green_rc" = 0 ] && printf '%s' "$reset_green_out" | grep -qF 'Password updated for owner "ci-owner".' && printf '%s' "$reset_green_out" | grep -qF 'Ended 1 existing sign-in session.'; then
