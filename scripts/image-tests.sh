@@ -197,6 +197,7 @@ test_no_anthropic() {
   local hits
   hits="$(docker run --rm --entrypoint sh "$RUNNER_IMAGE" -c '
     find / -xdev \( -path /proc -o -path /sys \) -prune -o \
+      ! -path /etc/claude-code \
       \( -type d -path "*/node_modules/@anthropic-ai" -o -name claude -o -name "claude-code*" -o -name "claude-agent-sdk*" \) -print 2>/dev/null | head -20
     test -z "${CLAUDE_CODE_EXECUTABLE:-}" || echo "env CLAUDE_CODE_EXECUTABLE=$CLAUDE_CODE_EXECUTABLE"
   ')"

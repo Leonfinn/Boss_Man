@@ -205,7 +205,7 @@ describe("Ollama Cloud prices", () => {
 });
 
 describe("unpricedModelWarning (BOS-3384)", () => {
-  const line = "Boss Man has no price for this model: its cost won't be counted.";
+  const line = "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
   const lookedUp = "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then.";
   it("warns for an unpriced model on a source measured in dollars", () => {
     // BOS-3377 priced Ollama Cloud's models, so an Ollama-prefixed model is no longer the unpriced example; a

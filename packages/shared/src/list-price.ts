@@ -322,7 +322,7 @@ export function unpricedModelWarning(
   // (Bedrock, Foundry, a gateway) really is uncounted, so the warning says so up front.
   return provider && PRICE_SOURCE_PROVIDERS.includes(priced ?? provider)
     ? "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then."
-    : "Boss Man has no price for this model: its cost won't be counted.";
+    : "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
 }
 
 /** The funding providers whose own published price list Boss Man reads (apps/server price-sources.ts keeps the same list; a test checks they agree). */

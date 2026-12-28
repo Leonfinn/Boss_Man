@@ -4,14 +4,14 @@ seoTitle: Your first AI agent company and task in Boss Man
 description: Name your company, pick what your team will work on, connect an AI account and give the CEO agent its first task.
 group: Start here
 order: 3
-lead: This guide uses the setup wizard to create a company, connect your AI account and start a first task. A team that works on documents and research sees seven steps. A team that works on code sees two more, nine in all. You can skip any step.
+lead: This guide uses the setup wizard to create a company, connect your AI account and start a first task. A team that works on documents and research sees seven steps. A team that works on code sees two more, nine in all. Once you have created the company, you can skip any step.
 ---
 
 :::note Before you start
-You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) and an AI account, such as a Claude plan or an OpenAI API key (see [which accounts work](/guides/agents-and-models#agent-programs-and-accounts)). You do not need a GitHub or Gitea account unless your agents will work on code. You can skip any step and come back with **Settings → Run the setup wizard**.
+You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) and an AI account, such as a Claude plan or an OpenAI API key (see [which accounts work](/guides/agents-and-models#agent-programs-and-accounts)). You do not need a GitHub or Gitea account unless your agents will work on code. You can come back to a step you skipped with **Settings → Run the setup wizard**.
 :::
 
-![Your first half hour: create the company and its project, connect the runner and your accounts, add a first task, hire your first agent, then add more tasks.](/img/first-half-hour.svg =1160x420 narrow=/img/first-half-hour-narrow.svg:360x1040 "The first half hour, from the setup wizard to your first agent and tasks.")
+![Your first half hour. In the setup wizard: create the company and its project, connect your AI account and workspace (code teams also add a git token and checks), then add a first task. After it: hire your first agent and add more tasks.](/img/first-half-hour.svg =740x550 narrow=/img/first-half-hour-narrow.svg:360x1190 "The first half hour, from the setup wizard to your first agent and tasks.")
 
 The top of each wizard page says which step you are on, for example "Setting up · step 2 of 7". Below it, a numbered list of the steps lets you go back to any of them.
 

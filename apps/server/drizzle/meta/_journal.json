@@ -1867,8 +1867,15 @@
     {
       "idx": 285,
       "version": "7",
-      "when": 1798399751120,
-      "tag": "0285_model_prices",
+      "when": 1798383935450,
+      "tag": "0285_company_delete",
+      "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798451372936,
+      "tag": "0286_model_prices",
       "breakpoints": true
     }
   ]
