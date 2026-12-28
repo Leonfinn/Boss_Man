@@ -28,7 +28,7 @@ const saveShot = async (name: string, page: any) => {
   await page.screenshot({ path: path.join(out, name), fullPage: true });
 };
 
-async function openSetup(width: number, height: number, opts: { projects?: unknown[]; fail?: string } = {}) {
+async function openSetup(width: number, height: number, opts: { projects?: unknown[]; fail?: string; failProjects?: boolean; pendingProjects?: boolean } = {}) {
   const page: any = await browser!.newPage({ viewport: { width, height } });
   let added = false;
   const posts: unknown[] = [];
@@ -39,8 +39,11 @@ async function openSetup(width: number, height: number, opts: { projects?: unkno
     let body: unknown;
     if (p === "/api/setup-progress") body = method === "PUT" ? {} : { dismissed: false, step: 7, companyId: "c1" };
     else if (p === "/api/companies") body = [company];
-    else if (p === "/api/companies/c1/projects") body = opts.projects ?? [archived, project];
-    else if (p === "/api/companies/c1/setup-checklist") body = [{ id: "ticket", label: "Write a first ticket", done: added }];
+    else if (p === "/api/companies/c1/projects") {
+      if (opts.pendingProjects) return;
+      if (opts.failProjects) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ message: "down" }) }).catch(() => undefined);
+      body = opts.projects ?? [archived, project];
+    } else if (p === "/api/companies/c1/setup-checklist") body = [{ id: "ticket", label: "Write a first ticket", done: added }];
     else if (p === "/api/companies/c1/start-block") body = { items: [], noFunding: [] };
     else if (p === "/api/projects/p1/tickets" && method === "POST") {
       posts.push(JSON.parse(route.request().postData() ?? "{}"));
@@ -51,7 +54,8 @@ async function openSetup(width: number, height: number, opts: { projects?: unkno
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) }).catch(() => undefined);
   });
   await page.goto(`${server!.resolvedUrls.local[0]}#/setup`, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  if (opts.projects?.length === 0 || (opts.projects?.length === 1 && opts.projects[0] === archived)) await page.getByRole("button", { name: "Go to that step" }).waitFor({ timeout: 30_000 });
+  if (opts.failProjects || opts.pendingProjects) await page.getByRole("button", { name: "Skip for now" }).waitFor({ timeout: 30_000 });
+  else if (opts.projects?.length === 0 || (opts.projects?.length === 1 && opts.projects[0] === archived)) await page.getByRole("button", { name: "Go to that step" }).waitFor({ timeout: 30_000 });
   else await page.waitForSelector("#setup-ticket-title", { timeout: 30_000 });
   return { page, posts };
 }
@@ -67,7 +71,7 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
         const text = await page.locator("body").innerText();
         expect(text).toContain("This adds a task to the Board, in your project Client reports.");
         expect(text).toContain("Give it to Maeve now. They start within a minute or so, if they are free.");
-        expect(text).toContain("The task waits on the Board. Nobody starts it until you give it to someone.");
+        expect(text).toContain("If you leave this unticked, the task waits on the Board until you give it to someone.");
         expect(await primaries(page)).toEqual(["Skip for now"]);
         await saveShot(`bos5073-empty-${name}.png`, page);
 
@@ -96,8 +100,14 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
         await page.getByRole("link", { name: "Open the task" }).waitFor({ timeout: 15_000 });
         expect(posts).toEqual([{ title: "Draft a proposal", body: "A short proposal for a new client.", assigneeAgentId: "a-ceo" }]);
         expect(await page.locator("body").innerText()).toContain("Added to Client reports and given to Maeve.");
+        expect(await page.locator("body").innerText()).toContain("If you leave this unticked, the task waits on the Board until you give it to someone.");
         expect(await primaries(page)).toEqual(["Next: Before you go"]);
         await saveShot(`bos5073-added-ticked-${name}.png`, page);
+
+        await page.locator("#setup-ticket-title").fill("Another task");
+        expect(await page.locator("body").innerText()).not.toContain("Added to Client reports and given to Maeve.");
+        expect(await primaries(page)).toEqual(["Add this task"]);
+        await saveShot(`bos5073-added-then-typed-${name}.png`, page);
 
         const scroll = await page.evaluate(() => ({ scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth }));
         expect(scroll.scrollW).toBeLessThanOrEqual(scroll.innerW);
@@ -112,6 +122,15 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
         expect(await descOnly.page.getByRole("button", { name: "Add this task" }).isDisabled()).toBe(true);
         expect(await primaries(descOnly.page)).toEqual(["Add this task"]);
         await saveShot(`bos5073-description-only-${name}.png`, descOnly.page);
+        await descOnly.page.getByRole("button", { name: "Next without adding it" }).click();
+        expect(await descOnly.page.locator("h1").innerText()).toBe("Before you go");
+        await descOnly.page.getByRole("button", { name: "Back", exact: true }).click();
+        await descOnly.page.waitForSelector("#setup-ticket-body", { timeout: 15_000 });
+        expect(await descOnly.page.locator("#setup-ticket-body").inputValue()).toBe("Only a description");
+        const restoredText = await descOnly.page.locator("body").innerText();
+        expect(restoredText).toContain("You haven't added this task yet.");
+        expect(restoredText).not.toContain('Press "Add this task"');
+        await saveShot(`bos5073-restored-description-only-${name}.png`, descOnly.page);
       } finally {
         await descOnly.page.close();
       }
@@ -131,9 +150,16 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
       try {
         await failed.page.locator("#setup-ticket-title").fill("Try this");
         await failed.page.locator("#setup-ticket-body").fill("Still here");
+        await failed.page.getByRole("button", { name: "Next without adding it" }).click();
+        expect(await failed.page.locator("h1").innerText()).toBe("Before you go");
+        await failed.page.getByRole("button", { name: "Back", exact: true }).click();
+        await failed.page.waitForSelector("#setup-ticket-title", { timeout: 15_000 });
+        expect(await failed.page.locator("body").innerText()).toContain("You haven't added this task yet.");
         await failed.page.getByRole("button", { name: "Add this task" }).click();
         await failed.page.getByRole("alert").waitFor({ timeout: 15_000 });
         expect(await failed.page.getByRole("alert").innerText()).toBe("The task wasn't added: That project is archived. What you typed is still here. Try again.");
+        const failedText = await failed.page.locator("body").innerText();
+        expect(failedText).not.toContain("You haven't added this task yet.");
         expect(await failed.page.locator("#setup-ticket-title").inputValue()).toBe("Try this");
         expect(await primaries(failed.page)).toEqual(["Add this task"]);
         await saveShot(`bos5073-failed-${name}.png`, failed.page);
@@ -148,6 +174,30 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
         await saveShot(`bos5073-no-project-${name}.png`, none.page);
       } finally {
         await none.page.close();
+      }
+
+      const loadFailed = await openSetup(width, height, { failProjects: true });
+      try {
+        const text = await loadFailed.page.locator("body").innerText();
+        expect(text).toContain("Boss Man couldn't load your projects. It tries again by itself in about a minute.");
+        expect(text).not.toContain("A task needs a project");
+        expect(await primaries(loadFailed.page)).toEqual(["Skip for now"]);
+        expect(await loadFailed.page.getByRole("button", { name: "Back", exact: true }).count()).toBe(1);
+        await saveShot(`bos5073-projects-failed-${name}.png`, loadFailed.page);
+      } finally {
+        await loadFailed.page.close();
+      }
+
+      const loading = await openSetup(width, height, { pendingProjects: true });
+      try {
+        const text = await loading.page.locator("body").innerText();
+        expect(text).not.toContain("A task needs a project");
+        expect(text).not.toContain("couldn't load your projects");
+        expect(await primaries(loading.page)).toEqual(["Skip for now"]);
+        expect(await loading.page.getByRole("button", { name: "Back", exact: true }).count()).toBe(1);
+        await saveShot(`bos5073-projects-loading-${name}.png`, loading.page);
+      } finally {
+        await loading.page.close();
       }
     }, 120_000);
   }

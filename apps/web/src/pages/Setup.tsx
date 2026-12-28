@@ -784,7 +784,21 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
       setAdding(false);
     }
   };
-  if (projects.data === undefined) return null;
+  if (projects.data === null) {
+    return (
+      <>
+        {projects.error && <p style={{ margin: 0 }}>Boss Man couldn't load your projects. It tries again by itself in about a minute.</p>}
+        <div className="setup-nav">
+          <button type="button" className="btn" onClick={onBack}>
+            Back
+          </button>
+          <button type="button" className="btn primary" onClick={onNext}>
+            Skip for now
+          </button>
+        </div>
+      </>
+    );
+  }
   if (!project) {
     return (
       <>
@@ -829,7 +843,7 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
             <small className="muted">
               {meta.toCeo
                 ? `${Who} reads the task, plans it and gets it going.`
-                : "The task waits on the Board. Nobody starts it until you give it to someone."}
+                : "If you leave this unticked, the task waits on the Board until you give it to someone."}
             </small>
           </div>
         )}
@@ -841,7 +855,7 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
             </button>
           </>
         )}
-        {note && (
+        {note && (!note.ok || !filled) && (
           <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
             {note.text}
             {note.taskId && (
@@ -853,9 +867,9 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
           </p>
         )}
       </form>
-      {restoredText && filled && (
+      {restoredText && filled && !adding && !(note && !note.ok) && (
         <p className="muted" style={{ margin: 0 }}>
-          You haven't added this task yet. Press "Add this task" to put it on the Board.
+          {descriptionOnly ? "You haven't added this task yet." : 'You haven\'t added this task yet. Press "Add this task" to put it on the Board.'}
         </p>
       )}
       <div className="setup-nav">
