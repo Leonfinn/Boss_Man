@@ -42,6 +42,7 @@ import {
   type PermissionJudgeMode,
   TEMP_CLEANUP_AUTO_RULE,
   TEMP_CLEANUP_RULE,
+  PROTECTED_FILE_RULE,
   UNKNOWN_TOOL_RULE,
   UNMATCHED_RULE,
   WORKING_COPY_RULE,
@@ -103,7 +104,7 @@ import { otherProducts, projectNames } from "./go-live-wait.js";
 import { loadCompanyFacts } from "./company-facts.js";
 import type { Addon } from "./addons.js";
 import { type CardOpening, type OwnerOnlyKind, routeAgentCard, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, isSystemCard, ceoAnswerRefusal, OWNER_ONLY_ANSWER_TYPES, fileList } from "./card-check.js";
-import { addTicketDependency, blockedHolds } from "./ticket-links.js";
+import { addTicketDependency, blockedHolds, openBlockers } from "./ticket-links.js";
 import { revokeApproveTokens } from "./approve-tokens.js";
 import { seenImageDates } from "./ticket-images.js";
 import { screenMismatchSites } from "./outside-site-mismatch.js";
@@ -1610,6 +1611,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   // The act level's hourly brake, per company (BOS-339). In memory, like permLog's hour.
   const actCap = createActCap({ now });
   let wake: WakeHook | null = null;
+  // BOS-3890: an answer that takes a ticket's last link off frees it; wired in app.ts.
+  let unlinkedHook: ((ticketId: string) => Promise<unknown>) | null = null;
   // DR-058: the feed note a withdrawn owner card sends; wired in app.ts. Without it the card still gets its notice.
   let notifyFeed: ((n: NotifyInput) => Promise<unknown>) | null = null;
   /** BOS-1691: the same feed for a card Boss Man closes by itself, read at call time so a hook wired later still counts. */
@@ -1895,8 +1898,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         ]
       : [];
     if (answer === DROP) {
-      await db.delete(ticketDependencies).where(inArray(ticketDependencies.id, [...new Set(dependencyIds)]));
+      const waiting: string[] = [];
+      for (const id of blockedIds) if ((await openBlockers(db, id)).length) waiting.push(id);
+      const gone = await db.delete(ticketDependencies).where(inArray(ticketDependencies.id, [...new Set(dependencyIds)])).returning({ ticketId: ticketDependencies.blockedTicketId });
       for (const id of blockedIds) await releaseIfFree(id);
+      for (const id of waiting) if (gone.some((g) => g.ticketId === id)) await unlinkedHook?.(id);
       return;
     }
     // BOS-4286: nothing to do; the sweep restarts the stale clock from the answered card.
@@ -2489,7 +2495,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2244 (R58): a command that is unreadable only because it runs a program through a variable it set itself in the same
       // command (`G="git -C $R"; $G grep x`) is refused at once, with the rewrite, and raises no card: nobody approves these.
       // Anything else about the command (another risk, `read`, `$(...)`, a variable set twice) keeps its card.
-      if (outcome !== "allow" && outcome !== "deny" && event.kind === "execute") {
+      // BOS-4417: never swallow a Protected-file write; it must reach the company's CEO first.
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
         const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? selfSetVariableRefusal(shell) : null;
         if (refusal) {
@@ -2504,7 +2511,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2856: a shell command that writes a file (`echo x >> f`, `tee`, a here-doc into a file, `sed -i`) is refused at once with
       // one fixed hint and raises no card: the rule is to use the Write or Edit tool. Like the refusal above it only replaces a card.
       // A plain `echo >> f` is a built-in allow (no card), so the rule applies to an allow too: the agent is sent to its Write tool either way.
-      if (outcome !== "deny" && event.kind === "execute") {
+      // BOS-4417: redirects/edits targeting Protected permission, hook, git config or start-up files must reach the company's CEO first, never silently.
+      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
         const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? shellFileWriteRefusal(shell) : null;
         if (refusal) {
@@ -2630,7 +2638,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (ceo && !ceo.paused) {
           ceoId = ceo.id;
           const since = now().toISOString();
-          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === INLINE_CODE_RULE ? "inline interpreter code goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
+          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === PROTECTED_FILE_RULE ? "writing to files that hold an agent's permissions or start-up rules goes to the CEO first" : rule === INLINE_CODE_RULE ? "inline interpreter code goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
           ladder = { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: run?.ticketId ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why }] };
         } else tier = "owner";
       }
@@ -2733,6 +2741,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                   "Two exceptions on that list reach outside /tmp. git worktree add writes into the project's repository (.git) and creates its -b branch there: check the branch name is the asking agent's own. pnpm or npm install runs the project's own install scripts, which can do anything: check that the folder is a checkout of the asking agent's own ticket branch.",
                   "Allow it when the rest of the command looks like the agent's own work. Deny it, or escalate it to the owner (decisions tool, action escalate), if anything in it reaches outside /tmp, pushes, or you can't account for it.",
                 ]
+              : rule === PROTECTED_FILE_RULE
+                ? [
+                    "This request writes to a file that holds an agent's permissions, hooks, git settings or shell start-up rules. Boss Man recommends Deny so an agent cannot switch off permission checks or plant hooks. Deny it unless the ticket explicitly requires editing a tracked repo config file, or escalate it to the owner (decisions tool, action escalate) if only they can settle it.",
+                  ]
               : rule === INLINE_CODE_RULE
                 ? [
                     "This command runs inline interpreter code (such as node -e or python3 -c) with no outside deletes, pushes or secrets that Boss Man detected, so it came to you rather than the owner.",
@@ -3194,6 +3206,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     setWakeHook(hook: WakeHook) {
       wake = hook;
+    },
+
+    setUnlinkedHook(hook: (ticketId: string) => Promise<unknown>) {
+      unlinkedHook = hook;
     },
 
     setNotifyHook(hook: (n: NotifyInput) => Promise<unknown>) {

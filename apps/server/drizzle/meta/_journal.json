@@ -1867,8 +1867,15 @@
     {
       "idx": 285,
       "version": "7",
-      "when": 1798404296753,
-      "tag": "0285_gate_pushed",
+      "when": 1798383935450,
+      "tag": "0285_company_delete",
+      "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798438332418,
+      "tag": "0286_gate_pushed",
       "breakpoints": true
     }
   ]

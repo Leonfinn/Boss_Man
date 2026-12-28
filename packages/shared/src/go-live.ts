@@ -14,6 +14,8 @@ export const RUNNER_BUILD_INPUTS: readonly string[] = [
   "apps/runner/package.json",
   "apps/runner/src/",
   "apps/runner/claude-pack/",
+  "apps/runner/managed-policy/claude-managed-settings.json",
+  "apps/runner/managed-policy/codex-requirements.toml",
   "apps/launcher/Dockerfile",
   "apps/launcher/package.json",
   "apps/launcher/tsconfig.json",

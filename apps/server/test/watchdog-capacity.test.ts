@@ -133,6 +133,23 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     expect((await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "spare_capacity_alert")))).toHaveLength(1);
   });
 
+  it("rule 4 (BOS-3890): a Backlog ticket waiting on a link is not work to hand out, a free one is", async () => {
+    await ctx.switchOn();
+    await ctx.busy(2);
+    const blocker = await ctx.ticket({ title: "Blocker", systemState: "in_progress" });
+    const waiting = await ctx.ticket({ title: "Waits its turn", systemState: "backlog" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerTicketId: blocker.id });
+    await ctx.watchdog.run();
+    ctx.advance(21);
+    await ctx.watchdog.run();
+    expect(await ctx.cards()).toHaveLength(0);
+    await ctx.ticket({ title: "Free to start", systemState: "backlog" });
+    await ctx.watchdog.run();
+    const [card] = await ctx.cards();
+    expect(card!.question).toContain("Free to start");
+    expect(card!.question).not.toContain("Waits its turn");
+  });
+
   it("rule 3 alerts on the first sweep, and again on a later quiet stretch after the company has been busy (latch clears)", async () => {
     await ctx.switchOn();
     await ctx.busy(8); // first sweep has no prior low-time, so `since` is null when rule 3 fires.
