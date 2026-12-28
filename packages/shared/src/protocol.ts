@@ -217,6 +217,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
         z.object({
           /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
           agentId: z.string().max(120).nullable(),
+          /** Real disk bytes used by the database and its WAL (allocated blocks), so figures match `df` and the total-limit clean-up (BOS-4776). */
           bytes: z.number().nonnegative(),
           /** BOS-3475: empty pages inside the file (freelist_count * page_size); absent from an older runner. */
           freeBytes: z.number().nonnegative().optional(),
@@ -230,6 +231,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
       )
       .max(200)
       .optional(),
+    /** BOS-4776: the runner's effective combined OpenCode database limit in bytes (0 = off); absent from an older runner. */
+    opencodeTotalMaxBytes: z.number().nonnegative().optional(),
+    /** BOS-4776: true when the runner's latest full clean-up pass finished with no deferred opencode work, so a total over the limit means trimming could not get it under; absent from an older runner. */
+    opencodeTotalSettled: z.boolean().optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),
@@ -270,6 +275,8 @@ export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "ty
 export type OpencodeDatabaseReport = NonNullable<DiskReport["opencodeDatabases"]>[number];
 /** BOS-4049: per-database OpenCode session DB ceiling (10 GB). Prune trims oldest idle sessions above this and the server alerts the owner. */
 export const OPENCODE_DB_MAX_BYTES = 10 * 1024 ** 3;
+/** BOS-4776: the combined ceiling for all OpenCode session databases on one runner (the 10 GB per-database cap still applies too). */
+export const OPENCODE_TOTAL_MAX_BYTES = 35 * 1024 ** 3;
 
 export const JournalEntry = z.object({ seq: z.number().int().positive(), at: z.string(), event: RunnerEvent });
 export type JournalEntry = z.infer<typeof JournalEntry>;
@@ -807,12 +814,16 @@ export const SCRATCH_TOTAL_CEILING_BYTES = 30 * 1024 ** 3;
  * the answer a minute longer than both.
  */
 export const VERIFY_TIMEOUT_MS = 60 * 60_000;
-export const VERIFY_QUEUE_MAX_MS = 90 * 60_000;
+/** Default stuck-queue limit in scripts/check-slot.sh (CHECK_ALL_STUCK_AFTER): 2 h, longer than a healthy full check's 90-minute limit (BOS-4902). */
+export const CHECK_ALL_STUCK_AFTER_SEC = 2 * 60 * 60;
 /**
  * VERIFY_QUEUE_MAX_MS is a no-progress limit (BOS-370): the runner restarts it every time the check's place in the queue
- * changes, so a long queue that keeps moving never trips it; scripts/check-all.sh gives up sooner (an hour) on its own.
- * The server's wait is only a ceiling for a queue that moves for a very long time.
+ * changes, so a long queue that keeps moving never trips it; scripts/check-all.sh gives up sooner (CHECK_ALL_STUCK_AFTER,
+ * default 2 h) on its own. It must stay strictly below this limit (BOS-4902), so the script prints its exit-75 slot
+ * timeout before the runner kills the job with timedOut=true. The server's wait is only a ceiling for a queue that moves
+ * for a very long time.
  */
+export const VERIFY_QUEUE_MAX_MS = 150 * 60_000;
 export const VERIFY_QUEUE_CEILING_MS = 24 * 60 * 60_000;
 export const VERIFY_ASK_TIMEOUT_MS = VERIFY_QUEUE_CEILING_MS + VERIFY_TIMEOUT_MS + 60_000;
 /** What scripts/check-all.sh prints while it waits for a slot, and when it gets one; the runner starts the run clock (VERIFY_TIMEOUT_MS) at the second, never earlier. */
@@ -1074,6 +1085,14 @@ export const isAgentProcessExitedError = (text: string | null | undefined) => {
 
 /** True when the run-end error is the runner's cgroup OOM-kill message (BOS-4036). */
 export const isAgentProcessOomError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_OOM_PREFIX);
+/**
+ * How the runner's run-end error starts when a run's working copy went missing under it (BOS-4305). A new run rebuilds the copy
+ * from the ticket's branch, so the server tells it by this start and resumes the run like any passing error.
+ */
+export const WORKSPACE_GONE_PREFIX = "This run's working copy disappeared while it was running";
+/** The error a runner reports for that run: short enough to stay whole on a card, which cuts an error at 300 characters. */
+export const workspaceGoneError = (ticketId: string) =>
+  `${WORKSPACE_GONE_PREFIX} (ticket ${ticketId}), so it could no longer read or write its files. It was ended so a fresh run can rebuild the copy from the ticket's branch.`;
 /** Flip once BOS-323 is merged and its test shows the git gap closed. */
 export const FENCE_ENFORCE_AVAILABLE = false;
 /** Tool output a fenced agent gets when the kernel refuses it (Landlock gives EACCES or EPERM, nothing else). */

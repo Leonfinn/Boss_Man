@@ -22,7 +22,7 @@
 //      window opens wherever the first result is settled (the raiser's reply, a line in chat, or the CEO's escalation) and
 //      closes early when the raiser or the CEO sends a reply with closesOwnerLoop.
 import { and, desc, eq, gt, inArray, isNotNull, isNull } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { linkWords, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerChatMessages, tickets } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
@@ -99,7 +99,9 @@ export function ownContentOf(
   return null;
 }
 
-const short = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+// BOS-4167: links read as their words before the cut, so a notification title or chat line never shows raw or
+// half a Markdown address.
+const short = (s: string, n: number) => linkWords(s).replace(/\s+/g, " ").trim().slice(0, n);
 
 /**
  * What the owner reads the moment their answer goes in: who has it, and that a result follows. It says the answer is

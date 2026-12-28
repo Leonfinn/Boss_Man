@@ -893,7 +893,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     async list(companyId: string) {
       const t = now();
       const monthStart = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), 1));
-      const rows = await db.select({ a: agents, funding: fundingSources.name, fundingKind: fundingSources.kind }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.companyId, companyId));
+      const rows = await db.select({ a: agents, funding: fundingSources.name, fundingKind: fundingSources.kind, fundingProvider: fundingSources.provider }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.companyId, companyId));
       const live = await db
         .select({ agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, purpose: runs.purpose })
         .from(runs)
@@ -947,12 +947,13 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .groupBy(runs.agentId, runs.costCheck, runs.model);
       const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId));
       return rows
-        .map(({ a, funding, fundingKind }) => {
+        .map(({ a, funding, fundingKind, fundingProvider }) => {
           const working = live.find((r) => r.agentId === a.id && isWorkingRun(r));
           return {
             ...a,
             funding,
             fundingKind,
+            fundingProvider,
             // BOS-2200: while the agent is outside its working hours, when they open ("Mon 08:00") and the instant.
             offUntil: (() => {
               const next = a.retiredAt ? null : nextWorkingStart(t, a.workingHours);

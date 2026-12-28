@@ -187,6 +187,23 @@ describe("the exact words the owner and the CEO read", () => {
     expect(ceoResultNote({ ownerVoice: "The owner", raiser: "Dougal", question, answer: long, ticketId, ref: null, received: true })).toContain("what they sent is on the ticket's conversation");
   });
 
+  it("BOS-4167: a card question naming a wiki page reads as the page title, never raw or cut-off link markup", () => {
+    const company = "8c7f803d-8266-4cae-b17b-79e289142018";
+    const link = `[Where the 253 GB on the data disk goes](#/wiki/${company}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)`;
+    const long = `Please read ${link} and reply with what you find on the disk today.`;
+    const lines = [
+      answerReceivedLine("Dougal", long, ticketId),
+      resultWaitingLine("Dougal", "Rex", long, ticketId),
+      resultWaitingFlag("Dougal", "Rex", long, ticketId).title,
+      ceoResultNote({ ownerVoice: "The owner", raiser: "Dougal", question: long, answer: "Done", ticketId, ref: "APP-42", received: true }),
+    ];
+    for (const line of lines) {
+      expect(line).toContain("Where the 253 GB on the data disk goes");
+      expect(line).not.toContain("](#/wiki/");
+      expect(line).not.toContain("engineering/bos-3455");
+    }
+  });
+
   it("isInterimReply treats 'still working' notes as interim, in any case, and a real result as not", () => {
     expect(isInterimReply("Still checking the signatures.")).toBe(true);
     expect(isInterimReply("BACK SHORTLY")).toBe(true);
@@ -291,6 +308,26 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     const lines = (await c.chatLines()).length;
     await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "again" }, { notify: c.notify });
     expect((await c.chatLines()).length).toBe(lines);
+  });
+
+  it("BOS-4167: the result and update lines and notification titles name the page, not raw or cut-off link markup", async () => {
+    const c = await setup();
+    const t = await c.ticket("Check the disk");
+    const link = `[Where the 253 GB on the data disk goes](#/wiki/${c.company.id}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)`;
+    const d = await c.card(t, `Please paste the log for ${link} and reply with what it shows.`);
+    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
+    await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "It failed on the disk check." }, { notify: c.notify });
+    const resultFlag = (await c.flags()).find((n) => n.title.startsWith("Result on"));
+    expect(resultFlag?.title).toContain("Where the 253 GB");
+    expect(resultFlag?.title).not.toContain("](#/wiki/");
+    expect(resultFlag?.title).not.toContain("engineering/bos-3455");
+    expect((await c.chatLines()).find((l) => l.text.includes("checked what you sent"))?.text).not.toContain("](#/wiki/");
+    await mirrorLaterReply(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "Correction: the disk is fine now." }, { notify: c.notify });
+    const updateFlag = (await c.flags()).find((n) => n.title.startsWith("Update on"));
+    expect(updateFlag?.title).toContain("Where the 253 GB");
+    expect(updateFlag?.title).not.toContain("](#/wiki/");
+    expect(updateFlag?.title).not.toContain("engineering/bos-3455");
+    expect((await c.chatLines()).find((l) => l.text.includes("a later word on"))?.text).not.toContain("](#/wiki/");
   });
 
   // BOS-3346: the 30-minute result-in-chat stage now lives in the stuck-work ledger's owner-answer-no-result rule

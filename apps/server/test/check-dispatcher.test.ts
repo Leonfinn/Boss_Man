@@ -4,6 +4,8 @@ import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { checkDispatcher, MACHINE_FAULT_MARKER, MACHINE_FAULT_RETRIES } from "../src/services/check-dispatcher.js";
+import { checkHoldService } from "../src/services/check-hold.js";
+import { SLOT_RETRY_ATTEMPTS } from "../src/services/check-slot-wait.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -250,12 +252,127 @@ describe("check dispatcher", () => {
     expect(s.woken).toHaveLength(1);
   });
 
-  it("does not retry an exit 75 without the machine-fault marker (the lock wait has its own handling)", async () => {
+  // BOS-4902: a quick check that only timed out waiting for a check slot ran nothing, so it goes back in line at its old
+  // place, up to SLOT_RETRY_ATTEMPTS tries; after the last one it ends and says it never ran.
+  for (const [name, tail] of [
+    ["a plain lock wait", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock"],
+    ["a queue that made no progress", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock: the queue made no progress for 120 min (place 1 of 1; the check holding the slot has not changed)"],
+  ] as const) {
+    it(`queues a quick check again after ${name}, a stated number of times (BOS-4902)`, async () => {
+      const s = await setup();
+      const a = await s.req("slot1");
+      await s.d.pump();
+      for (let tries = 1; tries < SLOT_RETRY_ATTEMPTS; tries++) {
+        await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+        expect(s.woken).toHaveLength(0);
+        const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+        expect(row!.state).toBe("running");
+        expect(row!.id).toBe(a.id);
+      }
+      expect(s.sent.filter((m) => m.command.type === "check.run")).toHaveLength(SLOT_RETRY_ATTEMPTS);
+      // The last try times out too: the retries are used up, so it ends and the result says nothing was tested.
+      await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+      const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+      expect(row!.state).toBe("failed");
+      expect(s.woken).toHaveLength(1);
+      expect(s.woken[0]!.note).toContain("never ran");
+    });
+  }
+
+  it("with a CEO present, exhausting slot retries wakes only the CEO, not the author (BOS-4902)", async () => {
     const s = await setup();
-    const a = await s.req("mf2");
+    const [ceo] = await s.db.insert(agents).values({ companyId: s.runner.companyId, name: "CEO", role: "ceo", agentKind: "claude", instructions: "x" } as never).returning();
+    const a = await s.req("slot-ceo");
+    let n = 0;
+    const d = checkDispatcher(s.db, {
+      send: () => true,
+      isConnected: () => true,
+      can: () => true,
+      wake: async (agentId, w) => (s.woken.push({ agentId, note: w.note }), { id: `wake-${++n}`, outcome: "ok" }),
+    });
+    await d.pump();
+    const tail = "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock";
+    for (let tries = 1; tries <= SLOT_RETRY_ATTEMPTS; tries++) {
+      await d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+    }
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(row!.state).toBe("failed");
+    expect(s.woken).toHaveLength(1);
+    expect(s.woken[0]!.agentId).toBe(ceo!.id);
+    expect(s.woken[0]!.note).toContain("never ran");
+    expect(s.woken.some((w) => w.agentId !== ceo!.id)).toBe(false);
+  });
+
+  // BOS-4902 / BOS-3955: a server restart partway through the retry/hold loses the in-memory retry count (a few more tries)
+  // but keeps the requeued job's place, tells the CEO once, and settles both a pass and a timeout cleanly.
+  it("a server restart mid-retry keeps the requeued job's place, tells the CEO once, and settles a pass and a timeout cleanly (BOS-4902)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 2 });
+    const [ceo] = await s.db.insert(agents).values({ companyId: s.runner.companyId, name: "CEO", role: "ceo", agentKind: "claude", instructions: "x" } as never).returning();
+    const tail = "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock";
+    const failing = await s.req("restart-fail", { requestedBy: null });
+    const passing = await s.req("restart-pass", { requestedBy: null });
+    for (const job of [failing, passing]) {
+      await s.db.update(checkJobs).set({ requestedBy: null }).where(eq(checkJobs.id, job.id));
+      await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, job.ticketId));
+    }
+    const [beforeFail] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id));
+    const woke: Array<{ agentId: string; ticketId: string; note: string }> = [];
+    const opened: string[] = [];
+    let wakeSeq = 0;
+    const wake = async (agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => (woke.push({ agentId, ticketId: w.ticketId, note: w.note }), { id: `wake-${++wakeSeq}`, outcome: "ok" });
+    const hold1 = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake });
+    const d1 = checkDispatcher(s.db, { send: () => true, isConnected: () => true, can: () => true, wake, onEnded: (job) => hold1.onEnded(job) });
+    await d1.pump();
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id)))[0]!.state).toBe("running");
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, passing.id)))[0]!.state).toBe("running");
+    // First slot timeout: the held quick check goes back in line at its old place and nobody is woken yet.
+    await d1.onDone(s.runner.id, { jobId: failing.id, commit: failing.commit, exitCode: 75, timedOut: false, tail });
+    const [requeued] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id));
+    expect(requeued!.state).toBe("running");
+    expect(requeued!.queuedAt.getTime()).toBe(beforeFail!.queuedAt.getTime());
+    expect(woke).toEqual([]);
+
+    // Server restart: fresh dispatcher and hold service on the same database.
+    const hold2 = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake });
+    const d2 = checkDispatcher(s.db, { send: () => true, isConnected: () => true, can: () => true, wake, onEnded: (job) => hold2.onEnded(job) });
+    await d2.pump();
+    expect(await hold2.sweep()).toEqual({ released: 0, bounced: 0 });
+    expect(woke).toEqual([]);
+    // The other requeued/hold ticket passes: its reviews open, no wake.
+    await d2.onDone(s.runner.id, { jobId: passing.id, commit: passing.commit, exitCode: 0, timedOut: false, tail: "" });
+    expect(opened).toEqual([passing.ticketId]);
+    expect((await s.db.select().from(tickets).where(eq(tickets.id, passing.ticketId)))[0]).toMatchObject({ systemState: "review", checkHoldAt: null });
+    // The restarted dispatcher retries the failing check a few more times (the in-memory count reset), keeping its old place,
+    // then ends it: the CEO is told once and the ticket stays held, never sent back to its author.
+    let finished = false;
+    for (let i = 0; i < SLOT_RETRY_ATTEMPTS + 2 && !finished; i++) {
+      await d2.onDone(s.runner.id, { jobId: failing.id, commit: failing.commit, exitCode: 75, timedOut: false, tail });
+      const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id));
+      expect(row!.queuedAt.getTime()).toBe(beforeFail!.queuedAt.getTime());
+      finished = row!.state === "failed";
+    }
+    expect(finished).toBe(true);
+    expect(woke).toHaveLength(1);
+    expect(woke[0]!.agentId).toBe(ceo!.id);
+    expect(woke[0]!.ticketId).toBe(failing.ticketId);
+    expect(woke[0]!.note).toContain("never ran");
+    const [held] = await s.db.select().from(tickets).where(eq(tickets.id, failing.ticketId));
+    expect(held).toMatchObject({ systemState: "review" });
+    expect(held!.checkHoldAt).not.toBeNull();
+    // A second restart's sweep does not tell the CEO or bounce the ticket again.
+    const hold3 = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake });
+    expect(await hold3.sweep()).toEqual({ released: 0, bounced: 0 });
+    expect(woke).toHaveLength(1);
+  });
+
+  it("does not requeue a merge check's slot timeout in the dispatcher (the merge gate retries it itself)", async () => {
+    const s = await setup();
+    const [t] = await s.db.insert(tickets).values({ companyId: s.runner.companyId, projectId: (await s.db.select().from(projects).limit(1))[0]!.id, title: "merge", number: 999 }).returning();
+    const m = (await s.q.enqueue({ companyId: s.runner.companyId, projectId: t!.projectId, ticketId: t!.id, kind: "merge", scope: "full", commit: "c-m", tree: "tm" })).job;
     await s.d.pump();
-    await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock" });
-    const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    await s.d.onDone(s.runner.id, { jobId: m.id, commit: m.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock" });
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, m.id));
     expect(row!.state).toBe("failed");
   });
 

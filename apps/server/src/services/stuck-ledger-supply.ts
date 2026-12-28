@@ -133,6 +133,7 @@ export const SUPPLY_RULES: Record<SupplyKind, ExpectRule> = {
     dueAfterMin: SUPPLY_DUE_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "Ready holds at least as many tickets that could start now as there are builders with nothing to start",
     async met(db, row, { now }) {
       const r = await readSupply(db, row.companyId, now);
       if (!r.demand.length) return "no builder is waiting for work";

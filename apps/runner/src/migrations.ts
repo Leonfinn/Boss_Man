@@ -232,7 +232,18 @@ export type RebaseResult =
 type Json = unknown;
 type Plain = Record<string, Json>;
 const isPlain = (v: Json): v is Plain => typeof v === "object" && v !== null && !Array.isArray(v);
-const same = (a: Json, b: Json) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * The same JSON value. The order an object's keys are stored in means nothing (drizzle-kit has changed it between snapshots, and
+ * comparing the text then read every untouched foreign key as changed, BOS-4982); the order of a list does (a key's columns).
+ * Not node's isDeepStrictEqual: a merged snapshot has no prototype, and that alone would make it differ from a parsed one.
+ */
+const same = (a: Json, b: Json): boolean => {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => same(v, b[i]));
+  if (!isPlain(a) || !isPlain(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]));
+};
 const ABSENT = Symbol("absent");
 
 /** Thrown inside the merge of two snapshots when both sides changed the same thing differently. */

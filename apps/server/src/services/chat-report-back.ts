@@ -19,6 +19,24 @@ import { closeCardBySystem, type CloseDeps } from "./card-validity.js";
 const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const REPORTS_MAX = 5;
 
+// BOS-4167: a card that names a wiki page links the page's title, not its address, so the owner opens the report in
+// one click and still sees the page's name. The address is the page's stored slug, folder and all (engineering/bos-3455-…),
+// with the company id so the link opens on every screen a card shows (Decisions, the board's Your review lane, the
+// ticket page). Balanced square brackets in a title stay as written; an unbalanced one is softened so it can never break
+// the link. Cards raised before this still carry the old plain "(page <slug>)" text, which the card renderer leaves plain.
+const balancedBrackets = (title: string) => {
+  let depth = 0;
+  for (const ch of title) {
+    if (ch === "[") depth++;
+    else if (ch === "]" && --depth < 0) return false;
+  }
+  return depth === 0;
+};
+const pageLink = (companyId: string, p: { title: string; slug: string }) => {
+  const title = balancedBrackets(p.title) ? p.title : p.title.replace(/\[/g, "(").replace(/\]/g, ")");
+  return `[${title}](#/wiki/${companyId}/${p.slug})`;
+};
+
 /** A chat run changed this ticket: it is to be reported back in that run's agent's chat. The first chat run to touch it keeps the mark. */
 export async function markReportInChat(db: Db, runId: string, ticketId: string, now: Date = new Date()): Promise<void> {
   const [r] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, purpose: runs.purpose, duty: agents.duty }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
@@ -80,7 +98,7 @@ async function factsOf(db: Db, t: Due): Promise<{ pages: string[]; followUps: st
   const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
   const made = ids.length ? await db.select({ number: tickets.number, title: tickets.title }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, t.companyId))) : [];
   return {
-    pages: pages.map((p) => `"${p.title}" (page ${p.slug})`),
+    pages: pages.map((p) => pageLink(t.companyId, p)),
     followUps: made.sort((a, b) => (a.number ?? 0) - (b.number ?? 0)).map((f) => `${ticketRef(c?.prefix, f.number) ?? "a ticket"} "${f.title}"`),
   };
 }
@@ -184,7 +202,7 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
   const stillWrong = (await lastStillWrongAnswers(db, t.companyId, [t.id])).get(t.id) ?? null;
   const parts = [
     `${due.ref} "${t.title}" ${stillWrong ? appliesStillWrong(outcomeWords(due), stillWrong) : `${outcomeWords(due)}.`}`,
-    ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []),
+    ...(pages.length ? [`The report: ${pages.map((p) => pageLink(t.companyId, p)).join(", ")}.`] : []),
     ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : []),
   ];
   const [row] = await db
