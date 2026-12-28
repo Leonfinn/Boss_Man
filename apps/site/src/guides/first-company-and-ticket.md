@@ -194,6 +194,25 @@ You don't need the setup wizard for a second company.
 
 To leave a step for now, choose **Skip for now** or **Do this later**. Either one closes the first screen and takes you to the project step. You can still pick the purpose in **Settings → Company → Purpose and toggles**.
 
+## Delete a company
+
+This needs Boss Man 0.1.0-beta.8 or newer.
+
+There is no undo, except restoring a [database backup](/guides/updates-and-backups#where-backups-are-kept). Any work the company is doing is stopped and lost.
+
+1. Switch to another company. You can't delete the one you are in, or your only one.
+2. Open **Settings → Company → Delete a company**.
+3. Under **Company to delete**, choose the company. The page lists what goes and what stays.
+4. Type the company's name exactly as shown, then press the **Delete** button with its name on.
+
+If the company has work open with another of your companies, close that work first.
+
+**What goes, for good:** its tasks, wiki pages, runs, agents, projects and settings, its runner, and its folder on the server.
+
+**What stays:** your other companies, shared funding sources and secrets, database backups you already have, and its GitHub repositories. The deleted company can no longer use the secrets, but the secrets themselves are kept. Money it has already spent still counts towards the limits on a shared account.
+
+It can take a few minutes, and you can leave the page. If the delete stops partway, the company stays paused and Boss Man tries again by itself every few minutes. The page then also offers **Try again** and **Keep this company**. If its runner was already removed when you keep the company, it gets a new one with empty folders.
+
 ## If nothing starts
 
 Check that the agent is not paused, and that **Settings → Server and runner → Runner** says **Connected**.
