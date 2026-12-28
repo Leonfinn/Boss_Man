@@ -56,7 +56,7 @@ export const OWNER_CONTROLS = {
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [
-    "Create the company", "Add the project", "Check the token against …", "Add the task to …", "Continue", "Dismiss", "Saving",
+    "Create the company", "Add the project", "Check the token against …", "Add this task", "Next without adding it", "Go to that step", "Skip for now", "Adding", "Continue", "Dismiss", "Saving",
     "Back", "Next", "Skip this step", "Leave setup for now", "Skip setup for now", "Fix this",
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
@@ -324,7 +324,7 @@ export const OWNER_FIELDS = {
   // The Settings page's search box (BOS-2348).
   Settings: ["Find a setting"],
   Setup: [
-    "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
+    "Company name", "What it's for", "Project name", "The CEO", "Title", "Description",
     // The company step's own run time limit (BOS-3666).
     "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
