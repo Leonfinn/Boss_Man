@@ -22,6 +22,7 @@ import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/c
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { linkUnpaidDefaultAgentsOnce } from "./services/agents.js";
 import { repairOverwrittenPlansOnce } from "./services/plan-repair.js";
+import { parkNeverStartedWaitersOnce } from "./services/park-waiting-tickets.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
 import { resolveInitialSetupCode } from "./setup-code.js";
@@ -275,6 +276,8 @@ leader.onPromote(async () => {
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));
+  // BOS-3890: once after this ships, move never-started tickets that only wait on a ticket link from Blocked to Backlog.
+  void parkNeverStartedWaitersOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "moving waiting tickets to backlog failed"));
   // BOS-3970: every start, cost any run still marked unpriced whose booked source now prices its model (a run BOS-3609/
   // BOS-3920 moved to the Ollama account), with no once-guard so moved rows keep being priced. Cheap: it reads only runs
   // still marked unpriced. Runs after the one-time source repair so a run it moves is costed on the same start.

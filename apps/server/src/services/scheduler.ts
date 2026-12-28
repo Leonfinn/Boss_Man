@@ -3483,7 +3483,7 @@ export function schedulerService(
      * ticket is left where it is (BOS-742). Safe to call again: a released ticket no longer matches, and the
      * notice is keyed on the ticket. Returns whether it released, noticed or told a parked ticket's assignee.
      */
-    async releaseIfUnblocked(ticketId: string, causedByRunId?: string | null): Promise<boolean> {
+    async releaseIfUnblocked(ticketId: string, causedByRunId?: string | null, freedReason = "Boss Man: its last blocker finished"): Promise<boolean> {
       const [cur] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       // BOS-3884: finished work held before review waits in Review; its release is its own (the same outcomes as from Blocked).
       if (cur?.systemState === "review" && cur.reviewHeldAt) return this.releaseHeldReview(cur, causedByRunId);
@@ -3556,10 +3556,21 @@ export function schedulerService(
           .returning({ id: decisions.id });
         return rows.length > 0;
       }
-      const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
+      const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: freedReason, now: now() });
       if (!t?.assigneeAgentId) return false;
       await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
       return true;
+    },
+
+    /**
+     * BOS-3890: a waiting Backlog ticket whose last open link has been taken off is released as if the blocker had finished,
+     * or nothing would ever start it. Call only for a ticket that was waiting: any other unlinked Backlog ticket is parked
+     * there on purpose. A Blocked one has its own release (releaseStrandedBlocked).
+     */
+    async releaseUnlinked(ticketId: string, causedByRunId?: string | null): Promise<boolean> {
+      const [cur] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      if (cur?.systemState !== "backlog" || !cur.assigneeAgentId || parkedOnPurpose(cur, now())) return false;
+      return this.releaseIfUnblocked(ticketId, causedByRunId, "Boss Man: it no longer waits on anything");
     },
 
     /**
