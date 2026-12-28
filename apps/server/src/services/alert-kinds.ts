@@ -114,7 +114,7 @@ export type AlertKindRow = {
   /** The conditions that close the card when its cause is gone (DR-016). */
   clearWhen?: (cause: AlertCause) => ClearWhen[];
   /** The heading of a folded card, e.g. "Claude Max: 3 runs failed on the weekly limit (Brains, Zippy)". */
-  title?: (cause: AlertCause, count: number) => string;
+  title?: (cause: AlertCause, count: number) => string | undefined;
   /**
    * BOS-3397: a kind ending in `_owner` says how it reaches the owner. `followsCeoCard` names the CEO-tier kind whose card
    * it follows ("the CEO has not answered"): it is raised only while that card is open and no ticket names the cause, and it
@@ -252,9 +252,10 @@ export const ALERT_KINDS = {
     // company's open card on a shared funding source would swallow another company's raise.
     groupBy: (c) => (c.companyId && c.account ? `account:${c.companyId}:${c.account.fundingSourceId}:account_limit` : null),
     title: (c, n) => {
-      // A refused token (BOS-2825) is not a limit: say what needs replacing, so the owner doesn't wait for room.
-      const why = c.account?.auth ? "Claude refused its token (make a new one)" : `failed on ${c.account?.window ?? "a usage limit or auth error"}`;
-      return `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} ${why}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`;
+      // BOS-5088: an auth or credit card keeps its first full question, with the steps to fix it, when the same
+      // failure comes back; only a usage-limit card rewrites its heading with the count.
+      if (c.account?.auth) return undefined;
+      return `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} failed on ${c.account?.window ?? "a usage limit"}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`;
     },
     // A usage limit lifts when the account has room again; an auth or credit failure does not, because
     // a revoked key leaves the quota windows empty. That one waits for a clean run on the account.

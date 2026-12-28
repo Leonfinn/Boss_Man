@@ -588,7 +588,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
       case "ceoStartCauseGone": {
         const cause = await deps.ceoStartCause?.(c.companyId);
-        if (!cause || cause.retrying) return "the CEO can work again";
+        if (!cause || cause.retrying) return "this problem is fixed or no longer applies";
         return cause.code === c.cause ? null : "the CEO is stopped by a different problem now";
       }
       case "idleSlotsGone":

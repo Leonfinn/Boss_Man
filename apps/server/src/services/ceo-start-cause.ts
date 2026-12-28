@@ -20,9 +20,12 @@ export type CeoStartCause = {
   question: string;
 };
 
-const CLOSING = "This card closes by itself once the CEO can work again.";
+/** The CEO's name in a sentence: "the CEO" for the default name, else the name the owner gave it. */
+const ceoWho = (name: string | null | undefined) => (name && name !== "CEO" ? name : "the CEO");
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const possessive = (s: string) => (s.endsWith("s") ? `${s}'` : `${s}'s`);
 
-const card = (heading: string, body: string) => `${heading}\n\n${body}\n\n${CLOSING}`;
+const card = (who: string, heading: string, body: string) => `${heading}\n\n${body}\n\nThis card closes by itself once ${who} can work again.`;
 
 export function ceoStartCauseService(
   db: Db,
@@ -30,7 +33,7 @@ export function ceoStartCauseService(
     /** scheduler.ceoRunBlock: why the CEO can't run (`usage`, `refused`, `google`), or null. */
     ceoRunBlock: (companyId: string) => Promise<"usage" | "refused" | "google" | null>;
     /** setup.startBlock: the existing "can this start" answer (BOS-2814/BOS-5074). */
-    startBlock: (companyId: string) => Promise<{ items?: Array<{ id: string }>; ceoBlocked?: boolean } | null>;
+    startBlock: (companyId: string) => Promise<{ items?: Array<{ id: string }>; ceoBlocked?: boolean; accountsConnected?: boolean } | null>;
   },
 ) {
   return {
@@ -40,33 +43,34 @@ export function ceoStartCauseService(
       const [company] = await db.select({ name: companies.name, paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
       if (!company || company.paused) return null;
       const [ceo] = await db
-        .select({ id: agents.id, fundingSourceId: agents.fundingSourceId, paused: agents.paused })
+        .select({ id: agents.id, name: agents.name, fundingSourceId: agents.fundingSourceId, paused: agents.paused })
         .from(agents)
         .where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       // Pauses the owner chose open no card; a missing CEO has nothing to fix here.
       if (!ceo || ceo.paused) return null;
       const block = await deps.startBlock(companyId);
-      if (!block) return null;
-      const noFunding = ceo.fundingSourceId == null || (block.items ?? []).some((i) => i.id === "funding");
-      if (noFunding) {
+      // Only a CEO that cannot start at all opens a card: no account chosen is fine while it can still start.
+      if (!block || !block.ceoBlocked) return null;
+      const who = ceoWho(ceo.name);
+      // Accounts are connected but none is chosen for the CEO: the next step is to choose, not to connect one.
+      if (ceo.fundingSourceId == null && block.accountsConnected) {
         return {
           code: "funding",
           question: card(
-            "The CEO can't work: no account chosen",
-            `${company.name}'s tasks are waiting because no account is chosen to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then choose an account.`,
+            who,
+            `${cap(who)} can't work: no account chosen.`,
+            `Tasks at ${company.name} are waiting because no account is chosen to pay for ${possessive(who)} work. Open the Dashboard, press Finish setting up in the red bar, then choose an account.`,
           ),
         };
       }
-      if (block.ceoBlocked) {
-        return {
-          code: "account",
-          question: card(
-            "The CEO can't work: no working account",
-            `${company.name}'s tasks are waiting because there is no working account to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then connect an account.`,
-          ),
-        };
-      }
-      return null;
+      return {
+        code: "account",
+        question: card(
+          who,
+          `${cap(who)} can't work: no working account.`,
+          `Tasks at ${company.name} are waiting because there is no working account to pay for ${possessive(who)} work. Open the Dashboard, press Finish setting up in the red bar, then connect an account.`,
+        ),
+      };
     },
   };
 }

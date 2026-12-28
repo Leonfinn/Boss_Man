@@ -549,7 +549,7 @@ export function alertLadder(
    * rewritten, no second card and no new wake. The kinds table supplies a heading for the folded card;
    * without one the original question stays and only the list of items is added.
    */
-  async function appendAlert(open: typeof decisions.$inferSelect, input: AlertInput, heading?: (cause: AlertCause, count: number) => string): Promise<void> {
+  async function appendAlert(open: typeof decisions.$inferSelect, input: AlertInput, heading?: (cause: AlertCause, count: number) => string | undefined): Promise<void> {
     const ctx = open.context as { items?: Array<{ question: string; at: string; agents?: string[] }>; pageUrl?: string } & Record<string, unknown>;
     const items = [...(ctx.items ?? []), { question: input.question, at: now().toISOString(), ...(input.cause?.agents?.length ? { agents: input.cause.agents.filter((x): x is string => !!x) } : {}) }];
     // The cause carries every agent named so far, so the heading says how many, not just the last one.
@@ -559,7 +559,7 @@ export function alertLadder(
     const cause = input.cause
       ? { ...input.cause, ...(input.cause.account && "resetsAt" in input.cause.account ? { account: { ...input.cause.account, resetsAt: input.cause.account.resetsAt ?? null } } : {}) }
       : undefined;
-    const question = heading && cause ? heading({ ...cause, agents }, items.length) : open.question;
+    const question = (heading && cause ? heading({ ...cause, agents }, items.length) : undefined) ?? open.question;
     await db
       .update(decisions)
       .set({ question, context: mergeContext({ items, lastAppendedAt: now().toISOString(), ...(cause ? { cause } : {}) }) })

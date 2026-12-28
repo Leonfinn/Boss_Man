@@ -165,6 +165,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         blockedNames: blocked.map(({ agent }) => displayName(agent)),
         ceoBlocked: blocked.some(({ agent }) => agent.id === ceo?.id),
         someCanStart,
+        // BOS-5088: whether any account is connected at all, so a blocked CEO with none chosen gets the "choose" card.
+        accountsConnected: usable.length > 0 || grants.length > 0,
       };
     },
 

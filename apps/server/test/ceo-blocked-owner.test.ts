@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, fundingSources, runs } from "../src/db/schema.js";
+import { agents, decisions, fundingSources, runs, secretGrants, secrets } from "../src/db/schema.js";
 import { alertLadder, type Ladder } from "../src/services/alert-ladder.js";
 import { REFUSED_CLAUDE } from "../src/services/loop-guards.js";
 
@@ -35,6 +35,11 @@ afterEach(async () => {
 const ownerBlockedCards = () =>
   ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = 'alert:ceo_blocked_owner'`));
 
+async function connectFunding() {
+  // A key is never auto-linked to the CEO, so an account is connected and none is chosen.
+  return (await ctx.req("POST", "/api/funding-sources", { name: "API key", kind: "api_payg", provider: "anthropic" })).json() as { id: string };
+}
+
 async function workingFunding() {
   const source = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
   await ctx.db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, ctx.ceo.id));
@@ -53,7 +58,7 @@ async function failCard(kind: "could_not_start" | "repeated_failure", key: strin
 
 describe("the one owner card when the CEO can't work (BOS-5088)", () => {
   it("a company whose only agent is the CEO opens exactly one owner card for a cause that won't clear itself", async () => {
-    // No account is chosen to pay for the CEO: a cause only the owner can fix, and the failure card would park with the CEO.
+    // No account is connected at all: the owner is told to connect one, not to choose between none.
     const raised = await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-1`);
     expect(raised).not.toBeNull();
     // The original failure card still parks with the CEO; the owner gets one card saying what to do.
@@ -63,10 +68,27 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ tier: "owner", status: "open" });
     expect(cards[0]!.question).toBe(
-      "The CEO can't work: no account chosen\n\nApp Co's tasks are waiting because no account is chosen to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then choose an account.\n\nThis card closes by itself once the CEO can work again.",
+      "The CEO can't work: no working account.\n\nTasks at App Co are waiting because there is no working account to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then connect an account.\n\nThis card closes by itself once the CEO can work again.",
     );
     const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
     expect(ownerTier).toHaveLength(1);
+  });
+
+  it("opens the choose-an-account card only when accounts are connected and none is chosen for a blocked CEO", async () => {
+    await connectFunding();
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-choose`);
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toBe(
+      "The CEO can't work: no account chosen.\n\nTasks at App Co are waiting because no account is chosen to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then choose an account.\n\nThis card closes by itself once the CEO can work again.",
+    );
+  });
+
+  it("opens no card when the CEO can start even with no account chosen", async () => {
+    const [secret] = await ctx.db.insert(secrets).values({ name: "Claude login", kind: "claude_oauth", ciphertext: "x", wrappedKey: "x", hint: "…abcd" }).returning({ id: secrets.id });
+    await ctx.db.insert(secretGrants).values({ secretId: secret!.id, companyId: ctx.companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-none`);
+    expect(await ownerBlockedCards()).toHaveLength(0);
   });
 
   it("the same failure repeated, or another failure kind with the same cause, keeps one open owner card", async () => {
@@ -75,7 +97,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     await failCard("repeated_failure", `repeat:${ctx.ceo.id}:1`);
     const cards = await ownerBlockedCards();
     expect(cards).toHaveLength(1);
-    expect((cards[0]!.context as { ladder: Ladder }).ladder.groupBy).toBe(`ceo-blocked:${ctx.companyId}:funding`);
+    expect((cards[0]!.context as { ladder: Ladder }).ladder.groupBy).toBe(`ceo-blocked:${ctx.companyId}:account`);
   });
 
   it("a refused Claude token on the CEO opens the account_limit owner card on the first failure, once", async () => {
@@ -93,7 +115,8 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(open[0]).toMatchObject({ tier: "owner", status: "open" });
     expect((open[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_limit");
     expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
-    expect(open[0]!.question).toContain("Settings → Secrets, choose Claude setup-token under Add");
+    expect(open[0]!.question).toContain("Rotate: new value");
+    expect(open[0]!.question).not.toContain("under Add");
   });
 
   it("the same failure repeated or several failure kinds with the same cause leave one open owner card", async () => {
@@ -150,7 +173,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(raised).not.toBeNull();
     const cards = await ownerBlockedCards();
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("The CEO can't work: no account chosen");
+    expect(cards[0]!.question).toContain("The CEO can't work: no working account.");
     expect((cards[0]!.context as { ladder: Ladder }).ladder.about).toEqual([dev.id]);
   });
 
@@ -163,6 +186,6 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(cards).toHaveLength(0);
     const [after] = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.context}->>'decisionsKind' = 'alert:ceo_blocked_owner'`));
     expect(after).toMatchObject({ status: "withdrawn" });
-    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/CEO can work again/);
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toContain("this problem is fixed or no longer applies");
   });
 });

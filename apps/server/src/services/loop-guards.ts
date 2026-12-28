@@ -18,24 +18,29 @@ export const DEFAULT_LOOP_LIMITS: LoopLimits = { repeatedFinding: 3, maxRounds: 
 export const SEND_BACK = "Send it back anyway";
 export const STOP_WORK = "Stop work on it";
 
-/** Where the owner makes a new Claude token and pastes it in (BOS-2825); the one place the card sends them. */
-export const CLAUDE_TOKEN_PLACE = "Settings → Secrets, choose Claude setup-token under Add";
+/** Where the owner replaces the one Claude token a company holds (BOS-2825, BOS-5088); a second Add is refused. */
+export const CLAUDE_TOKEN_PLACE = "Settings → Secrets and find All stored secrets";
+
+const ACCOUNT_CLOSING = "This card closes by itself once the account works again.";
 
 /**
- * A refused Claude token's own words (BOS-2825, BOS-5088): the one next step for the owner, with no raw error
- * text or wake names. Kept apart from the usage-limit card so the owner isn't told to wait for room that a
- * dead token will never find. `who` is "The CEO" or the failing agent's name.
+ * A refused Claude plan token's own words (BOS-2825, BOS-5088): the one next step for the owner, with no raw
+ * error text or wake names. Kept apart from the usage-limit card so the owner isn't told to wait for room that
+ * a dead token will never find. `who` is "The CEO" or the failing agent's name.
  */
 export const REFUSED_CLAUDE = (who = "The CEO") =>
-  `${who} can't work: Claude refused its token\n\nThe token is wrong, has expired or was cancelled, so waiting won't fix it. On your own computer, run \`claude setup-token\` and sign in with the same Claude account. Then go to ${CLAUDE_TOKEN_PLACE}, paste the new token, choose which agents get it and press Save.\n\nThis card closes by itself once the account works again.`;
+  `${who} can't work: Claude refused its token.\n\nThe token is wrong, has expired or was cancelled, so waiting won't fix it. On your own computer, run \`claude setup-token\`, sign in with the same Claude account and copy the new token. Then go to ${CLAUDE_TOKEN_PLACE}. Open the old Claude setup-token, paste the new one into Rotate: new value and press Rotate.\n\n${ACCOUNT_CLOSING}`;
 
-/** Whether the failing account is a Claude account, which a refusal fixes by a new token rather than waiting for room. */
-function refusedClaude(source: { id: string; name: string; provider?: string } | null): boolean {
-  if (!source) return false;
-  // The source says which provider it is billed to; without one (an account named on the error alone), read the name.
-  if (source.provider) return source.provider === "anthropic";
-  return /claude|anthropic/i.test(source.name);
-}
+/** A refused Anthropic API key's own words (BOS-5088): create a key, then rotate the one the company holds. */
+export const REFUSED_ANTHROPIC_KEY = (who = "The CEO") =>
+  `${who} can't work: Anthropic refused its API key.\n\nThe key is wrong, has expired or was cancelled, so waiting won't fix it. Go to platform.claude.com, open API keys and press Create key. Then go to Settings → Secrets and find All stored secrets. Open the old Anthropic API key, paste the new one into Rotate: new value and press Rotate.\n\n${ACCOUNT_CLOSING}`;
+
+/** An Anthropic API account with no credit left (BOS-5088): buying credit fixes it, without a new key. */
+export const ANTHROPIC_NO_CREDIT = (who = "The CEO") =>
+  `${who} can't work: its Anthropic account has no credit left.\n\nWaiting won't fix it. Go to platform.claude.com, open Billing and buy some credit. You don't need a new key.\n\n${ACCOUNT_CLOSING}`;
+
+const CREDIT_EMPTY = /out of credit|credit balance/i;
+const CREDENTIAL_REFUSED = /invalid api key|authentication|unauthori[sz]ed|forbidden|logged out|sign in again/i;
 
 /**
  * With `alert`, the guards' decisions go up the alert ladder (BOS-64) instead of straight to the
@@ -58,14 +63,14 @@ export function loopGuards(
    * BOS-469 point 3) and names the right one even after the agent is moved to another account. Never the agent's setting.
    * A failure with no run (a failed check) or a run with no record of an account has none: the card is the company's.
    */
-  async function servingSource(runId: string | null | undefined): Promise<{ id: string; name: string; provider?: string } | null> {
+  async function servingSource(runId: string | null | undefined): Promise<{ id: string; name: string; provider?: string; kind?: string } | null> {
     if (!runId) return null;
     const [run] = await db.select({ id: runs.id, fundingSourceId: runs.fundingSourceId }).from(runs).where(eq(runs.id, runId));
     if (!run) return null;
     const served = (await servedAccounts(db, [run])).get(run.id);
     if (!served) return null;
-    const [account] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, served.id));
-    return { id: served.id, name: served.name, ...(account ? { provider: account.provider } : {}) };
+    const [account] = await db.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, served.id));
+    return { id: served.id, name: served.name, ...(account ? { provider: account.provider, kind: account.kind } : {}) };
   }
 
   return {
@@ -132,18 +137,30 @@ export function loopGuards(
       // (DR-015 D, DR-017 B, BOS-469 point 3): the same failure for three agents on one plan is one problem,
       // not three cards and three CEO runs.
       const named = accountOutage(input.text);
-      const source: { id: string; name: string; provider?: string } | null = named ? ((await servingSource(input.runId)) ?? { id: "company", name: named.name }) : null;
-      // A refused Claude token reads as its own problem, not as a usage limit (BOS-2825): the owner's next step is a
-      // new token, and saying "usage limit or auth error" would send them to wait for room that never comes.
-      const refused = !!named?.auth && refusedClaude(source);
-      // BOS-5088: a refused Claude token on the CEO itself opens its owner card on the first failure: with the
-      // CEO as the only agent there may never be a third, and a dead token never retries itself.
+      const source: { id: string; name: string; provider?: string; kind?: string } | null = named ? ((await servingSource(input.runId)) ?? { id: "company", name: named.name }) : null;
+      // A refused credential or an empty balance reads as its own problem, not as a usage limit (BOS-2825, BOS-5088):
+      // the owner's next step is a new token/key or credit, and saying "usage limit" would send them to wait for room.
+      const anthropicAccount = !!source && (source.provider ? source.provider === "anthropic" : /claude|anthropic/i.test(source.name));
+      const planToken = !!source && (source.provider ? source.kind === "subscription" : /claude/i.test(source.name));
+      const ownWords: ((who?: string) => string) | null =
+        named?.auth && anthropicAccount
+          ? CREDIT_EMPTY.test(input.text)
+            ? ANTHROPIC_NO_CREDIT
+            : CREDENTIAL_REFUSED.test(input.text)
+              ? planToken
+                ? REFUSED_CLAUDE
+                : REFUSED_ANTHROPIC_KEY
+              : null
+          : null;
+      // BOS-5088: a refused credential or empty balance with its own words on the CEO itself opens its owner card on
+      // the first failure: with the CEO as the only agent there may never be a third, and a dead credential never
+      // retries itself. Other auth errors, such as identity verification, keep today's words and the third failure.
       let ceoRefusal = false;
-      let refusedWho = "An agent";
-      if (refused && input.agentId) {
+      let authWho = "The CEO";
+      if (ownWords && input.agentId) {
         const [who] = await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, input.agentId));
         ceoRefusal = who?.role === "ceo";
-        if (who) refusedWho = who.role === "ceo" || who.name === "CEO" ? "The CEO" : who.name;
+        if (who) authWho = who.role === "ceo" && (!who.name || who.name === "CEO") ? "The CEO" : who.name || "An agent";
       }
       if (ceoRefusal ? n !== 1 : n < limits.circularFailures) return { count: n, circular: ceoRefusal && n > 1 };
       const [t] = input.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, input.ticketId)) : [];
@@ -158,7 +175,7 @@ export function loopGuards(
         if (held?.usedUpSince && usedUpView(held, now()).state !== "free") return { count: n, circular: false };
       }
       const plain = `${input.what} has hit the same failure ${n} times in ${Math.round(limits.circularWindowMs / 3_600_000)} hours${t ? ` on "${t.title}"` : ""}. It has been told to try a different approach. Last output: ${input.text.slice(-300)}`;
-      const question = refused ? REFUSED_CLAUDE(refusedWho) : plain;
+      const question = ownWords ? ownWords(authWho) : plain;
       if (outage) {
         if (opts.alert) {
           await opts.alert({
