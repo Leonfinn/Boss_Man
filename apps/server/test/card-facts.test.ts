@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, runs, tickets, wakes } from "../src/db/schema.js";
+import { markStaleCards } from "../src/services/card-facts.js";
 
 // BOS-5038: an open card whose ticket has moved on since the card was written says "may be out of date" and what changed.
 // Every pass here is the real sweep (sweeps.run), and every card is read back through the route the Decisions page uses.
@@ -105,6 +106,22 @@ describe("open cards whose facts have changed (BOS-5038)", () => {
     await c.move(t.id, "in_progress", 20);
     await c.sweeps.run();
     expect((await c.shown(d.id)).staleReason).toMatch(/is back in progress\.$/);
+  });
+
+  it("reads only the live runs and the day before the card, so an agent's old run history never adds to the sweep", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Fix the footer");
+    const d = await c.card(t.id, "Should the footer be blue?");
+    const DAY = 24 * 60;
+    const [old] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: t.id, status: "running", startedAt: c.at(-2 * DAY) } as typeof runs.$inferInsert).returning();
+    await c.move(t.id, "review", 12);
+    // Still going: however long ago it started, the card waits for it. The card pass alone, since the full sweep would end a run this old.
+    await markStaleCards(c.db);
+    expect((await c.shown(d.id)).staleReason).toBeNull();
+    // Over: a run that began days before the card is outside the read, so the card counts from its own time.
+    await c.db.update(runs).set({ status: "ended", endedAt: c.at(15) } as Partial<typeof runs.$inferInsert>).where(eq(runs.id, old!.id));
+    await c.sweeps.run();
+    expect((await c.shown(d.id)).staleReason).toMatch(/is now in review\.$/);
   });
 
   it("marks a card the team still holds, on the page's team list too", async () => {

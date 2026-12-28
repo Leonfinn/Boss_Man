@@ -6,7 +6,7 @@
 // What counts as moved on: the ticket is finished, cancelled, merged, parked in Backlog, or has gone into or out of review.
 // What doesn't: starting work (Ready to In progress), waiting (Blocked, usually on this very card), and whatever the agent
 // that raised the card did with the ticket before that same run ended.
-import { and, asc, desc, eq, gt, gte, isNull, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, isNull, lte } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, runs, ticketTransitions } from "../db/schema.js";
@@ -22,13 +22,19 @@ function stage(state: string): "work" | "backlog" | "review" | "over" | null {
 }
 const NOW_WORDS = { work: "is back in progress", backlog: "was moved to Backlog", review: "is now in review" } as const;
 
+/** How long before its card a finished run may have started and still count as the run that raised it. Runs last minutes to a few hours. */
+const RUN_LOOKBACK_MS = 24 * 60 * 60_000;
+
 /** When the card last said what it says: a question added to it later counts, and so does the rest of the run that raised it. Null while that run goes on. */
 async function writtenAt(db: Db, d: typeof decisions.$inferSelect): Promise<Date | null> {
   const items = ((d.context as Ctx).items ?? []).map((i) => (typeof i.at === "string" ? Date.parse(i.at) : NaN)).filter((n) => Number.isFinite(n));
   const said = new Date(Math.max(d.createdAt.getTime(), ...items));
   if (!d.raisedByAgentId) return said;
-  const during = await db.select({ endedAt: runs.endedAt }).from(runs).where(and(eq(runs.agentId, d.raisedByAgentId), lte(runs.startedAt, said), or(isNull(runs.endedAt), gte(runs.endedAt, said))));
-  if (during.some((r) => !r.endedAt)) return null;
+  // Both reads stay small however long the run history gets, since this runs for every open card on every sweep: the live
+  // runs (index runs_live), then only the runs that started in the day before the card (index runs_agent_started).
+  const [live] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, d.companyId), eq(runs.agentId, d.raisedByAgentId), isNull(runs.endedAt), lte(runs.startedAt, said))).limit(1);
+  if (live) return null;
+  const during = await db.select({ endedAt: runs.endedAt }).from(runs).where(and(eq(runs.agentId, d.raisedByAgentId), gte(runs.startedAt, new Date(said.getTime() - RUN_LOOKBACK_MS)), lte(runs.startedAt, said), gte(runs.endedAt, said)));
   return new Date(Math.max(said.getTime(), ...during.map((r) => r.endedAt!.getTime())));
 }
 

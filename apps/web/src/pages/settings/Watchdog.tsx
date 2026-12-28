@@ -238,7 +238,7 @@ export function Watchdog({ company }: { company: Company }) {
       </Advanced>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
         <SaveButton dirty={dirty} saved={savedOk} busy={act.busy} onClick={() => void save({})} />
-        <button type="button" className="btn" disabled={act.busy || (!on && !sm)} onClick={() => void save({ enabled: !on })}>
+        <button type="button" className="btn" disabled={act.busy} onClick={() => void save({ enabled: !on })}>
           {on ? "Switch off" : status.trippedAt ? "Switch back on" : "Switch on"}
         </button>
       </div>

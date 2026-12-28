@@ -2001,6 +2001,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     <TicketRefs about={d.about} />
                     <strong>{plainText(d.question.split("\n")[0] ?? "")}</strong>
                     {d.waiting ? <div className="muted" style={{ fontSize: 13 }}>{d.waiting}</div> : null}
+                    {d.staleReason ? <div data-testid="waiting-stale" className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }}>May be out of date: {d.staleReason}</div> : null}
                   </li>
                 ))}
               </ul>

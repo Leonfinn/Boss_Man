@@ -71,12 +71,17 @@ const base: Decision = {
 const title = "Rework the footer so that every link in it still fits on the smallest phone we sell".slice(0, 80);
 const LONG = `BOS-1201 "${title}" is now in review; BOS-1202 "${title}" was moved to Backlog; BOS-1203 "${"x".repeat(80)}" is back in progress; and 2 more.`;
 const changed: Decision = { ...base, id: "changed", question: "Should the footer be blue?", staleReason: LONG };
+// Cards whose ticket is back with an agent: folded under "With team, nothing to do yet".
+const waiting: Decision[] = [
+  { ...changed, id: "waiting-changed", question: "Should the menu be blue?", waiting: "The Engineer is working on it." },
+  { ...base, id: "waiting-same", question: "Should the logo be blue?", waiting: "The Engineer is working on it." },
+];
 const team: TeamAlert[] = [
   { id: "t1", companyId: "c1", question: "The footer job keeps failing.", holder: "the CEO", since: base.createdAt, staleReason: 'BOS-1201 "Fix the footer" is now in review.' },
   { id: "t2", companyId: "c1", question: "The header job keeps failing.", holder: "the CEO", since: base.createdAt, staleReason: null },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[changed, base]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} withTeam={team} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[changed, base, ...waiting]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} withTeam={team} />)}</main></body></html>`;
 
 /** Everything the checks need, read from the rendered page. */
 const read = () => {
@@ -92,6 +97,9 @@ const read = () => {
     const [r, g, b] = c.slice(0, 3).map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
     return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
   };
+  const waitingRow = document.getElementById("decision-waiting-changed")!;
+  waitingRow.closest("details")!.open = true;
+  const waitingLine = waitingRow.querySelector('[data-testid="waiting-stale"]') as HTMLElement | null;
   const style = getComputedStyle(line);
   const [hi, lo] = [lum(channels(style.color)), lum(channels(style.backgroundColor))].sort((a, b) => b - a);
   return {
@@ -105,6 +113,9 @@ const read = () => {
     lineOverflow: line.scrollWidth - line.clientWidth,
     pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     unchanged: document.getElementById("decision-same")!.textContent ?? "",
+    waitingRow: box(waitingRow),
+    waitingLine: waitingLine && { ...box(waitingLine), text: waitingLine.innerText, overflow: waitingLine.scrollWidth - waitingLine.clientWidth },
+    waitingSame: document.getElementById("decision-waiting-same")!.textContent ?? "",
     team: [...document.querySelectorAll('[data-testid="with-team-row"]')].map((r) => r.textContent ?? ""),
   };
 };
@@ -135,6 +146,14 @@ describe.skipIf(!browser)("the out-of-date line on an open card, in a real brows
         expect(g!.contrast).toBeGreaterThanOrEqual(4.5);
         expect(g!.unchanged).toContain("Should the header be blue?");
         expect(g!.unchanged).not.toContain("out of date");
+        // So does a card folded under "With team, nothing to do yet", once the fold is open.
+        expect(g!.waitingLine?.text).toBe(`May be out of date: ${LONG}`);
+        expect(g!.waitingLine!.height).toBeGreaterThan(10);
+        expect(g!.waitingLine!.overflow).toBeLessThanOrEqual(1);
+        expect(g!.waitingLine!.right).toBeLessThanOrEqual(g!.waitingRow.right + 0.5);
+        expect(g!.waitingLine!.bottom).toBeLessThanOrEqual(g!.waitingRow.bottom + 0.5);
+        expect(g!.waitingSame).toContain("Should the logo be blue?");
+        expect(g!.waitingSame).not.toContain("out of date");
         // The cards the team still holds say it on their row.
         expect(g!.team).toHaveLength(2);
         expect(g!.team[0]).toContain('May be out of date: BOS-1201 "Fix the footer" is now in review.');

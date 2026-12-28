@@ -3419,6 +3419,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         kind: d.kind,
         status: d.status,
         question: d.question,
+        /** BOS-5038: only an open card can be out of date; an answered one keeps the words it had. */
+        staleReason: d.status === "open" ? d.staleReason : null,
         options: d.options as string[],
         recommended: d.recommendedOption,
         recommendedWhy: d.recommendedWhy,
