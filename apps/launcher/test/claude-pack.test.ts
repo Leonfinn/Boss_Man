@@ -94,7 +94,7 @@ function fakeDocker(exitCode = 0) {
 describe("the pack installer spec (DR-050)", () => {
   it("mounts the pack volume read-write and no company data, and runs the installer command", () => {
     const spec = packInstallerSpec(config(), "app-co");
-    expect(spec.Cmd).toEqual(["node_modules/.bin/tsx", "src/claude-pack-main.ts"]);
+    expect(spec.Cmd).toEqual(["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"]);
     expect(spec.HostConfig.Mounts).toEqual([{ Type: "volume", Source: "boss-man-claude-pack", Target: "/opt/bossman-claude" }]);
     expect(spec.HostConfig.CapDrop).toEqual(["ALL"]);
     expect((spec.HostConfig as { LogConfig?: unknown }).LogConfig).toEqual({ Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } });
@@ -243,6 +243,13 @@ describe("the launcher runs the installer before a runner, and a failed pack nev
     const created = fake.calls.filter((c) => c.startsWith("create"));
     expect(created[0]).toBe("create boss-man-claude-pack-app-co");
     expect(created).toContain("create boss-man-runner-app-co");
+    // BOS-4449 (Dougal, condition 1): the installer has finished (it makes an existing pack's claude program execute-only and
+    // runs its canary again) before the new runner is even made, so no new runner takes a Claude run on a readable program.
+    const installerId = `id${created.indexOf("create boss-man-claude-pack-app-co") + 1}`;
+    const installerDone = fake.calls.indexOf(`wait ${installerId}`);
+    const runnerMade = fake.calls.indexOf("create boss-man-runner-app-co");
+    expect(installerDone).toBeGreaterThanOrEqual(0);
+    expect(installerDone).toBeLessThan(runnerMade);
     // The installer's own container is gone afterwards; the runner stays.
     expect(fake.containers.has("boss-man-claude-pack-app-co")).toBe(false);
     expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);

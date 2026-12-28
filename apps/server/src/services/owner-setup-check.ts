@@ -9,7 +9,7 @@ import { READBACK_MARKER } from "@boss-man/shared";
 import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { composeFactsFrom } from "./compose-steps.js";
 import { type WhenFacts, WHEN_MARKER, branchingFindings, settleWhen } from "./owner-setup-when.js";
-import { isRunnerOnlyStep } from "./runner-image.js";
+import { isRunnerOnlyStep, namesRunnerUpdate, RUNNER_UPDATE_STEP } from "./runner-image.js";
 import { type Readback, takeReadbacks } from "./setup-readback-facts.js";
 import { type LintOverrideInput, type OverrideEntry, cleanOverride, overrideTooShort, resolveOverride, serializeOverride } from "./lint-override.js";
 import { type HostFacts, type LintFinding, NOT_OVERRIDABLE, THIS_HOST_POINTER, fillServerHost, lintLines, lintOwnerSteps, placeFindings } from "./steps.js";
@@ -163,15 +163,20 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   // BOS-1880: the same place check a card gets (BOS-1660), on the steps as the owner reads them, so a go-live card
   // can't send the owner to "the card" for a place. Its Where lines go on the card.
   const place = placeFindings(shown, facts.serverHost);
-  const refuse = [...settled.findings, ...reread.findings, ...company.findings, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
+  // BOS-4666: when written, a step naming the runner update in any other wording is refused, so the owner never gets a
+  // card for a runner-update step that Boss Man's own runner card already covers. Anything else goes on its own line.
+  const runnerWording = mode === "write"
+    ? shown.flatMap((step, i) => (namesRunnerUpdate(step) && !isRunnerOnlyStep(step) ? [{ step: i + 1, rule: "R34" as const, problem: `names "Build and update runners" in wording Boss Man doesn't recognise. Write this exact line on its own: "${RUNNER_UPDATE_STEP}". If the step asks for anything else too, put that on its own line` }] : []))
+    : [];
+  const refuse = [...settled.findings, ...reread.findings, ...company.findings, ...runnerWording, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
   const warn = lint.warn;
   // When written, a company token may have no record yet (the other company adds its target before go-live); a
   // known host fact may be unreported. At go-live both stay, and the steps go to the CEO.
   const knownGap = (f: LintFinding) => f.rule === "R4" && (Object.hasOwn(HOST_FACT_LABELS, /^has \{\{host\.([A-Za-z0-9_.]+)\}\}/.exec(f.problem)?.[1] ?? "") || /^has \{\{company\.[a-z0-9-]+\.deployTarget\.(?:name|kind|address|tagName)\}\}/.test(f.problem));
   // R32 (BOS-2730) is a write-time rule: steps saved before it existed are not re-checked at go-live, and steps written
   // since passed it when written.
-  // R33 (BOS-3417, a raw /api/ address) is the same: judged when written, not at go-live on steps saved before it.
-  const kept = refuse.filter((f) => f.rule !== "R11" && !(mode === "raise" && (f.rule === "R32" || f.rule === "R33")) &&!(mode === "write" && knownGap(f)) && !(facts.todo && (f.rule === "R20" || f.rule === "R21")));
+  // R33 (BOS-3417, a raw /api/ address) and R19d (BOS-4557, quoted outside-site/screenshot words with date) are the same.
+  const kept = refuse.filter((f) => f.rule !== "R11" && !(mode === "raise" && (f.rule === "R19d" || f.rule === "R32" || f.rule === "R33")) && !(mode === "write" && knownGap(f)) && !(facts.todo && (f.rule === "R20" || f.rule === "R21")));
   return { steps: shown, generic: filled.generic, where: place.where, hard: kept.filter((f) => NOT_OVERRIDABLE.has(f.rule)), soft: kept.filter((f) => !NOT_OVERRIDABLE.has(f.rule)), warn, dropped: settled.dropped, readbacks: reread.readbacks };
 }
 
@@ -186,8 +191,8 @@ export function ownerSetupWriteCheck(steps: readonly string[], facts: OwnerSetup
   if (override !== undefined && overrideTooShort(override)) return { error: "lintOverride needs a reason the owner can read, at least 10 characters." };
   if (!steps.length) return { error: null, override: null };
   const c0 = checkOwnerSetup(steps, facts, "write");
-  // `strict: false` is the re-check of steps already stored (the move to review): R32 only judges what is written now.
-  const c = o.strict === false ? { ...c0, soft: c0.soft.filter((f) => f.rule !== "R32" && f.rule !== "R33") } : c0;
+  // `strict: false` is the re-check of steps already stored (the move to review): R19d, R32 and R33 only judge what is written now.
+  const c = o.strict === false ? { ...c0, soft: c0.soft.filter((f) => f.rule !== "R19d" && f.rule !== "R32" && f.rule !== "R33") } : c0;
   const head = "These owner setup steps can't go to the owner as written (one step per line):";
   const tail = `The owner pastes each command exactly as written and has no other document open. ${HOST_TOKEN_HELP}`;
   if (c.hard.length) return { error: `${head}\n${lintLines([...c.hard, ...c.soft])}\n${tail}` };

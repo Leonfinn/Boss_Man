@@ -11,6 +11,7 @@ export const SCREEN_SPEED_ROWS = 10;
 const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/me": "The dashboard (your sign-in)",
   "/api/companies": "Your companies list",
+  "/api/company-deletes": "Companies being deleted",
   "/api/companies/:id/dashboard": "The dashboard",
   "/api/companies/:id/chat": "Chat with the CEO",
   "/api/companies/:id/chat/threads": "Chat with the CEO (thread list)",
@@ -137,6 +138,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/companies/:id/funding-sources": "Funding an agent can use",
   "/api/funding-sources/:id/status": "A funding source's status",
   "/api/funding-sources/:id/shares": "A funding source's company shares",
+  "/api/funding-sources/:id/chatgpt": "A funding source's ChatGPT sign-in",
   "/api/run-source-repair": "Run source repair",
   "/api/budgets": "Budgets",
   "/api/policy-rules": "Permission rules",
