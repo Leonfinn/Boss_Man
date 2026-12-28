@@ -103,6 +103,18 @@ describe("BOS-3715 wait chain words follow open links (round 5)", () => {
     expect(linkWords(link({ id: "c", ref: "APP-51", state: "review", assignee: "Carl", open: false, depth: 2 }))).toContain("(merged, with Carl)");
   });
 
+  it("an owner-waiting blocker reads waiting for you, not blocked (BOS-3711)", () => {
+    const b = link({ id: "b", ref: "APP-50", state: "blocked", waitingOnOwner: true, reviewStage: null, assignee: "Bella", depth: 1 });
+    expect(linkWords(b)).toContain("(waiting for you, with Bella)");
+    expect(linkWords(b)).not.toContain("blocked");
+    expect(approvalResultWords([b])).toBe("approved; merges after APP-50, which is waiting for you with Bella");
+  });
+
+  it("a passed review blocker reads approved, waiting to merge from its lane facts (BOS-3711)", () => {
+    const b = link({ id: "b", ref: "APP-50", state: "review", reviewStage: "merging", waitingOnOwner: false, assignee: "Bella", depth: 1 });
+    expect(linkWords(b)).toContain("(approved, waiting to merge, with Bella)");
+  });
+
   it("a chain whose only deeper link is finished does not show the chain on a held ticket", () => {
     const links = [
       link({ id: "b", ref: "APP-50", state: "in_progress", assignee: "Bella", open: true, depth: 1 }),

@@ -24,4 +24,4 @@ export const CHECK_RESULT = {
 } as const;
 export type CheckResult = keyof typeof CHECK_RESULT;
 /** A stored state as the app words it; anything not yet named loses its underscores rather than print a code. */
-export const checkResultWords = (state: string): string => (CHECK_RESULT as Record<string, string>)[state] ?? state.split("_").join(" ");
+export const checkResultWords = (state: string): string => (CHECK_RESULT as Record<string, string>)[state] ?? state.replace(/_/g, " ");

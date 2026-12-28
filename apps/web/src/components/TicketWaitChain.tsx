@@ -7,7 +7,7 @@ const refOf = (l: WaitChainLink) => (l.kind === "ticket" ? (l.ref ?? "a task") :
 /** A link's state in words; a finished ticket whose state still says review is "merged" (its merge landed). */
 function stateWord(l: WaitChainLink): string {
   if (!l.open && l.kind === "ticket" && l.state !== "done") return "merged";
-  if (l.kind === "ticket") return boardLane({ systemState: l.state }).words || stateWords(l.state);
+  if (l.kind === "ticket") return boardLane({ systemState: l.state, reviewStage: l.reviewStage ?? null, waitingOnOwner: l.waitingOnOwner ?? null }).words || stateWords(l.state);
   return l.state === "signed_off" ? "signed off" : stateWords(l.state);
 }
 

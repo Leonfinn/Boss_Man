@@ -33,7 +33,7 @@ type MergeQueueData = { companyId: string; slots: number; serverHost?: string | 
 /** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). `closes` is its own closing sentence. */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 /** BOS-3715: an open ticket three finished or more are waiting on, shown at the top of the Merge queue. */
-export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
+export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; /** BOS-3711: the ticket's lane facts, so an owner-waiting crowded blocker reads "waiting for you" here too. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 function listWords(xs: string[]): string {
   if (xs.length <= 1) return xs[0] ?? "";
@@ -55,7 +55,7 @@ export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
             </div>
             <p className="mq-line">
               {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}
-              {boardLane({ systemState: r.state }).words || stateWords(r.state)}
+              {boardLane({ systemState: r.state, reviewStage: r.reviewStage ?? null, waitingOnOwner: r.waitingOnOwner ?? null }).words || stateWords(r.state)}
               {r.assignee ? ` with ${r.assignee}` : ", with nobody assigned"}.
             </p>
           </article>

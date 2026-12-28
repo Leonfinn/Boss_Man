@@ -92,6 +92,20 @@ describe.skipIf(!browser)("Merge queue crowded blocker section (BOS-3715)", () =
   }
 });
 
+describe("CrowdedBlockers stage words (BOS-3711)", () => {
+  it("an owner-waiting crowded blocker reads waiting for you, and a passed review reads approved, waiting to merge", () => {
+    const owner = renderToStaticMarkup(
+      <CrowdedBlockers rows={[{ ...rows[0]!, state: "blocked", reviewStage: null, waitingOnOwner: true }]} />,
+    );
+    expect(owner).toContain("It is waiting for you with Bartholomew Featherstonehaugh.");
+    expect(owner).not.toContain("It is blocked");
+    const merging = renderToStaticMarkup(
+      <CrowdedBlockers rows={[{ ...rows[0]!, state: "review", reviewStage: "merging", waitingOnOwner: false }]} />,
+    );
+    expect(merging).toContain("It is approved, waiting to merge with Bartholomew Featherstonehaugh.");
+  });
+});
+
 const queueApi = (crowdedBlockers: CrowdedBlocker[]) => ({
   ...API,
   "/api/companies/c1/merge-queue": { companyId: "c1", slots: 2, running: [], waiting: [], recent: [], waitingCount: 0, lineCount: 0, crowdedBlockers },

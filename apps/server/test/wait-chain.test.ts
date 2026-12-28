@@ -156,6 +156,24 @@ describe("waitChain (BOS-3715 criterion 1)", () => {
     expect(new Set(cyc.links.map((l) => l.id)).size).toBe(cyc.links.length);
   });
 
+  it("carries lane facts so an owner-waiting blocker reads as the owner's move and a passed review as merging (BOS-3711)", async () => {
+    const c = await setup();
+    const a = await c.ticket({ title: "Waiter" });
+    const onOwner = await c.ticket({ title: "Blocked on the owner" });
+    const ownerCard = await c.card({ tier: "owner", question: "Choose the retention rule" });
+    await c.put(onOwner.id, { systemState: "blocked" });
+    await c.db.insert(ticketDependencies).values({ id: randomUUID(), blockedTicketId: onOwner.id, blockerDecisionId: ownerCard.id, until: "done" });
+    await c.waits(a.id, onOwner.id, "done");
+    const merging = await c.ticket({ title: "Passed review, merging" });
+    await c.put(merging.id, { systemState: "review" });
+    await c.passed(merging.id);
+    await c.waits(a.id, merging.id, "merged");
+
+    const { links } = await waitChain(c.db, a.id);
+    expect(links.find((l) => l.id === onOwner.id)).toMatchObject({ state: "blocked", waitingOnOwner: true, reviewStage: null });
+    expect(links.find((l) => l.id === merging.id)).toMatchObject({ state: "review", waitingOnOwner: false, reviewStage: "merging" });
+  });
+
   it("keeps a re-merging blocker open and names a diamond's shared blocker once", async () => {
     const c = await setup();
     const a = await c.ticket({ title: "A" });
@@ -323,6 +341,25 @@ describe("raised crowd (BOS-3715 criterion 3)", () => {
       await c.passed(f.id);
     }
     expect(await crowdedBlockers(c.db)).toEqual([]);
+  });
+
+  it("a crowded blocker waiting on the owner carries the lane facts so the Merge queue says waiting for you (BOS-3711)", async () => {
+    const c = await setup();
+    const blocker = await c.ticket({ title: "The one everyone waits on" });
+    const ownerCard = await c.card({ tier: "owner", question: "Choose the retention rule" });
+    await c.put(blocker.id, { systemState: "blocked" });
+    await c.db.insert(ticketDependencies).values({ id: randomUUID(), blockedTicketId: blocker.id, blockerDecisionId: ownerCard.id, until: "done" });
+    for (const title of ["Held one", "Held two", "Held three"]) {
+      const f = await c.ticket({ title });
+      await c.put(f.id, { systemState: "review" });
+      await c.passed(f.id);
+      await c.waits(f.id, blocker.id);
+    }
+    const view = (await c.req("GET", `/api/companies/${c.company.id}/merge-queue`)).json() as {
+      crowdedBlockers?: Array<{ ticketId: string; reviewStage: string | null; waitingOnOwner: boolean }>;
+    };
+    expect(view.crowdedBlockers).toHaveLength(1);
+    expect(view.crowdedBlockers![0]).toMatchObject({ ticketId: blocker.id, reviewStage: null, waitingOnOwner: true });
   });
 
   it("shows the crowded blocker at the top of the Merge queue's view, with urgent true only while it is marked", async () => {

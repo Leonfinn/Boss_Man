@@ -87,7 +87,7 @@ const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", 
 function age(iso: string | undefined, now = Date.now()) {
   return iso ? ageShort(now - new Date(iso).getTime()) : "";
 }
-const STATE_AGE_WORDS: Record<string, string> = { in_progress: "in progress", review: "in review", blocked: "blocked" };
+const STATE_AGE_WORDS: Record<string, string> = Object.fromEntries(["in_progress", "review", "blocked"].map((s) => [s, stateWords(s).toLowerCase()]));
 /** BOS-2400: how long a ticket has sat in its state ("2 d", "5 h"). Only in progress, review and blocked show one. */
 export function stateAge(t: { systemState: string; stateChangedAt?: string }, now = Date.now()): { text: string; label: string; days: number; old: boolean } | null {
   const word = STATE_AGE_WORDS[t.systemState];
