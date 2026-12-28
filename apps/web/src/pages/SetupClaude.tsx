@@ -67,7 +67,7 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   const ceo = company.agents.find((a) => a.role === "ceo");
   if (!ceo) return `Saved. ${keyStored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
   const kept = await keepCeoAccount(ceo, made.sourceId, sourceName);
-  if (kept) return `Saved. ${keyStored} ${kept}`;
+  if (kept) return `${kept} ${keyStored}`;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
   // as that program reads this account's login.
   if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
@@ -230,7 +230,9 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
       </button>
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
         {hasOther
-          ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
+          ? google
+            ? "This adds your Google AI plan. You sign in next. Your CEO keeps running on the account it has now."
+            : `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
           : google
             ? `This chooses your ${o.name} for the CEO. You sign in next.`
             : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}

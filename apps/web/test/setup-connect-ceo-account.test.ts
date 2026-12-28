@@ -24,9 +24,8 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
   it("leaves the CEO on its old account and names both, with no code word", async () => {
     const msg = await runConnect(ollama as never, company("old"), "key", { sourceId: "new" }, {});
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
-    expect(msg).toContain("App Co Ollama Cloud is saved, but your CEO still runs on App Co Claude plan.");
-    expect(msg).toContain('To use App Co Ollama Cloud instead, choose it on the "What pays for the CEO" step.');
-    expect(msg).toContain("pay as you go");
+    expect(msg).toBe('App Co Ollama Cloud is saved, but your CEO still runs on App Co Claude plan. To use App Co Ollama Cloud instead, choose it on the "What pays for the CEO" step. App Co Ollama Cloud is pay as you go, so you are charged for each use. The key is stored encrypted and won\'t be shown again.');
+    expect(msg).not.toContain("Saved.");
     expect(msg).not.toContain("confirm_payg");
   });
   it("points the CEO at the new account when it has none", async () => {

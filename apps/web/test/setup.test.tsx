@@ -682,6 +682,13 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     const items = Array.from(openRouter.querySelectorAll("ol li")).map((li) => li.textContent);
     expect(items[1]).toBe("Go to Credits and add some credit.");
     expect(items[2]).toBe("Go to Keys and press Create key.");
+    cleanup();
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud API key"));
+    const ollama = screen.getByTestId("setup-connect-row-ollama-key").querySelector(".connect-detail")!;
+    const ollamaItems = Array.from(ollama.querySelectorAll("ol li")).map((li) => li.textContent);
+    expect(ollamaItems[1]).toBe("On ollama.com, open Settings, then Keys, and press Create key.");
   });
 
   it("shows a saved account as Saved (not Connected) when it isn't chosen for the CEO, and names the step to choose it (BOS-5078)", async () => {
@@ -832,6 +839,16 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     // The plan is paid for with one click on this row, not a value box that would fail, nor the full funding form.
     expect(screen.getByRole("button", { name: "Pay for the CEO with Google AI plan" })).toBeTruthy();
     expect(screen.queryByText("Save and connect")).toBeNull();
+  });
+
+  it("Google AI plan says it adds the plan and the CEO keeps its account when the CEO already runs on one (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f5" } as Company["agents"][number]] };
+    stub({ sources: [{ id: "f5", name: "App Co Claude", kind: "subscription", provider: "anthropic", secretId: null }] });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Google AI plan"));
+    const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
+    expect(detail.textContent).toContain("This adds your Google AI plan. You sign in next. Your CEO keeps running on the account it has now.");
+    expect(screen.getByRole("button", { name: "Set up Google AI plan" })).toBeTruthy();
   });
 
   it("pressing a plan row's one click makes its funding source and points the CEO at it, so step 7 is done", async () => {

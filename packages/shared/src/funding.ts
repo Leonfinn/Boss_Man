@@ -466,7 +466,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     steps: {
       site: "ollama.com",
       url: "https://ollama.com/settings/keys",
-      actions: ["Go to Settings → Keys and press Create key."],
+      actions: ["On ollama.com, open Settings, then Keys, and press Create key."],
       spendingLimit: true,
       checkedLine: "We haven't walked through these steps in a signed-in account yet, so Ollama's page may look different. The key you need is the one it calls an API key.",
     },
