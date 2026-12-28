@@ -2454,6 +2454,8 @@ export async function buildApp(opts: AppOptions) {
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: WIKI_MAINTAINER_HARNESS, paused: true, duty: "wiki", fundingSourceId: wikiFunding });
         return { company: company!, ceo: ceo! };
       });
+      // BOS-5087: a company made after this change starts with neither token step grandfathered.
+      await setup.markCompanyNew(result.company.id);
       // BOS-3864: a purpose given on create leaves the same activity record as one picked later.
       if (purposePicked?.change) await record(db, { companyId: result.company.id, kind: "settings", ...purposePicked.change });
       // With the launcher, a new company's runner starts by itself (R55); a failure is the owner's to see.

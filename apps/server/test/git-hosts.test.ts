@@ -498,11 +498,13 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
         }) as unknown as typeof fetch,
       }).checkAccess(cfg("github"), "t");
     const ok = await access(200);
-    expect(ok).toMatchObject({ ok: true, canPush: true, canReadChecks: true, message: expect.stringContaining("can read GitHub Actions runs") });
+    expect(ok).toMatchObject({ ok: true, canPush: true, canReadChecks: true, status: "passed", message: "The token works: Boss Man can read leon/site and save to it." });
+    expect(ok.actionsRefused).toBeUndefined();
     expect(ok.defaultBranch).toBe("main");
     expect(urls).toContain("https://host/api/repos/leon/site/actions/runs?per_page=1");
     const no = await access(403);
-    expect(no).toMatchObject({ ok: true, canReadChecks: false, message: expect.stringContaining("Actions: Read-only (and Metadata: Read-only)") });
+    expect(no).toMatchObject({ ok: true, canReadChecks: false, status: "passed", reason: "actions_refused", actionsRefused: true, message: expect.stringContaining("GitHub Actions") });
+    expect(no.message).toContain("set Actions to Read and write");
     expect(`${ok.message} ${no.message}`).not.toMatch(/Checks/);
     expect(urls.some((u) => u.includes("/check-"))).toBe(false);
   });

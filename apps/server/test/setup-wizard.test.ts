@@ -4,7 +4,7 @@ import { CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAcco
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, deployTargets, fundingSources, runners as runnersTable, secretGrants, tickets } from "../src/db/schema.js";
+import { agents, companies, deployTargets, fundingSources, runners as runnersTable, secretGrants, settings, tickets } from "../src/db/schema.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -16,20 +16,37 @@ afterEach(async () => {
 
 const GITEA = "http://192.168.1.50:3003";
 
-async function setup(push = true) {
-  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = String(input);
-    const auth = new Headers(init?.headers).get("authorization");
-    if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
-    if (url === `${GITEA}/api/v1/repos/leon/site`) return auth === "token gitea-token" ? new Response(JSON.stringify({ full_name: "leon/site", permissions: { admin: false, push, pull: true } }), { status: 200 }) : new Response(JSON.stringify({ message: "token is required" }), { status: 401 });
-    return new Response("{}", { status: 404 });
-  }) as typeof globalThis.fetch;
+async function setup(push = true, fetchImpl?: typeof globalThis.fetch) {
+  const fetch =
+    fetchImpl ??
+    ((async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      if (url === `${GITEA}/api/v1/repos/leon/site`) return auth === "token gitea-token" ? new Response(JSON.stringify({ full_name: "leon/site", permissions: { admin: false, push, pull: true } }), { status: 200 }) : new Response(JSON.stringify({ message: "token is required" }), { status: 401 });
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch);
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, fetch });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   return { ...built, db, close, req };
+}
+
+/** BOS-5087: runs the real setup-token check through a temporarily connected runner and records a pass. */
+async function passClaudeCheck(c: Awaited<ReturnType<typeof setup>>, companyId: string) {
+  const rows = await c.db.select().from(runnersTable).where(eq(runnersTable.companyId, companyId));
+  const runnerId = rows[0]?.id ?? ((await c.req("POST", `/api/companies/${companyId}/runner`)).json() as { runnerId: string }).runnerId;
+  const disconnect = c.runners.connect(runnerId, (cmd) => {
+    if (cmd.type === "credential.check") queueMicrotask(() => c.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: { ok: true, status: "passed", message: "Claude Code answered using the setup-token." } }));
+    return true;
+  });
+  try {
+    expect((await c.req("POST", `/api/companies/${companyId}/check-claude`)).json()).toMatchObject({ ok: true, status: "passed" });
+  } finally {
+    disconnect();
+  }
 }
 
 describe("the setup wizard (R56)", () => {
@@ -56,7 +73,7 @@ describe("the setup wizard (R56)", () => {
     const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
     expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: false });
     await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
-    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json().message).toContain("no GIT_TOKEN");
+    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json().message).toContain("no git token saved yet");
 
     const grant = async (name: string, kind: string, value: string, envName: string) => {
       const { secret } = (await c.req("POST", "/api/secrets", { name, kind, value })).json();
@@ -65,7 +82,8 @@ describe("the setup wizard (R56)", () => {
     };
     await grant("Claude", "claude_oauth_token", "sk-ant-oat01-example-token-value", "CLAUDE_CODE_OAUTH_TOKEN");
     await grant("Gitea", "generic", "gitea-token", "GIT_TOKEN");
-    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toEqual({ ok: true, canPush: true, message: "The token can read and push to the repo." });
+    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toEqual({ ok: true, canPush: true, status: "passed", host: "gitea", repo: "leon/site", message: "The token works: Boss Man can read leon/site and save to it." });
+    await passClaudeCheck(c, company.id);
     const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
     await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Plan the shop" });
@@ -108,6 +126,9 @@ describe("the setup wizard (R56)", () => {
     await c.req("POST", `/api/secrets/${token.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
     const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", secretId: token.id })).json() as { id: string };
     await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    // BOS-5087: a Claude plan token ticks the connect step only after its real test passes.
+    expect(await item()).toBe(false);
+    await passClaudeCheck(c, company.id);
     expect(await item()).toBe(true);
     const before = (await c.req("GET", "/api/funding-sources")).json() as Array<{ id: string; secretId: string | null }>;
     const ceoRow = (await c.req("GET", "/api/companies")).json() as Array<{ agents: Array<{ id: string; fundingSourceId: string | null }> }>;
@@ -445,6 +466,7 @@ describe("the setup wizard (R56)", () => {
     expect(await done(planCo.company.id)).toBe(false);
     expect(await blocked(planCo.company.id)).toBe(true);
     expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { agentKind: "claude", fundingSourceId: planSource.id })).statusCode).toBe(200);
+    await passClaudeCheck(c, planCo.company.id);
     expect(await done(planCo.company.id)).toBe(true);
     expect(await blocked(planCo.company.id)).toBe(false);
 
@@ -492,6 +514,7 @@ describe("the setup wizard (R56)", () => {
       await c.scheduler.tick();
       const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === current.ceoId);
       expect(start).toMatchObject({ agentKind: harness, fundingSourceId: source.id, model });
+      if (secretKind === "claude_oauth_token") await passClaudeCheck(c, current.companyId);
       const checklist = (await c.req("GET", `/api/companies/${current.companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
       expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
     };
@@ -572,7 +595,135 @@ describe("the setup wizard (R56)", () => {
     await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
     const { secret } = (await c.req("POST", "/api/secrets", { name: "Gitea", kind: "generic", value: "gitea-token" })).json();
     await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
-    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false });
+    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false, status: "read_only" });
+  });
+
+  it("BOS-5087: a Claude plan token ticks the connect step only after the real test passes", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Plan Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    type Item = { id: string; done: boolean; test?: { status: string; message: string } };
+    const item = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "credential")!;
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    // Saved, not yet tested: old code ticked it; now it waits for a pass.
+    expect(await item()).toMatchObject({ done: false });
+    expect((await item()).test).toBeUndefined();
+
+    // Runner not connected: not tested yet, never a bad token or a pass.
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    expect((await c.req("POST", `/api/companies/${company.id}/check-claude`)).json()).toMatchObject({ ok: false, status: "not_tested", message: expect.stringContaining("isn't connected") });
+    expect(await item()).toMatchObject({ done: false, test: { status: "not_tested" } });
+
+    let reply: Record<string, unknown> = { ok: false, status: "refused", message: "Claude refused the token: HTTP 401" };
+    c.runners.connect(reg.runnerId, (cmd) => {
+      if (cmd.type === "credential.check") queueMicrotask(() => c.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: reply }));
+      return true;
+    });
+    // A refused token leaves the step unticked and records why.
+    expect((await c.req("POST", `/api/companies/${company.id}/check-claude`)).json()).toMatchObject({ ok: false, status: "refused" });
+    expect(await item()).toMatchObject({ done: false, test: { status: "refused", message: "Claude refused the token: HTTP 401" } });
+
+    // Try again with a good token: the pass ticks the step.
+    reply = { ok: true, status: "passed", message: "Claude Code answered using the setup-token." };
+    expect((await c.req("POST", `/api/companies/${company.id}/check-claude`)).json()).toMatchObject({ ok: true, status: "passed" });
+    expect(await item()).toMatchObject({ done: true, test: { status: "passed" } });
+  });
+
+  it("BOS-5087: a git token ticks only after a pass; refused, read-only and not tested stay unticked", async () => {
+    const c = (ctx = await setup());
+    await c.req("PUT", "/api/setup-progress", { work: "code" });
+    const make = async (name: string, token: string) => {
+      const { company } = (await c.req("POST", "/api/companies", { name })).json() as { company: { id: string } };
+      const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+      await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+      const { secret } = (await c.req("POST", "/api/secrets", { name: `${name} git`, kind: "generic", value: token })).json() as { secret: { id: string } };
+      await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+      type Item = { id: string; done: boolean; tests?: Record<string, { status: string; message: string }> };
+      const item = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
+      return { company, project, item };
+    };
+
+    // Good token: saved, untested, then ticks on a pass.
+    const good = await make("Good Git Co", "gitea-token");
+    expect(await good.item()).toMatchObject({ done: false });
+    expect((await c.req("POST", `/api/projects/${good.project.id}/check-git-token`)).json()).toEqual({ ok: true, canPush: true, status: "passed", host: "gitea", repo: "leon/site", message: "The token works: Boss Man can read leon/site and save to it." });
+    expect(await good.item()).toMatchObject({ done: true, tests: { [good.project.id]: { status: "passed" } } });
+
+    // Wrong token: the host refuses it, the step stays unticked and records refused.
+    const bad = await make("Bad Git Co", "wrong-token");
+    expect((await c.req("POST", `/api/projects/${bad.project.id}/check-git-token`)).json()).toMatchObject({ ok: false, canPush: false, status: "refused" });
+    expect(await bad.item()).toMatchObject({ done: false, tests: { [bad.project.id]: { status: "refused" } } });
+
+    // Read-only token: a real test that fails its job, not a pass.
+    const ro = (ctx = await setup(false));
+    await ro.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company: roCompany } = (await ro.req("POST", "/api/companies", { name: "RO Git Co" })).json() as { company: { id: string } };
+    const roProject = (await ro.req("POST", `/api/companies/${roCompany.id}/projects`, { name: "Site" })).json() as { id: string };
+    await ro.req("PATCH", `/api/projects/${roProject.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret: roSecret } = (await ro.req("POST", "/api/secrets", { name: "RO git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await ro.req("POST", `/api/secrets/${roSecret.id}/grants`, { companyId: roCompany.id, envName: "GIT_TOKEN" });
+    expect((await ro.req("POST", `/api/projects/${roProject.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false, status: "read_only" });
+    type Item = { id: string; done: boolean; tests?: Record<string, { status: string; message: string }> };
+    const roItem = ((await ro.req("GET", `/api/companies/${roCompany.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
+    expect(roItem).toMatchObject({ done: false, tests: { [roProject.id]: { status: "read_only" } } });
+  });
+
+  it("BOS-5087: a git host that can't be reached is not tested yet, and a company with no repo leaves git skippable", async () => {
+    const unreachable = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      throw new Error("getaddrinfo ENOTFOUND");
+    }) as typeof globalThis.fetch;
+    const c = (ctx = await setup(true, unreachable));
+    await c.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company } = (await c.req("POST", "/api/companies", { name: "Offline Git Co" })).json() as { company: { id: string } };
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Offline git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: false, canPush: false, status: "not_tested", reason: "unreachable", host: "gitea", repo: "leon/site", detail: "getaddrinfo ENOTFOUND", message: "Not tested yet. Boss Man couldn't reach Gitea. Check the repo address and your internet connection, then test it again." });
+    type Item = { id: string; done: boolean; tests?: Record<string, { status: string }> };
+    const item = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
+    expect(await item()).toMatchObject({ done: false, tests: { [project.id]: { status: "not_tested" } } });
+
+    // No repo yet: the git item stays unticked (the wizard keeps Skip this step), never ticked by an untestable token.
+    const noRepo = (await c.req("POST", "/api/companies", { name: "No Repo Co" })).json() as { company: { id: string } };
+    await c.req("POST", `/api/companies/${noRepo.company.id}/projects`, { name: "Notes" });
+    const { secret: gitSecret } = (await c.req("POST", "/api/secrets", { name: "No repo git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${gitSecret.id}/grants`, { companyId: noRepo.company.id, envName: "GIT_TOKEN" });
+    const noRepoItem = ((await c.req("GET", `/api/companies/${noRepo.company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
+    expect(noRepoItem).toMatchObject({ done: false });
+  });
+
+  it("BOS-5087: a company already set up before this change keeps its ticked token steps without a new test", async () => {
+    const c = (ctx = await setup());
+    await c.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Old Setup Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret: claude } = (await c.req("POST", "/api/secrets", { name: "Old Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${claude.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const { secret: git } = (await c.req("POST", "/api/secrets", { name: "Old git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${git.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Old Claude Max", kind: "subscription", provider: "anthropic", secretId: claude.id })).json() as { id: string };
+    await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    // Before this change a company had no token-check record: the first checklist read after the update snapshots
+    // what it had already ticked and keeps it.
+    await c.db.delete(settings).where(eq(settings.key, `setup-token-checks:${company.id}`));
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean; test?: unknown; tests?: unknown }>;
+    expect(checklist.find((i) => i.id === "credential")).toMatchObject({ done: true });
+    expect(checklist.find((i) => i.id === "credential")!.test).toBeUndefined();
+    expect(checklist.find((i) => i.id === "git")).toMatchObject({ done: true });
+    expect(checklist.find((i) => i.id === "git")!.tests).toBeUndefined();
+
+    // Replacing either token later makes it a new token, so its old tick (and grandfather) no longer counts.
+    await c.req("PUT", `/api/secrets/${claude.id}/value`, { value: "sk-ant-oat01-example-token-2" });
+    await c.req("PUT", `/api/secrets/${git.id}/value`, { value: "gitea-token-2" });
+    const rotated = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(rotated.find((i) => i.id === "credential")).toMatchObject({ done: false, label: "Test your Claude setup token" });
+    expect(rotated.find((i) => i.id === "git")).toMatchObject({ done: false, label: "Test your git token" });
   });
 
   it("BOS-3666: a company created through the wizard starts with the default run time limit, and the owner can clear it", async () => {

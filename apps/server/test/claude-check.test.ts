@@ -11,7 +11,7 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup(online = true) {
+async function setup(online = true, reply: Record<string, unknown> = { ok: true, status: "passed", message: "Claude Code answered using the setup-token." }) {
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -23,7 +23,7 @@ async function setup(online = true) {
   if (online)
     built.runners.connect(reg.runnerId, (c) => {
       sent.push(c);
-      if (c.type === "credential.check") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { ok: true, message: "Claude Code answered using the setup-token." } }));
+      if (c.type === "credential.check") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: reply }));
       return true;
     });
   const grantToken = async () => {
@@ -36,10 +36,10 @@ async function setup(online = true) {
 describe("setup-token check through the runner (R58)", () => {
   it("asks the runner to check, and never puts the token in the command", async () => {
     const c = (ctx = await setup());
-    expect((await c.req("POST", `/api/companies/${c.company.id}/check-claude`)).json()).toEqual({ ok: false, message: "The company has no Claude setup-token yet." });
+    expect((await c.req("POST", `/api/companies/${c.company.id}/check-claude`)).json()).toEqual({ ok: false, status: "not_tested", reason: "no_token", message: "There is no Claude setup token saved yet. Add one first, then test it." });
     expect(c.sent).toEqual([]);
     await c.grantToken();
-    expect((await c.req("POST", `/api/companies/${c.company.id}/check-claude`)).json()).toEqual({ ok: true, message: "Claude Code answered using the setup-token." });
+    expect((await c.req("POST", `/api/companies/${c.company.id}/check-claude`)).json()).toEqual({ ok: true, status: "passed", message: "Claude answered, so your token works." });
     const cmd = c.sent.find((x) => x.type === "credential.check")!;
     expect(Object.keys(cmd).sort()).toEqual(["requestId", "type"]);
     expect(JSON.stringify(c.sent)).not.toContain("sk-ant-oat01");
@@ -56,6 +56,19 @@ describe("setup-token check through the runner (R58)", () => {
   it("says when the runner isn't connected", async () => {
     const c = (ctx = await setup(false));
     await c.grantToken();
-    expect((await c.req("POST", `/api/companies/${c.company.id}/check-claude`)).json().message).toContain("isn't connected");
+    expect((await c.req("POST", `/api/companies/${c.company.id}/check-claude`)).json()).toMatchObject({ ok: false, status: "not_tested", message: expect.stringContaining("isn't connected") });
+  });
+
+  it("BOS-5087: tells a refused token, a token that couldn't be tested, and a pass apart", async () => {
+    const refused = (ctx = await setup(true, { ok: false, status: "refused", message: "Claude refused the token: HTTP 401" }));
+    await refused.grantToken();
+    expect((await refused.req("POST", `/api/companies/${refused.company.id}/check-claude`)).json()).toEqual({ ok: false, status: "refused", message: "Claude refused the token: HTTP 401" });
+    await refused.app.close();
+    await refused.close();
+
+    // An older runner sends only ok/message: a check that couldn't run (Claude Code isn't installed) is not a bad token.
+    const oldRunner = (ctx = await setup(true, { ok: false, message: "The check failed: Claude Code isn't installed on this runner yet, so the run didn't start. Details: no ready Claude pack yet." }));
+    await oldRunner.grantToken();
+    expect((await oldRunner.req("POST", `/api/companies/${oldRunner.company.id}/check-claude`)).json()).toMatchObject({ ok: false, status: "not_tested" });
   });
 });

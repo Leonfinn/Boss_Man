@@ -1,9 +1,9 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, parseRepoUrl, starterRolesFor, type ReviewPolicy, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, companies, fundingSources, owners, projects, runners, secretGrants, secrets, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { usableFundingSources } from "./company-funding.js";
 
@@ -47,6 +47,10 @@ type AccountContext = {
   usable: Awaited<ReturnType<typeof usableFundingSources>>;
   runner: { state: string | null; stop: string | null } | null;
 };
+type TokenSecretRef = { secretId: string; version: number };
+type StoredTokenCheck = TokenCheckView & { at: string; secretId: string | null; secretVersion: number | null };
+type StoredTokenChecks = { grandfathered?: { credential: TokenSecretRef | null; git: TokenSecretRef | null }; claude?: StoredTokenCheck; git?: Record<string, StoredTokenCheck> };
+const tokenChecksKey = (companyId: string) => `setup-token-checks:${companyId}`;
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
@@ -95,6 +99,13 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(agent?.agentKind, e))) return { ok: true };
     return { ok: false };
   }
+  const readTokenChecks = async (companyId: string): Promise<StoredTokenChecks> => {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, tokenChecksKey(companyId)));
+    return (row?.value as StoredTokenChecks | undefined) ?? {};
+  };
+  const writeTokenChecks = async (companyId: string, value: StoredTokenChecks) => {
+    await db.insert(settings).values({ key: tokenChecksKey(companyId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+  };
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -124,6 +135,23 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const value = { ...(await this.progress()), ...patch };
       await db.insert(settings).values({ key: KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
       return value;
+    },
+
+    /** BOS-5087: a new company is never grandfathered: its Claude plan and git tokens need a real test before they tick. */
+    async markCompanyNew(companyId: string) {
+      await db.insert(settings).values({ key: tokenChecksKey(companyId), value: { grandfathered: { credential: null, git: null } } }).onConflictDoNothing();
+    },
+
+    /** BOS-5087: remembers the outcome of the real setup-token test for the checklist tick (pass, refused or not tested yet). */
+    async recordClaudeCheck(companyId: string, result: TokenCheckView, secret: TokenSecretRef | null) {
+      const cur = await readTokenChecks(companyId);
+      await writeTokenChecks(companyId, { ...cur, claude: { ...result, at: new Date().toISOString(), secretId: secret?.secretId ?? null, secretVersion: secret?.version ?? null } });
+    },
+
+    /** BOS-5087: remembers the outcome of a git-token check for one project's repo (the step ticks only when every repo passes). */
+    async recordGitCheck(companyId: string, projectId: string, result: TokenCheckView, secret: TokenSecretRef | null) {
+      const cur = await readTokenChecks(companyId);
+      await writeTokenChecks(companyId, { ...cur, git: { ...(cur.git ?? {}), [projectId]: { ...result, at: new Date().toISOString(), secretId: secret?.secretId ?? null, secretVersion: secret?.version ?? null } } });
     },
 
     /**
@@ -182,11 +210,78 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     async checklist(companyId: string) {
       const [c] = await db.select().from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
-      const withRepo = await db.select({ id: projects.id, verify: projects.verifyCommand }).from(projects).where(and(eq(projects.companyId, companyId), isNotNull(projects.repoUrl)));
+      const withRepo = await db.select({ id: projects.id, verify: projects.verifyCommand, repoUrl: projects.repoUrl, gitHost: projects.gitHost }).from(projects).where(and(eq(projects.companyId, companyId), isNotNull(projects.repoUrl)));
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-      const grants = await db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"]), isNull(secretGrants.deployTargetId)));
-      const envs = grants.map((g) => g.envName);
+      const grants = await db
+        .select({ secretId: secretGrants.secretId, envName: secretGrants.envName, version: secrets.version })
+        .from(secretGrants)
+        .innerJoin(secrets, eq(secrets.id, secretGrants.secretId))
+        .where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"]), isNull(secretGrants.deployTargetId)));
       const [ceo] = await db.select({ agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+      const working = await workingAccount(companyId, ceo, grants);
+      const claudeGrant = grants.find((g) => g.envName === "CLAUDE_CODE_OAUTH_TOKEN");
+      const gitGrant = grants.find((g) => g.envName === "GIT_TOKEN");
+      const refOf = (g: { secretId: string; version: number } | undefined): TokenSecretRef | null => (g ? { secretId: g.secretId, version: g.version } : null);
+      // BOS-5087: a company that already ticked these steps before this change keeps its ticks, for the token it had
+      // then. The snapshot is taken once, on first sight; a new company is marked not grandfathered when it is created.
+      let checks = await readTokenChecks(companyId);
+      if (!checks.grandfathered) {
+        checks = { ...checks, grandfathered: { credential: working.ok && claudeGrant ? refOf(claudeGrant) : null, git: gitGrant ? refOf(gitGrant) : null } };
+        await writeTokenChecks(companyId, checks);
+      }
+      const grandfather = checks.grandfathered!;
+      const matches = (rec: StoredTokenCheck | undefined, grant: { secretId: string; version: number }) => !!rec && rec.secretId === grant.secretId && rec.secretVersion === grant.version;
+      const grandfathered = (ref: TokenSecretRef | null, grant: { secretId: string; version: number } | undefined) => !!ref && !!grant && ref.secretId === grant.secretId && ref.version === grant.version;
+      const claudeRec = claudeGrant && matches(checks.claude, claudeGrant) ? checks.claude : undefined;
+      // A Claude plan token needs a real test before the connect step ticks. Another working account still ticks it
+      // on its own (Google sign-in, an API key, OpenCode config); a failed test untucks even a grandfathered token.
+      const otherWorking = working.ok && claudeGrant ? (await workingAccount(companyId, ceo, grants.filter((g) => g.envName !== "CLAUDE_CODE_OAUTH_TOKEN"))).ok : false;
+      let credentialDone = working.ok;
+      if (working.ok && claudeGrant && !otherWorking) {
+        if (claudeRec?.status === "passed") credentialDone = true;
+        else if (claudeRec && (claudeRec.status === "refused" || claudeRec.status === "read_only")) credentialDone = false;
+        else credentialDone = grandfathered(grandfather.credential, claudeGrant);
+      }
+      const viewOf = (r: StoredTokenCheck): TokenCheckView => ({
+        status: r.status,
+        message: r.message,
+        ...(r.reason ? { reason: r.reason } : {}),
+        ...(r.detail ? { detail: r.detail } : {}),
+        ...(r.host ? { host: r.host } : {}),
+        ...(r.repo ? { repo: r.repo } : {}),
+        ...(r.retryAt ? { retryAt: r.retryAt } : {}),
+        ...(r.actionsRefused ? { actionsRefused: true } : {}),
+      });
+      const recordFitsRepo = (rec: StoredTokenCheck, p: { repoUrl: string | null; gitHost: string | null }) => {
+        const a = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
+        const kind = p.gitHost === "github" || p.gitHost === "gitea" ? p.gitHost : undefined;
+        return rec.host === kind && rec.repo === (a ? `${a.owner}/${a.repo}` : undefined);
+      };
+      const gitRecs: Record<string, TokenCheckView> = {};
+      for (const p of withRepo) {
+        const rec = gitGrant ? checks.git?.[p.id] : undefined;
+        if (gitGrant && rec && matches(rec, gitGrant) && recordFitsRepo(rec, p)) gitRecs[p.id] = viewOf(rec);
+      }
+      let gitDone = false;
+      if (gitGrant) {
+        const recs = withRepo.map((p) => (gitRecs[p.id] ? checks.git?.[p.id] : undefined));
+        const allPassed = withRepo.length > 0 && recs.every((r) => r?.status === "passed");
+        const definiteFail = recs.some((r) => r?.status === "refused" || r?.status === "read_only");
+        gitDone = allPassed || (!definiteFail && grandfathered(grandfather.git, gitGrant));
+      }
+      // BOS-5087 / Soo's words: the checklist says what to do next, not only that a step is undone.
+      const credentialLabel =
+        working.ok && claudeGrant && !otherWorking && !credentialDone
+          ? claudeRec?.status === "refused"
+            ? "Replace your Claude setup token"
+            : "Test your Claude setup token"
+          : "Connect an account to run on";
+      const gitDefiniteFail = withRepo.some((p) => {
+        const r = gitRecs[p.id];
+        return r?.status === "refused" || r?.status === "read_only";
+      });
+      const gitLabel = gitDone || !gitGrant ? "Add a git token" : gitDefiniteFail ? "Fix your git token" : "Test your git token";
+      const credentialItem = { id: "credential", label: credentialLabel, done: credentialDone, ...(claudeRec ? { test: viewOf(claudeRec) } : {}) };
       // BOS-4646: the regular jobs Boss Man starts are not a first ticket the owner wrote.
       const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
         .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
@@ -197,7 +292,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const base = [
         { id: "company", label: "Say what the company is for", done: !!(c.mission?.trim() || c.purpose) },
         { id: "runner", label: "Start the runner", done: !!runner && deps.isConnected(runner.id) },
-        { id: "credential", label: "Connect an account to run on", done: (await workingAccount(companyId, ceo, grants)).ok },
+        credentialItem,
         { id: "funding", label: "Choose what pays for the CEO", done: !!ceo?.fundingSourceId },
         { id: "ticket", label: "Write a first ticket", done: (ticketCount?.n ?? 0) > 0 },
       ];
@@ -213,7 +308,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
           { id: "project", label: "Add a project with its repo", done: withRepo.length > 0 },
           base[at("runner")]!,
           base[at("credential")]!,
-          { id: "git", label: "Add a git token", done: envs.includes("GIT_TOKEN") },
+          { id: "git", label: gitLabel, done: gitDone, ...(Object.keys(gitRecs).length ? { tests: gitRecs } : {}) },
           { id: "checks", label: "Choose the check before merging", done: withRepo.length > 0 && withRepo.every((p) => !!p.verify?.trim()) },
           base[at("funding")]!,
           base[at("ticket")]!,
