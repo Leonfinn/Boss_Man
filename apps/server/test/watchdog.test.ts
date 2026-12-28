@@ -8,8 +8,9 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { REPORT_TITLE, REPORT_TITLE_2, reportCardQuestion } from "./helpers/report-card.js";
 import { readWatchdogSettings } from "@boss-man/shared";
-import { WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
+import { rewakeBlocked, WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 import { REVIEW_REASON } from "../src/services/review-kinds.js";
 import { openLongWatchChecks } from "../src/services/after-merge-check-tickets.js";
 
@@ -386,6 +387,26 @@ describe("the watchdog sweep (BOS-58)", () => {
     const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
     expect(after!.readAt).not.toBeNull();
     expect(await thisCard()).toHaveLength(1);
+  });
+
+  // BOS-4167: the holding-up page quotes a card's question at 140 characters: a real one-line report card (two pages,
+  // over 300 characters) shows its page titles, never a raw or cut-off Markdown address.
+  it("urgent page: a long report card holding up 3 tickets shows words, never half a link (BOS-4167)", async () => {
+    await ctx.switchOn();
+    const question = await reportCardQuestion(ctx.db, ctx.companyId, ctx.now());
+    expect(question.length).toBeGreaterThan(300);
+    const [big] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question, options: ["Got it"], recommendedOption: "Got it", createdAt: ctx.ago(5) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Held ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
+    }
+    await ctx.watchdog.run();
+    const [row] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(row).toBeTruthy();
+    expect(row!.title).toBe("Your decision is holding up 3 tickets");
+    expect(row!.body).toContain(REPORT_TITLE);
+    expect(row!.body).toContain(REPORT_TITLE_2);
+    expect(row!.body).not.toMatch(/\]\(|#\/wiki\/|\[\[|\]\]/);
   });
 
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {
@@ -779,6 +800,80 @@ describe("the hourly cap (BOS-58)", () => {
     expect(await ctx.smWakes()).toHaveLength(2);
     expect(isError(await call({ action: "nudge", ticketId: t.id, reason: "back on, chasing it" }))).toBe(false);
     expect(await ctx.db.select().from(watchdogActions).where(and(eq(watchdogActions.ticketId, t.id), eq(watchdogActions.kind, "nudge")))).toHaveLength(1);
+  });
+});
+
+describe("BOS-4702: no re-wake for a ticket already in review, watching or done, or with a wake queued", () => {
+  it("rewakeBlocked names the reason for each case and lets active work with no queued wake through", async () => {
+    for (const state of ["review", "watching", "done"] as const) {
+      const t = await ctx.ticket({ title: `In ${state}`, systemState: state });
+      expect(await rewakeBlocked(ctx.db, t.id, ctx.dev.id)).toContain(state);
+    }
+    const t = await ctx.ticket({ title: "Working" });
+    expect(await rewakeBlocked(ctx.db, t.id, ctx.dev.id)).toBeNull();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: WATCHDOG_REWAKE_REASON, status: "queued", createdAt: ctx.now() });
+    expect(await rewakeBlocked(ctx.db, t.id, ctx.dev.id)).toContain("wake queued");
+  });
+
+  it("the Scrum Master's rewake refuses each case without creating a wake, spending an action or pausing", async () => {
+    await ctx.switchOn();
+    const handed = (ticketId: string) =>
+      ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { runOutcome: "error: boom" } });
+    for (const state of ["review", "watching", "done"] as const) {
+      const t = await ctx.ticket({ title: `No rewake ${state}`, systemState: state });
+      await handed(t.id);
+      await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "skip it" })).rejects.toThrow(/No re-wake was sent/);
+    }
+    const t = await ctx.ticket({ title: "Already queued" });
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: "assigned", status: "queued", createdAt: ctx.now() });
+    await handed(t.id);
+    await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "skip it" })).rejects.toThrow(/already has a wake queued/);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, WATCHDOG_REWAKE_REASON))).toHaveLength(0);
+    expect(await ctx.db.select().from(watchdogActions).where(inArray(watchdogActions.kind, ["rewake", "tripped"]))).toHaveLength(0);
+    expect((await ctx.watchdog.status(ctx.companyId)).trippedAt).toBeNull();
+  });
+
+  it("twelve skipped re-wakes do not count towards the cap or pause the watchdog", async () => {
+    await ctx.switchOn();
+    const states = ["review", "watching", "done"] as const;
+    for (let i = 0; i < 12; i++) {
+      const t = await ctx.ticket({ title: `Skip ${i}`, systemState: states[i % states.length]! });
+      await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: {} });
+      await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "skip me" })).rejects.toThrow(/No re-wake was sent/);
+    }
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, WATCHDOG_REWAKE_REASON))).toHaveLength(0);
+    expect(await ctx.db.select().from(watchdogActions).where(inArray(watchdogActions.kind, ["rewake", "tripped"]))).toHaveLength(0);
+    expect((await ctx.watchdog.status(ctx.companyId)).trippedAt).toBeNull();
+  });
+
+  it("twelve re-wakes whose wakes were dropped later do not count: a real re-wake still goes through and does not pause", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "To rewake" });
+    for (let i = 0; i < 12; i++) {
+      const [w] = await ctx.db
+        .insert(wakes)
+        .values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: WATCHDOG_REWAKE_REASON, status: "dropped", statusReason: "the ticket is already in review, so there was nothing to do", createdAt: ctx.now() })
+        .returning();
+      await ctx.db.insert(watchdogActions).values({ companyId: ctx.companyId, kind: "rewake", ticketId: t.id, targetAgentId: ctx.dev.id, reason: "fixed step", after: { wakeIds: [w!.id], auto: true }, createdAt: ctx.now() });
+    }
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: {} });
+    await ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "a real one now" });
+    const st = await ctx.watchdog.status(ctx.companyId);
+    expect(st.trippedAt).toBeNull();
+    expect((await ctx.db.select().from(wakes)).filter((w) => w.reason === WATCHDOG_REWAKE_REASON && w.status === "queued")).toHaveLength(1);
+  });
+
+  it("the cap still pauses the watchdog when more than 12 actions really reach someone in an hour", async () => {
+    await ctx.switchOn();
+    const ts = [];
+    for (let i = 0; i < 13; i++) ts.push(await ctx.ticket({ title: `Live ${i}` }));
+    for (const t of ts) await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: {} });
+    for (let i = 0; i < 12; i++) await ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: ts[i]!.id, reason: "real action" });
+    expect((await ctx.watchdog.status(ctx.companyId)).trippedAt).toBeNull();
+    await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: ts[12]!.id, reason: "thirteenth trips it" })).rejects.toThrow(/hourly limit/);
+    const st = await ctx.watchdog.status(ctx.companyId);
+    expect(st.trippedAt).not.toBeNull();
+    expect(st.trippedReason).toContain("more than 12 actions");
   });
 });
 

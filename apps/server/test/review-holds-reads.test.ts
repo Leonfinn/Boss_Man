@@ -193,6 +193,23 @@ describe("failedQuickCheck", () => {
     expect((await failedQuickCheck(s.db, t.id, "other"))!.commit).toBe("other");
   });
 
+  it("is null for a check that only timed out waiting for a slot, and still sees a real failure (BOS-4902)", async () => {
+    const s = (ctx = await setup());
+    const t = await s.ticket();
+    await s.job(t.id, { state: "failed", commit: "head1", exitCode: 75, logTail: "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock", queuedAt: at(1) });
+    expect(await failedQuickCheck(s.db, t.id, "head1")).toBeNull();
+    await s.job(t.id, {
+      state: "failed",
+      commit: "head2",
+      exitCode: 75,
+      logTail: "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock: the queue made no progress for 120 min (place 1 of 1; the check holding the slot has not changed)",
+      queuedAt: at(2),
+    });
+    expect(await failedQuickCheck(s.db, t.id, "head2")).toBeNull();
+    await s.job(t.id, { state: "failed", commit: "head3", exitCode: 1, logTail: "FAIL typecheck", queuedAt: at(3) });
+    expect(await failedQuickCheck(s.db, t.id, "head3")).toMatchObject({ commit: "head3", exitCode: 1 });
+  });
+
   it("is null with no jobs, when the newest job on the head has not failed, or for another kind", async () => {
     const s = (ctx = await setup());
     const none = await s.ticket();
