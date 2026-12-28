@@ -287,5 +287,5 @@ export function unpricedModelWarning(
 ): string | null {
   if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
   if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
-  return hasListPrice(model, provider) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+  return hasListPrice(model, provider) ? null : "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
 }

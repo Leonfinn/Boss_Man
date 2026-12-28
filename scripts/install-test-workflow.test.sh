@@ -24,11 +24,11 @@ printf '%s\n' "$site" | grep -E "^    if: .*always\(\) && vars\.SITE_PUBLISH_IN_
   || fail "the site job must run only when vars.SITE_PUBLISH_IN_GITHUB == 'true'"
 
 # 2. The opt-in job keeps its safety rules.
-printf '%s\n' "$site" | grep -q "github.ref == 'refs/heads/main'" || fail "the site job must stay main-only"
-printf '%s\n' "$site" | grep -q '^    environment: site$' || fail "the site job must keep the site environment"
-printf '%s\n' "$site" | grep -q 'merge-base --is-ancestor' || fail "the provenance check (tag commit on main) is gone"
+grep -q "github.ref == 'refs/heads/main'" <<<"$site" || fail "the site job must stay main-only"
+grep -q '^    environment: site$' <<<"$site" || fail "the site job must keep the site environment"
+grep -q 'merge-base --is-ancestor' <<<"$site" || fail "the provenance check (tag commit on main) is gone"
 # shellcheck disable=SC2016 # the text searched for holds a literal ${{ }}
-printf '%s\n' "$site" | grep -q 'ref: ${{ steps.source.outputs.commit }}' || fail "the checkout must take the verified commit"
+grep -q 'ref: ${{ steps.source.outputs.commit }}' <<<"$site" || fail "the checkout must take the verified commit"
 # The Cloudflare secrets appear on one line each, both in the same last step.
 n="$(grep -c 'secrets\.CLOUDFLARE_' "$wf")"
 [ "$n" = 2 ] || fail "expected the two Cloudflare secrets once each, found $n uses"
@@ -36,15 +36,15 @@ last_step_start="$(grep -n '^      - name: Republish the site with this result' 
 while IFS=: read -r line _; do
   [ "$line" -gt "$last_step_start" ] || fail "a Cloudflare secret is used before the last step (line $line)"
 done < <(grep -n 'secrets\.CLOUDFLARE_' "$wf")
-tail -n +"$last_step_start" "$wf" | grep -q 'run: scripts/republish-site-after-install.sh' || fail "the Cloudflare secrets must be on the publish step, which must be last"
+tail -n +"$last_step_start" "$wf" | grep 'run: scripts/republish-site-after-install.sh' >/dev/null || fail "the Cloudflare secrets must be on the publish step, which must be last"
 
 # 3. The default release-notes step: runs only without the opt-in, says Boss Man publishes the site.
-printf '%s\n' "$record" | grep -q "vars.SITE_PUBLISH_IN_GITHUB != 'true'" || fail "the notes step must run only when the opt-in is off"
-step="$(printf '%s\n' "$record" | awk '/^      - name: Say in the release notes that Boss Man publishes the website/ {on=1; next} on && /^      - / {exit} on {print}')"
+grep -q "vars.SITE_PUBLISH_IN_GITHUB != 'true'" <<<"$record" || fail "the notes step must run only when the opt-in is off"
+step="$(awk '/^      - name: Say in the release notes that Boss Man publishes the website/ {on=1; next} on && /^      - / {exit} on {print}' <<<"$record")"
 [ -n "$step" ] || fail "no release-notes step for the Boss Man publish"
-printf '%s\n' "$step" | grep -q 'continue-on-error: true' || fail "the notes step must never fail the run"
-body="$(printf '%s\n' "$step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
-printf '%s\n' "$body" | grep -q "Boss Man" || fail "the notes line must say Boss Man publishes the site"
+grep -q 'continue-on-error: true' <<<"$step" || fail "the notes step must never fail the run"
+body="$(awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' <<<"$step")"
+grep -q "Boss Man" <<<"$body" || fail "the notes line must say Boss Man publishes the site"
 if printf '%s\n' "$body" | grep -i -E 'NOT republished|missing|secret|environment'; then fail "the default notes line must carry no warning or secrets wording"; fi
 
 # 4. Run that step's script with a fake gh: it must write the one line and drop an old "Website ..." line.
@@ -67,12 +67,12 @@ grep -q 'Install test passed' "$t/log" || fail "the other release notes were dro
 gate="$(job gate)"
 install="$(job install)"
 [ -n "$gate" ] || fail "no gate job found"
-printf '%s\n' "$gate" | grep -q 'actions: read' || fail "the gate job must have actions: read (private forks)"
-printf '%s\n' "$gate" | grep -q 'timeout-minutes:' || fail "the gate job must have a timeout"
-printf '%s\n' "$install" | grep -q '^    needs: gate$' || fail "install must wait on the gate job"
-printf '%s\n' "$install" | grep -q "needs.gate.outputs.release_skipped != 'true'" || fail "install must skip when the release job was skipped"
-printf '%s\n' "$record" | grep -q "needs.gate.outputs.release_skipped != 'true'" || fail "record must skip when the release job was skipped"
-printf '%s\n' "$record" | grep -q '^    needs: \[gate, install\]$' || fail "record must wait on gate and install"
+grep -q 'actions: read' <<<"$gate" || fail "the gate job must have actions: read (private forks)"
+grep -q 'timeout-minutes:' <<<"$gate" || fail "the gate job must have a timeout"
+grep -q '^    needs: gate$' <<<"$install" || fail "install must wait on the gate job"
+grep -q "needs.gate.outputs.release_skipped != 'true'" <<<"$install" || fail "install must skip when the release job was skipped"
+grep -q "needs.gate.outputs.release_skipped != 'true'" <<<"$record" || fail "record must skip when the release job was skipped"
+grep -q '^    needs: \[gate, install\]$' <<<"$record" || fail "record must wait on gate and install"
 # The red failure stays: a Release run whose release job succeeded but made no release still fails the version step.
 grep -q 'The Release run succeeded but no release made since' "$wf" || fail "the red failure for a successful Release run with no release is gone"
 
@@ -116,8 +116,8 @@ grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
 head_subj=""
 if [ -e "$here/../.git" ]; then head_subj="$(git -C "$here/.." log -1 --format=%s)"; fi
 if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
-  dl_step="$(printf '%s\n' "$install" | awk '/^      - name: Download the release files and check their signature/ {on=1; next} on && /^      - / {exit} on {print}')"
-  dl_body="$(printf '%s\n' "$dl_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+  dl_step="$(awk '/^      - name: Download the release files and check their signature/ {on=1; next} on && /^      - / {exit} on {print}' <<<"$install")"
+  dl_body="$(awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' <<<"$dl_step")"
   [ -n "$dl_body" ] || fail "no download step script found in install-test.yml"
   printf '%s\n' "$dl_body" > "$t/dl.sh"
   mkdir -p "$t/dlbin"
@@ -190,16 +190,16 @@ EOF
     grep -q 'could not say whether' "$t/dl.out" || fail "that failure must say GitHub did not answer (got: $(cat "$t/dl.out"))"
     grep -q '^TRUENAS_FILE=' "$t/genv" && fail "with GitHub answering '$fault' TRUENAS_FILE must not be set"
   done
-  tn="$(printf '%s\n' "$install" | awk '/^      - name: Install the TrueNAS Apps file/ {on=1; next} on && /^      - / {exit} on {print}')"
-  printf '%s\n' "$tn" | grep -q "env.TRUENAS_FILE == 'yes'" || fail "the TrueNAS install step must run only when the release has the file"
-  printf '%s\n' "$tn" | grep -q 'scripts/truenas-file-live.sh' || fail "the TrueNAS install step must run scripts/truenas-file-live.sh"
+  tn="$(awk '/^      - name: Install the TrueNAS Apps file/ {on=1; next} on && /^      - / {exit} on {print}' <<<"$install")"
+  grep -q "env.TRUENAS_FILE == 'yes'" <<<"$tn" || fail "the TrueNAS install step must run only when the release has the file"
+  grep -q 'scripts/truenas-file-live.sh' <<<"$tn" || fail "the TrueNAS install step must run scripts/truenas-file-live.sh"
 
-  guide_step="$(printf '%s\n' "$install" | awk '/^      - name: Install with the guide'\''s pasted command/ {on=1; next} on && /^      - / {exit} on {print}')"
+  guide_step="$(awk '/^      - name: Install with the guide'\''s pasted command/ {on=1; next} on && /^      - / {exit} on {print}' <<<"$install")"
   [ -n "$guide_step" ] || fail "install-test.yml lacks the built-guide-command install step"
-  printf '%s\n' "$guide_step" | grep -q "env.LEGACY_PRE_SCRIPT != 'yes'" || fail "built-guide-command step must skip only on LEGACY_PRE_SCRIPT=yes"
-  printf '%s\n' "$guide_step" | grep -q 'node apps/site/scripts/build.mjs' || fail "built-guide-command step must build the site"
-  printf '%s\n' "$guide_step" | grep -q 'scripts/release-install-script.sh run-guide-command' || fail "built-guide-command step must run the extracted guide command"
-  guide_body="$(printf '%s\n' "$guide_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+  grep -q "env.LEGACY_PRE_SCRIPT != 'yes'" <<<"$guide_step" || fail "built-guide-command step must skip only on LEGACY_PRE_SCRIPT=yes"
+  grep -q 'node apps/site/scripts/build.mjs' <<<"$guide_step" || fail "built-guide-command step must build the site"
+  grep -q 'scripts/release-install-script.sh run-guide-command' <<<"$guide_step" || fail "built-guide-command step must run the extracted guide command"
+  guide_body="$(awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' <<<"$guide_step")"
   [ -n "$guide_body" ] || fail "no built-guide-command step script found in install-test.yml"
   printf '%s\n' "$guide_body" > "$t/guide.sh"
   mkdir -p "$t/guide-repo/scripts" "$t/guide-bin"
@@ -225,7 +225,7 @@ EOF
 
   # BOS-4805: a release made before the Update fix (no scripts/updater-press.sh at its tag) is only noted, not failed, by the updater
   # check, and Update is not pressed on it. Any other answer keeps the strict rule, so a GitHub fault can't hide a broken updater.
-  a_step() { printf '%s\n' "$install" | awk -v n="      - name: $1" 'index($0, n) == 1 {on=1; next} on && /^      (- |# )/ {exit} on {print}'; }
+  a_step() { awk -v n="      - name: $1" 'index($0, n) == 1 {on=1; next} on && /^      (- |# )/ {exit} on {print}' <<<"$install"; }
   a_step 'Was this release made before the Update fix?' | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' > "$t/fix.sh"
   [ -s "$t/fix.sh" ] || fail "install-test.yml lacks the step that tells whether the release was made before the Update fix"
   mkdir -p "$t/fixbin"
@@ -254,9 +254,9 @@ EOF
     grep -q '^::warning::' "$t/stdout" || fail "an unclear answer must warn: $err"
   done
   # shellcheck disable=SC2016 # the text searched for holds a literal ${{ }}
-  a_step 'Install from the images' | grep -qF 'INSTALL_BEFORE_UPDATER_FIX: ${{ env.BEFORE_UPDATER_FIX == '"'yes' && '1' || ''"' }}' \
+  a_step 'Install from the images' | grep -F 'INSTALL_BEFORE_UPDATER_FIX: ${{ env.BEFORE_UPDATER_FIX == '"'yes' && '1' || ''"' }}' >/dev/null \
     || fail "the install step must tell the test when the release was made before the fix"
-  a_step 'Press Update from the release before this one' | grep '^        if: ' | grep -qF "env.BEFORE_UPDATER_FIX != 'yes'" \
+  a_step 'Press Update from the release before this one' | grep '^        if: ' | grep -F "env.BEFORE_UPDATER_FIX != 'yes'" >/dev/null \
     || fail "Update must not be pressed on a release made before the fix"
 
   # BOS-4985: a release made before the host password-reset tool (no apps/server/src/reset-password.ts at its tag) skips the
@@ -303,14 +303,14 @@ mirror_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/use-docker-mirror.s
 [ -n "$mirror_line" ] || fail "the install job must run scripts/use-docker-mirror.sh (BOS-4350)"
 [ "$(printf '%s\n' "$mirror_line" | wc -l)" = 1 ] || fail "the install job must run the mirror script once"
 login_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/docker-login.sh$' | cut -d: -f1)"
-pull_line="$(printf '%s\n' "$inst" | grep -n 'scripts/install-images.test.sh' | head -n 1 | cut -d: -f1)"
+pull_line="$(grep -n -m 1 'scripts/install-images.test.sh' <<<"$inst" | cut -d: -f1)"
 [ -n "$login_line" ] || fail "the install job lost its registry login"
 [ -n "$pull_line" ] || fail "the install job lost its install step"
 [ "$mirror_line" -lt "$login_line" ] || fail "the mirror step must come before the registry login"
 [ "$mirror_line" -lt "$pull_line" ] || fail "the mirror step must come before the install from the images"
-printf '%s\n' "$inst" | grep -B3 'run: scripts/use-docker-mirror.sh$' | grep -qF "env.INSTALLABLE == 'yes'" \
+grep -B3 'run: scripts/use-docker-mirror.sh$' <<<"$inst" | grep -F "env.INSTALLABLE == 'yes'" >/dev/null \
   || fail "the mirror step must run only when the release can be installed"
-printf '%s\n' "$inst" | grep -qx '          - arch: amd64' || fail "the install job lost its amd64 run"
-printf '%s\n' "$inst" | grep -qx '          - arch: arm64' || fail "the install job lost its arm64 run"
+grep -qx '          - arch: amd64' <<<"$inst" || fail "the install job lost its amd64 run"
+grep -qx '          - arch: arm64' <<<"$inst" || fail "the install job lost its arm64 run"
 
 echo "install-test-workflow: ok"

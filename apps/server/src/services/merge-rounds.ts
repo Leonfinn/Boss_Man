@@ -1115,7 +1115,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     // tryMerge, renumbering included), so it goes back now, not when it gets a seat. Null (can't tell) never sends it back.
     let triedGen = -1;
     let triedAt = 0;
-    const trialClash = async (): Promise<string[] | null> => {
+    const trialClash = async (): ReturnType<typeof clashOnMain> => {
       const gen = mainGen(t.projectId);
       const nowMs = Date.now();
       const due = (gen !== triedGen && nowMs - triedAt >= TRAIN_TRIAL_MIN_MS) || nowMs - triedAt >= TRAIN_TRIAL_FALLBACK_MS;
@@ -1177,9 +1177,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           await claimFix();
           const onMain = await trialClash();
           if (onMain) {
-            await lineEvent(db, t, { event: "train_clash", on: "main", with: clash ? await namedTickets(clash.with) : [], files: onMain.slice(0, TRAIN_CLASH_FILES), fileCount: onMain.length, action: "sent_back" });
+            await lineEvent(db, t, { event: "train_clash", on: "main", with: clash ? await namedTickets(clash.with) : [], files: onMain.files.slice(0, TRAIN_CLASH_FILES), fileCount: onMain.files.length, action: "sent_back" });
             train.leave(ticketId, attempt);
-            return { status: "conflicts", files: onMain };
+            return { status: "conflicts", ...onMain };
           }
           // The owner turned the train off meanwhile: land the way it did before.
           if (!(await queue.train())) {

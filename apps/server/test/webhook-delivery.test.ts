@@ -105,6 +105,33 @@ describe("alert destinations: delivery", () => {
     expect(formatBody("webhook", p)).toEqual({ kind: "decision_waiting", title: "App Co needs a decision", text: "Ship <the> beta?", url: "https://bossman.example.ts.net/#/decisions", at: "2026-11-20T10:00:00.000Z" });
   });
 
+  it("reduces a card's page link to its title before the 300-character clip", () => {
+    const p = { kind: "decision_waiting" as const, title: "App Co needs a decision", text: `BOS-3455 is done. The report: [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-${"x".repeat(400)}).`, url: null, at: "2026-11-20T10:00:00.000Z" };
+    const slack = formatBody("slack", p) as { text: string };
+    expect(slack.text).toContain("BOS-3455 is done. The report: Where the 253 GB goes.");
+    expect(slack.text).not.toContain("](#/wiki/");
+    expect(slack.text).not.toContain("x".repeat(20));
+    expect(formatBody("webhook", p)).toMatchObject({ text: "BOS-3455 is done. The report: Where the 253 GB goes." });
+  });
+
+  it("stores a card's page link as its title in the notification and sends the same to a destination", async () => {
+    const c = await setup();
+    await c.add({ type: "webhook", name: "Mine" });
+    const companyId = "8c7f803d-8266-4cae-b17b-79e289142018";
+    const slug = "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/${companyId}/${slug}).`, options: ["Got it"], recommendedOption: "Got it", context: { type: "question" } });
+    await c.notes.syncDecisions();
+    await vi.waitFor(() => expect(c.calls.length).toBe(1));
+    const text = c.calls[0]!.body.text as string;
+    expect(text).toContain("Where the 253 GB goes");
+    expect(text).not.toContain("](#/wiki/");
+    expect(text).not.toContain(companyId);
+    const [n] = await c.db.select().from(notifications);
+    expect(n!.body).toContain("Where the 253 GB goes");
+    expect(n!.body).not.toContain("](#/wiki/");
+    expect(n!.body).not.toContain(companyId);
+  });
+
   it("sends a waiting decision to a ticked destination after the card is saved, and skips one that did not tick it", async () => {
     const c = await setup();
     await c.add({ type: "webhook", name: "Mine" });

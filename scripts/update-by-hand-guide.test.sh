@@ -65,7 +65,7 @@ updated() { # the new release's files with the owner's own settings, and a whole
     || fail "$1: images.env is not the release's with the owner's own lines added"
   same files-before-update "$T/$1.first" || fail "$1: the copy of the old files is not the originals"
   [ ! -e files-before-update.part ] || fail "$1: a half copy was left behind"
-  tail -n 1 "$T/out" | grep -q '^The new files are in place\.' || fail "$1: the last line does not say it worked"
+  tail -n 1 "$T/out" | grep '^The new files are in place\.' >/dev/null || fail "$1: the last line does not say it worked"
 }
 
 # 1. It works. BOSSMAN_REGISTRY is on a line the release has too, so the release's value replaces the owner's, as the guide says.
