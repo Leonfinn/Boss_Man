@@ -328,6 +328,16 @@ export async function healComposeLabels(d: MoveDeps, tried: { done: boolean }): 
   return handOver(d, gate, { version: updaterVersion(d), digest, relabelFrom: info.Id }, null);
 }
 
+/**
+ * UPDATER_IS_NEXT stays on a container for life, so a restart while its own replacement waits looks like a take-over, and it would
+ * ask itself to hand over before it listens, for ever. The hostname of an updater container is the start of its id.
+ */
+export async function hasOwnName(d: Pick<MoveDeps, "cfg" | "docker">, hostname: string): Promise<boolean> {
+  if (!d.cfg.swap) return false;
+  const holder = await d.docker.inspectOurs(d.cfg.swap.selfName).catch(() => null);
+  return !!holder && holder.Id.startsWith(hostname);
+}
+
 /** Compose counts a stopped `<name>-old` as a second updater, so it goes once it has exited. Never stops a running one. */
 export async function removeStoppedOldUpdater(d: Pick<MoveDeps, "cfg" | "docker">): Promise<"skipped" | "removed" | "failed"> {
   const sw = d.cfg.swap;

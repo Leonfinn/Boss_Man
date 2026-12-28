@@ -1,7 +1,8 @@
 // BOS-4820: an updater the updater made carries Compose's labels, so `docker compose up -d` adopts it instead of making a second one.
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { converge } from "../src/firststart.js";
-import { healComposeLabels, removeStoppedOldUpdater } from "../src/selfupdate.js";
+import { recover } from "../src/move.js";
+import { hasOwnName, healComposeLabels, removeStoppedOldUpdater } from "../src/selfupdate.js";
 import { updaterComposeLabels, updaterSpec, type SwapReady } from "../src/spec.js";
 import { swapConfig } from "./fake-daemon.js";
 import { sha } from "./helpers.js";
@@ -93,6 +94,23 @@ describe("an updater without Compose's labels remakes itself once", () => {
     const unknown = await withUpdater({ UPDATER_FRONT_NETWORK: "other_front" });
     expect(await healComposeLabels(unknown.deps, { done: false })).toBe("skipped");
     expect(unknown.creates()).toEqual([]);
+  });
+});
+
+describe("telling a replacement from the updater that is waiting for one", () => {
+  test("the container under the updater's own name is not taking over, any other is", async () => {
+    const s = await withUpdater();
+    expect(await hasOwnName(s.deps, s.self.id.slice(0, 12))).toBe(true);
+    expect(await hasOwnName(s.deps, "0123456789ab")).toBe(false);
+  });
+
+  test("restarted while its relabelled replacement is still waiting, it removes that one and carries on", async () => {
+    const s = await withUpdater({ UPDATER_IS_NEXT: "1" });
+    s.daemon.addPlain("updater-next", { "boss-man.install": "test" }, IMAGE);
+    s.state.update({ stage: "updating-updater", nextUpdater: sha("9"), live: "blue", idle: "green" });
+    await recover(s.deps);
+    expect(s.daemon.find("updater-next")).toBeUndefined();
+    expect(s.state.get()).toMatchObject({ stage: "done", nextUpdater: null });
   });
 });
 

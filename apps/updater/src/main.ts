@@ -1,13 +1,14 @@
 // The updater container's entry point: verifies a release, downloads it, installs the Claude pack and (with the install's swap
 // settings) swaps the server colours through the Docker API, then updates itself last (design sections 5 and 8).
-import { loadConfig, UpdaterError } from "./config.js";
+import { hostname } from "node:os";
+import { loadConfig,UpdaterError } from "./config.js";
 import { createContainerReadingsCache, inspectContainerReadings } from "./container-readings.js";
 import { dockerClient, socketTransport } from "./docker.js";
 import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";
 import { createLogCapsCache, inspectComposeLogCaps } from "./log-caps.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
 import { createUpdaterCoordinator } from "./scheduler.js";
-import { callHandover, healComposeLabels, healEgress, healSelfNetwork, newGate, OLD_SUFFIX, removeStoppedOldUpdater } from "./selfupdate.js";
+import { callHandover, hasOwnName, healComposeLabels, healEgress, healSelfNetwork, newGate, OLD_SUFFIX, removeStoppedOldUpdater } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, ensureTempFolder, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
@@ -62,7 +63,7 @@ async function main() {
   // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
   // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
   const s = state.load();
-  const takingOver = !!(sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater);
+  const takingOver = !!(sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater) && !(await hasOwnName(deps, hostname()));
   if (takingOver) {
     await docker.arch();
     if (!(await callHandover({ ...cfg, swap: sw! }, key, s.nextUpdater!, (sw!.handoverCallSeconds - 10) * 1000))) throw new UpdaterError("handover_refused", "The old updater did not hand over, so this one stopped.");
