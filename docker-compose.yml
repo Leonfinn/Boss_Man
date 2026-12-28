@@ -120,7 +120,7 @@ services:
     # The command exits 0 even when it can't install (no internet, npm down): readiness is proven by the READY
     # marker, not the exit code, and the runner waiting on it must still start with Claude absent (BOS-972).
     restart: "no"
-    command: ["sh", "-c", "node_modules/.bin/tsx src/claude-pack-main.ts || echo '[claude-pack] install did not finish; Claude will be absent until it can'"]
+    command: ["sh", "-c", "node --disable-sigusr1 --import tsx src/claude-pack-main.ts || echo '[claude-pack] install did not finish; Claude will be absent until it can'"]
     environment:
       BOSSMAN_CLAUDE_PACK: /opt/bossman-claude
       BOSSMAN_CLAUDE_PACK_SOURCE: /opt/bossman-claude-pack

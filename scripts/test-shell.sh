@@ -55,6 +55,10 @@ for t in "${tests[@]}"; do
   [ -z "${INSTALL_HELPER_MOVE:-}" ] || extra+=("INSTALL_HELPER_MOVE=$INSTALL_HELPER_MOVE")
   # BOS-4285: also run the live blue/green swap, request-loop flip, spec parity and updater self-update on the live stack.
   [ -z "${INSTALL_UPDATER_LIVE:-}" ] || extra+=("INSTALL_UPDATER_LIVE=$INSTALL_UPDATER_LIVE")
+  # BOS-4805: updater-fetch.test.sh downloads a real release in the updater's container only with the image to test named here.
+  [ -z "${UPDATER_FETCH_IMAGE:-}" ] || extra+=("UPDATER_FETCH_IMAGE=$UPDATER_FETCH_IMAGE")
+  # BOS-4711: move-guide-commands.test.sh uses a fake docker without this.
+  [ -z "${MOVE_GUIDE_REAL:-}" ] || extra+=("MOVE_GUIDE_REAL=$MOVE_GUIDE_REAL")
   # BOS-2890: a caller already running as root (by hand: sudo with this set) passes the marker on.
   [ -z "${SHELL_TEST_AS_ROOT:-}" ] || extra+=("SHELL_TEST_AS_ROOT=$SHELL_TEST_AS_ROOT")
   began=$SECONDS; rc=0

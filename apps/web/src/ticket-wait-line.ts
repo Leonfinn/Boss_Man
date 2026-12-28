@@ -1,4 +1,4 @@
-import { blockGroupKey, isParkedByDate, reviewStageWords, watchEndsAt } from "@boss-man/shared";
+import { blockGroupKey, isParkedByDate, reviewStageWords } from "@boss-man/shared";
 import { dayAndTimeWords, dayWords } from "./dates";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
@@ -8,6 +8,10 @@ export type WaitLineTicket = {
   goLiveNote?: { text: string } | null;
   watchingFor?: string | null;
   watchUntil?: string | null;
+  /** BOS-4626: the server's criteria-aware watch end, the same date the Board shows. */
+  watchEndsAt?: string | null;
+  /** BOS-4626: true when the server fell back to the 14-day default (no recorded date and no criteria rule). */
+  watchEndDefault?: boolean;
   liveAt?: string | null;
   mergedAt?: string | null;
   blockedUntil?: string | null;
@@ -15,9 +19,23 @@ export type WaitLineTicket = {
   /** A standing, repeated job: parked (not blocked) while its date is ahead. */
   recurring?: boolean | null;
   checkHoldAt?: string | null;
+  /** BOS-4231: its quick check has passed and GitHub's CI before review is held (a refused push or an open merge-check fix). */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** The event (WATCH_TRIGGERS) a blocked ticket waits for (BOS-3163). */
   watchTrigger?: string | null;
 };
+
+/** BOS-4231: why a held ticket's GitHub CI before review is deferred, in plain words (one clause, no full stop). */
+export function checkDeferredReason(d: { why: "push" | "fix"; fixes: string[]; hostWords?: string }): string {
+  if (d.why === "fix") return `it waits on ${d.fixes.length ? d.fixes.join(", ") : "a merge-check fix"} (which fixes the merge check) to be merged and live`;
+  const host = d.hostWords?.trim();
+  return `GitHub refused Boss Man's push or could not be reached${host ? ` (${host})` : ""}`;
+}
+
+/** BOS-4231: the next step for a deferred ticket, in plain words (one sentence). */
+export function checkDeferredStarts(d: { why: "push" | "fix"; fixes: string[] }): string {
+  return d.why === "fix" ? "It starts by itself once that is done." : "Boss Man tries it again by itself.";
+}
 
 /** What the ticket still waits on, from the page's links request (only the open ones count, as on the Board). */
 export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; /** BOS-3636: a blocking ticket's Board lane, so the line names it ("approved, waiting to merge"), not its stored state. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string };
@@ -31,7 +49,8 @@ export function blockedUntilWords(t: { recurring?: boolean | null; blockedUntil?
   if (!t.blockedUntil) return "";
   const parked = !!t.recurring && isParkedByDate(t, now);
   const reason = t.blockedUntilReason?.trim();
-  return `${parked ? `Parked until ${dayWords(t.blockedUntil)}` : `Blocked until ${dayAndTimeWords(t.blockedUntil)}`}${reason ? `: ${reason}` : ""}${reason && /[.!?]$/.test(reason) ? "" : "."}`;
+  const nowDate = new Date(now);
+  return `${parked ? `Parked until ${dayWords(t.blockedUntil, nowDate)}` : `Blocked until ${dayAndTimeWords(t.blockedUntil, nowDate)}`}${reason ? `: ${reason}` : ""}${reason && /[.!?]$/.test(reason) ? "" : "."}`;
 }
 
 /** BOS-3157: the open owner card a ticket waits on, so the watching line can ask for it instead of saying nothing is needed. */
@@ -50,8 +69,8 @@ export type WaitLine = {
 };
 
 /** The Board card's "Watching for: … · until …" words, shared so the card and the ticket page can't drift apart (BOS-3077). Ends without a full stop. */
-export function watchingWords(t: { watchingFor?: string | null; watchUntil?: string | null; watchEndsAt?: string | null }): string {
-  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${dayWords(t.watchEndsAt)}${t.watchUntil ? "" : " (14-day default)"}` : ""}`;
+export function watchingWords(t: { watchingFor?: string | null; watchEndsAt?: string | null; watchEndDefault?: boolean }): string {
+  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${dayWords(t.watchEndsAt)}${t.watchEndDefault ? " (14-day default)" : ""}` : ""}`;
 }
 
 /**
@@ -64,10 +83,10 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
     if (t.goLiveWait) return { kind: "go-live", text: "Merged. Waiting for go-live: the work is not running on your server yet.", ownerAction: "Nothing is stuck. The update card, if one is open, is the only step." };
-    const end = watchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt });
+    // BOS-4626: the server's watch end, criteria-aware and the same date the Board card shows.
     // BOS-3157: with a card open on the ticket, "nothing here asks anything of you" would sit right above "Waiting on your decision".
     // The Board card already says it waits for the owner's answer; the page says which question, with its link.
-    const words = watchingWords({ watchingFor: t.watchingFor, watchUntil: t.watchUntil, watchEndsAt: end?.toISOString() ?? null });
+    const words = watchingWords({ watchingFor: t.watchingFor, watchEndsAt: t.watchEndsAt ?? null, watchEndDefault: t.watchEndDefault });
     if (ownerCard) return { kind: "watching", text: `Merged and live. ${words}. One question needs your answer: ${ownerCard.question}.`, ownerAction: "Nothing is stuck: the work itself is fine; the card below is the only step.", cardLink: `#/decisions/${ownerCard.id}` };
     return { kind: "watching", text: `Merged and live. ${words}.`, ownerAction: "Nothing is stuck. This is not blocked and nothing here asks anything of you." };
   }
@@ -89,6 +108,9 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     return { kind: "blocked-until", text: blockedUntilWords(t, now), ownerAction: parked ? "Nothing is stuck. This repeating job runs again by itself on that day." : "Nothing for you to do. It carries on by itself after that time." };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
+    if (t.checkDeferred) {
+      return { kind: "checking", text: `Quick check passed, held for GitHub CI: ${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)}`, ownerAction: "Nothing for you to do; it starts by itself." };
+    }
     return { kind: "checking", text: "Being checked: its quick check is queued or running. Reviewers are woken when it passes.", ownerAction: "Nothing for you to do yet.", stageMeaning: reviewStageWords("checking") };
   }
   return null;

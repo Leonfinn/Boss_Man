@@ -20,7 +20,9 @@ import { cleanupOwnerDecisionsQueueOnce } from "./services/queue-cleanup.js";
 import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
+import { linkUnpaidDefaultAgentsOnce } from "./services/agents.js";
 import { repairOverwrittenPlansOnce } from "./services/plan-repair.js";
+import { parkNeverStartedWaitersOnce } from "./services/park-waiting-tickets.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
 import { resolveInitialSetupCode } from "./setup-code.js";
@@ -58,7 +60,7 @@ const leader = createLeader({
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const setupCode = await resolveInitialSetupCode({ db, master, env });
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   setupCode,
@@ -165,8 +167,10 @@ const bg = createBackground(
     { name: "stuck ledger", everyMs: Number(env.BOSSMAN_STUCK_LEDGER_MS ?? 60_000), run: async () => { await ledger.pass(); } },
     // Main's GitHub CI (BOS-1072): one ticket per distinct failing step, later runs added to it, a note when green again. Quiet where there is no GitHub CI. // leader-only
     { name: "main CI watch", everyMs: Number(env.BOSSMAN_MAIN_CI_MS ?? 10 * 60_000), run: async () => { await mainCi.run(); } },
-    // The release window (BOS-3211): opens when main's docs-check record changes, closes when the next Release run ends (or 36 h); workflow-file merges wait in it. // leader-only
+    // The release window (BOS-3211): opens when main's docs-check record changes, closes when a Release run releases or is refused (or 36 h); skipped green runs leave it open; workflow-file merges wait in it. // leader-only
     { name: "release window", everyMs: Number(env.BOSSMAN_RELEASE_WINDOW_MS ?? 2 * 60_000), run: async () => { await releaseWindow.run(); } },
+    // A release's install-result.json on the public releases list wakes the Release Manager once (BOS-4228), so the install guide is republished within the hour with no deploy near it. // leader-only
+    { name: "release result watch", everyMs: Number(env.BOSSMAN_RELEASE_RESULT_MS ?? 10 * 60_000), run: async () => { await releaseResultWatch.run(); } },
     // The whole-repo secrets pass (BOS-1932): each project's main once a day (the pass itself skips a project scanned in the last 20 h, so restarts don't repeat it); the first tick soon after start is the one-off pass after an update. Tickets go to the security reviewer. // leader-only
     { name: "secret scan", everyMs: Number(env.BOSSMAN_SECRET_SCAN_MS ?? 60 * 60_000), firstAfterMs: Number(env.BOSSMAN_SECRET_SCAN_FIRST_MS ?? 10 * 60_000), run: async () => { await secretScan.run(); } },
     // Pull requests waiting on the git host: merged there, or mergeable now (R59).
@@ -216,6 +220,9 @@ const bg = createBackground(
     { name: "branch clashes prune", everyMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_FIRST_MS ?? 40 * 60_000), run: () => pruneBranchClashes(db, { alert: (input) => alerts.raise(input), homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }) }).then(() => undefined) },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
     { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
+    // BOS-3869: a company delete that stopped halfway (launcher down, read-only file fixed) is tried again on a timer, and
+    // the owner is told once if it stays stuck. Re-checks resume/rename/refusal on every pass. // leader-only
+    { name: "company delete retry", everyMs: Number(env.BOSSMAN_COMPANY_DELETE_RETRY_MS ?? 5 * 60_000), run: () => companyDelete.resumeAll() },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),
 );
@@ -243,7 +250,13 @@ leader.onPromote(async () => {
   // Runs before startBackground() so legacy owner-visible stale-blocker rows are cleared before the first sweep; guarded by a setting.
   await cleanupOwnerDecisionsQueueOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "owner decisions queue clean-up failed"));
   bg.startBackground();
-  void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  // BOS-3869: finish stopped company deletes and send every runner its allow list side by side, so a long purge doesn't
+  // hold up other companies' allow lists; syncAll skips any company with a delete marker, so a late allow-list push can
+  // never make a deleted company's folder again.
+  void Promise.all([
+    companyDelete.resumeAll(), // a company delete that stopped halfway (server restart, launcher down) is finished
+    launcher.syncAll(), // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  ]).catch((err) => app.log.warn({ err }, "resuming company deletes or syncing launchers failed"));
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
   // runs once however often the server starts; a failure leaves the guard unset and is retried on the next start.
   // Runs after startBackground() so it never delays or holds up the background loops.
@@ -258,9 +271,14 @@ leader.onPromote(async () => {
   // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
   // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
+  // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
+  // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
+  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));
+  // BOS-3890: once after this ships, move never-started tickets that only wait on a ticket link from Blocked to Backlog.
+  void parkNeverStartedWaitersOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "moving waiting tickets to backlog failed"));
   // BOS-3970: every start, cost any run still marked unpriced whose booked source now prices its model (a run BOS-3609/
   // BOS-3920 moved to the Ollama account), with no once-guard so moved rows keep being priced. Cheap: it reads only runs
   // still marked unpriced. Runs after the one-time source repair so a run it moves is costed on the same start.

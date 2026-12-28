@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
-import { defaultTokenLifeDays, endsOnDay } from "@boss-man/shared";
+import { defaultTokenLifeDays, endsOnDay, isKeptFromAgents } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
+import { AgentChoice, NOBODY_CHOSEN, whoBody, whoIsChosen, whoSentence, type WhoGetsIt } from "../../components/AgentChoice";
 import { LoadError } from "../../components/LoadError";
 import { Loader } from "../../components/Loader";
 import { Section, useAction } from "./shared";
@@ -18,7 +19,7 @@ const CREDENTIALS = [
   { kind: "generic", label: "Ollama Cloud API key", env: "OLLAMA_API_KEY", help: "For OpenCode agents. Models are named ollama-cloud/<model>." },
   { kind: "generic", label: "Synthetic API key", env: "SYNTHETIC_API_KEY", help: "For OpenCode agents. Models are named synthetic/<model>, e.g. synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
   { kind: "generic", label: "GitHub watcher token", env: "GITHUB_WATCH_TOKEN", help: "A fine-grained GitHub token for the project's GitHub watcher: Metadata read, plus Issues, Discussions, Secret scanning alerts and Dependabot alerts read and write (write lets Support answer and close issues and discussions, and the security reviewer close an alert, from inside Boss Man; it changes nothing else on GitHub)." },
-  { kind: "generic", label: "Other", env: "", help: "Any other value an agent needs, under the variable name you choose. The one exception is GITHUB_WATCH_TOKEN, the GitHub watcher's token: only the server reads it and no agent run ever gets it." },
+  { kind: "generic", label: "Other", env: "", help: "Any other value an agent needs, under the variable name you choose. Some names, such as GIT_TOKEN, NPM_TOKEN and GITHUB_WATCH_TOKEN, are never handed to an agent; the form says so when you use one." },
 ] as const;
 
 type Grant = { id: string; envName: string; secretId: string; secretName: string; hint: string | null; deployTargetId: string | null; agentIds: string[]; expiresAt: string | null };
@@ -63,9 +64,12 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   // for one. The date starts blank (never a pre-filled today), because an untouched date box reads as already filled in.
   const [expires, setExpires] = useState(false);
   const [endsOn, setEndsOn] = useState("");
+  // BOS-4444: who gets the key is chosen before it is saved; nothing is chosen to start with.
+  const [who, setWho] = useState<WhoGetsIt>(NOBODY_CHOSEN);
   const act = useAction();
-  const sv = useSaveState({ choice, name, value, env, existing, endsOn, expires });
+  const sv = useSaveState({ choice, name, value, env, existing, endsOn, expires, who });
   const c = CREDENTIALS[choice];
+  const kept = isKeptFromAgents(env);
   // A pasted key file (e.g. a Google service-account JSON) only fits "Other".
   const looksLikeJson = !!c && c.kind !== "generic" && value.trim().startsWith("{");
   // The name is only the label in the secret store; left blank it follows the variable for "Other".
@@ -122,6 +126,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       return;
     }
     void act.run(async () => {
+      if (!kept && !whoIsChosen(who)) throw new Error("Choose which agents get this key: every agent, or the ones you tick.");
       let secretId = existing;
       let warnings: string[] = [];
       if (!secretId) {
@@ -129,7 +134,8 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
         secretId = created.secret.id;
         warnings = created.warnings;
       }
-      await api(`/api/secrets/${secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: env } });
+      await api(`/api/secrets/${secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: env, ...(kept ? { everyAgent: true } : whoBody(who)) } });
+      const said = kept ? `No agent is handed ${env}.` : whoSentence(who, company.agents, env);
       // Each new credential starts from a blank form, so nothing carries over from the last one.
       setValue("");
       setName("");
@@ -138,11 +144,12 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       setEnv("");
       setExpires(false);
       setEndsOn("");
-      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "", expires: false });
+      setWho(NOBODY_CHOSEN);
+      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "", expires: false, who: NOBODY_CHOSEN });
       grants.reload();
       secrets.reload();
       onChanged?.();
-      return `Saved. ${company.name}'s agents now get it as ${env}.${warnings.length ? ` Note: ${warnings.join(" ")}` : ""}`;
+      return `Saved. ${said}${warnings.length ? ` Note: ${warnings.join(" ")}` : ""}`;
     });
   };
 
@@ -271,13 +278,20 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
             <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
           </div>
         )}
+        {kept ? (
+          <p className="muted" style={{ fontSize: 13, margin: 0, gridColumn: "1 / -1" }}>
+            No agent is handed a key saved as <code>{env}</code>: Boss Man keeps it out of every agent's environment, so you are not asked who gets it.
+          </p>
+        ) : (
+          <AgentChoice agents={company.agents} value={who} onChange={setWho} />
+        )}
         <div style={{ display: "flex", gap: 8 }}>
           {!existing && (
             <button className="btn" type="button" disabled={act.busy || !value.trim() || !c} onClick={check}>
               Check
             </button>
           )}
-          <SaveButton {...sv} busy={act.busy} />
+          <SaveButton {...sv} busy={act.busy} disabled={!kept && !whoIsChosen(who)} />
         </div>
       </form>
       {!existing && (

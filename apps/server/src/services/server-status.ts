@@ -5,15 +5,17 @@
 // company, because there is one server.
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { SCRATCH_TICKET_CEILING_BYTES, ticketRef } from "@boss-man/shared";
 import { CAP } from "../mcp-common.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { migrationsFolder } from "../db/client.js";
-import { agents, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
+import { agents, companies, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
 import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { checkQueue } from "./check-queue.js";
+import { dataHealthService, type BackupsReport, type DiskCardView, type DockerDf } from "./data-health.js";
 import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
@@ -94,10 +96,18 @@ export type ServerStatusDeps = {
    * line gives the same two figures, so a line waiting on GitHub does not read as "0 merge checks running". Absent: null.
    */
   mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }>;
+  /** BOS-4386: the banner the owner sees on Decisions for this company's merge line, as one sentence; null when the line shows none (merge-line-health.ts lineBannerText). Absent: null. */
+  mergeLineBanner?: (companyId: string) => Promise<string | null>;
   /** BOS-2119: each project's landing turn on this server: holder, cap, the line in order, and what each waiter shows (merge-status.ts). Absent: null. */
   landingTurns?: (companyId: string) => Promise<unknown>;
   /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
   idleCheckSlots?: (companyId: string) => unknown[] | Promise<unknown[]>;
+  /** BOS-4721: the stored host reports the Server health disk card reads (Docker disk use and backup folder sizes). */
+  dockerDf?: () => Promise<DockerDf | null>;
+  backupsReport?: () => Promise<BackupsReport | null>;
+  /** BOS-4721: test overrides for the disk card's stored-reading view (the same deps data-health.ts takes). */
+  statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number; bfree?: number };
+  dataDir?: string;
   commit: string;
   startedAt: Date;
   now?: () => Date;
@@ -256,6 +266,8 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     stackWhy: s.stackWhy,
     runLimits: s.runLimits,
     mergeChecks: s.mergeChecks,
+    // BOS-4386: the owner's banner, word for word, so the CEO never tells the owner merges are fine while it says they are stuck.
+    mergeLineBanner: s.mergeLineBanner ?? null,
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
@@ -271,36 +283,108 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
 
 const GIB = 1024 ** 3;
 const gib = (bytes: number) => Math.round((bytes / GIB) * 10) / 10;
+// BOS-4993: a done or cancelled ticket's kept scratch is expected to go 6 hours after its work is released; past 7 hours it is called out as still held.
+const SCRATCH_FINISHED_STALE_MS = 7 * 3_600_000;
+const SCRATCH_LARGEST_LIMIT = 10;
+
+/** BOS-4993: the ticket fields the kept-scratch split reads, already scoped to the asking company. */
+export type WorkspaceDiskTicket = { number: number | null; systemState: string; outcome: string | null; stateChangedAt: Date };
 
 /**
  * BOS-4498: the last workspace disk report the company's runner sent, read from what the server already stored
  * (runners.diskUsedBytes, diskCheckedAt, diskFolders: the very columns Settings → Runner "Workspaces" and the Server health card read).
  * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch + package store,
  * as the runner's hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
- * from an older runner). Per-ticket copy sizes are not stored by the server, so they are not here. `reported: false` when no report has arrived.
+ * from an older runner). `scratch` is each ticket's kept-scratch size stored in runners.diskScratch (BOS-4051): its total, folder count and the folders
+ * over the per-ticket ceiling; reported false only when nothing has been stored (null), never for a stored empty list. `reported: false` when no report has arrived.
+ * BOS-4993: it also splits the stored folders by the ticket's current state (done or cancelled, watching, other open, and ids that match no
+ * ticket of this company), lists done or cancelled tickets finished over 7 hours before readAt whose folder is still there, and gives the largest
+ * 10 folders overall. The ticket lookup is passed in from the asking company only, so another company's runner or tickets never appear.
  */
 export function workspaceDiskView(
-  runner: { diskUsedBytes: number | null; diskCheckedAt: Date | null; diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null } | undefined,
+  runner: {
+    diskUsedBytes: number | null;
+    diskCheckedAt: Date | null;
+    diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null;
+    diskScratch: { ticketId: string; bytes: number }[] | null;
+  } | undefined,
   at: Date,
+  opts: { prefix?: string | null; tickets?: Map<string, WorkspaceDiskTicket> } = {},
 ) {
   if (!runner || runner.diskUsedBytes == null || !runner.diskCheckedAt) {
     return { reported: false as const, note: runner ? "The runner has not sent a workspace disk report yet; one arrives after its hourly clean-up." : "This company has no runner." };
   }
   const f = runner.diskFolders;
+  const scratch = runner.diskScratch;
+  const scratchTotalBytes = scratch?.reduce((sum, s) => sum + s.bytes, 0) ?? 0;
+  const readAt = runner.diskCheckedAt;
+  const scratchRows = (scratch ?? []).map((s) => {
+    const t = opts.tickets?.get(s.ticketId);
+    if (!t) {
+      return { ticketId: s.ticketId, bytes: s.bytes, ref: null, state: "unknown", group: "unmatched" as const, finishedAt: null };
+    }
+    const state = t.systemState === "done" ? (t.outcome === "cancelled" ? "cancelled" : "done") : t.systemState;
+    const group = t.systemState === "done" ? ("doneOrCancelled" as const) : t.systemState === "watching" ? ("watching" as const) : ("otherOpen" as const);
+    return { ticketId: s.ticketId, bytes: s.bytes, ref: ticketRef(opts.prefix, t.number), state, group, finishedAt: t.systemState === "done" ? t.stateChangedAt : null };
+  });
+  const groupStats = (key: "doneOrCancelled" | "watching" | "otherOpen" | "unmatched") => {
+    const rows = scratchRows.filter((r) => r.group === key);
+    const bytes = rows.reduce((sum, r) => sum + r.bytes, 0);
+    return { folderCount: rows.length, bytes, gb: gib(bytes) };
+  };
+  const staleBefore = readAt.getTime() - SCRATCH_FINISHED_STALE_MS;
+  const staleDone = scratchRows
+    .filter((r) => r.finishedAt !== null && r.finishedAt.getTime() < staleBefore)
+    .sort((a, b) => b.bytes - a.bytes || a.ticketId.localeCompare(b.ticketId));
+  const staleDoneBytes = staleDone.reduce((sum, r) => sum + r.bytes, 0);
+  const largest = [...scratchRows]
+    .sort((a, b) => b.bytes - a.bytes || a.ticketId.localeCompare(b.ticketId))
+    .slice(0, SCRATCH_LARGEST_LIMIT)
+    .map((r) => ({ ticketId: r.ticketId, ref: r.ref, state: r.state, bytes: r.bytes, gb: gib(r.bytes) }));
   return {
     reported: true as const,
     workspacesBytes: runner.diskUsedBytes,
     workspacesGb: gib(runner.diskUsedBytes),
-    readAt: runner.diskCheckedAt.toISOString(),
-    ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
-    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. Per-ticket copy sizes are not stored by the server.",
+    readAt: readAt.toISOString(),
+    ageSeconds: Math.max(0, Math.round((at.getTime() - readAt.getTime()) / 1000)),
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. The stored per-ticket figure is kept scratch (see scratch); ticket working-copy sizes are counted only in workspacesGb and are not stored per ticket.",
     folders: f
       ? {
-          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not stored.",
+          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not shown here.",
           volumeTotalBytes: f.totalBytes,
           list: f.folders.map((x) => ({ key: x.key, bytes: x.bytes, gb: gib(x.bytes), inDockerVolume: x.inDockerVolume, ...(x.insideKey ? { insideKey: x.insideKey } : {}) })),
         }
       : null,
+    scratch:
+      scratch
+        ? {
+            reported: true as const,
+            readAt: readAt.toISOString(),
+            totalBytes: scratchTotalBytes,
+            totalGb: gib(scratchTotalBytes),
+            folderCount: scratch.length,
+            overCeilingBytes: SCRATCH_TICKET_CEILING_BYTES,
+            overCeiling: scratch
+              .filter((s) => s.bytes > SCRATCH_TICKET_CEILING_BYTES)
+              .sort((a, b) => b.bytes - a.bytes)
+              .map((s) => ({ ticketId: s.ticketId, bytes: s.bytes, gb: gib(s.bytes) })),
+            note: "Groups split every stored folder by its ticket's state in this company: doneOrCancelled (done, including cancelled), watching, otherOpen (every other ticket state) and unmatched (no ticket of this company has that id). finishedOver7h lists done or cancelled tickets whose state changed more than 7 hours before readAt and whose folder is still there; largest is the 10 biggest folders overall.",
+            groups: {
+              doneOrCancelled: groupStats("doneOrCancelled"),
+              watching: groupStats("watching"),
+              otherOpen: groupStats("otherOpen"),
+              unmatched: groupStats("unmatched"),
+            },
+            finishedOver7h: {
+              hours: 7,
+              count: staleDone.length,
+              totalBytes: staleDoneBytes,
+              totalGb: gib(staleDoneBytes),
+              largest: staleDone.slice(0, SCRATCH_LARGEST_LIMIT).map((r) => ({ ticketId: r.ticketId, ref: r.ref, state: r.state, bytes: r.bytes, gb: gib(r.bytes), finishedAt: r.finishedAt!.toISOString() })),
+            },
+            largest,
+          }
+        : { reported: false as const, note: "The runner has not reported its kept-scratch folder sizes yet; an older runner does not send them." },
   };
 }
 
@@ -311,7 +395,19 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
     /** The whole read-only server status, filtered to one company wherever it could name another's work. */
     async status(companyId: string) {
       const at = now();
-      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders }).from(runners).where(eq(runners.companyId, companyId));
+      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders, diskScratch: runners.diskScratch }).from(runners).where(eq(runners.companyId, companyId));
+      // BOS-4993: resolve stored kept-scratch ids only against this company's own tickets, so another company's tickets never appear.
+      const scratchIds = [...new Set((runner?.diskScratch ?? []).map((s) => s.ticketId))];
+      const [companyRow] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
+      const scratchTickets = new Map(
+        (scratchIds.length
+          ? await db
+              .select({ id: tickets.id, number: tickets.number, systemState: tickets.systemState, outcome: tickets.outcome, stateChangedAt: tickets.stateChangedAt })
+              .from(tickets)
+              .where(and(eq(tickets.companyId, companyId), inArray(tickets.id, scratchIds)))
+          : []
+        ).map((t) => [t.id, { number: t.number, systemState: t.systemState, outcome: t.outcome, stateChangedAt: t.stateChangedAt }]),
+      );
       // swapping: an update hold is on and the runner is away (mid-swap). It clears the moment the runner connects (BOS-382).
       // settling: the runner only just came back and is starting its queued runs; "never started" alerts wait while this is true.
       const connected = runner ? deps.isConnected(runner.id) : false;
@@ -434,6 +530,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         mergeEstimates: deps.mergeEstimates ? await deps.mergeEstimates(companyId).catch(() => null) : null,
         // BOS-3116: merges running a check beside those waiting on GitHub CI, so "0 running" is never read as "nothing is being checked".
         mergeChecks: deps.mergeChecks ? await Promise.resolve(deps.mergeChecks()).catch(() => null) : null,
+        mergeLineBanner: deps.mergeLineBanner ? await deps.mergeLineBanner(companyId).catch(() => null) : null,
         mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,
         // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
         mergeTrainOn: await checkQueue(db).train().catch(() => null),
@@ -473,7 +570,17 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
             }
           : null,
         // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
-        workspaceDisk: workspaceDiskView(runner, at),
+        workspaceDisk: workspaceDiskView(runner, at, { prefix: companyRow?.prefix ?? null, tickets: scratchTickets }),
+        // BOS-4721: the Server health disk card's last stored figures, from the same service and stored reports the card reads.
+        diskCard: await dataHealthService(db, {
+          now,
+          dockerDf: deps.dockerDf,
+          backupsReport: deps.backupsReport,
+          ...(deps.statfs ? { statfs: deps.statfs } : {}),
+          ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+        })
+          .diskCard()
+          .catch((): DiskCardView => ({ reported: false, note: "The Server health disk card could not be read just now." })),
         wakes: {
           waiting: waiting.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, ticketId: w.ticketId, urgent: !!w.ticketUrgent, held: w.statusReason, waitingSeconds: ageSeconds(w.createdAt, at) })),
           failed: failedWakes.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, why: w.statusReason, at: w.createdAt.toISOString(), ageSeconds: ageSeconds(w.createdAt, at) })),

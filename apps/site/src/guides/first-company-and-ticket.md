@@ -1,23 +1,25 @@
 ---
 title: Your first company and task
 seoTitle: Your first AI agent company and task in Boss Man
-description: Name your company, choose documents or code, connect Claude and give the CEO agent its first task.
+description: Name your company, pick what your team will work on, connect an AI account and give the CEO agent its first task.
 group: Start here
 order: 3
-lead: This guide uses the setup wizard to create a company, connect your Claude account and start a first task. A team that works on documents and research sees seven steps. A team that works on code sees two more, nine in all. You can skip any step.
+lead: This guide uses the setup wizard to create a company, connect your AI account and start a first task. A team that works on documents and research sees seven steps. A team that works on code sees two more, nine in all. Once you have created the company, you can skip any step.
 ---
 
 :::note Before you start
-You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) and a Claude account: a Claude plan or an API key (see [Connect a Claude account](/guides/connect-a-claude-account)). You do not need a GitHub or Gitea account unless your agents will work on code. You can skip any step and come back with **Settings → Run the setup wizard**.
+You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) and an AI account, such as a Claude plan or an OpenAI API key (see [which accounts work](/guides/agents-and-models#agent-programs-and-accounts)). You do not need a GitHub or Gitea account unless your agents will work on code. You can come back to a step you skipped with **Settings → Run the setup wizard**.
 :::
 
-![Your first half hour: create the company and its project, connect the runner and your accounts, add a first task, hire your first agent, then add more tasks.](/img/first-half-hour.svg =1160x420 narrow=/img/first-half-hour-narrow.svg:360x1040 "The first half hour, from the setup wizard to your first agent and tasks.")
+![Your first half hour. In the setup wizard: create the company and its project, connect your AI account and workspace (code teams also add a git token and checks), then add a first task. After it: hire your first agent and add more tasks.](/img/first-half-hour.svg =740x550 narrow=/img/first-half-hour-narrow.svg:360x1190 "The first half hour, from the setup wizard to your first agent and tasks.")
 
 The top of each wizard page says which step you are on, for example "Setting up · step 2 of 7". Below it, a numbered list of the steps lets you go back to any of them.
 
 ## Your company
 
 Type a **Company name** and a sentence or two under **What it's for**, for example "We write market research reports for small shops". The CEO, the agent in charge of your company, plans the work from this. See [The CEO](/guides/the-ceo). Choose **Create the company**, then **Next**.
+
+To stop any run that goes on too long, set a **Run time limit** in minutes in **Settings → Team and CEO**. An empty box means no limit. From 0.1.0-beta.8, a new company starts with 480 minutes (8 hours), and this step shows the setting as **Longest an agent may work in one go (minutes)** once the company is created.
 
 Boss Man creates the company's CEO agent and a paused Wiki Maintainer. The runner is your agents' workspace. If Boss Man's runner starter (the launcher) is on, Boss Man also starts the company's runner for you. The image install always turns the launcher on. The build install turns it on with one line, `BOSSMAN_LAUNCHER=1` in `.env`, as [Install Boss Man](/guides/install-boss-man#build-from-source) shows. If it is off, you start the runner yourself at the workspace step.
 
@@ -73,14 +75,16 @@ To change a job's schedule, open the task, set **Repeats** under **Regular job**
 
 ## How do you want to connect your first agent?
 
-Your agents need an account to run on, and that account is what you pay for their work. This step lists every way to connect, one row each: **Claude Pro or Max plan**, **Anthropic API key**, **ChatGPT plan**, **OpenAI API key**, **Ollama Cloud plan**, **Ollama Cloud API key**, **Synthetic**, **OpenRouter** and **Other API provider**. Pick the one you already have, and it opens with its own short steps. To choose between a Claude plan and an API key, and for every step on a Mac or Windows, see [Connect a Claude account: plan or API key?](/guides/connect-a-claude-account)
+Your agents need an account to run on, and that account is what you pay for their work. This step lists every way to connect, one row each: **Claude Pro or Max plan**, **Anthropic API key**, **ChatGPT plan** (planned, not available yet), **OpenAI API key**, **Ollama Cloud plan** (planned, not available yet), **Ollama Cloud API key**, **Synthetic**, **OpenRouter**, **Google AI plan** and **Other API provider**. Pick the one you already have, and it opens with its own short steps. To choose between a Claude plan and an API key, and for every step on a Mac or Windows, see [Connect a Claude account: plan or API key?](/guides/connect-a-claude-account)
 
 - **Claude Pro or Max plan**: on your own computer, install Claude Code, then run `claude setup-token`. It prints a setup token. Paste it into **The setup token** and choose **Save and connect**.
 - **An API key** (Anthropic, OpenAI, Ollama Cloud, Synthetic or OpenRouter): make the key on the provider's website, as the row's steps say. Paste it into the box, for example **Anthropic key**, and choose **Save and connect**.
-- **ChatGPT plan** or **Ollama Cloud plan**: you sign in to these in their own tool on the computer the runner runs on, as the row's steps say. Choose **Pay for the CEO with** that plan.
+- **ChatGPT plan** or **Ollama Cloud plan**: agents can't run on these yet, so you can't pick their rows. Use that provider's API key instead.
 - **Other API provider** (Amazon Bedrock, Microsoft Foundry or an LLM gateway): these need more than one value, so the row sends you to **Settings → Secrets** instead.
 
-A saved key or token also pays for the CEO, so the **What pays for the CEO** step is done for you. The step then shows **Connected** and names the account your agents can run on. If it is not a Claude account, change the CEO's agent to OpenCode or Codex on the **Agents** page.
+A saved key or token also pays for the CEO, so the **What pays for the CEO** step is done for you. The step then shows **Connected** and names the account your agents can run on. From 0.1.0-beta.8, the wizard also switches the CEO to an agent program that runs on that account. On an earlier version, if it is not a Claude account, change the CEO's agent to OpenCode or Codex on the **Agents** page.
+
+For a **Google AI plan** there is nothing to paste: you sign in on **Settings → Funding**, as [Google AI subscription](/guides/agents-and-models#google-ai-subscription-antigravity) shows.
 
 Paste tokens and keys only into these forms. Never paste one into a chat, a task or the wiki, because agents can read those.
 
@@ -130,7 +134,7 @@ The CEO needs someone to hand work to.
 
 1. Open **Team → Agents** in the sidebar and choose **Hire**.
 2. Under **Start from**, pick a role. For documents, Researcher or Writer. For code, Engineer.
-3. Give it a **Name**. Under **Agent**, choose Claude Code, Codex or OpenCode.
+3. Give it a **Name**. Under **Agent**, choose Claude Code, Codex, OpenCode or Antigravity (Google).
 4. Leave **Model** on Default, or pick one. Under **Paid from**, pick your funding source.
 5. Read the **Instructions** and change them to fit your company.
 6. Choose **Hire**. The button shows the name you typed, for example **Hire Sam**.

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -26,7 +27,7 @@ import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
-import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
+import { AttachFileButton, ImagePreviews, attachmentErrorMessage, uploadAttachmentFile, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
@@ -115,7 +116,6 @@ export function firstSentence(text: string): [string, string] {
 
 /** What the owner reads when an answer didn't go: what failed and what to do (BOS-1236). */
 export const sendFailed = (err: unknown) => `Couldn't send your answer: ${((err as Error).message ?? "").replace(/[.\s]+$/, "")}. Your note is kept; try again.`;
-const fromYou =(reason: string) => reason.replace(/\bthe owner\b/gi, "you");
 const agentOf = (d: Decision) => d.agentName ?? "The agent";
 
 /**
@@ -183,20 +183,6 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
       )}
     </div>
   );
-}
-
-/**
- * The one recommendation a card shows (BOS-328). Boss Man's rule sets `recommendedOption` when the
- * card is made; when the CEO has since advised Allow or Deny on a permission card, the CEO's call
- * is the headline and the primary button, and `rule` carries the rule's opposite verdict so the
- * card can say so instead of showing two recommendations.
- */
-export function effectiveRecommendation(d: Pick<Decision, "kind" | "options" | "recommendedOption" | "context">): { option: string | null | undefined; rule: string | null } {
-  const advice = d.context?.advice;
-  if (d.kind !== "permission" || advice?.state !== "advised" || !advice.recommendation) return { option: d.recommendedOption, rule: null };
-  const option = d.options.find((o) => (advice.recommendation === "allow" ? /^allow once$/i.test(o) : /^deny$/i.test(o)));
-  if (!option) return { option: d.recommendedOption, rule: null };
-  return { option, rule: d.recommendedOption && d.recommendedOption !== option ? d.recommendedOption : null };
 }
 
 /** The tickets a card is about, each as its own link; nothing when it has none. */
@@ -516,7 +502,7 @@ function useQueueView() {
 
 /** Current vs proposed harness, provider, model and paid from on a model-change card (BOS-128). */
 function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Decision; editing: boolean; onEdit: () => void; onCancel: () => void; onSubmit: (config: ModelConfigView) => void; busy: boolean }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, `model-change-sources-${d.id}`);
+  const sources = usePoll((signal) => (d.companyId ? api<FundingSource[]>(`/api/companies/${d.companyId}/funding-sources`, { signal }) : Promise.resolve([])), 60_000, `model-change-sources-${d.id}`);
   const before = d.context?.before;
   // Once answered, show what actually landed (the owner's Edit values), not the CEO's proposal.
   const proposed = d.context?.applied?.config ?? d.context?.proposed;
@@ -719,6 +705,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   }, [linkedId, loaded, decisions.length]);
   const [answered, setAnswered] = useState<Record<string, string>>({});
   const [alwaysScopes, setAlwaysScopes] = useState<Record<string, "agent" | "company">>({});
+  /** BOS-3462: the lesson card's second tick, "Every project in this company"; off means this project (today's default). */
+  const [companyLesson, setCompanyLesson] = useState<Record<string, boolean>>({});
   const [alwaysTtls, setAlwaysTtls] = useState<Record<string, AlwaysTtl>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -755,20 +743,58 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     setOwnWords(({ [id]: _, ...rest }) => rest);
     clearDraft(draftOwn(id));
   };
-  // Pictures and files pasted or picked into an answer in the owner's own words (BOS-759). `answering`
-  // is the card whose box is open, so an upload goes to that card's ticket.
-  const answering = useRef<string | undefined>(undefined);
-  const img = useImageAttach(companies[0]?.id, undefined, { ticketIdOf: () => answering.current });
-  // BOS-2742: the card the attachments belong to. One page-wide attach list serves every card, so a picture added on
-  // one card is dropped (not sent) when the owner starts attaching on another, and only its own card shows or sends it.
-  const [attachFor, setAttachFor] = useState<string | null>(null);
-  const attachTo = (d: Decision) => {
-    answering.current = cardTicketId(d);
-    if (attachFor === d.id) return;
-    img.clear();
-    setAttachFor(d.id);
+  // Pictures and files pasted or picked on a card (BOS-759, BOS-2742, BOS-4967). Kept per card so two
+  // open cards never share one hidden file input or steal each other's uploads, and each upload goes
+  // to the card's own company and ticket.
+  const [cardAttached, setCardAttached] = useState<Record<string, string[]>>({});
+  const [cardAttachBusy, setCardAttachBusy] = useState<Record<string, number>>({});
+  const [cardAttachError, setCardAttachError] = useState<Record<string, string | null>>({});
+  const attachedTo = (id: string) => cardAttached[id] ?? [];
+  const attachingCard = (id: string) => (cardAttachBusy[id] ?? 0) > 0;
+  const uploadForCard = async (d: Decision, files: File[]) => {
+    if (!files.length) return;
+    const forTicket = cardTicketId(d);
+    setCardAttachBusy((b) => ({ ...b, [d.id]: (b[d.id] ?? 0) + 1 }));
+    setCardAttachError((e) => ({ ...e, [d.id]: null }));
+    try {
+      for (const f of files) {
+        const markdown = await uploadAttachmentFile(d.companyId, f, forTicket);
+        setCardAttached((all) => ({ ...all, [d.id]: [...(all[d.id] ?? []), markdown] }));
+      }
+    } catch (err) {
+      setCardAttachError((e) => ({ ...e, [d.id]: attachmentErrorMessage(err) }));
+    } finally {
+      setCardAttachBusy((b) => {
+        const next = Math.max((b[d.id] ?? 1) - 1, 0);
+        if (next === 0) {
+          const { [d.id]: _, ...rest } = b;
+          return rest;
+        }
+        return { ...b, [d.id]: next };
+      });
+    }
   };
-  const attachedTo = (id: string) => (attachFor === id ? img.attached : []);
+  const pasteForCard = (d: Decision, e: ClipboardEvent) => {
+    const files = [...e.clipboardData.files];
+    if (!files.length) return;
+    // A copied screenshot has no text; when there is text too, it still pastes as usual.
+    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+    void uploadForCard(d, files);
+  };
+  const removeForCard = (id: string, markdown: string) => {
+    setCardAttached((all) => {
+      const next = (all[id] ?? []).filter((m) => m !== markdown);
+      if (!next.length) {
+        const { [id]: _, ...rest } = all;
+        return rest;
+      }
+      return { ...all, [id]: next };
+    });
+  };
+  const clearCardAttach = (id: string) => {
+    setCardAttached(({ [id]: _, ...rest }) => rest);
+    setCardAttachError(({ [id]: _, ...rest }) => rest);
+  };
   // A team plan's ticked hires, by position; all of them until the owner unticks one.
   const [picks, setPicks] = useState<Record<string, number[]>>({});
   // A model-change card being edited before approval.
@@ -882,9 +908,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     pickProject(null);
     if (kindChoice) window.location.hash = queueViewHref({ kind: null, oldestFirst: queueView.oldestFirst });
   };
-  // (BOS-1691) A card folded away while its author re-checks it leaves a line in the main list, never a silent gap.
-  const recheckCards = shown.filter((d) => !!d.waiting && !!d.rechecking?.hidden);
-  const waitingCards = shown.filter((d) => !!d.waiting && !d.rechecking?.hidden);
+  const waitingCards = shown.filter((d) => !!d.waiting);
   // (BOS-1691) Cards that left the list in the last 2 hours say why in plain sight, not only inside the "Closed" fold.
   const recentNotices = shownNotices.filter((n) => Date.parse(n.notice.until) > Date.now());
   // (BOS-969, BOS-996) The heading takes both numbers from the server tally, the same figure the menu
@@ -914,7 +938,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     inFlight.current.add(d.id);
     setBusy(d.id);
     setAttaching(d.id);
-    answering.current = cardTicketId(d);
     try {
       // Attach it to the ticket the card is about, so it sits with the work; else the company, which agents still open.
       const ticketId = d.context?.type === "risk_review" ? d.context.ticketId ?? undefined : d.context?.blockerTicketId ?? undefined;
@@ -923,7 +946,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       await api(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: withAttachments(`${ANSWER_IN_FILE}\n\n${markdown}`, attachedTo(d.id)), custom: true } });
       setAnswered((a) => ({ ...a, [d.id]: ANSWER_IN_FILE }));
       forgetOwn(d.id);
-      img.clear();
+      clearCardAttach(d.id);
       setErrors(({ [d.id]: _, ...rest }) => rest);
       setNotices(({ [d.id]: _, ...rest }) => rest);
       onAnswered();
@@ -988,16 +1011,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       // BOS-2742: a button answer carries this card's pictures in its note, where the server and the agent's wake read them.
       const note = (extra.custom ? notes[d.id] ?? "" : withAttachments(notes[d.id]?.trim() ?? "", attachedTo(d.id))).trim();
       const reasonLink = reasonLinks[d.id]?.trim();
-      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}) } });
-      setAnswered((a) => ({ ...a, [d.id]: option }));
+      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}), ...(d.context?.type === "lesson" && companyLesson[d.id] ? { company: true } : {}) } });
+      setAnswered((a) => ({ ...a, [d.id]: option || "Attachment sent" }));
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
       forgetOwn(d.id);
       forgetAsking(d.id);
-      if (attachFor === d.id) {
-        img.clear();
-        setAttachFor(null);
-      }
+      clearCardAttach(d.id);
       setModelEdits(({ [d.id]: _, ...rest }) => rest);
       if (r?.endedHere) setEndedHere((x) => ({ ...x, [d.id]: true }));
       setErrors(({ [d.id]: _, ...rest }) => rest);
@@ -1117,8 +1137,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         ? <p className="banner" role="alert">Couldn't load your decisions. It will try again shortly.</p>
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
-      {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
-        startBlock && startBlock.items.length > 0 ? (
+      {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
+        startBlock && startBlock.items.length > 0 && !startBlock.someCanStart ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
             <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>
@@ -1178,7 +1198,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
               const checking = land?.state === "running" && !land.stale;
               const staleCheck = land?.state === "running" && !!land.stale;
               return (
-                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close or re-check tells the feed.
+                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close tells the feed.
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
@@ -1309,18 +1329,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           </>
                         );
                       })()
-                    )}
-                    {/* BOS-1193: a card the owner sees is valid or already closed. One kept in the list while it is re-checked
-                        (urgent, holding a live run, or a merge card) says who is checking it; one nobody re-checked in time says who failed to. */}
-                    {d.rechecking && !done && (
-                      <p role="status" className="strip amber" data-testid="rechecking-note">
-                        <strong>Being re-checked.</strong> {d.rechecking.by} is confirming this is still needed{d.staleReason ? `, because ${fromYou(d.staleReason)}` : ""}. If it isn't, the card closes by itself. You can still answer now.
-                      </p>
-                    )}
-                    {d.notRechecked && !done && (
-                      <p role="status" className="strip red" data-testid="not-rechecked-note">
-                        <strong>Not re-checked.</strong> {d.notRechecked}
-                      </p>
                     )}
                     {rule && (
                       <>
@@ -1766,22 +1774,14 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     rows={noteFor.length ? 4 : 2}
                                     value={notes[d.id] ?? ""}
                                     onChange={(text) => editNote(d.id, text)}
-                                    onPaste={
-                                      attachable
-                                        ? (e) => {
-                                            if (!e.clipboardData.files.length) return;
-                                            attachTo(d);
-                                            img.onPaste(e);
-                                          }
-                                        : undefined
-                                    }
+                                    onPaste={attachable ? (e) => pasteForCard(d, e) : undefined}
                                   />
                                   {attachable && (
                                     <>
-                                      {mine.length > 0 && <ImagePreviews attached={mine} onRemove={img.remove} />}
-                                      {attachFor === d.id && img.error && <p className="error" role="alert">{img.error}</p>}
-                                      <div className="actions" onClickCapture={() => attachTo(d)}>
-                                        {img.button}
+                                      {mine.length > 0 && <ImagePreviews attached={mine} onRemove={(m) => removeForCard(d.id, m)} />}
+                                      {cardAttachError[d.id] && <p className="error" role="alert">{cardAttachError[d.id]}</p>}
+                                      <div className="actions">
+                                        <AttachFileButton busy={attachingCard(d.id)} disabled={!d.companyId} onFiles={(files) => void uploadForCard(d, files)} />
                                       </div>
                                     </>
                                   )}
@@ -1817,6 +1817,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               <>
                                 {questionField}
                                 {noteFor.length > 0 && noteField}
+                                {d.context?.type === "lesson" && (
+                                  <div className="field" data-testid="lesson-scope">
+                                    <label htmlFor={`lesson-scope-${d.id}`}>Where should it apply?</label>
+                                    <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                      <input type="checkbox" id={`lesson-scope-${d.id}`} checked={companyLesson[d.id] ?? false} onChange={(e) => setCompanyLesson((s) => ({ ...s, [d.id]: e.target.checked }))} /> Every project in this company
+                                    </label>
+                                    <p className="muted" style={{ fontSize: 13, margin: 0 }}>{ownerTerm("every-project")?.meaning} {companyLesson[d.id] ? "Tick on: it is kept once for the company." : "Tick off: today's choice, it is kept for this project only."}</p>
+                                  </div>
+                                )}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
                                 <div className={`actions${stacked ? " stacked" : d.kind === "question" ? " wide" : ""}`} role="group" data-shortcut-open aria-labelledby={modelEdits[d.id] ? undefined : `answer-label-${d.id}`} onClickCapture={(e) => {
                                   const target = e.target as HTMLElement | null;
@@ -1828,12 +1837,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     // (BOS-2824) A team plan's hire button follows the ticks, so it says how many will be hired.
                                     const shown = d.context?.type === "team_plan" && o === "Hire the ticked ones" ? `Hire the ${(picks[d.id] ?? d.context.hires!.map((_, j) => j)).length} ticked` : o;
                                     const rec = o === eff.option;
+                                    // BOS-3849: the reason for the recommended answer, as "Why: …" directly under its button.
+                                    const why = rec ? whyUnderRecommended(d, eff.option) : null;
+                                    const whyId = `why-${d.id}`;
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
                                     // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={effect ? effectId : waitsForNote ? `note-first-${d.id}` : undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
                                         {rec && !stacked && <> {recTag}</>}
                                       </button>
@@ -1842,6 +1854,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                       <div className="answer" key={o}>
                                         {button}
                                         {(effect || rec) && <p className="effect" id={effectId}>{effect}{rec && <> {recTag}</>}</p>}
+                                        {why && <p className="rec-why" id={whyId}>{why}</p>}
+                                      </div>
+                                    ) : why ? (
+                                      <div className="rec-wrap" key={o}>
+                                        {button}
+                                        <p className="rec-why" id={whyId}>{why}</p>
                                       </div>
                                     ) : button;
                                   })}
@@ -1886,11 +1904,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 placeholder={d.recommendedOption ?? undefined}
                                 value={ownWords[d.id] ?? ""}
                                 onChange={(text) => editOwn(d.id, text)}
-                                onPaste={(e) => {
-                                  // A pasted picture or file is attached, unless text was copied with it (BOS-759).
-                                  if (e.clipboardData.files.length) attachTo(d);
-                                  img.onPaste(e);
-                                }}
+                                onPaste={(e) => pasteForCard(d, e)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Tab" && !e.shiftKey && d.recommendedOption && !ownWords[d.id]) {
                                     e.preventDefault();
@@ -1899,10 +1913,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 }}
                                 textareaStyle={{ padding: "8px 12px", border: "1px solid var(--line-strong)", borderRadius: 8, font: "inherit" }}
                                 onSendAsFile={(long) => answerAsFile(d, long)}
-                                attaching={attaching === d.id || img.busy}
-                                error={img.error}
+                                attaching={attaching === d.id || attachingCard(d.id)}
+                                error={cardAttachError[d.id] ?? null}
                               >
-                                {attachedTo(d.id).length > 0 && <ImagePreviews attached={attachedTo(d.id)} onRemove={img.remove} />}
+                                {attachedTo(d.id).length > 0 && <ImagePreviews attached={attachedTo(d.id)} onRemove={(m) => removeForCard(d.id, m)} />}
                               </OwnerMessageBox>
                               {d.recommendedOption && !ownWords[d.id] && (
                                 <button type="button" className="use-suggestion" onClick={() => editOwn(d.id, d.recommendedOption!)}>
@@ -1911,11 +1925,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               )}
                             </div>
                             <div className="actions">
-                              <span onClickCapture={() => attachTo(d)}>{img.button}</span>
-                              <button type="submit" className="btn primary" disabled={busy === d.id || img.busy || (!ownWords[d.id]?.trim() && !attachedTo(d.id).length) || tooLongToSend(ownWords[d.id] ?? "", attachedTo(d.id))}>
+                              <AttachFileButton busy={attachingCard(d.id)} disabled={!d.companyId} onFiles={(files) => void uploadForCard(d, files)} />
+                              <button type="submit" className="btn primary" disabled={busy === d.id || attachingCard(d.id) || (!ownWords[d.id]?.trim() && !attachedTo(d.id).length) || tooLongToSend(ownWords[d.id] ?? "", attachedTo(d.id))}>
                                 Send my answer
                               </button>
-                              <button type="button" className="btn" onClick={() => { answering.current = undefined; if (attachFor === d.id) { img.clear(); setAttachFor(null); } forgetOwn(d.id); }}>
+                              <button type="button" className="btn" onClick={() => { clearCardAttach(d.id); forgetOwn(d.id); }}>
                                 Back to the options
                               </button>
                             </div>
@@ -1955,29 +1969,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
-          {recheckCards.length > 0 && (
-            // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
-            // and took the list role away, so screen readers lost the list structure.
-            <div role="status">
-              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-                {recheckCards.map((d) => (
-                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                    <TicketRefs about={d.about} />
-                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                    <div style={{ fontSize: 13 }}>
-                      Being re-checked by {d.rechecking!.by}
-                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
           {waitingCards.length > 0 && (
-            // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the
-            // owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
+            // (BOS-551) Cards whose ticket is back with an agent: not the owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
             // A link to one of these (BOS-1159) opens the fold and marks the card, so it is never hidden behind a closed group.
             <details className="sub" open={waitingCards.some((d) => d.id === linkedId) || undefined}>
               <summary>{figureText("decisions.withTeam", waitingCards.length)}, nothing to do yet</summary>

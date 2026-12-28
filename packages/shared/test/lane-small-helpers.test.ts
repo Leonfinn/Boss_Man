@@ -14,6 +14,7 @@ const connectOption = (over: Partial<ConnectOption> = {}): ConnectOption => ({
   provider: "anthropic",
   secret: { kind: "anthropic_api_key", envName: "ANTHROPIC_API_KEY" },
   harness: "claude",
+  model: "claude-sonnet-4-5",
   valueStarts: "sk-ant-api",
   steps: null,
   command: null,

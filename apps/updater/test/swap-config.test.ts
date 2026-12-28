@@ -52,7 +52,8 @@ describe("swap settings", () => {
       UPDATER_NTFY_ALERT_TOPIC: "bad topic!",
       UPDATER_NTFY_ALERT_TOKEN: `${secretToken}\ninjected`,
     });
-    expect(bad.swap!.egressNetwork).toBeNull();
+    // BOS-4805: the bad name is not used; the name worked out from the project's other networks is.
+    expect(bad.swap!.egressNetwork).toBe("test_egress");
     expect(bad.watch).toMatchObject({
       enabled: true,
       downTicks: 3,
@@ -135,7 +136,7 @@ describe("swap settings", () => {
       heartbeatUrl: null,
       warnings: [],
     });
-    expect(def.swap!.egressNetwork).toBeNull();
+    expect(def.swap!.egressNetwork).toBe("test_egress");
     const custom = swapConfig({
       UPDATER_EGRESS_NETWORK: "boss-man_egress",
       UPDATER_WATCH_ENABLED: "0",
