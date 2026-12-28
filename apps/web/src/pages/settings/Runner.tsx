@@ -5,7 +5,6 @@ import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
 import { buildCsv, download } from "../../csv";
 import { spanText } from "../../components/TicketStateHistory";
-import { RetryClaudeCodeButton } from "../../components/StartBlock";
 import { when } from "../Runs";
 import { Section, useAction } from "./shared";
 import { GuideLink } from "../../guide-links";
@@ -14,7 +13,7 @@ import type { UpdateRow } from "./updates";
 const csvDay = () => new Date().toISOString().slice(0, 10);
 
 /** The runner's container when the launcher runs it (R55); null when the launcher is off. */
-type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean } } | null; error?: string } | null;
+type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean }; packInstalling?: boolean } | null; error?: string } | null;
 /** BOS-382: "updating" is a planned runner swap; Start, Restart and Stop wait until it is over. */
 type RunnerLiveState = "connected" | "updating" | "paused" | "failed" | "offline" | "none";
 type CompanyReport = { live: { ok: boolean; text: string; state?: RunnerLiveState }; last: UpdateRow | null };
@@ -217,25 +216,99 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
   );
 }
 
+/** BOS-5077: Soo's one-sentence reason per failed-install kind (section H of the BOS-5074 words page). */
+export function packReasonSentence(kind: string | undefined, reason: string): string {
+  switch (kind) {
+    case "installer":
+      return "The installer couldn't start.";
+    case "timeout":
+      return "The install didn't finish in 15 minutes. A slow internet connection can cause this.";
+    case "network":
+      return "The download failed. Check that this machine can reach the internet.";
+    case "memory":
+      return "The install ran out of memory.";
+    case "canary":
+      return "It was installed, but didn't pass Boss Man's check.";
+    case "version":
+      return "The version installed wasn't the one Boss Man expected.";
+    case "error":
+      return "The install stopped with an error.";
+    default: {
+      const r = reason.trim();
+      return r ? `${r.charAt(0).toUpperCase()}${r.slice(1)}${/[.!?]$/.test(r) ? "" : "."}` : "";
+    }
+  }
+}
+
+/** BOS-5077: "in 5 minutes", "in 1 minute" or "in less than a minute", as section H words it. */
+export function nextTryWords(nextTryAt: string | undefined, nowMs = Date.now()): string | null {
+  if (!nextTryAt) return null;
+  const ms = Date.parse(nextTryAt) - nowMs;
+  if (Number.isNaN(ms) || ms < 60_000) return "in less than a minute";
+  const minutes = Math.round(ms / 60_000);
+  return minutes <= 1 ? "in 1 minute" : `in ${minutes} minutes`;
+}
+
+/** BOS-5077: runs the installer beside the runner now (no restart), used by the Settings line's Try again button. */
+function RetryClaudeButton({ companyId, onDone }: { companyId: string; onDone?: () => void }) {
+  const act = useAction();
+  return (
+    <button
+      type="button"
+      className="btn primary"
+      data-testid="claude-pack-retry"
+      onClick={() =>
+        act.run(async () => {
+          await api(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" });
+          onDone?.();
+        })
+      }
+    >
+      Try again
+    </button>
+  );
+}
+
 /**
- * BOS-3777: Claude Code couldn't be installed when this runner was last made. The launcher says why in a few words; the line says
- * what it means (Claude agents only) and the one thing to press. BOS-5077: Try again runs the installer beside the runner without
- * recreating it, Boss Man retries by itself until it gives up, and only a download fault blames the internet.
+ * BOS-3777: Claude Code couldn't be installed when this runner was last made. BOS-5077: the line uses Soo's section H
+ * words (the specific reason, when Boss Man tries again or has stopped, and who is affected), and Try again runs the
+ * installer beside the runner without recreating it.
  */
-export function ClaudeInstallLine({ reason, kind, gaveUp = false, companyId, onRetried }: { reason: string; kind?: string; gaveUp?: boolean; companyId?: string; onRetried?: () => void }) {
-  const download = kind === "network";
-  const advice =
-    kind === "installer"
-      ? "Boss Man has stopped trying by itself. Press Try again once the runner's program image has been updated."
-      : gaveUp
-        ? `Boss Man has stopped trying by itself.${download ? " It needs this host to reach the internet." : ""} Press Try again after fixing the cause.`
-        : `Press Try again to run the install again now; Boss Man also keeps trying by itself.${download ? " It needs this host to reach the internet." : ""}`;
+export function ClaudeInstallLine({
+  reason,
+  kind,
+  attempt,
+  nextTryAt,
+  gaveUp = false,
+  installing = false,
+  companyId,
+  onRetried,
+}: {
+  reason: string;
+  kind?: string;
+  attempt?: number;
+  nextTryAt?: string;
+  gaveUp?: boolean;
+  installing?: boolean;
+  companyId?: string;
+  onRetried?: () => void;
+}) {
+  const why = packReasonSentence(kind, reason);
+  let how: string;
+  if (installing && !gaveUp) {
+    how = "Boss Man is installing Claude Code now. This can take up to 15 minutes.";
+  } else if (gaveUp) {
+    const tried = typeof attempt === "number" && attempt >= 2 ? `Boss Man tried ${attempt} times and has stopped. ` : "";
+    const update = kind === "installer" ? " If that fails too, look for a Boss Man update in Settings → Server and runner → Updates." : "";
+    how = `${tried}Press Try again.${update}`;
+  } else {
+    const next = nextTryWords(nextTryAt);
+    how = next ? `Boss Man tries again ${next}.` : "Boss Man is trying again.";
+  }
   return (
     <div className="error" role="alert" data-testid="runner-pack-fault">
-      <span>
-        Claude Code isn't installed on this runner ({reason}). Claude agents can't run here until it is; Codex and OpenCode agents are not affected. {advice}
-      </span>
-      {companyId && <RetryClaudeCodeButton companyId={companyId} onDone={onRetried} />}
+      <span>{["Claude Code isn't installed on this runner.", why, how, "Claude agents wait until it is installed. Agents on other programs carry on."].filter(Boolean).join(" ")}</span>
+      {companyId && <RetryClaudeButton companyId={companyId} onDone={onRetried} />}
     </div>
   );
 }
@@ -405,7 +478,10 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
           <ClaudeInstallLine
             reason={c.packFault.reason}
             kind={c.packFault.kind}
+            attempt={c.packFault.attempt}
+            nextTryAt={c.packFault.nextTryAt}
             gaveUp={c.packFault.gaveUp}
+            installing={c.packInstalling === true}
             companyId={company.id}
             onRetried={() => {
               status.reload();

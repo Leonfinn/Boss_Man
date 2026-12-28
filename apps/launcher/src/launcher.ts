@@ -46,7 +46,7 @@ export class LauncherError extends Error {
 }
 
 /** `current` is true when the container runs the image `boss-man-runner:current` points at now. */
-export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault };
+export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault; /** BOS-5077: an install (automatic retry or Try again) is running beside the runner right now. */ packInstalling?: boolean };
 /**
  * "on": the guard container is running and newer than the runner; "off": turned off by BOSSMAN_NETGUARD=off; "unavailable": this
  * host can't load the rules (BOSSMAN_NETGUARD=auto lets the runner go without); "down": the guard is missing, stopped, unhealthy or
@@ -630,6 +630,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       const current = await docker.imageId(runnerImageOf(cfg));
       // BOS-2904: a runner stamped with another install's label is never ours, whatever its name.
       const mine = mineOf(all);
+      // BOS-5077: whether an install is running beside the runner now (automatic retry or Try again); the screens use it
+      // for the "Installing Claude Code" state instead of showing an old fault as if it were still waiting.
+      const packInstalling = packInstallInFlight(cfg.stack);
       return Promise.all(
         mine.map(async (c) => {
           const slug = c.Labels[COMPANY_LABEL]!;
@@ -638,7 +641,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
           // DR-007: a guard being started again, or one that didn't come back, is named as such; the owner sees why.
           const t = read === "off" || read === "unavailable" || read === "on" ? undefined : trouble.get(slug);
           const packFault = readPackFault(companyDir(cfg, slug));
-          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}) };
+          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}), ...(packInstalling ? { packInstalling: true } : {}) };
         }),
       );
     },

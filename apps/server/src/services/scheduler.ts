@@ -10,7 +10,7 @@ import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
 import { agentHold } from "./fence-default.js";
-import { claudePackHoldReason, claudePackMissing, type ClaudePackFault } from "./claude-pack-state.js";
+import { claudePackHoldReason, claudePackMissing, type ClaudePackSnap } from "./claude-pack-state.js";
 import { runCapabilities } from "./run-capabilities.js";
 import { runFolder } from "./run-folder.js";
 import type { Db } from "../db/client.js";
@@ -444,7 +444,7 @@ export function schedulerService(
     /** Server errors; a company id files the line under that company's recent errors in server_status. */
     log?: (msg: string, companyId?: string) => void;
     /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */
-    packFault?: (companyId: string) => Promise<ClaudePackFault | null>;
+    packFault?: (companyId: string) => Promise<ClaudePackSnap>;
   },
 ) {
   const limits = { ...DEFAULT_LIMITS, ...deps.limits };
@@ -2872,8 +2872,8 @@ export function schedulerService(
       const claudePackHeld = new Map<string, string>();
       for (const r of passRunners.values()) {
         if (!deps.runners.isConnected(r.id) || !claudePackMissing(r.harnessVersions)) continue;
-        const fault = (await deps.packFault?.(r.companyId).catch(() => null)) ?? null;
-        claudePackHeld.set(r.companyId, claudePackHoldReason(fault));
+        const snap = await deps.packFault?.(r.companyId).catch(() => null);
+        claudePackHeld.set(r.companyId, claudePackHoldReason(snap?.fault ?? null));
       }
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();

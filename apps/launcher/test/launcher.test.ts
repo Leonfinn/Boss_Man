@@ -529,6 +529,31 @@ describe("the runner launcher (R55)", () => {
     expect(readPackRetryState(cfg.dataRoot)).toBeNull();
   });
 
+  it("BOS-5077: the runner list says an install is running while one is in flight (packInstalling)", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    // Hold the installer open during Try again, so a list read happens while it is in flight.
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((r) => (release = r));
+    fake.docker.wait = async () => {
+      await held;
+      return { stopped: true, exitCode: 0 };
+    };
+    const retry = api.retryPack("app-co");
+    let seeing = false;
+    for (let i = 0; i < 100 && !seeing; i++) {
+      seeing = (await api.list())[0]?.packInstalling === true;
+      if (!seeing) await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(seeing).toBe(true);
+    release!();
+    expect(await retry).toEqual({ ok: true });
+    expect((await api.list())[0]).not.toHaveProperty("packInstalling");
+  });
+
   it("BOS-5077: a launcher restart resumes the retry from the saved state, and the HTTP retry route works for the server", async () => {
     const s = await serve();
     const list = async () => (await (await s.call("GET", "/runners")).json()) as Array<{ packFault?: { reason: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean } }>;

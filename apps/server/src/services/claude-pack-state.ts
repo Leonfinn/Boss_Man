@@ -4,6 +4,8 @@
 // `claude-agent-acp` nor `claude-code`. The launcher's `packFault` only says why the last install failed and where
 // its automatic retry has got to, so a stale fault can never hold work on a runner where Claude Code works.
 export type ClaudePackFault = { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
+/** The launcher's Claude Code install facts: the last fault (if any) and whether an install is running right now. */
+export type ClaudePackSnap = { fault: ClaudePackFault | null; installing: boolean };
 
 /**
  * Whether a runner reports that Claude Code is missing. A runner with no harness report (an older runner) is not
@@ -19,24 +21,24 @@ export function claudePackMissing(harnessVersions: Record<string, string> | null
  * per company every few seconds instead of for every wake.
  */
 export function claudePackFaultReader(
-  readStatus: (companyId: string) => Promise<{ container?: { packFault?: ClaudePackFault } | null } | null>,
+  readStatus: (companyId: string) => Promise<{ container?: { packFault?: ClaudePackFault; packInstalling?: boolean } | null } | null>,
   opts: { ttlMs?: number; now?: () => Date } = {},
-): (companyId: string) => Promise<ClaudePackFault | null> {
+): (companyId: string) => Promise<ClaudePackSnap> {
   const ttlMs = opts.ttlMs ?? 3_000;
   const now = opts.now ?? (() => new Date());
-  const cache = new Map<string, { at: number; fault: ClaudePackFault | null }>();
+  const cache = new Map<string, { at: number; snap: ClaudePackSnap }>();
   return async (companyId: string) => {
     const hit = cache.get(companyId);
-    if (hit && now().getTime() - hit.at < ttlMs) return hit.fault;
-    let fault: ClaudePackFault | null = null;
+    if (hit && now().getTime() - hit.at < ttlMs) return hit.snap;
+    let snap: ClaudePackSnap = { fault: null, installing: false };
     try {
       const status = await readStatus(companyId);
-      fault = status?.container?.packFault ?? null;
+      snap = { fault: status?.container?.packFault ?? null, installing: status?.container?.packInstalling === true };
     } catch {
-      fault = null;
+      snap = { fault: null, installing: false };
     }
-    cache.set(companyId, { at: now().getTime(), fault });
-    return fault;
+    cache.set(companyId, { at: now().getTime(), snap });
+    return snap;
   };
 }
 

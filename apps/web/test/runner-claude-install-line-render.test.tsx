@@ -55,7 +55,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <Section id="runner-h" title="Runner">
-    <ClaudeInstallLine reason="the install didn't finish in 15 minutes" />
+    <ClaudeInstallLine reason="the install didn't finish in 15 minutes" kind="timeout" nextTryAt={new Date(Date.now() + 5 * 60_000).toISOString()} />
     <p data-testid="after">Next thing on the page.</p>
   </Section>,
 )}</main></body></html>`;
@@ -91,8 +91,10 @@ describe.skipIf(!browser)("the Claude Code install line in a real browser (BOS-3
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.visible).toBe(true);
-        expect(got.text).toContain("Claude Code isn't installed on this runner (the install didn't finish in 15 minutes).");
-        expect(got.text).toContain("Press Try again to run the install again now; Boss Man also keeps trying by itself.");
+        expect(got.text).toContain("Claude Code isn't installed on this runner.");
+        expect(got.text).toContain("The install didn't finish in 15 minutes. A slow internet connection can cause this.");
+        expect(got.text).toMatch(/Boss Man tries again in [45] minutes\./);
+        expect(got.text).toContain("Claude agents wait until it is installed. Agents on other programs carry on.");
         expect(got.inside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.above).toBe(true);

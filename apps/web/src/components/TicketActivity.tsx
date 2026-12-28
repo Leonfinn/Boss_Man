@@ -16,7 +16,7 @@ import { outcomeTag, when } from "../pages/Runs";
 import { STATUS, type TicketReview } from "./TicketReviews";
 import { describe, useTranscript } from "../transcript";
 import { Loader } from "./Loader";
-import { notStartedReason, RetryClaudeCodeButton, useStartBlockPoll } from "./StartBlock";
+import { notStartedReason, useStartBlock } from "./StartBlock";
 import { LoadError } from "./LoadError";
 import { stopRun } from "../stop-run";
 import { copyText } from "../clipboard";
@@ -180,7 +180,7 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
   const live = convo.data?.live ?? null;
   const other = agents.find((a) => a.id === to) ?? null;
   // BOS-2814: an assignee that can't run yet, and no run has ever started: say why, with the button to the fix.
-  const { block: startBlock, reload: reloadStartBlock } = useStartBlockPoll(companyId);
+  const startBlock = useStartBlock(companyId);
   const notStarted = !live && runs.data !== null && runs.data.length === 0 && companyId ? notStartedReason(startBlock, assigneeId, assignee, companyId) : null;
   const working = live?.agent ?? assignee;
   useEffect(() => setBusy(live !== null), [live]);
@@ -552,17 +552,7 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
       {notStarted && (
         <p className="banner start-block" role="status" data-testid="not-started">
           <span>{notStarted.text}</span>
-          {notStarted.action === "retryClaudeCode" && companyId ? (
-            <RetryClaudeCodeButton
-              companyId={companyId}
-              onDone={() => {
-                reloadStartBlock();
-                runs.reload();
-              }}
-            />
-          ) : (
-            <a className="btn primary" href={notStarted.link}>{notStarted.linkText}</a>
-          )}
+          <a className="btn primary" href={notStarted.link}>{notStarted.linkText}</a>
         </p>
       )}
       {findOpen && (
