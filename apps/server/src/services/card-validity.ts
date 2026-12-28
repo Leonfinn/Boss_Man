@@ -46,7 +46,7 @@ export async function holdsLiveRun(db: Db, context: unknown): Promise<boolean> {
 
 /** The ids of the cards for which holdsLiveRun is true, in one read however many cards there are. */
 export async function cardsHoldingLiveRun(db: Db, cards: Array<Pick<CardRow, "id" | "context">>): Promise<Set<string>> {
-  const runOf = new Map<string, string>();
+  const runOf = new Map<string, string>(); // not state: local to this call
   for (const d of cards) {
     const c = d.context as Ctx;
     if (c.type === "permission" && typeof c.runId === "string" && UUID_RE.test(c.runId)) runOf.set(d.id, c.runId.toLowerCase());
@@ -72,7 +72,7 @@ export async function cardTickets(db: Db, d: CardRow) {
 
 /** cardTickets for many cards, in at most two reads however many there are. A card about no ticket has no entry. */
 export async function ticketsOfCards(db: Db, cards: Array<Pick<CardRow, "id" | "companyId" | "context">>) {
-  const idsOf = new Map<string, Set<string>>();
+  const idsOf = new Map<string, Set<string>>(); // not state: local to this call
   const unnamed: string[] = [];
   for (const d of cards) {
     const named = (d.context as Ctx).ticketId ?? (d.context as Ctx).ladder?.ticketId;
@@ -87,7 +87,7 @@ export async function ticketsOfCards(db: Db, cards: Array<Pick<CardRow, "id" | "
   const rows = ids.length
     ? await db.select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(inArray(tickets.id, ids)).orderBy(tickets.number)
     : [];
-  const out = new Map<string, typeof rows>();
+  const out = new Map<string, typeof rows>(); // not state: local to this call
   for (const d of cards) {
     const mine = idsOf.get(d.id);
     const about = mine ? rows.filter((t) => mine.has(t.id) && t.companyId === d.companyId) : [];
