@@ -115,7 +115,40 @@ export class PromptCancelledError extends Error {
 
 export type TtyInput = Readable & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
 
-/** Reads one line from a TTY with terminal echo disabled, supporting Backspace and Ctrl-C/Ctrl-D. */
+/**
+ * Formats an error for stderr without ever leaking SQL queries, query parameters, or password hashes.
+ * Drizzle wraps database driver errors in a DrizzleQueryError whose message includes the full SQL
+ * query and bound parameters (including `password_hash`); unwrap to the underlying driver cause.
+ */
+export function formatResetError(err: unknown): string {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  let deepestMessage: string | null = null;
+  let fallbackCode: string | null = null;
+
+  for (let depth = 0; depth < 6 && current && typeof current === "object" && !seen.has(current); depth++) {
+    seen.add(current);
+    const obj = current as { message?: unknown; code?: unknown; cause?: unknown };
+    if (typeof obj.code === "string" && obj.code.length > 0) fallbackCode = obj.code;
+    if (typeof obj.message === "string" && obj.message.trim().length > 0) {
+      const msg = obj.message.trim();
+      if (!containsSensitiveQuery(msg)) deepestMessage = msg;
+    }
+    current = obj.cause;
+  }
+
+  if (deepestMessage) return deepestMessage;
+  if (typeof err === "string" && err.trim().length > 0 && !containsSensitiveQuery(err)) {
+    return err.trim();
+  }
+  return fallbackCode ? `Database error (${fallbackCode}).` : "Database error.";
+}
+
+function containsSensitiveQuery(msg: string): boolean {
+  return msg.includes("Failed query:") || msg.includes("params:") || msg.includes("scrypt$");
+}
+
+/** Reads one line from a TTY with terminal echo disabled, supporting Backspace, Ctrl-C/Ctrl-D, and ignoring escape sequences (arrow keys, Delete, etc.). */
 export function readHiddenLine(prompt: string, input: TtyInput, output: Writable): Promise<string> {
   return new Promise((resolve, reject) => {
     output.write(prompt);
@@ -125,6 +158,7 @@ export function readHiddenLine(prompt: string, input: TtyInput, output: Writable
     input.setEncoding("utf8");
 
     const chars: string[] = [];
+    let escState: "normal" | "esc" | "csi" | "ss3" = "normal";
     const cleanup = () => {
       input.removeListener("data", onData);
       input.removeListener("end", onEnd);
@@ -166,6 +200,30 @@ export function readHiddenLine(prompt: string, input: TtyInput, output: Writable
         if (ch === "\u0003" || ch === "\u0004") {
           cancel();
           return;
+        }
+        if (ch === "\u001b") {
+          escState = "esc";
+          continue;
+        }
+        if (escState === "esc") {
+          if (ch === "[") {
+            escState = "csi";
+            continue;
+          }
+          if (ch === "O") {
+            escState = "ss3";
+            continue;
+          }
+          escState = "normal";
+        } else if (escState === "csi") {
+          const code = ch.charCodeAt(0);
+          if (code >= 0x20 && code <= 0x3f) continue;
+          escState = "normal";
+          if (code >= 0x40 && code <= 0x7e) continue;
+        } else if (escState === "ss3") {
+          escState = "normal";
+          const code = ch.charCodeAt(0);
+          if (code >= 0x20 && code <= 0x7e) continue;
         }
         if (ch === "\u007f" || ch === "\b") {
           chars.pop();
@@ -271,7 +329,7 @@ export async function runResetPasswordCli(opts: {
       opts.stderr.write(`${err.message}\n`);
       return 1;
     }
-    opts.stderr.write(`Password reset failed: ${(err as Error).message}\n`);
+    opts.stderr.write(`Password reset failed: ${formatResetError(err)}\n`);
     return 1;
   } finally {
     if (conn) await conn.close().catch(() => undefined);

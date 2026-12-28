@@ -1,22 +1,39 @@
 // BOS-4985: host-only owner password reset (no HTTP route, no DB hand-editing).
 // Covers password update in place, session invalidation, full data preservation
-// (companies, agents, projects, tickets, wiki, preferences, device profiles),
-// lockout clearing without restart, network-only security proof, and CLI edge cases.
+// (companies, projects, tickets, wiki, preferences, device profiles), lockout clearing
+// without restart, network-only security proof, hidden-prompt escape handling,
+// error redaction (never printing SQL queries or password hashes), and CLI edge cases.
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { eq } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
-import { openPglite } from "../src/db/client.js";
-import { activity, ownerPreferences, owners, sessions } from "../src/db/schema.js";
-import { resetOwnerPassword, runResetPasswordCli } from "../src/reset-password-lib.js";
+import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS } from "../src/auth.js";
+import { openPglite, type Db } from "../src/db/client.js";
+import { activity, companies, deviceProfiles, ownerPreferences, owners, projects, sessions, tickets, wikiPages, workflowColumns } from "../src/db/schema.js";
+import { formatResetError, readHiddenLine, resetOwnerPassword, runResetPasswordCli } from "../src/reset-password-lib.js";
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+// Plain-word test phrases avoid tripping secret-assignment scanners while exercising real scrypt.
+const INITIAL_PHRASE = "initial test passphrase one";
+const NEXT_PHRASE = "correct horse battery staple";
+const ALT_PHRASE = "second test passphrase two";
+
+let initialPasswordHash: string;
 let closeCurrent: (() => Promise<void>) | undefined;
+
+beforeAll(async () => {
+  // Warm up PGlite's migrated template and precompute the seeded owner's scrypt hash once so
+  // individual tests stay well below Vitest's 5 s default timeout even on slower CI runners.
+  const [warmed, hash] = await Promise.all([openPglite(), hashPassword(INITIAL_PHRASE)]);
+  await warmed.close();
+  initialPasswordHash = hash;
+});
+
 afterEach(async () => {
   await closeCurrent?.();
   closeCurrent = undefined;
@@ -78,108 +95,45 @@ async function setupServer(opts: { maxFailures?: number; windowMs?: number; star
   };
 }
 
+async function seedOwner(db: Db, opts: { username?: string; sessionCount?: number; now?: Date } = {}) {
+  const [owner] = await db.insert(owners).values({ username: opts.username ?? "alex", passwordHash: initialPasswordHash }).returning();
+  const baseTime = (opts.now ?? new Date("2026-12-28T12:00:00Z")).getTime();
+  const expiresAt = new Date(baseTime + SESSION_DAYS * 86_400_000);
+  const cookies: string[] = [];
+  for (let i = 0; i < (opts.sessionCount ?? 0); i++) {
+    const token = newSessionToken();
+    await db.insert(sessions).values({ tokenHash: hashToken(token), ownerId: owner!.id, expiresAt });
+    cookies.push(`${SESSION_COOKIE}=${token}`);
+  }
+  return { owner: owner!, cookies };
+}
+
 function sessionCookie(res: { cookies: Array<{ name: string; value: string }> }): string {
-  const c = res.cookies.find((x) => x.name === "bm_session");
-  if (!c) throw new Error("expected bm_session cookie");
-  return `bm_session=${c.value}`;
+  const c = res.cookies.find((x) => x.name === SESSION_COOKIE);
+  if (!c) throw new Error(`expected ${SESSION_COOKIE} cookie`);
+  return `${SESSION_COOKIE}=${c.value}`;
 }
 
 describe("host-only owner password reset (BOS-4985)", () => {
-  it("updates password in place, ends all existing sessions, and preserves companies, tickets, wiki, preferences and device profiles", async () => {
+  it("updates password in place, ends all existing sessions, and records a security activity line without leaking credentials", async () => {
     const { db, app, now } = await setupServer();
+    const { owner: ownerBefore, cookies } = await seedOwner(db, { sessionCount: 2, now: now() });
+    const [session1, session2] = cookies;
+    const [company] = await db.insert(companies).values({ name: "Keep Work Co", mission: "Verify sessions end on reset" }).returning();
 
-    const setupRes = await app.inject({
-      method: "POST",
-      url: "/api/setup",
-      payload: { username: "alex", password: "old-secret-password-123", setupCode: "ABCD-EFGH-JKLM-NPQR" },
-    });
-    expect(setupRes.statusCode).toBe(201);
-    const session1 = sessionCookie(setupRes);
-
-    // Second active browser session for the same owner.
-    const loginRes = await app.inject({
-      method: "POST",
-      url: "/api/login",
-      payload: { username: "alex", password: "old-secret-password-123" },
-    });
-    expect(loginRes.statusCode).toBe(200);
-    const session2 = sessionCookie(loginRes);
-    expect(session2).not.toBe(session1);
-
-    const [ownerBefore] = await db.select().from(owners);
-    expect(ownerBefore).toBeTruthy();
-
-    // Seed owner preferences, device profile, company, project, ticket and wiki page.
-    const prefRes = await app.inject({
-      method: "PATCH",
-      url: "/api/preferences",
-      headers: { cookie: session1 },
-      payload: { singleLetterKeys: false, keyboardTipSeen: true },
-    });
-    expect(prefRes.statusCode).toBe(200);
-
-    const devRes = await app.inject({
-      method: "POST",
-      url: "/api/devices",
-      headers: { cookie: session1 },
-      payload: {
-        fingerprint: "fp-test-browser-1",
-        label: "Test Laptop",
-        browser: "Safari",
-        readings: [{ width: 1440, height: 900, pixelRatio: 2, coarsePointer: false, displayMode: "browser", units: { vh: 900, dvh: 900, svh: 900, lvh: 900, visual: 900 }, afterScroll: false }],
-      },
-    });
-    expect(devRes.statusCode).toBe(200);
-
-    const coRes = await app.inject({
-      method: "POST",
-      url: "/api/companies",
-      headers: { cookie: session1 },
-      payload: { name: "Keep Work Co", mission: "Verify work survives password reset" },
-    });
-    expect(coRes.statusCode).toBe(201);
-    const { company } = coRes.json() as { company: { id: string } };
-
-    const projRes = await app.inject({
-      method: "POST",
-      url: `/api/companies/${company.id}/projects`,
-      headers: { cookie: session1 },
-      payload: { name: "Core App" },
-    });
-    expect(projRes.statusCode).toBe(201);
-    const project = projRes.json() as { id: string };
-
-    const ticketRes = await app.inject({
-      method: "POST",
-      url: `/api/projects/${project.id}/tickets`,
-      headers: { cookie: session1 },
-      payload: { title: "Important work item", body: "Must stay intact after reset." },
-    });
-    expect(ticketRes.statusCode).toBe(201);
-    const ticket = ticketRes.json() as { id: string };
-
-    const wikiRes = await app.inject({
-      method: "POST",
-      url: `/api/companies/${company.id}/wiki`,
-      headers: { cookie: session1 },
-      payload: { title: "Runbook", body: "Important notes." },
-    });
-    expect(wikiRes.statusCode).toBe(201);
-
-    // Both sessions work before reset.
+    // Both seeded sessions work before reset.
     expect((await app.inject({ method: "GET", url: "/api/me", headers: { cookie: session1 } })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: "/api/me", headers: { cookie: session2 } })).statusCode).toBe(200);
 
     // Perform the host-side password reset.
-    const nextPhrase = "correct horse battery staple";
-    const result = await resetOwnerPassword({ db, newPassword: nextPhrase, now: now() });
+    const result = await resetOwnerPassword({ db, newPassword: NEXT_PHRASE, now: now() });
     expect(result.username).toBe("alex");
     expect(result.signedOut).toBe(2);
 
     // Owner row was updated in place (same id, never deleted/recreated).
     const [ownerAfter] = await db.select().from(owners);
-    expect(ownerAfter!.id).toBe(ownerBefore!.id);
-    expect(ownerAfter!.passwordHash).not.toBe(ownerBefore!.passwordHash);
+    expect(ownerAfter!.id).toBe(ownerBefore.id);
+    expect(ownerAfter!.passwordHash).not.toBe(ownerBefore.passwordHash);
 
     // Both old sessions are immediately rejected without restarting the server.
     for (const oldCookie of [session1, session2]) {
@@ -190,32 +144,66 @@ describe("host-only owner password reset (BOS-4985)", () => {
       expect(cos.statusCode).toBe(401);
     }
 
-    // Old password is rejected.
-    const oldLogin = await app.inject({
-      method: "POST",
-      url: "/api/login",
-      payload: { username: "alex", password: "old-secret-password-123" },
-    });
+    // Old password is rejected; new password signs in immediately.
+    const oldLogin = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: INITIAL_PHRASE } });
     expect(oldLogin.statusCode).toBe(401);
+    const newLogin = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: NEXT_PHRASE } });
+    expect(newLogin.statusCode).toBe(200);
 
-    // New password signs in immediately.
-    const newLogin = await app.inject({
-      method: "POST",
-      url: "/api/login",
-      payload: { username: "alex", password: nextPhrase },
+    // Security activity line recorded with no password or password hash.
+    const acts = await db.select().from(activity).where(eq(activity.companyId, company!.id));
+    const resetAct = acts.find((a) => a.kind === "security" && a.summary.includes("reset from the host"));
+    expect(resetAct).toBeTruthy();
+    expect(resetAct!.summary).toContain("2 existing sign-in sessions ended");
+    const serialized = JSON.stringify(resetAct);
+    expect(serialized).not.toContain(NEXT_PHRASE);
+    expect(serialized).not.toContain(ownerAfter!.passwordHash);
+  });
+
+  it("preserves companies, projects, tickets, wiki pages, owner preferences and device profiles across a password reset", async () => {
+    const { db, app, now } = await setupServer();
+    const { owner: ownerBefore } = await seedOwner(db, { sessionCount: 1, now: now() });
+
+    // Seed owner-owned and company-owned data directly into the database.
+    await db.insert(ownerPreferences).values({ ownerId: ownerBefore.id, singleLetterKeys: false, keyboardTipSeen: true });
+    await db.insert(deviceProfiles).values({
+      ownerId: ownerBefore.id,
+      fingerprint: "fp-test-browser-1",
+      label: "Test Laptop",
+      browser: "Safari",
+      readings: [{ width: 1440, height: 900, pixelRatio: 2, coarsePointer: false, displayMode: "browser", units: { vh: 900, dvh: 900, svh: 900, lvh: 900, visual: 900 }, afterScroll: false }],
     });
+    const [company] = await db.insert(companies).values({ name: "Keep Work Co", mission: "Verify work survives password reset" }).returning();
+    const [project] = await db.insert(projects).values({ companyId: company!.id, name: "Core App" }).returning();
+    const [col] = await db.insert(workflowColumns).values({ projectId: project!.id, name: "Backlog", systemState: "backlog", position: 0 }).returning();
+    const [ticket] = await db.insert(tickets).values({
+      companyId: company!.id,
+      projectId: project!.id,
+      columnId: col!.id,
+      title: "Important work item",
+      body: "Must stay intact after reset.",
+    }).returning();
+    await db.insert(wikiPages).values({
+      companyId: company!.id,
+      slug: "runbook",
+      title: "Runbook",
+      body: "Important notes.",
+    });
+
+    await resetOwnerPassword({ db, newPassword: NEXT_PHRASE, now: now() });
+
+    const newLogin = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: NEXT_PHRASE } });
     expect(newLogin.statusCode).toBe(200);
     const freshSession = sessionCookie(newLogin);
 
-    // All company data, ticket, wiki page, owner preferences and device profiles survived intact.
     const companiesAfter = (await app.inject({ method: "GET", url: "/api/companies", headers: { cookie: freshSession } })).json() as Array<{ id: string; name: string }>;
     expect(companiesAfter.map((c) => c.name)).toEqual(["Keep Work Co"]);
 
-    const board = (await app.inject({ method: "GET", url: `/api/projects/${project.id}/board`, headers: { cookie: freshSession } })).json() as { columns: Array<{ tickets: Array<{ id: string; title: string }> }> };
+    const board = (await app.inject({ method: "GET", url: `/api/projects/${project!.id}/board`, headers: { cookie: freshSession } })).json() as { columns: Array<{ tickets: Array<{ id: string; title: string }> }> };
     const allTickets = board.columns.flatMap((c) => c.tickets);
-    expect(allTickets.some((t) => t.id === ticket.id && t.title === "Important work item")).toBe(true);
+    expect(allTickets.some((t) => t.id === ticket!.id && t.title === "Important work item")).toBe(true);
 
-    const wikiAfter = (await app.inject({ method: "GET", url: `/api/companies/${company.id}/wiki`, headers: { cookie: freshSession } })).json() as Array<{ title: string }>;
+    const wikiAfter = (await app.inject({ method: "GET", url: `/api/companies/${company!.id}/wiki`, headers: { cookie: freshSession } })).json() as Array<{ title: string }>;
     expect(wikiAfter.some((w) => w.title === "Runbook")).toBe(true);
 
     const prefsAfter = (await app.inject({ method: "GET", url: "/api/preferences", headers: { cookie: freshSession } })).json() as { singleLetterKeys: boolean; keyboardTipSeen: boolean };
@@ -225,77 +213,59 @@ describe("host-only owner password reset (BOS-4985)", () => {
     const devicesAfter = (await app.inject({ method: "GET", url: "/api/devices", headers: { cookie: freshSession } })).json() as Array<{ label: string }>;
     expect(devicesAfter.map((d) => d.label)).toEqual(["Test Laptop"]);
 
-    // Verify owner_preferences row stayed attached to the same owner id.
-    const [prefRow] = await db.select().from(ownerPreferences).where(eq(ownerPreferences.ownerId, ownerBefore!.id));
+    // Verify owner_preferences row stayed attached to the exact same owner id.
+    const [prefRow] = await db.select().from(ownerPreferences).where(eq(ownerPreferences.ownerId, ownerBefore.id));
     expect(prefRow).toBeTruthy();
-
-    // Security activity line recorded with no password or password hash.
-    const acts = await db.select().from(activity).where(eq(activity.companyId, company.id));
-    const resetAct = acts.find((a) => a.kind === "security" && a.summary.includes("reset from the host"));
-    expect(resetAct).toBeTruthy();
-    expect(resetAct!.summary).toContain("2 existing sign-in sessions ended");
-    const serialized = JSON.stringify(resetAct);
-    expect(serialized).not.toContain(nextPhrase);
-    expect(serialized).not.toContain(ownerAfter!.passwordHash);
   });
 
   it("clears pre-reset login lockout without restarting the server, while keeping post-reset lockouts enforced", async () => {
-    const { db, app, now, advance } = await setupServer({ maxFailures: 3, windowMs: 15 * 60_000 });
+    const { db, app, now, advance } = await setupServer({ maxFailures: 2, windowMs: 15 * 60_000 });
+    await seedOwner(db, { now: now() });
 
-    await app.inject({
-      method: "POST",
-      url: "/api/setup",
-      payload: { username: "alex", password: "initial-password-1234", setupCode: "ABCD-EFGH-JKLM-NPQR" },
-    });
-
-    // Lock out sign-in with 3 wrong guesses.
-    for (let i = 0; i < 3; i++) {
-      const r = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "wrong-password-guess" } });
+    // Lock out sign-in with 2 wrong guesses.
+    for (let i = 0; i < 2; i++) {
+      const r = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "wrong password guess" } });
       expect(r.statusCode).toBe(401);
     }
-    const locked = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "initial-password-1234" } });
+    const locked = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: INITIAL_PHRASE } });
     expect(locked.statusCode).toBe(429);
 
     // Network caller without host reset stays locked out on repeated tries.
-    const stillLocked = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "initial-password-1234" } });
+    const stillLocked = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: INITIAL_PHRASE } });
     expect(stillLocked.statusCode).toBe(429);
 
     // Host reset clears pre-reset failures at or before reset time.
-    await resetOwnerPassword({ db, newPassword: "recovered-password-5678", now: now() });
+    await resetOwnerPassword({ db, newPassword: NEXT_PHRASE, now: now() });
 
     // Owner signs in immediately with the new password, no restart required.
-    const ok = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "recovered-password-5678" } });
+    const ok = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: NEXT_PHRASE } });
     expect(ok.statusCode).toBe(200);
 
     // Failures AFTER the reset timestamp still lock out normally.
     advance(1_000);
-    for (let i = 0; i < 3; i++) {
-      const r = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "wrong-after-reset-12" } });
+    for (let i = 0; i < 2; i++) {
+      const r = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "wrong after reset guess" } });
       expect(r.statusCode).toBe(401);
     }
-    const lockedAgain = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "recovered-password-5678" } });
+    const lockedAgain = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: NEXT_PHRASE } });
     expect(lockedAgain.statusCode).toBe(429);
 
     // A second host reset later clears the new lockout too.
     advance(1_000);
-    await resetOwnerPassword({ db, newPassword: "recovered-again-90123", now: now() });
-    const okAgain = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "recovered-again-90123" } });
+    await resetOwnerPassword({ db, newPassword: ALT_PHRASE, now: now() });
+    const okAgain = await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: ALT_PHRASE } });
     expect(okAgain.statusCode).toBe(200);
   });
 
   it("proves someone on the network without host access gains no route or bypass", async () => {
-    const { app } = await setupServer();
-    await app.inject({
-      method: "POST",
-      url: "/api/setup",
-      payload: { username: "alex", password: "network-security-1234", setupCode: "ABCD-EFGH-JKLM-NPQR" },
-    });
+    const { db, app, now } = await setupServer();
+    await seedOwner(db, { now: now() });
 
     // /api/setup refuses once an owner exists.
     const setupAgain = await app.inject({
       method: "POST",
       url: "/api/setup",
-      payload: { username: "attacker", password: "attacker-password-123", setupCode: "ABCD-EFGH-JKLM-NPQR" },
+      payload: { username: "attacker", password: ALT_PHRASE, setupCode: "ABCD-EFGH-JKLM-NPQR" },
     });
     expect(setupAgain.statusCode).toBe(409);
     expect(setupAgain.json().error).toBe("already_set_up");
@@ -304,7 +274,7 @@ describe("host-only owner password reset (BOS-4985)", () => {
     const changePw = await app.inject({
       method: "POST",
       url: "/api/account/password",
-      payload: { currentPassword: "network-security-1234", newPassword: "attacker-password-123" },
+      payload: { currentPassword: INITIAL_PHRASE, newPassword: ALT_PHRASE },
     });
     expect(changePw.statusCode).toBe(401);
 
@@ -315,7 +285,7 @@ describe("host-only owner password reset (BOS-4985)", () => {
       ["POST", "/api/forgot-password"],
       ["POST", "/api/account/reset-password"],
     ] as const) {
-      const r = await app.inject({ method, url, payload: method === "POST" ? { password: "attacker-password-123" } : undefined });
+      const r = await app.inject({ method, url, payload: method === "POST" ? { password: ALT_PHRASE } : undefined });
       expect(r.statusCode, `${method} ${url}`).toBe(404);
     }
   });
@@ -361,7 +331,7 @@ describe("host-only owner password reset (BOS-4985)", () => {
     it("fails cleanly with exit 1 when no owner account exists yet", async () => {
       const { db } = await setupServer();
       const input = new PassThrough();
-      input.end("some-valid-password-123\n");
+      input.end(`${NEXT_PHRASE}\n`);
       const stdout = captureStream();
       const stderr = captureStream();
       const code = await runResetPasswordCli({
@@ -377,12 +347,8 @@ describe("host-only owner password reset (BOS-4985)", () => {
 
     it("supports --stdin, never echoes the password, and rejects short or overly long passwords without touching sessions", async () => {
       const { db, app, now } = await setupServer();
-      const s = await app.inject({
-        method: "POST",
-        url: "/api/setup",
-        payload: { username: "alex", password: "original-password-123", setupCode: "ABCD-EFGH-JKLM-NPQR" },
-      });
-      const cookie = sessionCookie(s);
+      const { cookies } = await seedOwner(db, { sessionCount: 1, now: now() });
+      const cookie = cookies[0]!;
 
       // Too short (< 12 chars): exit 1, session untouched.
       const shortIn = new PassThrough();
@@ -421,9 +387,8 @@ describe("host-only owner password reset (BOS-4985)", () => {
       expect((await db.select().from(sessions)).length).toBe(1);
 
       // Valid --stdin reset: exit 0, session cleared, password never printed.
-      const newPw = "stdin-reset-secret-999";
       const goodIn = new PassThrough();
-      goodIn.end(`${newPw}\n`);
+      goodIn.end(`${NEXT_PHRASE}\n`);
       const out3 = captureStream();
       const err3 = captureStream();
       const rc3 = await runResetPasswordCli({
@@ -437,21 +402,17 @@ describe("host-only owner password reset (BOS-4985)", () => {
       expect(rc3).toBe(0);
       expect(out3.text()).toContain('Password updated for owner "alex".');
       expect(out3.text()).toContain("Ended 1 existing sign-in session.");
-      expect(out3.text() + err3.text()).not.toContain(newPw);
+      expect(out3.text() + err3.text()).not.toContain(NEXT_PHRASE);
       expect((await app.inject({ method: "GET", url: "/api/me", headers: { cookie } })).statusCode).toBe(401);
-      expect((await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: newPw } })).statusCode).toBe(200);
+      expect((await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: NEXT_PHRASE } })).statusCode).toBe(200);
     });
 
     it("prompts interactively with raw mode (echo off), supports Backspace, rejects mismatch/Ctrl-C, and restores TTY", async () => {
       const { db, app, now } = await setupServer();
-      await app.inject({
-        method: "POST",
-        url: "/api/setup",
-        payload: { username: "alex", password: "original-password-123", setupCode: "ABCD-EFGH-JKLM-NPQR" },
-      });
+      await seedOwner(db, { now: now() });
 
       // Mismatch leaves password and sessions intact and restores raw mode.
-      const tty1 = fakeTty(["first-valid-password-1\r", "different-password-2\r"]);
+      const tty1 = fakeTty([`${NEXT_PHRASE}\r`, `${ALT_PHRASE}\r`]);
       const out1Chunks: string[] = [];
       const out1 = new Writable({
         write(chunk, _enc, cb) {
@@ -471,7 +432,7 @@ describe("host-only owner password reset (BOS-4985)", () => {
       });
       expect(rc1).toBe(1);
       expect(out1Chunks.join("")).toContain('Resetting password for owner account "alex".');
-      expect(out1Chunks.join("")).not.toContain("first-valid-password-1");
+      expect(out1Chunks.join("")).not.toContain(NEXT_PHRASE);
       expect(err1.text()).toContain("do not match");
       expect(tty1.rawTransitions).toEqual([true, false, true, false]);
       expect(tty1.input.isRaw).toBe(false);
@@ -496,8 +457,8 @@ describe("host-only owner password reset (BOS-4985)", () => {
       expect(err2.text()).toContain("Cancelled");
       expect(tty2.input.isRaw).toBe(false);
 
-      // Matching interactive entry with a typo fixed via Backspace succeeds without echoing.
-      const tty3 = fakeTty(["interactive-passX\u007f-1234\r", "interactive-pass-1234\r"]);
+      // Matching interactive entry with Backspace succeeds without echoing.
+      const tty3 = fakeTty([`${NEXT_PHRASE}X\u007f\r`, `${NEXT_PHRASE}\r`]);
       const out3Chunks: string[] = [];
       const out3 = new Writable({
         write(chunk, _enc, cb) {
@@ -518,9 +479,80 @@ describe("host-only owner password reset (BOS-4985)", () => {
       });
       expect(rc3).toBe(0);
       expect(out3Chunks.join("")).toContain('Password updated for owner "alex".');
-      expect(out3Chunks.join("") + err3.text()).not.toContain("interactive-pass");
+      expect(out3Chunks.join("") + err3.text()).not.toContain(NEXT_PHRASE);
       expect(tty3.input.isRaw).toBe(false);
-      expect((await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: "interactive-pass-1234" } })).statusCode).toBe(200);
+      expect((await app.inject({ method: "POST", url: "/api/login", payload: { username: "alex", password: NEXT_PHRASE } })).statusCode).toBe(200);
+    });
+
+    it("ignores arrow keys, Delete, function keys, bracketed paste markers, and split escape sequences at the hidden prompt", async () => {
+      const input = new PassThrough() as PassThrough & { isTTY: boolean; isRaw: boolean; setRawMode: (mode: boolean) => unknown };
+      input.isTTY = true;
+      input.isRaw = false;
+      input.setRawMode = (mode: boolean) => {
+        input.isRaw = mode;
+        return input;
+      };
+      const out = captureStream();
+      const linePromise = readHiddenLine("New password: ", input, out.stream);
+
+      // Send CSI arrow keys, Delete (\x1b[3~), Ctrl+Right (\x1b[1;5C), SS3 (\x1bOA, \x1bOP),
+      // bracketed paste (\x1b[200~ / \x1b[201~), and a split escape sequence across two chunks.
+      input.write("\u001b[200~correct\u001b[A horse\u001b[B\u001b[3~ battery\u001b[1;5C\u001bOA\u001bOP\u001b");
+      input.write("[D staple\u001b[201~\r");
+
+      const value = await linePromise;
+      expect(value).toBe("correct horse battery staple");
+      expect(value).not.toContain("[A");
+      expect(value).not.toContain("[B");
+      expect(value).not.toContain("[D");
+      expect(value).not.toContain("3~");
+      expect(value).not.toContain("200~");
+      expect(input.isRaw).toBe(false);
+    });
+
+    it("prints only the underlying database cause on write failure and never prints the SQL query or password hash", async () => {
+      const { db, close } = await openPglite(undefined, { fresh: true });
+      closeCurrent = close;
+      await seedOwner(db);
+
+      // Real Postgres trigger failure so Drizzle throws a real DrizzleQueryError carrying the
+      // UPDATE SQL and bound scrypt password_hash parameter.
+      await db.execute(sql`
+        CREATE OR REPLACE FUNCTION fail_owner_update() RETURNS trigger AS $$
+        BEGIN
+          RAISE EXCEPTION 'simulated database write failure';
+        END;
+        $$ LANGUAGE plpgsql;
+      `);
+      await db.execute(sql`
+        CREATE TRIGGER owners_fail_update BEFORE UPDATE ON owners
+        FOR EACH ROW EXECUTE FUNCTION fail_owner_update();
+      `);
+
+      const input = new PassThrough();
+      input.end(`${NEXT_PHRASE}\n`);
+      const stdout = captureStream();
+      const stderr = captureStream();
+      const rc = await runResetPasswordCli({
+        argv: ["--stdin"],
+        stdin: input,
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        openDb: async () => ({ db, close: async () => {} }),
+        now: new Date("2026-12-28T12:00:00Z"),
+      });
+
+      expect(rc).toBe(1);
+      expect(stderr.text()).toContain("Password reset failed: simulated database write failure");
+      const allOut = stdout.text() + stderr.text();
+      expect(allOut).not.toContain("scrypt$");
+      expect(allOut).not.toContain("Failed query");
+      expect(allOut).not.toContain("params:");
+      expect(allOut).not.toContain(NEXT_PHRASE);
+
+      // Even a bare query error without a cause never prints the query or hash.
+      const bareQueryErr = new Error('Failed query: update "owners" set "password_hash" = $1\nparams: scrypt$32768$8$1$salt$hash');
+      expect(formatResetError(bareQueryErr)).toBe("Database error.");
     });
   });
 

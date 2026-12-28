@@ -286,7 +286,7 @@ You are logged in and the **setup wizard** opens. It has eight steps, each skipp
 docker compose exec server node dist/reset-password.js
 ```
 
-It shows your owner username, asks twice for a new password of at least 12 characters without echoing it, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host.
+It shows your owner username, asks twice for a new password of at least 12 characters without echoing it, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host. If it stops with `Cannot find module`, your build predates the reset tool: update with `cd $B/src && scripts/deploy.sh` first (no sign-in needed), then run it again.
 
 ## 7. Wizard step "Your company"
 

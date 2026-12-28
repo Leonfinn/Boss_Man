@@ -130,6 +130,8 @@ C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=c
 
 The command finds whichever Boss Man server container is currently running (including after in-app updates), shows your owner username, and prompts twice for a new password of at least 12 characters with nothing echoed to the screen. All companies, work, secrets and settings stay intact, every existing browser sign-in is ended, and any earlier login lockout is cleared. Not yet confirmed on a real TrueNAS machine.
 
+**Older releases.** Releases `0.1.0-beta.7` and earlier (and any release made before this tool was added; see [What's new](/whats-new) for which release first includes it) do not ship `dist/reset-password.js`, so the command stops with `Cannot find module`. If you are locked out on a TrueNAS app install from an older release, copy your keys and daily database backups off the machine (see [After the install: copy the keys off this machine](#after-the-install-copy-the-keys-off-this-machine) above), install a newer release that includes the tool, restore onto it (see [Restore onto a fresh install](#restore-onto-a-fresh-install) above), and then run this reset command there.
+
 ## Remove Boss Man completely
 
 **This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough, because Boss Man's server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed), remove the containers:

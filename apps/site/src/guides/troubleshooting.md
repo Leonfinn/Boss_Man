@@ -92,6 +92,11 @@ There is no reset email. You can set a new owner password from a terminal on the
   docker compose exec server node dist/reset-password.js
   ```
 
+- **If it stops with `Cannot find module`:** your install runs `0.1.0-beta.7` or another release made before this reset tool was added (check [What's new](/whats-new) for which release first includes it). You do not need to sign in to update first:
+  - **Image install (Linux or Proxmox):** update from the machine with [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails) (or [Install a release by hand](/guides/install-a-release-by-hand) for installs from before `0.1.0-beta.5`), wait a few minutes for the updater to move the server to the new release, and then run the reset command again.
+  - **TrueNAS app:** copy your keys and daily database backups off the machine, install a newer release that includes the tool, restore onto it ([Install on TrueNAS SCALE](/guides/install-on-truenas#restore-onto-a-fresh-install)), and then run the reset command there.
+  - **Build-from-source install:** update with `cd $B/src && scripts/deploy.sh`, then run the reset command again.
+
 From: [Install Boss Man](/guides/install-boss-man).
 
 ### I want to reach Boss Man from outside my home.
