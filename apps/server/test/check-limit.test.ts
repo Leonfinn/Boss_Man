@@ -480,6 +480,19 @@ describe("checkLimitReconciler", () => {
     expect(await rec.step()).toBe("off");
   });
 
+  it("BOS-5070: passes whether Docker can limit memory to the budget watch", async () => {
+    let seen: unknown;
+    const rec = checkLimitReconciler({
+      slots: async () => 3,
+      launch: { enabled: true, setChecks: async () => {}, checks: async () => lc({ memoryLimitSupported: false }) },
+      onBudget: async (_b, supported) => { seen = supported; },
+      holdActive: async () => false,
+      startDrain: async () => {},
+    });
+    await rec.step();
+    expect(seen).toBe(false);
+  });
+
   it("BOS-4484: defers runner drains and budget alerts while an on-demand staging deploy is actively running, then resumes once it finishes", async () => {
     const calls: string[] = [];
     let stagingActive = true;

@@ -314,7 +314,19 @@ function envMemoryAction(b: LauncherBudget, then: string): string {
 }
 
 /** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
-export function runnerMemoryOverText(b: LauncherBudget): string {
+export function runnerMemoryOverText(b: LauncherBudget, memoryLimitSupported?: boolean | null): string {
+  // BOS-5070: where Docker can't limit memory, sizes and env caps do nothing, so say only the machine's memory and the real risk.
+  if (memoryLimitSupported === false) {
+    const lead =
+      b.hostBytes < 7.5 * GIB
+        ? `This machine has ${gb(b.hostBytes)} of memory, and we recommend at least 8 GB.`
+        : `This machine has ${gb(b.hostBytes)} of memory, less than your settings need.`;
+    const what = (b.runnerCount ?? 1) >= 2 ? "move a company to another machine or add memory to this machine" : "add memory to this machine";
+    return (
+      `${lead} Its Docker can't limit memory, so agents can use as much as is free. If memory runs out, an agent or Boss Man itself may stop.\n\n` +
+      `What to do: ${what}. This card closes itself once there is enough memory.`
+    );
+  }
   if (b.peerIdleBytes !== undefined) {
     // BOS-4106: limits are ceilings now, so "over" means one runner can't fit beside the others idle, or is under its least.
     const { bytes, names, biggest } = fixedOthers(b);
@@ -364,10 +376,12 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
 export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany: () => Promise<string | null>; raise: (input: AlertInput) => Promise<unknown>; isOpen?: (dedupeKey: string) => Promise<boolean> }) {
   const now = deps.now ?? (() => new Date());
   const isOpen = deps.isOpen ?? (async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1)).length > 0);
-  return async (b: LauncherBudget | null | undefined): Promise<"none" | "fits" | "open" | "raised"> => {
+  return async (b: LauncherBudget | null | undefined, memoryLimitSupported?: boolean | null): Promise<"none" | "fits" | "open" | "raised"> => {
     if (!b) return "none";
+    // BOS-5070: where Docker can't limit memory, a limit that is too big does nothing; only a runner short of memory matters.
+    const over = memoryLimitSupported === false ? (b.short?.length ?? 0) > 0 : b.over;
     const value: SavedBudget = {
-      over: b.over,
+      over,
       runnersBytes: b.runnersBytes,
       otherLimitedBytes: b.otherLimitedBytes,
       hostBytes: b.hostBytes,
@@ -376,7 +390,7 @@ export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany:
       ...(b.peerIdleBytes !== undefined ? { peerIdleBytes: b.peerIdleBytes, fixedBytes: fixedOthers(b).bytes } : {}),
     };
     await db.insert(settings).values({ key: RUNNER_BUDGET_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-    if (!b.over) return "fits";
+    if (!over) return "fits";
     if (await isOpen(RUNNER_MEMORY_ALERT_KEY)) return "open";
     const companyId = await deps.homeCompany();
     if (!companyId) return "none";
@@ -385,7 +399,7 @@ export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany:
       kind: "runner_memory_over",
       from: "ceo",
       why: "only the CEO or the owner can change the host's .env or the run limits",
-      question: runnerMemoryOverText(b),
+      question: runnerMemoryOverText(b, memoryLimitSupported),
       dedupeKey: RUNNER_MEMORY_ALERT_KEY,
       clearWhen: [{ kind: "runnerMemoryFits" }],
       context: { runnerMemory: { ...value, others: b.others, unlimited: b.unlimited } },
@@ -418,8 +432,8 @@ type Deps = {
   agents?: () => Promise<number>;
   /** BOS-4032: each company's own need (readCompanyNeeds), so the launcher sizes all runners together against the host. */
   companies?: () => Promise<CompanyNeeds>;
-  /** BOS-4032: told the launcher's budget after each pass (runnerBudgetWatch). */
-  onBudget?: (b: LauncherBudget | null | undefined) => Promise<unknown>;
+  /** BOS-4032: told the launcher's budget after each pass (runnerBudgetWatch). BOS-5070: and whether Docker can limit memory. */
+  onBudget?: (b: LauncherBudget | null | undefined, memoryLimitSupported?: boolean | null) => Promise<unknown>;
   launch: { enabled: boolean; setChecks: (n: number, agents?: number, companies?: CompanyNeeds) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
   /** Whether a drain or hold is already going (a second start would only join it). */
   holdActive: () => Promise<boolean>;
@@ -479,7 +493,7 @@ export function checkLimitReconciler(deps: Deps) {
         offPasses = 0;
         return "waiting";
       }
-      await deps.onBudget?.(lc.budget);
+      await deps.onBudget?.(lc.budget, lc.memoryLimitSupported);
       // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
       const off = lc.runners.some((r) => runnerOff(r, lc!));
       if (!off) {
