@@ -341,6 +341,85 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     expect(portalSplit.find((row) => row.id !== mixedBatch!.id)!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_PORTAL);
   }, 30_000);
 
+  it("criterion 3: a client's message held for the ChatGPT plan is never dropped for its age, and runs once the CEO has another account", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("signed_in");
+    await c.db.update(agents).set({ fundingSourceId: c.plan.id, agentKind: "codex" }).where(eq(agents.id, c.ceo.id));
+    const { company: clientCo } = (await c.req("POST", "/api/companies", { name: "Client Co" })).json() as { company: { id: string } };
+    const [eng] = await c.db
+      .insert(engagements)
+      .values({ requesterCompanyId: clientCo.id, providerCompanyId: c.company.id, title: "Client work", scope: "Build it", status: "in_progress" })
+      .returning();
+    const ticket = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Own work" })).json() as { id: string };
+    await c.db.delete(wakes);
+    const say = (text: string) => c.scheduler.notify(c.ceo.id, { reason: "engagement", priority: 1, note: `Engagement ${eng!.id}\n${text}` });
+    const ageAll = (hours: number) => c.db.update(wakes).set({ createdAt: new Date(Date.now() - hours * 3_600_000), notBefore: null });
+
+    const hook = globalThis as { __bossmanCeoBatchMinutes?: (db: unknown) => Promise<number> };
+    const prevBatchHook = hook.__bossmanCeoBatchMinutes;
+    hook.__bossmanCeoBatchMinutes = async () => 5;
+    try {
+      // Held on arrival, then three hours on, with a fresh message joining the old one.
+      await say(`first message, about ${ticket.id}`);
+      await c.scheduler.tick();
+      await ageAll(3);
+      await say("second message");
+      await c.scheduler.tick();
+      let held = await c.db.select().from(wakes);
+      expect(held).toHaveLength(1);
+      expect(held[0]).toMatchObject({ status: "deferred", statusReason: CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT });
+      expect(held[0]!.note).toContain("first message");
+      expect(held[0]!.note).toContain("second message");
+
+      // The ticket the client mentioned is finished meanwhile: the message is still theirs to have read.
+      await c.db.update(tickets).set({ systemState: "done", stateChangedAt: new Date() }).where(eq(tickets.id, ticket.id));
+      await ageAll(72);
+      await c.scheduler.tick();
+      expect((await c.db.select().from(wakes))[0]).toMatchObject({ status: "deferred", statusReason: CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT });
+      expect(c.starts()).toEqual([]);
+
+      // The owner moves the CEO to an API key while the CEO is busy: the "busy" reason replaces the plan's, and nothing is lost.
+      await c.db.update(agents).set({ fundingSourceId: c.apiKey.id }).where(eq(agents.id, c.ceo.id));
+      const [busy] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, fundingSourceId: c.apiKey.id }).returning();
+      await c.scheduler.tick();
+      await c.scheduler.tick();
+      held = await c.db.select().from(wakes);
+      expect(held[0]!.status).toBe("queued");
+      expect(held[0]!.statusReason).not.toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
+      await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, busy!.id));
+      await c.scheduler.tick();
+      expect(c.starts()).toHaveLength(1);
+      expect(c.starts()[0]).toMatchObject({ agentId: c.ceo.id, fundingSourceId: c.apiKey.id });
+      expect((await c.db.select().from(wakes))[0]!.status).toBe("launched");
+    } finally {
+      hook.__bossmanCeoBatchMinutes = prevBatchHook;
+    }
+  }, 30_000);
+
+  it("a burst of notes naming a ticket joins the CEO's batch on the ChatGPT plan without a second database connection", async () => {
+    const c = (ctx = await setup());
+    await c.setSignin("signed_in");
+    await c.db.update(agents).set({ fundingSourceId: c.plan.id, agentKind: "codex" }).where(eq(agents.id, c.ceo.id));
+    const ticket = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Own work" })).json() as { id: string };
+    await c.db.delete(wakes);
+
+    // The embedded database has one connection, so a read outside the open transaction never returns and this test times out.
+    const hook = globalThis as { __bossmanCeoBatchMinutes?: (db: unknown) => Promise<number> };
+    const prevBatchHook = hook.__bossmanCeoBatchMinutes;
+    hook.__bossmanCeoBatchMinutes = async () => 5;
+    try {
+      const note = (i: number) => c.scheduler.notify(c.ceo.id, { reason: "nudge", priority: 1, ticketId: ticket.id, note: `Own company update ${i} on ${ticket.id}` });
+      await note(0);
+      await Promise.all(Array.from({ length: 10 }, (_, i) => note(i + 1)));
+      const batches = await c.db.select().from(wakes);
+      expect(batches).toHaveLength(1);
+      expect(batches[0]!.reason).toBe("ceo batch");
+      expect(batches[0]!.batchItems).toHaveLength(11);
+    } finally {
+      hook.__bossmanCeoBatchMinutes = prevBatchHook;
+    }
+  }, 30_000);
+
   it("criterion 4: disconnected sign-in pauses work in plain words, never switches to the API key, and resumes on sign-in", async () => {
     const c = (ctx = await setup());
     await c.setSignin("sign_in_again");

@@ -552,18 +552,22 @@ export function schedulerService(
    * batch item), (2) any direct or CEO-batched "engagement", engagement "chased", or "idle engagements" wake where this
    * company is the provider (a requester's own engagement wake is allowed), (3) any portal feedback wake, and (4) any
    * resumed wake whose interrupted run or original wake falls under (1)-(3).
+   *
+   * Inside a transaction, pass it as `q`: a read on `db` there waits for a second connection while the first is held,
+   * which locks up the embedded database at once and drains the Postgres pool under a burst of notes.
    */
   async function chatgptPlanForbidForWake(
     w: Pick<typeof wakes.$inferSelect, "companyId" | "ticketId" | "reason" | "note" | "batchItems"> & { resumeRunId?: string | null },
     extraTicketIds: string[] = [],
     depth = 0,
+    q: Pick<Db, "select"> = db,
   ): Promise<ReturnType<typeof chatgptPlanForbidsWork>> {
     const noteTicketIds = w.reason === REVIEW_REASON ? reviewTicketsOf(w.note) : [...new Set(w.note?.match(NOTE_TICKET_IDS) ?? [])];
     const batchTicketIds = (w.batchItems ?? []).flatMap((item) => [...(item.ticketId ? [item.ticketId] : []), ...(item.note?.match(NOTE_TICKET_IDS) ?? [])]);
     const ticketIds = [...new Set([...(w.ticketId ? [w.ticketId] : []), ...noteTicketIds, ...batchTicketIds, ...extraTicketIds])];
     let providerEngagementId: string | null = null;
     if (ticketIds.length) {
-      const [eng] = await db
+      const [eng] = await q
         .select({ engagementId: tickets.engagementId })
         .from(tickets)
         .where(and(eq(tickets.companyId, w.companyId), inArray(tickets.id, ticketIds), isNotNull(tickets.engagementId)))
@@ -589,7 +593,7 @@ export function schedulerService(
         }
       }
       if (engIds.length) {
-        const [prov] = await db
+        const [prov] = await q
           .select({ id: engagements.id })
           .from(engagements)
           .where(and(inArray(engagements.id, [...new Set(engIds)]), eq(engagements.providerCompanyId, w.companyId)))
@@ -600,14 +604,14 @@ export function schedulerService(
     }
     const direct = chatgptPlanForbidsWork({ engagementId: providerEngagementId, isPortalFeedback: isPortalFeedbackWake(w) });
     if (direct.forbidden || !w.resumeRunId || depth >= 5) return direct;
-    const [prevRun] = await db.select({ engagementId: runs.engagementId }).from(runs).where(eq(runs.id, w.resumeRunId)).limit(1);
+    const [prevRun] = await q.select({ engagementId: runs.engagementId }).from(runs).where(eq(runs.id, w.resumeRunId)).limit(1);
     if (prevRun?.engagementId) return chatgptPlanForbidsWork({ engagementId: prevRun.engagementId, isPortalFeedback: false });
-    const [prevWake] = await db
+    const [prevWake] = await q
       .select({ companyId: wakes.companyId, ticketId: wakes.ticketId, reason: wakes.reason, note: wakes.note, batchItems: wakes.batchItems, resumeRunId: wakes.resumeRunId })
       .from(wakes)
       .where(eq(wakes.runId, w.resumeRunId))
       .limit(1);
-    return prevWake ? chatgptPlanForbidForWake(prevWake, [], depth + 1) : direct;
+    return prevWake ? chatgptPlanForbidForWake(prevWake, [], depth + 1, q) : direct;
   }
   /**
    * BOS-4886: if a CEO batch mixes own-company notes with forbidden engagement or portal items, keep only the allowed
@@ -1529,7 +1533,10 @@ export function schedulerService(
     const waited = now().getTime() - w.createdAt.getTime();
     // Nor is a note its company's share held (DR-099): that can last days. Read from its own column, for once the hold ends
     // another reason (a busy agent, a full company) takes the place of the share's while the note waits its turn.
-    if (waited > limits.staleWakeMs && !w.shareHeldAt) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
+    // BOS-4886: nor is a client's or portal visitor's message. The ChatGPT plan can't pay for it, so it is held until the agent
+    // has another account, which can be days, and on the CEO it waits by itself rather than in the batch (which never goes stale).
+    // Judged by what the message is, not by its hold reason: once the account is changed, a busy agent's reason takes its place.
+    if (waited > limits.staleWakeMs && !w.shareHeldAt && !(await chatgptPlanForbidForWake(w)).forbidden) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
     if (!w.note) return null;
     const [company] = knownPrefix !== undefined ? [{ prefix: knownPrefix }] : await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, w.companyId));
     const named: Array<{ systemState: string; stateChangedAt: Date | null }> = [];
@@ -1547,7 +1554,10 @@ export function schedulerService(
     // that was already done is something new (a follow-up, a question about the result) and is delivered: on 23 Nov the CEO's
     // nudges to Florence naming finished tickets were dropped silently and she never woke.
     const closedSince = (x: { systemState: string; stateChangedAt: Date | null }) => x.systemState === "done" && (!x.stateChangedAt || w.createdAt.getTime() <= x.stateChangedAt.getTime());
-    return named.length && named.every(closedSince) ? "every ticket it named was finished after it was sent" : null;
+    if (!named.length || !named.every(closedSince)) return null;
+    // BOS-4886: a client's message that mentions a ticket is still theirs to have read once that ticket is finished. A nudge isn't.
+    if (w.reason !== "nudge" && (await chatgptPlanForbidForWake(w)).forbidden) return null;
+    return "every ticket it named was finished after it was sent";
   }
 
   /**
@@ -2206,7 +2216,7 @@ export function schedulerService(
         if (ceoOnChatgptPlan && candidates.length) {
           open = undefined;
           for (const candidate of candidates) {
-            if (!(await chatgptPlanForbidForWake(candidate)).forbidden) {
+            if (!(await chatgptPlanForbidForWake(candidate, [], 0, tx)).forbidden) {
               open = candidate;
               break;
             }
