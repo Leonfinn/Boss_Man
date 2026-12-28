@@ -157,15 +157,34 @@ function KeySteps({ o }: { o: ConnectOption }) {
 function CommandSteps({ o }: { o: ConnectOption }) {
   const c = o.command;
   if (!c) return null;
+  const claude = o.id === "claude-plan";
   return (
     <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-      <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
-      <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
-      <li>
-        Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
-      </li>
-      <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
-      <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
+      {claude ? (
+        <>
+          <li>
+            Use any computer with a web browser. It doesn't have to be the one running Boss Man. Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.
+          </li>
+          <li>
+            Install Claude Code. Paste the line for your computer and press Enter. Mac or Linux: <code>{c.install.mac}</code>. Windows: <code>{c.install.windows}</code>. If it fails, see <a href={c.installUrl} target="_blank" rel="noreferrer">Claude Code's setup page</a>.
+          </li>
+          <li>Close that window, open a new terminal, type <code>{c.run}</code> and press Enter.</li>
+          <li>
+            Your browser opens. Sign in with the account that has your Claude plan, and approve access. If the browser shows you a code, paste it into the terminal window that is waiting, not into Boss Man. That code is not the setup token.
+          </li>
+          <li>The terminal then prints the setup token: a long line starting with <code>sk-ant-oat01-</code>. Copy the whole line and paste it below. It is shown once.</li>
+        </>
+      ) : (
+        <>
+          <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
+          <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
+          <li>
+            Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
+          </li>
+          <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
+          <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
+        </>
+      )}
       <li className="muted">
         Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
       </li>
