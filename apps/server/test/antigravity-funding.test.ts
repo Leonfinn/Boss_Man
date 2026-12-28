@@ -303,6 +303,7 @@ describe("a runner that isn't starting agy", () => {
     const c = (ctx = await setup());
     const g = await c.google();
     const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.db.insert(agents).values({ companyId: c.company.id, name: "Gone Away", role: "worker", agentKind: "antigravity", fundingSourceId: g.id, paused: true, retiredAt: new Date() } as never);
     await c.reading(true, { "gemini.weekly": 0.9 });
     await stopped(c, OPEN, true);
     await stopped(c, OPEN, true);
@@ -315,6 +316,7 @@ describe("a runner that isn't starting agy", () => {
     expect(made).toHaveLength(1);
     expect(made[0]!.question).toContain(OPEN);
     expect(made[0]!.question).toContain("Agent gemini-3-pro");
+    expect(made[0]!.question).not.toContain("Gone Away");
     expect(made[0]!.question).not.toMatch(/press Sign in/i);
     expect(made[0]!.tier).toBe("ceo");
 

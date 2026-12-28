@@ -298,6 +298,7 @@ const heldUsedUp = (c: NonNullable<typeof ctx>) => c.db.select().from(wakes).whe
 describe("a used-up account (BOS-3701)", () => {
   it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", { timeout: 120_000 }, async () => {
     const c = (ctx = await setup());
+    await c.db.insert(agents).values({ companyId: c.company.id, name: "Gone Away", role: "worker", agentKind: "claude", fundingSourceId: c.source.id, paused: true, retiredAt: new Date() } as never);
     await firstRefusal(c);
     expect(c.commands).toHaveLength(1);
     const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));

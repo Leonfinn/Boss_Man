@@ -5,6 +5,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { deployTargets, quotaSamples, secretGrants } from "../src/db/schema.js";
 import { SYNTHETIC_HOLD_SAMPLE_MS } from "../src/services/funding.js";
+import { seedTeam } from "./helpers.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -154,5 +155,23 @@ describe("Synthetic quota", () => {
     const s = (await c.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json();
     expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toBeNull();
     expect(c.calls.some((x) => x.url === "https://api.synthetic.new/v2/quotas")).toBe(false);
+  });
+
+  it("quota warnings name only current agents paid from the source", async () => {
+    const c = (ctx = await setup());
+    const s = await source(c, "sk-syn-good");
+    const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+    await seedTeam(c.db, company.id, {
+      active: { fundingSourceId: s.id },
+      paused: { fundingSourceId: s.id },
+      retired: { fundingSourceId: s.id },
+    });
+    c.synthetic.percentRemaining = 15; // 85% used crosses the 60% and 80% warnings
+    const notes: Array<{ title: string; body: string }> = [];
+    await c.funding.refreshSynthetic(async (n) => void notes.push({ title: n.title, body: n.body }));
+    const body = notes.map((n) => n.body).join("\n");
+    expect(body).toContain("Active Hand (App Co)");
+    expect(body).toContain("On Break (App Co)");
+    expect(body).not.toContain("Gone Away");
   });
 });

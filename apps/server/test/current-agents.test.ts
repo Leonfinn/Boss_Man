@@ -64,6 +64,7 @@ async function setup() {
   return { db, req, company, ceo, agent, built, base };
 }
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000);
 
 describe("currentAgents: every agent list leaves the retired agent out (BOS-4237)", () => {
   it("the helper itself returns the company's non-retired agents, CEO first", async () => {
@@ -151,7 +152,6 @@ describe("currentAgents: every agent list leaves the retired agent out (BOS-4237
     });
     expect(proposed.isError).toBe(true);
     expect(textOf(proposed)).toContain("Gone Away");
-    expect(team.retired).toBeTruthy();
   });
 
   it("ticket assignee, delegate, follow-up and event-wait lookups leave the retired agent out", async () => {
@@ -214,14 +214,13 @@ describe("currentAgents: every agent list leaves the retired agent out (BOS-4237
     expect(message).toContain("Active Hand");
     expect(message).not.toContain("Gone Away");
     expect(message).not.toContain("On Break");
-    expect(team.active).toBeTruthy();
   });
 
   it("company export includes only current agents and keeps createdAt order", async () => {
     const c = await setup();
     const team = await seedTeam(c.db, c.company.id);
-    await c.db.update(agents).set({ createdAt: new Date("2027-01-01T00:00:00Z") }).where(eq(agents.id, team.active));
-    await c.db.update(agents).set({ createdAt: new Date("2026-01-01T00:00:00Z") }).where(eq(agents.id, team.paused));
+    await c.db.update(agents).set({ createdAt: daysAgo(1) }).where(eq(agents.id, team.active));
+    await c.db.update(agents).set({ createdAt: daysAgo(10) }).where(eq(agents.id, team.paused));
     const zip = await exportCompany(c.db, c.company.id, { wiki: false, tickets: "none" });
     const files = unzipSync(zip!.bytes);
     const rows = Object.keys(files)
@@ -302,11 +301,11 @@ describe("currentAgents: every agent list leaves the retired agent out (BOS-4237
   it("retro runner and release manager pick current agents, oldest first", async () => {
     const c = await setup();
     const team = await seedTeam(c.db, c.company.id, {
-      active: { name: "Zed PM", template: "product-manager", createdAt: new Date("2026-01-02T00:00:00Z") },
+      active: { name: "Zed PM", template: "product-manager", createdAt: daysAgo(30) },
       paused: { template: "product-manager" },
-      retired: { name: "A Retired PM", template: "product-manager", createdAt: new Date("2025-01-01T00:00:00Z") },
+      retired: { name: "A Retired PM", template: "product-manager", createdAt: daysAgo(400) },
     });
-    const [alpha] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Alpha PM", role: "worker", agentKind: "claude", template: "product-manager", createdAt: new Date("2026-02-01T00:00:00Z") } as never).returning();
+    const [alpha] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Alpha PM", role: "worker", agentKind: "claude", template: "product-manager", createdAt: daysAgo(10) } as never).returning();
     expect(await c.built.retro.isRetroAgent(c.company.id, team.active)).toBe(true);
     expect(await c.built.retro.isRetroAgent(c.company.id, alpha!.id)).toBe(false);
     expect(await c.built.retro.isRetroAgent(c.company.id, team.retired)).toBe(false);

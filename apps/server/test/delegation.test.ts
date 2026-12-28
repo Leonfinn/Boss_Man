@@ -132,6 +132,7 @@ describe("CEO delegation", () => {
     // The PA is read-only, so it is never offered as someone to delegate to.
     const pa = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/agents`, { name: "Assistant", template: "assistant" })).json() as { id: string };
     await ctx.db.update(agents).set({ paused: false }).where(eq(agents.id, pa.id));
+    await ctx.db.insert(agents).values({ companyId: ctx.co.company.id, name: "Retired Hand", role: "worker", agentKind: "claude", template: "engineer", paused: true, retiredAt: new Date() } as never);
     const t = await ctx.ticket({ assigneeAgentId: ctx.co.ceo.id });
     const t2 = await ctx.ticket({ assigneeAgentId: ctx.dev.id, title: "Other" });
     await ctx.scheduler.wake({ agentId: ctx.co.ceo.id, reason: "assigned", ticketId: t.id });
@@ -142,6 +143,7 @@ describe("CEO delegation", () => {
     expect(ceoPrompt).toContain("assign_ticket");
     expect(ceoPrompt).toMatch(/Your team: Dev \(Engineer\)\./);
     expect(ceoPrompt).not.toContain("Assistant (");
+    expect(ceoPrompt).not.toContain("Retired Hand");
     expect(ceoPrompt).toContain("never as loose files");
     expect(ceoPrompt).toContain("New functionality is a feature");
     expect(devPrompt).not.toContain("assign_ticket");
