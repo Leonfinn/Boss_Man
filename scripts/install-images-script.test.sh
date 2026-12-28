@@ -622,32 +622,40 @@ run --host home.example.com || fail "a host name with a private address failed"
 said "WARNING:" && fail "a host name with a private address triggered the public-host warning"
 rm -f "$T/bin/getent"
 
-# 14. Memory (BOS-4989): a machine below the 8 GB minimum is told its figure, what Boss Man needs and that the install still goes ahead;
-# at 8 GB or above, or when the total cannot be read or is zero, there is no memory warning. A container limit below the host's RAM
-# is used. When Docker says the kernel has no memory limit support, one plain-words note explains the repeated Docker warnings;
-# a swap-limit-only warning does not trigger it.
+# 14. Memory (BOS-4989): a machine under 7.5 GB is told its figure and that the install still goes ahead, in stronger words under 2 GB;
+# at 7.5 GB or more, or when the total cannot be read or is zero, there is no memory warning. A container limit below the host's RAM
+# is used. When Docker says it has no memory limit support, one plain-words note explains the repeated Docker warnings, after any
+# low-memory warning; a swap-limit-only warning does not trigger it.
 mk_mem() { printf 'MemTotal:       %s kB\n' "$1" >"$2"; }
 mk_mem 3984589 "$T/meminfo-3.8"
 mk_mem 524288 "$T/meminfo-0.5"
 mk_mem 65536 "$T/meminfo-0.06"
-mk_mem 8388608 "$T/meminfo-8"
+mk_mem 2097152 "$T/meminfo-2"
+mk_mem 2097151 "$T/meminfo-under-2"
+mk_mem 7864319 "$T/meminfo-under-7.5"
+mk_mem 7864320 "$T/meminfo-7.5"
+mk_mem 8074035 "$T/meminfo-7.7"
 mk_mem 16777216 "$T/meminfo-16"
 mk_mem 0 "$T/meminfo-zero"
-rm -rf "$D" "$T/key-made"
-BOSSMAN_INSTALL_MEMINFO="$T/meminfo-3.8" run --host 192.168.1.50 || fail "a run on a 3.8 GB machine failed"
-said "WARNING: this machine has 3.8 GB of memory." || fail "no low-memory warning with the machine's figure"
-said "at least 8 GB with 1 agent at once" || fail "the low-memory warning does not name the minimum"
-said "Boss Man is running" || fail "a machine below the minimum did not finish installing"
-rm -rf "$D" "$T/key-made"
-BOSSMAN_INSTALL_MEMINFO="$T/meminfo-0.5" run --host 192.168.1.50 || fail "a run on a 0.5 GB machine failed"
-said "WARNING: this machine has 0.5 GB of memory." || fail "a very small memory figure was not shown as 0.5 GB"
-rm -rf "$D" "$T/key-made"
-BOSSMAN_INSTALL_MEMINFO="$T/meminfo-0.06" run --host 192.168.1.50 || fail "a run on a 0.06 GB machine failed"
-said "WARNING: this machine has less than 0.1 GB of memory." || fail "a very small memory figure under 0.1 GB was not shown in plain words"
-rm -rf "$D" "$T/key-made"
-BOSSMAN_INSTALL_MEMINFO="$T/meminfo-8" run --host 192.168.1.50 || fail "a run on an 8 GB machine failed"
-said "this machine has 8 GB of memory" && fail "an 8 GB machine got a low-memory warning"
-said "this machine has" && fail "a machine at the minimum got a memory warning"
+size="What size to choose: https://bossman.website/guides/install-boss-man#what-machine-do-i-need"
+m1() { printf 'install-images: WARNING: this machine has %s GB of memory, and we recommend at least 8 GB. An agent may be slow or stop part-way. The install carries on, and you can try one small task. %s' "$1" "$size"; }
+m2() { printf 'install-images: WARNING: this machine has %s GB of memory, and we recommend at least 8 GB. Boss Man may be very slow or not start at all. The install carries on, but a bigger machine is the better choice. %s' "$1" "$size"; }
+m3="install-images: NOTE: this machine's Docker can't limit how much memory Boss Man uses. If memory runs out, an agent or Boss Man itself may stop. You don't need to do anything now. Docker may print messages below that start \"Your kernel does not support memory\": they mean the same thing."
+line() { grep -qxF -- "$1" "$T/out"; }
+for c in "3.8 m1 3.8" "2 m1 2" "under-7.5 m1 7.4" "under-2 m2 1.9" "0.5 m2 0.5" "0.06 m2 less_than_0.1"; do
+  read -r file msg figure <<<"$c"
+  figure="${figure//_/ }"
+  rm -rf "$D" "$T/key-made"
+  BOSSMAN_INSTALL_MEMINFO="$T/meminfo-$file" run --host 192.168.1.50 || fail "a run with the $file memory file failed"
+  line "$("$msg" "$figure")" || fail "the $file memory file did not print the $msg warning with $figure GB"
+  [ "$(grep -c 'this machine has' "$T/out")" = 1 ] || fail "the $file memory file did not print exactly one memory warning"
+  said "Boss Man is running" || fail "a machine with the $file memory file did not finish installing"
+done
+for file in 7.5 7.7 16; do
+  rm -rf "$D" "$T/key-made"
+  BOSSMAN_INSTALL_MEMINFO="$T/meminfo-$file" run --host 192.168.1.50 || fail "a run on a $file GB machine failed"
+  said "this machine has" && fail "a $file GB machine got a memory warning"
+done
 rm -rf "$D" "$T/key-made"
 BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" run --host 192.168.1.50 || fail "a run on a 16 GB machine failed"
 said "this machine has" && fail "a 16 GB machine got a memory warning"
@@ -663,19 +671,23 @@ printf '3221225472\n' >"$T/cgroup-3gb/memory.max"
 printf 'max\n' >"$T/cgroup-max/memory.max"
 rm -rf "$D" "$T/key-made"
 BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" BOSSMAN_INSTALL_CGROUP="$T/cgroup-3gb" run --host 192.168.1.50 || fail "a run in a 3 GB container failed"
-said "WARNING: this machine has 3 GB of memory." || fail "a container memory limit below the host's RAM was not used"
+line "$(m1 3)" || fail "a container memory limit below the host's RAM was not used"
 rm -rf "$D" "$T/key-made"
 BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" BOSSMAN_INSTALL_CGROUP="$T/cgroup-max" run --host 192.168.1.50 || fail "a run with an unlimited cgroup failed"
 said "this machine has" && fail "an unlimited cgroup limit was treated as a small memory figure"
 # Docker warning: no memory limit support gets one plain-words note; swap-limit-only does not.
 rm -rf "$D" "$T/key-made"
 BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" FAKE_NO_MEMORY_LIMIT=1 run --host 192.168.1.50 || fail "a run on a machine with no memory limit support failed"
-said "Boss Man's memory limits will not work here" || fail "no plain-words note when Docker reports no memory limit support"
-[ "$(grep -c 'Boss Man.s memory limits will not work here' "$T/out")" = 1 ] || fail "the memory-limits note was not printed exactly once"
-said "can be ignored" || fail "the memory-limits note does not explain Docker's repeated warning"
+line "$m3" || fail "no plain-words note when Docker reports no memory limit support"
+[ "$(grep -cxF -- "$m3" "$T/out")" = 1 ] || fail "the memory-limits note was not printed exactly once"
 said "Boss Man is running" || fail "a machine without memory limit support did not finish installing"
 rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-3.8" FAKE_NO_MEMORY_LIMIT=1 run --host 192.168.1.50 || fail "a small machine with no memory limit support failed"
+warning_at="$(grep -nxF -- "$(m1 3.8)" "$T/out" | cut -d: -f1)"
+note_at="$(grep -nxF -- "$m3" "$T/out" | cut -d: -f1)"
+[ "${note_at:-0}" -gt "${warning_at:-999999}" ] || fail "the memory-limits note did not follow the low-memory warning"
+rm -rf "$D" "$T/key-made"
 BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" FAKE_NO_SWAP_LIMIT=1 run --host 192.168.1.50 || fail "a run on a machine with no swap limit support failed"
-said "memory limits will not work here" && fail "a swap-limit-only warning triggered the no-memory-limits note"
+said "Docker can't limit" && fail "a swap-limit-only warning triggered the no-memory-limits note"
 
 echo "install-images-script.test.sh: ok"

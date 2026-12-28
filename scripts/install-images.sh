@@ -133,13 +133,19 @@ format_gb() { # kB to a short figure in GB, e.g. 3.8, 8, 0.5 or "less than 0.1"
 warn_low_memory() {
   local kb="$1" gb
   [ -n "$kb" ] && [ "$kb" -gt 0 ] || return 0
-  # 8 GB is the guide's minimum with 1 agent at once; 16 GB is for the default settings. BOS-5081 and BOS-4399 may change the figure.
-  [ "$kb" -lt $((8 * 1048576)) ] || return 0
+  # Warn under 7.5 GB, not the 8 GB minimum: a machine sold as 8 GB reports a little less. BOS-5081 and BOS-4399 may change the figures.
+  [ "$kb" -lt $((15 * 1048576 / 2)) ] || return 0
   gb="$(format_gb "$kb")"
-  say "WARNING: this machine has ${gb} GB of memory. Boss Man needs at least 8 GB with 1 agent at once, or 16 GB with the default settings. The install will go ahead, but agents' work may be slow or stop for lack of memory. See \"What machine do I need\" in the install guide."
+  local size="What size to choose: https://bossman.website/guides/install-boss-man#what-machine-do-i-need"
+  # Under 2 GB there is no room for even one agent beside the runner's own share.
+  if [ "$kb" -lt $((2 * 1048576)) ]; then
+    say "WARNING: this machine has ${gb} GB of memory, and we recommend at least 8 GB. Boss Man may be very slow or not start at all. The install carries on, but a bigger machine is the better choice. $size"
+  else
+    say "WARNING: this machine has ${gb} GB of memory, and we recommend at least 8 GB. An agent may be slow or stop part-way. The install carries on, and you can try one small task. $size"
+  fi
 }
 warn_no_memory_limits() {
-  say "NOTE: this machine's Linux kernel cannot limit memory use. Boss Man's memory limits will not work here: one busy agent can use all of the machine's memory and make other work slow or stop. The repeated Docker warnings about \"memory (soft) limit capabilities\" can be ignored; the install will go ahead."
+  say "NOTE: this machine's Docker can't limit how much memory Boss Man uses. If memory runs out, an agent or Boss Man itself may stop. You don't need to do anything now. Docker may print messages below that start \"Your kernel does not support memory\": they mean the same thing."
 }
 
 # Preflight: everything that is missing, at once, with what to do.
