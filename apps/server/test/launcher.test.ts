@@ -486,3 +486,106 @@ describe("allowsPrivate (BOS-708): whether a tool server is trusted for private 
     expect(await allowsPrivate("https://lan.example.org/mcp", lookup({ "lan.example.org": ["172.18.0.2", "172.18.0.3"] }))).toBe(true);
   });
 });
+
+/** BOS-5077: a stand-in launcher whose runner creation and Try again wait on a long Claude Code install. */
+function installWaitingLauncher(mode: "abort-after-limit" | "already-timed-out") {
+  const calls: Array<{ method: string; path: string; body: unknown }> = [];
+  const running = new Map<string, string>();
+  const waitForInstall = async (init?: RequestInit) => {
+    if (mode === "already-timed-out") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    return await new Promise<Response>((_, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) return reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal!.reason), { once: true });
+    });
+  };
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method, path: url.pathname, body });
+    const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+    const slug = url.pathname.split("/")[2];
+    if (method === "GET" && url.pathname === "/runners") return json(200, [...running.entries()].map(([s, state]) => ({ slug: s, state, status: "Up", image: "boss-man-runner:current" })));
+    if (method === "PUT" && url.pathname === `/runners/${slug}`) {
+      running.set(slug!, "running");
+      return await waitForInstall(init);
+    }
+    if (method === "PUT" && url.pathname.endsWith("/allow")) return json(200, { slug, allow: (body as { allow: string[] }).allow });
+    if (method === "POST" && url.pathname.endsWith("/pack/retry")) return await waitForInstall(init);
+    return json(404, { error: "unknown" });
+  }) as typeof globalThis.fetch;
+  return { fetch, calls, running };
+}
+
+async function setupInstallWaiting(mode: "abort-after-limit" | "already-timed-out", callTimeoutMs?: number) {
+  const fake = installWaitingLauncher(mode);
+  const keyFile = path.join(mkdtempSync(path.join(tmpdir(), "bm-key-")), "key");
+  writeFileSync(keyFile, `${KEY}\n`);
+  const { db, close } = await openPglite();
+  const built = await buildApp({
+    db,
+    master: { version: 1, key: randomBytes(32) },
+    secureCookies: false,
+    tickOnWake: false,
+    fetch: fake.fetch,
+    launcher: { url: "http://launcher:3105", keyFile },
+    ...(callTimeoutMs !== undefined ? { launcherCallTimeoutMs: callTimeoutMs } : {}),
+  });
+  ctx = { ...built, db, close, req: undefined as never, fake: undefined as never };
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  return { ...built, db, close, req, fake };
+}
+
+describe("BOS-5077: a Claude Code install taking longer than the launcher call limit", () => {
+  it("is not called a failed start for a new company, an import, Start runner or Try again, and the allow list is still sent", async () => {
+    const c = await setupInstallWaiting("already-timed-out");
+    const failed = async () => (await c.db.select().from(notifications)).filter((n) => /didn't start/.test(n.title));
+
+    // A new company: its runner start runs in the background and the install is still going after the call limit.
+    const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+    await vi.waitFor(() => expect(c.fake.calls.some((x) => x.method === "PUT" && x.path === "/runners/app-co/allow")).toBe(true));
+    expect(c.fake.calls.find((x) => x.method === "PUT" && x.path === "/runners/app-co/allow")!.body).toEqual({ allow: [], private: [] });
+    expect(await failed()).toEqual([]);
+
+    // An imported company starts its runner in the background too.
+    const zip = Buffer.from((await c.req("GET", `/api/companies/${company.id}/export?wiki=1&tickets=all`)).rawPayload).toString("base64");
+    c.fake.calls.length = 0;
+    const imported = await c.req("POST", "/api/companies/import", { zip, name: "Imported Co" });
+    expect(imported.statusCode).toBe(201);
+    await vi.waitFor(() => expect(c.fake.calls.some((x) => x.method === "PUT" && x.path === "/runners/imported-co/allow")).toBe(true));
+    expect(await failed()).toEqual([]);
+
+    // Start runner reconnects, and the allow list with its private addresses is sent after the timed-out first call.
+    const added = await c.req("POST", `/api/companies/${company.id}/mcp-servers`, { name: "crawl", url: "http://192.168.1.20:11235/mcp", transport: "http" });
+    expect(added.statusCode).toBe(201);
+    await vi.waitFor(() => expect(c.fake.calls.filter((x) => x.path === "/runners/app-co/allow").at(-1)?.body).toEqual({ allow: ["192.168.1.20:11235"], private: ["192.168.1.20:11235"] }));
+    c.fake.calls.length = 0;
+    const started = await c.req("POST", `/api/companies/${company.id}/runner/launch`);
+    expect(started.statusCode).toBe(200);
+    expect(started.json()).toEqual({ slug: "app-co", installing: true });
+    expect(String(started.body)).not.toContain("Couldn't reach the launcher");
+    expect(c.fake.calls.filter((x) => x.method === "PUT").map((x) => x.path)).toEqual(["/runners/app-co", "/runners/app-co/allow"]);
+    expect(c.fake.calls.find((x) => x.path === "/runners/app-co/allow")!.body).toEqual({ allow: ["192.168.1.20:11235"], private: ["192.168.1.20:11235"] });
+
+    // Try again answers that the install is running, instead of "Couldn't reach the launcher".
+    const retried = await c.req("POST", `/api/companies/${company.id}/runner/pack/retry`);
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json()).toEqual({ ok: true, installing: true });
+    expect(String(retried.body)).not.toContain("Couldn't reach the launcher");
+  });
+
+  it("uses the call limit to tell an install still running apart from a launcher that can't be reached", async () => {
+    const c = await setupInstallWaiting("abort-after-limit", 25);
+    const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+    await vi.waitFor(() => expect(c.fake.calls.some((x) => x.method === "PUT" && x.path === "/runners/app-co/allow")).toBe(true));
+    const started = await c.req("POST", `/api/companies/${company.id}/runner/launch`);
+    expect(started.statusCode).toBe(200);
+    expect(started.json()).toEqual({ slug: "app-co", installing: true });
+    const retried = await c.req("POST", `/api/companies/${company.id}/runner/pack/retry`);
+    expect(retried.statusCode).toBe(200);
+    expect(retried.json()).toEqual({ ok: true, installing: true });
+  });
+});
