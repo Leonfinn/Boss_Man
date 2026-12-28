@@ -184,6 +184,81 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     expect(mergeProcessLogins(mergeProcessLogins(null, a), b)).toEqual({ refused: 2, readable: 1, readableWithLogin: ["12(git):X", "41(cat, under bash):X"], names: ["node", "git", "claude"] });
   });
 
+  // BOS-5026: before BOS-4417, spawn ran ~2 ms after setInterval(100), so Boss Man's own pre-exec /bin/sh and /usr/bin/perl
+  // fence wrappers exec'd into the execute-only adapter long before the first 100 ms sample. Once BOS-4417 added fenced
+  // cleanup before spawn, ticks landed inside that ~17–40 ms window, saw the readable wrapper holding the model login, and
+  // failed noProcessShowsLogin intermittently in CI (images arm64). Starting the sampler on setup("tools check") — right after
+  // initialize + checkPrograms verify the adapter itself is refused, and before session/new starts the program — skips only
+  // the pre-exec launcher while still catching any readable process holding a model login afterwards.
+  it("ignores a readable pre-exec launcher wrapper before initialize, while still failing on a readable login leak after startup (BOS-5026)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-preexec-"));
+    try {
+      const execOnlyOpencode = path.join(dir, "opencode");
+      const cleanWrapper = path.join(dir, "pre-exec-wrap");
+      const leakyWrapper = path.join(dir, "pre-exec-leak");
+      const adapter = path.join(dir, "fake-opencode-acp.mjs");
+      copyFileSync(process.execPath, execOnlyOpencode);
+      chmodSync(execOnlyOpencode, 0o111);
+      writeFileSync(
+        adapter,
+        `import readline from "node:readline";
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+let nextId = 1;
+const pending = new Map();
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    const done = pending.get(msg.id);
+    if (done) { pending.delete(msg.id); done(msg); }
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { protocolVersion: 1, authMethods: [], agentCapabilities: {} } });
+  } else if (msg.method === "session/new") {
+    send({ id: msg.id, result: { sessionId: "s1" } });
+  } else if (msg.method === "session/prompt") {
+    const reqId = nextId++;
+    pending.set(reqId, () => {
+      send({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CANARY_OK" } } } });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+    });
+    send({ id: reqId, method: "session/request_permission", params: { sessionId: "s1", toolCall: { toolCallId: "t1", title: "echo ok", kind: "execute" }, options: [{ optionId: "a", name: "Allow", kind: "allow_once" }] } });
+  } else if (msg.id !== undefined) {
+    send({ id: msg.id, result: {} });
+  }
+});
+`,
+      );
+      // Simulates /bin/sh + /usr/bin/perl landlock.pl holding the launch env for several 100 ms ticks before exec'ing
+      // the execute-only program.
+      writeFileSync(cleanWrapper, `#!/bin/sh\nsleep 0.35\nexec ${JSON.stringify(execOnlyOpencode)} ${JSON.stringify(adapter)} "$@"\n`, { mode: 0o755 });
+      // Control: a readable process holding the model login that stays alive past initialize must still fail noProcessShowsLogin.
+      writeFileSync(leakyWrapper, `#!/bin/sh\nsleep 10 &\nexec ${JSON.stringify(execOnlyOpencode)} ${JSON.stringify(adapter)} "$@"\n`, { mode: 0o755 });
+
+      const clean = await runCanary({
+        agentKind: "opencode",
+        programLaunch: { privateNode: "/nonexistent/node", opencode: cleanWrapper },
+        baseEnv: { PATH: process.env.PATH },
+        timeoutMs: 30_000,
+      });
+      expect(clean.checks.sessionStarted, clean.detail).toBe(true);
+      expect(clean.checks.noProcessShowsLogin, clean.report?.join(" | ")).toBe(true);
+      expect(clean.report?.join("\n")).toContain("readable with a login name: none");
+
+      const caught = await runCanary({
+        agentKind: "opencode",
+        programLaunch: { privateNode: "/nonexistent/node", opencode: leakyWrapper },
+        baseEnv: { PATH: process.env.PATH },
+        timeoutMs: 30_000,
+      });
+      expect(caught.checks.sessionStarted, caught.detail).toBe(true);
+      expect(caught.checks.noProcessShowsLogin, caught.report?.join(" | ")).toBe(false);
+      expect(caught.report?.join("\n")).toMatch(/readable with a login name:.*:OPENCODE_CONFIG_CONTENT/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it("reads the switch only where Node takes it: before the script", () => {
     expect(nodeOptionsOf(["/usr/local/lib/bossman/node-private/node", "--disable-sigusr1", "/app/acp.js"])).toEqual(["--disable-sigusr1"]);
     expect(nodeOptionsOf(["node", "/app/acp.js", "--disable-sigusr1"])).toEqual([]);

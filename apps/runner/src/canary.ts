@@ -419,14 +419,23 @@ export async function runCanary(
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
   // BOS-4449 round 2 (Freddy): sampled all through the turn, not once, so a git or a hook the program starts after a step is
-  // seen too. From the run's start until it ends; merged across samples (see mergeProcessLogins).
+  // seen too. Merged across samples (see mergeProcessLogins).
+  // BOS-5026: started once `setup` reports "tools check" (after `initialize` answered and `checkPrograms` confirmed the
+  // pre-exec /bin/sh and /usr/bin/perl fence wrappers have exec'd into the execute-only adapter, and before `session/new`
+  // starts the agent program, tool servers, hooks or commands), so a tick never catches Boss Man's own pre-exec wrappers.
   let procSnapshot: ProcessLogins | null = null;
   let nodes: RunNodes | null = null;
-  const sampler = hardened
-    ? setInterval(() => {
-        procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
-      }, 100)
-    : null;
+  let done = false;
+  let sampler: ReturnType<typeof setInterval> | null = null;
+  const sampleNow = () => {
+    procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
+  };
+  const stopSampler = () => {
+    done = true;
+    if (!sampler) return;
+    clearInterval(sampler);
+    sampler = null;
+  };
   const manager: SessionManager = new SessionManager({
     // Nothing listens here: the session has to carry on without Boss Man's tools.
     mcpUrl: `${model.url}/mcp`,
@@ -436,6 +445,16 @@ export async function runCanary(
     ...(stdioTool && kind === "codex" ? { extraMcpServers: [{ name: CANARY_STDIO_TOOL, command: stdioTool.command, args: stdioTool.args, env: [] }] } : {}),
     // BOS-4449: the image's hardened launch and start-up check (from BOSSMAN_HARDENED_PROGRAMS unless a test says otherwise).
     ...(opts.programLaunch !== undefined ? { programLaunch: opts.programLaunch } : {}),
+    ...(hardened
+      ? {
+          setup: (_runId, step) => {
+            if (step === "tools check" && !sampler && !done) {
+              sampleNow();
+              sampler = setInterval(sampleNow, 100);
+            }
+          },
+        }
+      : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
     resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
     reviewed: standingFilesReviewed(cwd),
@@ -446,14 +465,17 @@ export async function runCanary(
       // the program, its helpers, tool servers and hooks it started) is listed from the runner's side, and each environment
       // the runner can read is looked at for the model login names (names only). The command itself is the probe's part.
       if (e.type === "run.permission_request" && !nodes) {
-        procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
+        sampleNow();
         // BOS-4449 (Jane, round 1): every Node process of the run must have been started with --disable-sigusr1, so no
         // command can open its debugger with SIGUSR1. The real signal would end the adapter (and so this run); that the
         // switch works on the image's Node is image-tests.sh hardened's part.
         nodes = runNodesWithSwitch(manager);
       }
       if (e.type === "run.permission_request") manager.handle({ type: "permission.decide", runId: e.runId, requestId: e.requestId, verdict: "allow" });
-      if (e.type === "run.ended") finish();
+      if (e.type === "run.ended") {
+        stopSampler();
+        finish();
+      }
     },
   });
   const runId = randomUUID();
@@ -462,8 +484,8 @@ export async function runCanary(
   manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
+  stopSampler();
   if (timedOut) manager.shutdown();
-  if (sampler) clearInterval(sampler);
 
   const text = events
     .map((e) => (e.type === "run.update" ? (e.update as { kind?: string; text?: string }) : null))
