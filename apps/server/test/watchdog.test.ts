@@ -8,6 +8,7 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { REPORT_TITLE, REPORT_TITLE_2, reportCardQuestion } from "./helpers/report-card.js";
 import { readWatchdogSettings } from "@boss-man/shared";
 import { WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 import { REVIEW_REASON } from "../src/services/review-kinds.js";
@@ -386,6 +387,26 @@ describe("the watchdog sweep (BOS-58)", () => {
     const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
     expect(after!.readAt).not.toBeNull();
     expect(await thisCard()).toHaveLength(1);
+  });
+
+  // BOS-4167: the holding-up page quotes a card's question at 140 characters: a real one-line report card (two pages,
+  // over 300 characters) shows its page titles, never a raw or cut-off Markdown address.
+  it("urgent page: a long report card holding up 3 tickets shows words, never half a link (BOS-4167)", async () => {
+    await ctx.switchOn();
+    const question = await reportCardQuestion(ctx.db, ctx.companyId, ctx.now());
+    expect(question.length).toBeGreaterThan(300);
+    const [big] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question, options: ["Got it"], recommendedOption: "Got it", createdAt: ctx.ago(5) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Held ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
+    }
+    await ctx.watchdog.run();
+    const [row] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(row).toBeTruthy();
+    expect(row!.title).toBe("Your decision is holding up 3 tickets");
+    expect(row!.body).toContain(REPORT_TITLE);
+    expect(row!.body).toContain(REPORT_TITLE_2);
+    expect(row!.body).not.toMatch(/\]\(|#\/wiki\/|\[\[|\]\]/);
   });
 
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {

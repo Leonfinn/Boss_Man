@@ -88,6 +88,7 @@ export * from "./skill-review-standard.js";
 export * from "./purpose.js";
 export * from "./settings-see-also.js";
 export * from "./starter-jobs.js";
+export * from "./link-words.js";
 export * from "./runner-notices.js";
 export * from "./share-lending.js";
 export * from "./recommended-why.js";

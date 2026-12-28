@@ -12,6 +12,7 @@ import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, type Breakdown as Breakdow
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
+import { plainText } from "../../components/MessageText";
 import { DraftTextarea } from "../../components/DraftTextarea";
 import { SaveButton } from "../../components/SaveButton";
 import { Section, useAction } from "./shared";
@@ -1109,7 +1110,7 @@ export function WrapUpRuns({ s, busy, onStop }: { s: WrapUpStatus; busy: boolean
                 {step ? ` · running ${step.title} for ${step.sinceMinutes} min` : ""}
               </span>
               {onCard ? (
-                <span className="tag amber" title={run.waitingOn!.question}>Waiting for an answer</span>
+                <span className="tag amber" title={plainText(run.waitingOn!.question)}>Waiting for an answer</span>
               ) : late ? (
                 <span className="tag red" title={`Still going ${s.notRespondingAfter} minutes or more after being asked to wrap up.`}>Still going after {run.sinceWrapUpMinutes} min</span>
               ) : run.gotMessage ? (

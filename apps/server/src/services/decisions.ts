@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
+import { CARD_REF_PATTERN, resolveRefs } from "./card-refs.js";
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
@@ -25,6 +26,7 @@ import {
   ruleFor,
   rankDecision,
   orderOwnerCards,
+  linkWords,
   ticketRef,
   recommendedVerdict,
   isJudgeable,
@@ -165,36 +167,8 @@ function cardText(d: typeof decisions.$inferSelect): string {
   return [d.question, typeof c.triedFirst === "string" ? c.triedFirst : "", ...(Array.isArray(c.steps) ? c.steps.filter((x): x is string => typeof x === "string") : [])].join("\n");
 }
 
-/**
- * Ticket references (BOS-70) written in each card's text, resolved to tickets in the card's own company only.
- * A reference that matches nothing there is left out, so it stays plain text.
- */
-async function resolveRefs(db: Db, cards: Array<{ id: string; companyId: string; text: string }>) {
-  const wanted = cards.map((c) => ({ ...c, found: [...new Set([...c.text.matchAll(/\b([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,9})\b/g)].map((m) => `${m[1]!.toUpperCase()}-${m[2]}`))] }));
-  const numbers = [...new Set(wanted.flatMap((w) => w.found.map((r) => Number(r.slice(r.lastIndexOf("-") + 1)))))];
-  // lost on restart, harmless because it only lives for this one call
-  const byCompany = new Map<string, Map<string, { ticketId: string; title: string; ref: string }>>();
-  if (numbers.length) {
-    const rows = await db
-      .select({ id: tickets.id, title: tickets.title, number: tickets.number, companyId: tickets.companyId, prefix: companies.ticketPrefix })
-      .from(tickets)
-      .innerJoin(companies, eq(companies.id, tickets.companyId))
-      .where(and(inArray(tickets.number, numbers), inArray(tickets.companyId, [...new Set(cards.map((c) => c.companyId))])));
-    for (const r of rows) {
-      const ref = ticketRef(r.prefix, r.number);
-      if (!ref) continue;
-      const m = byCompany.get(r.companyId) ?? new Map();
-      m.set(ref.toUpperCase(), { ticketId: r.id, title: r.title, ref });
-      byCompany.set(r.companyId, m);
-    }
-  }
-  return new Map(
-    wanted.map((w) => [
-      w.id,
-      Object.fromEntries(w.found.flatMap((r) => { const t = byCompany.get(w.companyId)?.get(r); return t ? [[r, t]] : []; })) as Record<string, { ticketId: string; title: string; ref: string }>,
-    ]),
-  );
-}
+// BOS-4167: kept exported here for the card-ref pattern tests; the resolver is shared with the ticket links route.
+export { CARD_REF_PATTERN };
 
 /** A do-this-next link the raiser asked for but that wasn't stored (BOS-625), and why. */
 export type DroppedOrderLink = { decisionId: string; link: "doAfter" | "doBefore"; reason: "another company" | "not open" | "unknown" };
@@ -1496,7 +1470,8 @@ async function postAnswerOnTickets(
   if (!answer) return [];
   const lines = [`${who} answered your card on this ticket: ${answer}`];
   if (note?.trim()) lines.push("", "Their note:", note.trim());
-  lines.push("", `The card asked: ${d.question.replace(/\s+/g, " ").trim().slice(0, 300)}${d.question.length > 300 ? "…" : ""}`);
+  const asked = linkWords(d.question).replace(/\s+/g, " ").trim();
+  lines.push("", `The card asked: ${asked.slice(0, 300)}${asked.length > 300 ? "…" : ""}`);
   const text = lines.join("\n");
   const wrote: string[] = [];
   for (const ticketId of [...new Set(ticketIds)]) {
@@ -3284,7 +3259,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           id: d.id,
           // (BOS-3513) The card's company, so a take-back from the all-companies Answered list names the right one.
           companyId: d.companyId,
-          question: d.question.split("\n").slice(0, 3).join("\n").slice(0, 600),
+          question: linkWords(d.question).split("\n").slice(0, 3).join("\n").slice(0, 600),
           status: d.status as "answered" | "withdrawn",
           answer: d.status === "answered" ? d.answer : null,
           by: by as "owner" | "ceo" | "auto" | "withdrawn",
@@ -3383,7 +3358,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // The card is on the owner's queue again, so its closed push comes off the phone. The notification stays read.
       await Promise.resolve(pushClear?.(id)).catch((err) => log(`reopening card ${id} failed to clear its push: ${(err as Error).message}`));
       const shownAnswer = takenBack.answer.replace(/\s+/g, " ").trim().slice(0, 120) || "(no text)";
-      const shownTitle = d.question.split("\n")[0]?.slice(0, 120).trim() || "the card";
+      const shownTitle = linkWords(d.question).split("\n")[0]?.slice(0, 120).trim() || "the card";
       await record(db, { companyId: d.companyId, ...(ctx.ticketId ? { ticketId: ctx.ticketId } : {}), kind: "decision_taken_back", summary: `The owner took back their answer "${shownAnswer}" on "${shownTitle}"; the card is back on their queue.`, at });
       // Tell the agent that raised it, on the ticket it blocked (or the one the card was about).
       if (wake && d.raisedByAgentId) {
@@ -3754,7 +3729,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const label = (id: string) => {
         const r = byId.get(id);
         if (!r) return "";
-        return r.question.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80);
+        return linkWords(r.question).split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80);
       };
       const contextOf = (r: (typeof sorted)[number]) => r.context as DecisionContext;
       const linksOf = (c: DecisionContext): { doAfter: OrderLink[]; doBefore: OrderLink[] } =>
@@ -4302,18 +4277,18 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const id = (r.after as { decisionId?: string } | null)?.decisionId;
         const d = id ? resolvedById.get(id) : undefined;
         if (!id || !d || alreadyListed.has(id)) return [];
-        return [{ id, companyId: d.companyId, question: d.question.split("\n")[0]!.slice(0, 300), about: aboutOf(d), settled: { by: (r.actorAgentId && actorNames.get(r.actorAgentId)) || "the team", answer: d.answer ?? "Settled", note: r.reason, command: null, tempCleanup: false } }];
+        return [{ id, companyId: d.companyId, question: linkWords(d.question).split("\n")[0]!.slice(0, 300), about: aboutOf(d), settled: { by: (r.actorAgentId && actorNames.get(r.actorAgentId)) || "the team", answer: d.answer ?? "Settled", note: r.reason, command: null, tempCleanup: false } }];
       });
       return [
-        ...rows.map((r) => ({ id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), advice: adviceOf(r.context)!, about: aboutOf(r) })),
+        ...rows.map((r) => ({ id: r.id, companyId: r.companyId, question: linkWords(r.question).split("\n")[0]!.slice(0, 300), advice: adviceOf(r.context)!, about: aboutOf(r) })),
         ...permissions.map((r) => {
           const ctx = r.context as Extract<DecisionContext, { type: "permission" }>;
-          return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), about: aboutOf(r), settled: { by: ctx.settled?.name ?? "the team", answer: r.answer ?? "", note: ctx.settled?.note ?? null, command: ctx.explain?.command?.slice(0, 500) ?? null, tempCleanup: ctx.tempCleanup === true, ...(ctx.workingCopy ? { workingCopy: true } : {}) } };
+          return { id: r.id, companyId: r.companyId, question: linkWords(r.question).split("\n")[0]!.slice(0, 300), about: aboutOf(r), settled: { by: ctx.settled?.name ?? "the team", answer: r.answer ?? "", note: ctx.settled?.note ?? null, command: ctx.explain?.command?.slice(0, 500) ?? null, tempCleanup: ctx.tempCleanup === true, ...(ctx.workingCopy ? { workingCopy: true } : {}) } };
         }),
         ...withdrawn.map((r) => {
           const w = (r.context as { withdrawn: Withdrawal }).withdrawn;
           const closed = (r.context as { closedNotice?: { text?: string } }).closedNotice;
-          return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), about: aboutOf(r), withdrawn: { by: w.name ?? (w.by === "system" ? "Boss Man" : "the CEO"), note: w.note, ...(w.newer ? { newer: w.newer } : {}), ...(closed?.text ? { notice: closed.text } : {}) } };
+          return { id: r.id, companyId: r.companyId, question: linkWords(r.question).split("\n")[0]!.slice(0, 300), about: aboutOf(r), withdrawn: { by: w.name ?? (w.by === "system" ? "Boss Man" : "the CEO"), note: w.note, ...(w.newer ? { newer: w.newer } : {}), ...(closed?.text ? { notice: closed.text } : {}) } };
         }),
         ...fromAlerts,
       ];
@@ -4896,7 +4871,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       }
       // The activity line is cut at 300 characters, and the brief shows 100, so a long question is shortened here to
       // keep the answer in it (BOS-951 criterion 3: the whats_new line shows the option chosen, not only the question).
-      const asked = d.question.length > 80 ? `${d.question.slice(0, 79)}…` : d.question;
+      const askedWords = linkWords(d.question);
+      const asked = askedWords.length > 80 ? `${askedWords.slice(0, 79)}…` : askedWords;
       await record(db, { companyId: d.companyId, ticketId: freed[0]?.ticketId, kind: "decision_answered", summary: settled ? `${settled.name} settled "${asked}": ${answer}.${settled.note ? ` Reason: ${settled.note}` : ""}` : `${extra.by === "ceo" ? "The CEO settled" : "Owner answered"} "${asked}": ${answer}${extra.via && !settled && extra.by !== "ceo" ? ` (${extra.via})` : ""}`, at: now() });
       let unblocked: Array<typeof tickets.$inferSelect> = [];
       // Linked tickets the card never moved (BOS-919: one in review keeps its state): not released, but still

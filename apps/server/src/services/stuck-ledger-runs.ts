@@ -10,7 +10,7 @@
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
-import { actionClaim, isInfiniteModel, isShareHeldReason, WORKING_HOURS_REASON } from "@boss-man/shared";
+import { actionClaim, isInfiniteModel, isShareHeldReason, linkWords, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
 import { softHold } from "./deploy-wait-hold.js";
@@ -502,7 +502,8 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
 };
 
 type AnswerRef = { agentId: string | null; ticketId: string | null; question: string; /** BOS-3346: which stage this row checks; "run" (default, 15 min) or "chat" (30 min). */ stage?: "run" | "chat"; /** BOS-3346: the owner's answer time, so the chat stage measures the result from the answer, not from its own start. */ answeredAt?: string };
-const short = (s: string, n = 120) => s.replace(/\s+/g, " ").trim().slice(0, n);
+// BOS-4167: links read as their words before the cut, so a chat line or alert never shows raw or half a page address.
+const short = (s: string, n = 120) => linkWords(s).replace(/\s+/g, " ").trim().slice(0, n);
 /** BOS-3346: the chat stage starts when the run stage would have finished (15 min after the answer), so its row is distinct. */
 const CHAT_STAGE_GAP_MIN = 15;
 
