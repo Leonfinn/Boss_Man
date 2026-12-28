@@ -162,7 +162,9 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
         if (!input.agentId) return no;
         const [t] = await db.select().from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
         // BOS-3943 (reversing BOS-1906's assignee-only condition): any agent mover (including the CEO moving a colleague's In progress ticket) gets the quick check and Being checked hold.
-        if (!t || t.noCode || t.systemState !== "in_progress") return no;
+        // BOS-4542: a finished ticket waiting in Review for its author to merge main hands in on the same state: its new head gets the same quick check and hold.
+        const handInFromReview = t?.systemState === "review" && !!t.needsMainMergedAt;
+        if (!t || t.noCode || (t.systemState !== "in_progress" && !handInFromReview)) return no;
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, input.companyId));
         if (!runner) return no;
         const d = await deps.diff(runner.id, t.projectId, t.id);

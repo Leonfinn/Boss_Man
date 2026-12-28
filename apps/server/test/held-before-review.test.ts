@@ -127,7 +127,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
     expect(review2.tickets.find((t) => t.id === b.id)!.reviewStage).not.toBe("held_before_review");
   });
 
-  it("when the branch changed meanwhile, the lift sends it to Ready and wakes its author once, as the release from Blocked did", async () => {
+  it("when the branch could not be returned by itself, the lift keeps it in Review marked needs main merged and wakes its author once", async () => {
     const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
@@ -138,13 +138,15 @@ describe("held before review stays in Review (BOS-3884)", () => {
     await merge(a.id, "abc1234");
     await ctx.scheduler.onTicketMerged(a.id);
     const after = await row(b.id);
-    expect(after.systemState).toBe("ready");
-    expect(after.reviewHeldAt).toBeNull();
+    expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
+    expect(after.needsMainMergedAt).not.toBeNull();
+    expect(after.stateNote).toContain("Needs hand-in again");
     expect(await reviews(b.id)).toEqual([]);
     const woke = await unblocked(b.id);
     expect(woke).toHaveLength(1);
     expect(woke[0]!.agentId).toBe(ctx.dev.id);
     expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main only if it clashes; if it doesn't, keep the head as it is`);
+    expect(woke[0]!.note).toContain("could not open this ticket's reviews by itself");
   });
 
   it("the Board's Blocked column and the brief's blocked count leave out held tickets", async () => {
@@ -190,7 +192,8 @@ describe("tickets an older server held in Blocked move to Review with their hold
     expect(await sweep()).toEqual({ moved: 0, released: 0 });
 
     await merge(a.id, "abc1234");
-    expect((await row(b.id)).systemState).toBe("ready");
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
     expect(await unblocked(b.id)).toHaveLength(1);
   });
 
@@ -250,7 +253,8 @@ describe("tickets an older server held in Blocked move to Review with their hold
     await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date(), systemState: "done" }).where(eq(tickets.id, a.id));
 
     expect(await sweep()).toEqual({ moved: 0, released: 1 });
-    expect((await row(b.id)).systemState).toBe("ready");
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
     expect(await unblocked(b.id)).toHaveLength(1);
     const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
     expect(notes.some((n) => n.text.startsWith("Held before review"))).toBe(true);
@@ -337,7 +341,12 @@ describe("BOS-4383: links made before the origin column (upgrade, restart and bl
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
     expect(await links(b.id)).toEqual([]);
-    expect((await row(b.id)).systemState).toBe("ready");
+    // BOS-4542: finished work held in Review stays in Review with the "needs main merged" mark and wakes its author.
+    const released = await row(b.id);
+    expect(released.systemState).toBe("review");
+    expect(released.reviewHeldAt).toBeNull();
+    expect(released.needsMainMergedAt).not.toBeNull();
+    expect(await unblocked(b.id)).toHaveLength(1);
   });
 
   it("an old-format hold parked in Blocked is released when the ticket ahead is sent back", async () => {
@@ -376,7 +385,11 @@ describe("BOS-4383: links made before the origin column (upgrade, restart and bl
     expect(await unblocked(b.id)).toEqual([]);
 
     await merge(a.id, "abc1234");
-    expect((await row(b.id)).systemState).toBe("ready");
+    // BOS-4542: finished work held in Review stays in Review with the "needs main merged" mark and wakes its author.
+    const released = await row(b.id);
+    expect(released.systemState).toBe("review");
+    expect(released.reviewHeldAt).toBeNull();
+    expect(released.needsMainMergedAt).not.toBeNull();
     expect(await unblocked(b.id)).toHaveLength(1);
   });
 });

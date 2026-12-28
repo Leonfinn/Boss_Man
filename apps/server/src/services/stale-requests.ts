@@ -114,7 +114,14 @@ export async function dependentsOf(db: Db, ticketId: string, opts: DependentsOpt
 async function currentlyHeldBeforeReview(db: Db, ids: string[]): Promise<Set<string>> {
   // not state: a local filled and returned within this call.
   const out = new Set<string>();
-  for (const id of ids) if (await isHeldBeforeReview(db, id)) out.add(id);
+  for (const id of ids) {
+    if (await isHeldBeforeReview(db, id)) {
+      out.add(id);
+      continue;
+    }
+    const [t] = await db.select({ state: tickets.systemState, needsMainMergedAt: tickets.needsMainMergedAt }).from(tickets).where(eq(tickets.id, id));
+    if (t?.state === "review" && t.needsMainMergedAt) out.add(id);
+  }
   return out;
 }
 

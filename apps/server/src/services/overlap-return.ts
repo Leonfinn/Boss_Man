@@ -53,6 +53,42 @@ export const DECLINED_WHY = {
 export type DeclinedWhy = keyof typeof DECLINED_WHY;
 
 /**
+ * BOS-4542 review: the "needs main merged" mark covers several reasons (a real clash, a renumber Boss Man did, a new
+ * head, a try that gave no answer). Only a real clash asks the author to merge main; the rest ask for a hand-in on the
+ * head they have. One source for the Board tag, wake, state note and ticket message, so they never contradict.
+ */
+export function needsMainMergedLabel(why: DeclinedWhy | null | undefined): string {
+  if (!why || why === "clash") return "merge main";
+  if (why === "migration_renumbered") return "hand in the new head";
+  return "hand in again";
+}
+
+/** The name the wake note gives the mark itself, so it matches the reason (only a clash is "needs main merged"). */
+export function needsMainMergedMarkLabel(why: DeclinedWhy | null | undefined): string {
+  if (!why || why === "clash") return "needs main merged";
+  if (why === "migration_renumbered") return "needs hand-in on the new head";
+  return "needs hand-in again";
+}
+
+export function needsMainMergedStateNote(why: DeclinedWhy, reasonText: string): string {
+  if (why === "clash") return `Needs main merged: the same-files hold lifted, but ${reasonText}. It stays in Review; merge main into your branch, run your checks, then move this ticket to review again.`;
+  if (why === "migration_renumbered") return `Needs hand-in: the same-files hold lifted, but ${reasonText}. It stays in Review; run your checks on the new head, then move this ticket to review again.`;
+  return `Needs hand-in again: the same-files hold lifted and it could not return to review by itself (${reasonText}). It stays in Review; merge main only if it clashes, run your checks, then move this ticket to review again.`;
+}
+
+export function needsMainMergedMessage(why: DeclinedWhy, reasonText: string): string {
+  if (why === "clash") return `The ticket it was held behind has merged. Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review; merge main into your branch, run your checks, then move this ticket to review again.`;
+  if (why === "migration_renumbered") return `The ticket it was held behind has merged. Boss Man merged main into your branch and renumbered its database update: ${reasonText}. It stays in Review; run your checks on the new head, then move this ticket to review again.`;
+  return `The ticket it was held behind has merged. Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review; merge main only if it clashes, run your checks, then move this ticket to review again.`;
+}
+
+export function needsMainMergedNextStep(why: DeclinedWhy): string {
+  if (why === "clash") return "Merge main into your branch, run your checks, then move this ticket to review again: the quick check runs on the new head and the reviews open when it passes.";
+  if (why === "migration_renumbered") return "Run your checks on the new head, then move this ticket to review again: the quick check runs on it and the reviews open when it passes.";
+  return "Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review again: the quick check runs on the new head and the reviews open when it passes.";
+}
+
+/**
  * BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash).
  * `renumber` (BOS-4470): it merges, but only once its database update takes a new number.
  */
@@ -179,6 +215,12 @@ export const returnedNote = (head: string, at: Date, why: string = BLOCKER_MERGE
   stateNoteStaleAt: null,
 });
 
+/**
+ * BOS-4542: what a release attempt decided. `declined` carries the BOS-4495 reason so the caller can stay in Review with
+ * that reason in its state note and wake (or, for `still_waiting`/`not_eligible`, do nothing).
+ */
+export type ReturnHeldOutcome = { returned: true } | { returned: false; why: DeclinedWhy | null; detail?: Record<string, unknown> };
+
 const BLOCKER_MERGED = "the ticket it was held behind has merged";
 /** The activity row the go-live re-test (overlap-retest.ts) writes when it lifts a hold; its detail.why is the reason in words. */
 export const RETEST_RELEASED_KIND = "overlap_retest_released";
@@ -211,30 +253,37 @@ async function liftedBecause(db: Db, ticketId: string): Promise<string> {
  * release began with (BOS-4573); left out, it is the one the ticket is under now. Only that hold is ever ended.
  */
 export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapReturnDeps, under?: HoldStamp): Promise<boolean> {
+  return (await returnHeldToReviewOutcome(db, ticketId, d, under)).returned;
+}
+
+/** BOS-4542: the release attempt with its BOS-4495 reason, so a decline can stay in Review and say why. Never throws. */
+export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: OverlapReturnDeps, under?: HoldStamp): Promise<ReturnHeldOutcome> {
   let companyId: string | null = null;
   /** BOS-4495: say why this release is not going back to review by itself. A failed write never changes the answer. */
-  const declined = async (why: DeclinedWhy, detail: Record<string, unknown> = {}) => {
+  const declined = async (why: DeclinedWhy, detail: Record<string, unknown> = {}): Promise<ReturnHeldOutcome> => {
     if (companyId) await record(db, { companyId, ticketId, kind: OVERLAP_DECLINED_KIND, summary: `Not put back in review by itself: ${DECLINED_WHY[why]}.`, detail: { why, ...detail }, at: d.now?.() }).catch(() => undefined);
-    return false;
+    return { returned: false, why, detail };
   };
   /** The hold this release began under is gone: another release returned the ticket (success), or a newer hold stands. */
-  const lost = async (detail: Record<string, unknown> = {}) => {
-    const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
-    if (cur?.systemState === "review") return cur.reviewHeldAt ? declined("held_again", detail) : true;
+  const lost = async (detail: Record<string, unknown> = {}): Promise<ReturnHeldOutcome> => {
+    const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt, needsMainMergedAt: tickets.needsMainMergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+    // BOS-4542 review: another release that marked it needs-main-merged already owns the outcome (and its wake).
+    if (cur?.systemState === "review") return cur.reviewHeldAt || cur.needsMainMergedAt ? declined("held_again", detail) : { returned: true };
     return declined("move_lost", detail);
   };
   try {
     const began = await holdStamp(db, ticketId);
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    if (!t) return false;
+    if (!t) return { returned: false, why: null };
     companyId = t.companyId;
     if (under && !sameHold(began, under)) return await lost();
     // Only a ticket the same-file hold actually touched says anything here: ordinary waits-on releases call this too, and
     // must stay silent (no "no same-file hold" row on every unblock).
     const holdRows = await overlapHoldBlockers(db, ticketId);
-    if (!t.reviewHeldAt && !holdRows.size) return false;
+    if (!t.reviewHeldAt && !holdRows.size) return { returned: false, why: null };
     // BOS-3884: a ticket held now waits in Review with the "held before review" mark; one held by an older server is in Blocked.
-    const heldInReview = t.systemState === "review" && !!t.reviewHeldAt;
+    const holdAt = t.reviewHeldAt;
+    const heldInReview = t.systemState === "review" && !!holdAt;
     if ((!heldInReview && t.systemState !== "blocked" && t.systemState !== "ready" && t.systemState !== "backlog") || !t.assigneeAgentId || t.noCode || t.mergedAt) return declined("not_eligible", { state: t.systemState });
     // Still waiting on something: not released, so not ours to return. In Review only the same-files hold counts: a card or a
     // plain waits-on link there holds the merge ("Passed, held"), not the reviews.
@@ -268,6 +317,9 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     if (!last || last.state !== "passed") return declined("no_passing_check", { head: head.slice(0, 8), lastCheck: last?.state ?? "none" });
     if (last.commit !== head) return declined("new_head", { head: head.slice(0, 8), checkedHead: last.commit?.slice(0, 8) ?? null });
     if (!verdict.clean) return declined(verdict.why, { head: head.slice(0, 8), ...(verdict.detail ? { detail: verdict.detail.slice(0, 200) } : {}) });
+    // BOS-4542: a release begun for an earlier hold must not clear a newer one that was put on while the runner was
+    // asked. Re-read the open same-files hold before writing; a ticket re-held now stays held.
+    if (heldInReview && (await heldBeforeReviewBy(db, ticketId)).length) return declined("still_waiting");
     const at = d.now?.() ?? new Date();
     const why = await liftedBecause(db, ticketId);
     const moved = heldInReview
@@ -280,7 +332,7 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `${why[0]!.toUpperCase()}${why.slice(1)}. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);
-    return true;
+    return { returned: true };
   } catch (err) {
     return declined("error", { message: String((err as Error)?.message ?? err).slice(0, 200) });
   }

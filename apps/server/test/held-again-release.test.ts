@@ -230,12 +230,14 @@ describe("BOS-4573: a late release leaves a newer hold alone", () => {
     expect((await wakesFor(t.id)).filter((w) => w.reason === "unblocked")).toEqual([]);
   });
 
-  it("two overlapping releases that rightly decline move the ticket and wake its author once", async () => {
+  it("two overlapping releases that rightly decline keep the ticket in Review marked needs main merged and wake its author once", async () => {
     const { r, t, old } = await releaseWaiting();
     const second = release(t.id);
     r.answer(1, "conflicts");
     await Promise.all([old, second]);
-    expect((await row(t.id)).systemState).toBe("ready");
+    expect((await row(t.id)).systemState).toBe("review");
+    expect((await row(t.id)).needsMainMergedAt).not.toBeNull();
+    expect((await row(t.id)).reviewHeldAt).toBeNull();
     expect((await wakesFor(t.id)).filter((w) => w.reason === "unblocked")).toHaveLength(1);
   });
 });

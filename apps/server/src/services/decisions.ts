@@ -1428,7 +1428,7 @@ async function latestMigrationRenamed(db: Db, ticketId: string): Promise<Array<{
  * decision's dependency row is already gone by then, so its question and answer come in as `answered`.
  * The question is cut, never the answer: the answer is what the agent has to act on (BOS-951).
  */
-export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }) {
+export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }, opts: { mergeNeeded?: boolean } = {}) {
   const blockers = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
@@ -1457,7 +1457,7 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   // BOS-3327: an overlap hold that was released by renumbering the branch's update says so, instead of "merge main".
   const renamed = overlap.size ? await latestMigrationRenamed(db, ticketId) : [];
   const lines = blockers.flatMap((b) => {
-    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }], renamed)];
+    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }], renamed, opts)];
     if (b.id) {
       const outs = made.filter((m) => m.ticketId === b.id).map((m) => m.slug ?? m.title);
       return [`- "${b.title}" is done.${b.note ? ` Its note: ${b.note}` : ""}${outs.length ? ` It produced: ${outs.join(", ")}.` : ""}`];

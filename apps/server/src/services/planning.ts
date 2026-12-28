@@ -406,7 +406,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         .from(ticketDependencies)
         .where(or(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, ticketId)));
       const tIds = [...new Set(rows.flatMap((r) => [r.blockedTicketId, r.blockerTicketId]).filter((x): x is string => !!x && x !== ticketId))];
-      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, pullRequestUrl: tickets.pullRequestUrl }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, needsMainMergedAt: tickets.needsMainMergedAt, pullRequestUrl: tickets.pullRequestUrl }).from(tickets).where(inArray(tickets.id, tIds)) : [];
       // BOS-3568: a blocker re-approved after an earlier merge still holds a link "until merged" (openBlockers, BOS-3414).
       const waitedOn = new Set(rows.flatMap((r) => (r.blockedTicketId === ticketId && r.blockerTicketId && r.until === "merged" ? [r.blockerTicketId] : [])));
       const remerging = await remergingBlockers(db, ts.filter((x) => waitedOn.has(x.id)).map((x) => ({ id: x.id, systemState: x.state, mergeCommit: x.mergeCommit, mergedAt: x.mergedAt })));
@@ -426,8 +426,8 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         for (const x of ts) {
           if (x.state !== "review") continue;
           const checking = !!x.checkHoldAt;
-          const heldBefore = !checking && !!x.reviewHeldAt;
-          // Like the Board (BOS-3636, BOS-3884): Being checked and held-before-review are not the owner's yet; an open sign-off card, or a ticket with no open review at all, is.
+          const heldBefore = !checking && (!!x.reviewHeldAt || !!x.needsMainMergedAt);
+          // Like the Board (BOS-3636, BOS-3884, BOS-4542): Being checked and held before review (same files, or waiting for its author to merge main) are not the owner's yet; an open sign-off card, or a ticket with no open review at all, is.
           const unreviewed = !checking && !heldBefore && !pendingSet.has(x.id) && !passed.has(x.id) && !held.has(x.id) && !x.pullRequestUrl;
           const waitingOnOwner = !checking && !heldBefore && (ownerCards.has(x.id) || unreviewed);
           if (waitingOnOwner) { ticketLanes.set(x.id, { reviewStage: null, waitingOnOwner: true }); continue; }

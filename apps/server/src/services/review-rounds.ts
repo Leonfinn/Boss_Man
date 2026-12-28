@@ -462,8 +462,8 @@ export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCt
     .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
   let handled = 0;
   for (const { t } of candidates) {
-    // BOS-1906 / BOS-3884: Being checked or held before review keeps the old round until the reviews reopen.
-    if (t.checkHoldAt || t.reviewHeldAt) continue;
+    // BOS-1906 / BOS-3884 / BOS-4542: Being checked, held before review, or waiting for its author to merge main keeps the old round until the reviews reopen.
+    if (t.checkHoldAt || t.reviewHeldAt || t.needsMainMergedAt) continue;
     const rows = await latestRows(db, t.id);
     const failed = rows.filter((r) => r.status === "changes_requested");
     if (!failed.length) continue;

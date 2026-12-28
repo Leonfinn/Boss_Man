@@ -89,7 +89,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect(await reviews(b.id)).toEqual([]);
   });
 
-  it("when A merges, B is woken once with what to do, and its reviews open on the next move to review", async () => {
+  it("when A merges, B stays in Review marked needs main merged, is woken once, and its reviews open on its hand-in", async () => {
     const a = await mk("Phone Deploy card", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Shortcut file", { diffFiles: ["scripts/host-deployer.sh"] });
@@ -102,13 +102,15 @@ describe("held before review behind approved work (BOS-2968)", () => {
     // A second merge signal (a retry, the sweep) wakes nobody again.
     await ctx.scheduler.onTicketMerged(a.id);
 
-    expect((await row(b.id)).systemState).toBe("ready");
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
     const woke = await unblockedWakes(ctx.dev.id, b.id);
     expect(woke).toHaveLength(1);
     expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.`);
+    expect(woke[0]!.note).toContain("could not open this ticket's reviews by itself");
 
-    // B goes to review on its new head: A is merged, so nothing holds it and the round opens.
-    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, b.id));
+    // B hands in on its new head: A is merged, so nothing holds it and the round opens.
+    await ctx.db.update(tickets).set({ needsMainMergedAt: null }).where(eq(tickets.id, b.id));
     await ctx.scheduler.onTicketReview(b.id, null);
     expect((await row(b.id)).systemState).toBe("review");
     expect((await reviews(b.id)).length).toBeGreaterThan(0);
@@ -202,8 +204,10 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).systemState).toBe("ready");
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge line without merging`);
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+    expect((await notes(b.id)).some((n) => n.includes(`No longer held before review: ${ref(a.number)} left the merge line without merging`))).toBe(true);
     expect((await notes(b.id)).filter((n) => n.includes("No longer held"))).toHaveLength(1);
   });
 
@@ -607,10 +611,14 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
     await ctx.sweeps.run();
 
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).reviewHeldAt).toBeNull();
-    expect((await row(b.id)).systemState).toBe("ready");
-    const last = (await notes(b.id)).at(-1)!;
-    expect(last).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`);
+    const released = await row(b.id);
+    expect(released.reviewHeldAt).toBeNull();
+    // BOS-4542: finished work held in Review stays in Review with the "needs main merged" mark, not back to Ready.
+    expect(released.systemState).toBe("review");
+    expect(released.needsMainMergedAt).not.toBeNull();
+    const allNotes = await notes(b.id);
+    expect(allNotes.some((n) => n.includes(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`))).toBe(true);
+    expect(allNotes.at(-1)).toContain("could not open this ticket's reviews by itself");
     expect((await row(a.id)).systemState).toBe("review");
     expect((await deps(a.id)).map((d) => d.blockerTicketId)).toEqual([c.id]);
   });
@@ -659,8 +667,11 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
 
     await ctx.sweeps.run();
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).reviewHeldAt).toBeNull();
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open card that holds its merge)`);
+    const released = await row(b.id);
+    expect(released.reviewHeldAt).toBeNull();
+    expect(released.systemState).toBe("review"); // BOS-4542: stays in Review, marked needs main merged
+    expect(released.needsMainMergedAt).not.toBeNull();
+    expect((await notes(b.id)).some((n) => n.includes(`No longer held before review: ${ref(a.number)} is itself blocked (has an open card that holds its merge)`))).toBe(true);
   });
 
   it("an open merge-check fix that the held ticket would wait on too does not release a same-files hold", async () => {
@@ -693,8 +704,11 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
     await ctx.sweeps.run();
 
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).reviewHeldAt).toBeNull();
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`);
+    const released = await row(b.id);
+    expect(released.reviewHeldAt).toBeNull();
+    expect(released.systemState).toBe("review"); // BOS-4542: stays in Review, marked needs main merged
+    expect(released.needsMainMergedAt).not.toBeNull();
+    expect((await notes(b.id)).some((n) => n.includes(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`))).toBe(true);
   });
 
   it("A's own waits-on link to the open merge-check fix still releases the held ticket", async () => {
@@ -709,8 +723,11 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
     await ctx.sweeps.run();
 
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).reviewHeldAt).toBeNull();
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`);
+    const released = await row(b.id);
+    expect(released.reviewHeldAt).toBeNull();
+    expect(released.systemState).toBe("review"); // BOS-4542: stays in Review, marked needs main merged
+    expect(released.needsMainMergedAt).not.toBeNull();
+    expect((await notes(b.id)).some((n) => n.includes(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`))).toBe(true);
   });
 
   it("a reviewer's hold on A releases B with that reason", async () => {
@@ -724,7 +741,11 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
 
     await ctx.sweeps.run();
     expect(await deps(b.id)).toEqual([]);
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (its merge is held by a reviewer)`);
+    const released = await row(b.id);
+    expect(released.reviewHeldAt).toBeNull();
+    expect(released.systemState).toBe("review"); // BOS-4542: stays in Review, marked needs main merged
+    expect(released.needsMainMergedAt).not.toBeNull();
+    expect((await notes(b.id)).some((n) => n.includes(`No longer held before review: ${ref(a.number)} is itself blocked (its merge is held by a reviewer)`))).toBe(true);
   });
 
   it("a clean trial merge keeps a waits-on link added by hand after an old hold record, and the ticket stays in Review (not Ready)", async () => {
@@ -839,7 +860,11 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
 
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
     expect(await deps(b.id)).toEqual([]);
-    expect((await row(b.id)).systemState).toBe("ready");
+    const released = await row(b.id);
+    expect(released.reviewHeldAt).toBeNull();
+    // BOS-4542: finished work held in Review stays in Review with the "needs main merged" mark, not back to Ready.
+    expect(released.systemState).toBe("review");
+    expect(released.needsMainMergedAt).not.toBeNull();
   });
 
   it("keeps a legacy link with no hold record, and one with a later hand-made dependency record, even when cleanup runs", async () => {

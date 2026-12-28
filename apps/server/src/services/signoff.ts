@@ -417,7 +417,8 @@ export function ownerReviewsPhrase(kinds: string[]): string | null {
  */
 export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>, trial?: TrialRunners): Promise<string | null> {
   // BOS-3884: held before review (same files) has no review open on purpose, like "Being checked": not the owner's.
-  if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt) return null;
+  // BOS-4542: waiting in Review for its author to merge main is the same: its reviews are closed on purpose.
+  if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt || t.needsMainMergedAt) return null;
   // BOS-4575: a review of the current round asked for changes and has not been overruled: the ticket is on its way out
   // of review, not waiting for the owner to approve it.
   if (await unoverruledChangesRequested(db, t.id)) return null;

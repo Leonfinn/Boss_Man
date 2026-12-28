@@ -31,6 +31,7 @@ import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { heldBeforeReviewLine } from "./overlap-hold.js";
+import { DECLINED_WHY, needsMainMergedLabel, type DeclinedWhy } from "./overlap-return.js";
 import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
@@ -429,16 +430,24 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
       // BOS-4231: a held ticket whose quick check passed and whose GitHub CI is deferred (a refused push or an open fix).
       const deferredCi = await activeDeferredFor(db, [...beingChecked]);
-      // BOS-3884: finished work held before review (same files) has no review open on purpose either; it shows "Held · waits on
-      // BOS-n (same files)" in Review and is nobody's to act on until that merges.
+      // BOS-3884 / BOS-4542: finished work held before review (same files), or waiting in Review for its author to merge
+      // main or hand it in again, has no review open on purpose either; it shows "Held · waits on BOS-n (same files)" or
+      // "Held · merge main" / "Held · hand in again" in Review and is nobody's to act on. The marked label follows the
+      // reason the release recorded, so a renumber or a new head does not claim a merge is needed.
       const heldBeforeReview = new Map<string, string>();
       {
         const marked = [
-          ...rows.filter((r) => r.t.systemState === "review" && r.t.reviewHeldAt && !r.t.checkHoldAt).map((r) => r.t),
-          ...offBoardReview.map((id) => byId.get(id)!).filter((t) => t?.reviewHeldAt && !t?.checkHoldAt),
+          ...rows.filter((r) => r.t.systemState === "review" && (r.t.reviewHeldAt || r.t.needsMainMergedAt) && !r.t.checkHoldAt).map((r) => r.t),
+          ...offBoardReview.map((id) => byId.get(id)!).filter((t) => t && (t.reviewHeldAt || t.needsMainMergedAt) && !t.checkHoldAt),
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
         for (const t of marked) {
+          if (t.needsMainMergedAt) {
+            // BOS-4542 review: the reason is stored on the ticket row with its timestamp, so the Board reads no activity here.
+            const why = t.needsMainMergedWhy && t.needsMainMergedWhy in DECLINED_WHY ? (t.needsMainMergedWhy as DeclinedWhy) : undefined;
+            heldBeforeReview.set(t.id, needsMainMergedLabel(why));
+            continue;
+          }
           const line = await heldBeforeReviewLine(db, t.id, co?.prefix);
           if (line) heldBeforeReview.set(t.id, line);
         }

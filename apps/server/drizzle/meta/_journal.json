@@ -1870,6 +1870,13 @@
       "when": 1798383935450,
       "tag": "0285_company_delete",
       "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798403185584,
+      "tag": "0286_sweet_pestilence",
+      "breakpoints": true
     }
   ]
 }

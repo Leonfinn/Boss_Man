@@ -33,6 +33,7 @@ import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./
 import { STARTED_ON_WAKE, systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
 import { blockedHolds, lastBlockerFinishedAt, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { DECLINED_WHY, needsMainMergedMarkLabel, needsMainMergedMessage, needsMainMergedNextStep, needsMainMergedStateNote, type DeclinedWhy, type ReturnHeldOutcome } from "./overlap-return.js";
 import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
@@ -427,7 +428,7 @@ export function schedulerService(
     /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
-    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean>;
+    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean | ReturnHeldOutcome>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -1083,7 +1084,16 @@ export function schedulerService(
         }
         // BOS-3713: how to wait is HOW_TO_WAIT, once: it is one of the starter rules every prompt carries (builtInRulesFor), not repeated here.
         lines.push("", PLAIN_SUMMARY_RULE);
-        if (profile.recordsState) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
+        if (profile.recordsState)
+          lines.push(
+            "",
+            "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." +
+              (t.t.systemState === "review"
+                ? t.t.needsMainMergedAt
+                  ? " This ticket is in review waiting for its author to merge main or hand in its new head: once you have done what the state note asks, a set_ticket_state to review hands in the new head for its quick check and opens its reviews; it is not a note-only update (ticket_reply also works for a note only)."
+                  : " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)."
+                : ""),
+          );
         // BOS-4425: plan mode is the assignee's work, not an approver's (or a reviewer's, or a short reply run's).
         if (t.t.planFirst && !t.t.planApprovedAt && t.t.assigneeAgentId === agent.id && profile.reportsBackAs !== "reviewer" && !isReplyLane(w.reason) && w.reason !== WATCH_REASON) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
@@ -3464,12 +3474,16 @@ export function schedulerService(
 
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
     async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
+      // BOS-4542: finished work waiting for its author to merge main keeps its reviews closed until the author hands it in.
+      const [t0] = await db.select({ id: tickets.id, needsMainMergedAt: tickets.needsMainMergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+      if (!t0 || t0.needsMainMergedAt) return;
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
       // BOS-4470: it holds only on a real clash, found by a trial merge on the runner.
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now, trial: deps.runners })).held) return;
       // BOS-3884: nothing holds it now, so an earlier "held before review" mark ends as its reviews open.
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
+      if (t.needsMainMergedAt) return;
       if (t.reviewHeldAt) await db.update(tickets).set({ reviewHeldAt: null }).where(eq(tickets.id, ticketId));
       const rows = await requestReviews(db, t);
       await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId], causedByRunId);
@@ -3523,7 +3537,10 @@ export function schedulerService(
         return true;
       }
       // BOS-3143: the same-file hold lifted: an unchanged, cleanly merging branch goes back to review with no author run.
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(ticketId).catch(() => false))) return true;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(ticketId).catch(() => false as const);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+      }
       if (!cur.assigneeAgentId) {
         const [anyLink] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, ticketId)).limit(1);
         if (!anyLink) return false;
@@ -3575,19 +3592,62 @@ export function schedulerService(
 
     /**
      * BOS-3884: a ticket held before review in Review (reviewHeldAt) whose same-files hold has lifted. An unchanged branch with a
-     * passing quick check that merges cleanly opens its reviews with no author run (returnHeldToReview, BOS-3143); anything else
-     * goes to Ready and its assignee is woken once with what to do, as a release from Blocked always did. Other links and cards
-     * are left out on purpose: in Review they hold the merge ("Passed, held"), not the reviews. Returns whether it released.
+     * passing quick check that merges cleanly opens its reviews with no author run (returnHeldToReview, BOS-3143); otherwise
+     * (BOS-4542) it stays in Review marked "needs main merged" with its reviews closed, and its author is woken once with the
+     * reason to merge main and hand it in again; it never goes back to Ready behind the start gate. Other links and cards are
+     * left out on purpose: in Review they hold the merge ("Passed, held"), not the reviews. Returns whether it released.
      * BOS-4573: the return can wait minutes on the runner. If meanwhile another release ended this hold, or the ticket was held
      * afresh behind another one, this release does nothing: no move, no wake. The sweep releases the newer hold when it lifts.
      */
     async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
       const began = await holdStamp(db, cur.id);
       if (!began || (await heldBeforeReviewBy(db, cur.id)).length) return false;
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id, began).catch(() => false))) return true;
-      const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
-      if (!t?.assigneeAgentId) return !!t;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      let why: DeclinedWhy | null = null;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(cur.id, began).catch(() => false as const);
+        if (typeof outcome === "boolean") {
+          if (outcome) return true;
+        } else if (outcome.returned) return true;
+        else why = outcome.why;
+      }
+      if (why === "still_waiting" || why === "held_again") return false;
+      const [nowT] = await db.select().from(tickets).where(eq(tickets.id, cur.id));
+      if (!nowT || nowT.systemState !== "review") return false;
+      if (!nowT.reviewHeldAt) return false;
+      // Unassigned or no-code work keeps the old route to Ready: there is no author to merge main.
+      if (!nowT.assigneeAgentId || nowT.noCode || nowT.mergedAt || why === "not_eligible") {
+        const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
+        if (!t?.assigneeAgentId) return !!t;
+        await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+        return true;
+      }
+      const at = now();
+      const reason: DeclinedWhy = why ?? "error";
+      const reasonText = DECLINED_WHY[reason];
+      // Guarded by endHoldIfSame: only the release that still sees this hold sets the mark, so overlapping releases mark and
+      // wake once and a newer hold is never cleared by an older release.
+      const written = await endHoldIfSame(db, cur.id, began, async (tx) => {
+        const [m] = await tx
+          .update(tickets)
+          .set({ reviewHeldAt: null, needsMainMergedAt: at, needsMainMergedWhy: reason, stateNote: needsMainMergedStateNote(reason, reasonText), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+          .where(and(eq(tickets.id, cur.id), eq(tickets.systemState, "review"), isNull(tickets.needsMainMergedAt)))
+          .returning({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, companyId: tickets.companyId });
+        return { marked: m ?? null };
+      });
+      if (!written) return false;
+      const marked = written.marked;
+      if (!marked) return true;
+      await record(db, { companyId: marked.companyId, ticketId: marked.id, kind: "needs_main_merged", summary: `Needs main merged: the same-files hold lifted and it could not return to review by itself (${reasonText}). It stays in Review for its author.`, detail: { why: reason }, at });
+      await db.insert(ticketMessages).values({ companyId: marked.companyId, ticketId: marked.id, author: "system", text: needsMainMergedMessage(reason, reasonText) });
+      if (!marked.assigneeAgentId) return true;
+      const base = await unblockedNote(db, marked.id, undefined, { mergeNeeded: reason === "clash" }).catch(() => undefined);
+      const nextStep = needsMainMergedNextStep(reason);
+      await this.notify(marked.assigneeAgentId, {
+        ticketId: marked.id,
+        reason: "unblocked",
+        causedByRunId,
+        note: `${base ? `${base}\n` : ""}Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review, marked "${needsMainMergedMarkLabel(reason)}", so it does not wait for a start slot. ${nextStep}`,
+      });
       return true;
     },
 

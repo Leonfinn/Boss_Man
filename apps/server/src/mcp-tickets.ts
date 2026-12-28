@@ -807,7 +807,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // With criteria on the ticket, moving to review is only allowed once the state note reports
       // pass or fail for each of them; the refusal names the ones it can't find.
       const [withCriteria] = await db
-        .select({ criteria: tickets.acceptanceCriteria, current: tickets.stateNote, prev: tickets.systemState, ceoPlan: tickets.ceoPlan, ceoPlanDeadline: tickets.ceoPlanDeadline, urgent: tickets.urgent, title: tickets.title, assigneeId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil })
+        .select({ criteria: tickets.acceptanceCriteria, current: tickets.stateNote, prev: tickets.systemState, ceoPlan: tickets.ceoPlan, ceoPlanDeadline: tickets.ceoPlanDeadline, urgent: tickets.urgent, title: tickets.title, assigneeId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil, needsMainMergedAt: tickets.needsMainMergedAt })
         .from(tickets)
         .where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (withCriteria) {
@@ -893,7 +893,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       }
       if (lintOverride !== undefined && ownerSetup === undefined) return fail("lintOverride goes with ownerSetup.");
       // Same state again (DR-010): only the note changes. No enter-state hooks, no new review round.
-      const sameState = withCriteria.prev === state;
+      // BOS-4542: a ticket held in Review waiting for its author to merge main is handed in again on the same state: that is
+      // a fresh hand-in (quick check, then reviews), not a note-only edit.
+      const rehandIn = state === "review" && withCriteria.prev === "review" && !!withCriteria.needsMainMergedAt;
+      const sameState = withCriteria.prev === state && !rehandIn;
       // BOS-4524: a state note that promises later work needs a ticket behind it, just like a reply. A move carrying
       // followUps backs it (except a same-state move, which opens no follow-ups); a ticket created in this run or named
       // in the note is checked by unbackedPromise.
@@ -1186,7 +1189,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           note: summary,
           blockedUntil: state === "blocked" || state === "backlog" ? until : undefined,
           blockedUntilReason: blocked_reason?.trim() || null,
-          fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null, watchOutside: watch_outside?.trim() || null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null } : {}) },
+          fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null, watchOutside: watch_outside?.trim() || null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(state === "review" && !sameState ? { needsMainMergedAt: null, needsMainMergedWhy: null } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null } : {}) },
           hooks: {
             onDone: () => hooks.onTicketDone?.(ticketId, scope.runId),
             onReview: beingChecked.held ? undefined : () => hooks.onTicketReview?.(ticketId, scope.agentId, scope.runId),
@@ -1202,6 +1205,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         await undoParkedLinks(db, ticketId, parkMade).catch(() => undefined);
         if (e instanceof WorkError) return fail(e.message);
         throw e;
+      }
+      // BOS-4542: a same-state hand-in from "needs main merged" does not change state, so moveTicket's onReview hook did not
+      // run; when no check hold opened, open the reviews the same way a normal hand-in does.
+      if (rehandIn && state === "review" && !beingChecked.held) {
+        await Promise.resolve(hooks.onTicketReview?.(ticketId, scope.agentId, scope.runId)).catch(() => undefined);
       }
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
       // Only CEO/manager sets grant automatic queue priority (assignee self-set marks do not jump the shared check queue).
@@ -1234,7 +1242,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         await unsubscribeTicket(db, ticketId).catch(() => undefined);
       }
       // BOS-2179: record the branch's files and post any overlap notes owed. Advisory, not awaited: the move never waits on the runner for it.
-      if (state === "review" && moved.changed) void review.recordFiles(ticketId).catch(() => undefined);
+      if (state === "review" && (moved.changed || rehandIn)) void review.recordFiles(ticketId).catch(() => undefined);
       // BOS-1209: Blocked on an open card needs a hold row, or answering the card has nothing to release.
       if (state === "blocked" && !sameState && !until) {
         for (const cardId of await openCardIds(db, ticketId)) {

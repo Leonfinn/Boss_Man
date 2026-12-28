@@ -71,6 +71,26 @@ describe("ticket in review", () => {
     expect(screen.queryByText(/its quick check is queued or running/)).toBeNull();
   });
 
+  it("BOS-4542: finished work marked needs main merged is not the owner's turn and offers no review buttons", async () => {
+    show({ needsMainMergedAt: new Date().toISOString(), needsMainMergedWhy: "clash" }, []);
+    expect(await screen.findByText("waiting for its developer to merge main")).toBeTruthy();
+    expect(screen.queryByText("waiting for you")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
+    expect(screen.getByTestId("review-held-before-review").textContent).toContain("its developer to merge main");
+  });
+
+  it("BOS-4542: a marked ticket with a new head or an older same-files hold also waits on its developer, not the owner", async () => {
+    show({ needsMainMergedAt: new Date().toISOString(), needsMainMergedWhy: "new_head" }, []);
+    expect(await screen.findByText("waiting for its developer to hand in again")).toBeTruthy();
+    expect(screen.queryByText("waiting for you")).toBeNull();
+    cleanup();
+    show({ reviewHeldAt: new Date().toISOString() }, []);
+    expect(await screen.findByText("held behind other work in the merge queue")).toBeTruthy();
+    expect(screen.queryByText("waiting for you")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
+    expect(screen.getByTestId("review-held-before-review").textContent).toContain("held before review");
+  });
+
   it("BOS-3076: approved by every reviewer with no sign-off owed, says Boss Man merges it", async () => {
     show({}, [review("approved")]);
     expect(await screen.findByText("approved; Boss Man merges it")).toBeTruthy();
