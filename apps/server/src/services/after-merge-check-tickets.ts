@@ -296,7 +296,7 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
       "",
       `${ref} has merged, so Boss Man keeps this ticket in Watching. The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
-    const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
+    const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text], createdBySystem: true });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
     await work.addDependency(c.id, { ticketId: t.id, until: "done", untilReason: "A merged build's check starts only when the build closes." }, opts.byAgentId);

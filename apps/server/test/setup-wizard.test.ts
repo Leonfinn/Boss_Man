@@ -172,6 +172,39 @@ describe("the setup wizard (R56)", () => {
     expect((await item("ticket")).done).toBe(true);
   });
 
+  it("BOS-4987: Boss Man's own \"Write the project brief\" ticket does not tick First task on a code company", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Code Co" })).json() as { company: { id: string } };
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "code" });
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Gitea", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    await c.briefUpkeep();
+    const rows = await c.db.select({ title: tickets.title }).from(tickets).where(eq(tickets.companyId, company.id));
+    expect(rows.map((r) => r.title)).toContain("Write the project brief");
+    const ticketItem = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "ticket")!;
+    // The brief ticket is Boss Man's, so First task stays unticked until the owner writes one.
+    expect((await ticketItem()).done).toBe(false);
+    await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Plan the launch" });
+    expect((await ticketItem()).done).toBe(true);
+  });
+
+  it("BOS-4987: a ticket an agent made does not tick First task on a no-code company", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Docs Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "documents" });
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Research" })).json() as { id: string };
+    const ticketItem = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "ticket")!;
+    // Boss Man's regular jobs do not tick it.
+    expect((await ticketItem()).done).toBe(false);
+    // A task the CEO wrote on its own ("Plan the research") is not the owner's first ticket either.
+    await c.db.insert(tickets).values({ companyId: company.id, projectId: project.id, title: "Plan the research", systemState: "backlog", createdByAgentId: ceo.id });
+    expect((await ticketItem()).done).toBe(false);
+    await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Summarise the market" });
+    expect((await ticketItem()).done).toBe(true);
+  });
+
   it("BOS-4794: every pickable connect row saves a CEO setup the server accepts and starts a run on it", async () => {
     const rows = CONNECT_OPTIONS.filter((o) => !o.notAvailable && o.id !== "other");
     for (const o of rows) {

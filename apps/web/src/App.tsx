@@ -473,7 +473,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
             )
             .catch(() => null)
         : Promise.resolve(null),
-    60_000,
+    3_000,
     `setup-open-${current?.id}`,
   );
   // (BOS-1485) The company switcher's figure for every company: the same tally call, once per company.
@@ -605,7 +605,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
         ) : page === "shortcut-gone" && route[1] ? (
           <ShortcutGone id={route[1]} />
         ) : page === "setup" ? (
-          <Setup companies={list} go={go} onChanged={companies.reload} />
+          <Setup companies={list} go={go} onChanged={companies.reload} onSetupChanged={() => setupOpen.reload()} />
         ) : page === "decisions" ? (
           <Decisions decisions={(decisions.data ?? []).filter((d) => !current || d.companyId === current.id)} elsewhere={list.filter((c) => c.id !== current?.id).map((c) => ({ id: c.id, name: c.name, count: companyTallies.data?.[c.id]?.open ?? (decisions.data ?? []).filter((d) => d.companyId === c.id && !d.waiting).length })).filter((c) => c.count)} onPickCompany={pick} companies={mine} loaded={decisions.data !== null} loadError={decisions.error !== null} agentsWorking={runs.data?.length ?? 0} advised={(advised.data ?? []).filter((a) => !current || a.companyId === current.id)} withTeam={(teamAlerts.data ?? []).filter((a) => !current || a.companyId === current.id)} closedNotices={(closedNotices.data ?? []).filter((a) => !current || a.companyId === current.id)} onAnswered={() => { decisions.reload(); decisionsTally.reload(); }} tally={decisionsTally.data} startBlock={startBlock} banner={(place: boolean | "alarm") => (place === "alarm" ? <MergesStuckAlarmFor companyId={current?.id} /> : <>{place ? null : <MergesStuckAlarmFor companyId={current?.id} />}<MergesStuckBannerFor companyId={current?.id} /><PageSuspense fallback={null}><SetupChecklist companyId={current?.id} go={go} folded={place} /></PageSuspense></>)} />
         ) : (
