@@ -8,7 +8,7 @@ import { activity, agents, checkJobs, checkResults, companies, projects, runners
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
 import { checkHoldService } from "../src/services/check-hold.js";
-import { DEFER_ESCALATE_MS, DEFER_RETRY_MS, SUPERSEDED_DETAIL, activeDeferredFor, ciPreflightService, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
+import { DEFER_ESCALATE_MS, DEFER_RETRY_MS, SUPERSEDED_DETAIL, activeDeferredFor, ciPreflightService, hostRefusalWords, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
 import { CI_IMAGES_PATHS, touchesGithubOnlyJobs } from "../src/services/ci-publish.js";
 import { GitHostError } from "../src/services/git-hosts.js";
 import { openMergeFixRefs, pendingPreflight } from "../src/services/review-holds.js";
@@ -679,7 +679,7 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     await h.pf.start(h.t, h.s.agent, h.s.d);
     await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
     expect(await h.rows("ci_preflight")).toEqual([]);
-    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/git fetch failed[\s\S]*Could not resolve host/) });
+    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/Could not resolve host: example\.com/) });
     expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
     expect((await h.state()).systemState).toBe("review");
     expect(h.wakes).toEqual([]);
@@ -958,13 +958,36 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     const [a] = await db.insert(agents).values({ companyId: co!.id, name: "A", role: "worker", agentKind: "claude" } as never).returning();
     const [mine] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Mine", number: 1, assigneeAgentId: a!.id, systemState: "review" } as never).returning();
     const now = Date.now();
-    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||push|${now}|GitHub refused the push` });
-    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "push", fixes: [] });
+    // BOS-4621: an older row still holds the runner's wrapper; the screens get git's own reason, not the branch and id.
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||push|${now}|GitHub refused Boss Man's git account or could not be reached (Couldn't push the merge commit to bossman-ci/00000000-0000-0000-0000-000000000000 for the git host's CI: remote: Your account is suspended.). That is the account or the host, not your code.` });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "push", fixes: [], hostWords: "Your account is suspended" });
     // A newer start means a retry is running, so it is no longer described as held.
     await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_started", passed: false, detail: a!.id, at: new Date(now + 1000) });
     expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toBeUndefined();
     await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||fix|${now + 2000}|Waits on BOS-4230, which fixes the merge check: x`, at: new Date(now + 3000) });
     expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "fix", fixes: ["BOS-4230"] });
+  });
+
+  it("BOS-4621: a refused push keeps the host's own reason through the runner wrapper and a long repository URL", async () => {
+    const h = await held();
+    const suspended =
+      "Couldn't push the merge commit to bossman-ci/00000000-0000-0000-0000-000000000000 for the git host's CI: remote: Your account is suspended. Please visit https://support.github\n" +
+      "fatal: unable to access 'https://github.com/example-organisation/example-repository.git/': The requested URL returned error: 403";
+    h.s.publish.mockRejectedValueOnce(new Error(suspended));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    expect((await activeDeferredFor(h.s.db, [h.s.ticket])).get(h.s.ticket)).toEqual({ why: "push", fixes: [], hostWords: "Your account is suspended. Please visit https://support.github" });
+    // A long repository URL: wrapper plus URL alone pass the old 300-character cut, so the reason must be picked first.
+    const unreachable =
+      "Couldn't push the merge commit to bossman-ci/00000000-0000-0000-0000-000000000000 for the git host's CI: fatal: unable to access 'https://github.com/example-organisation/with-a-very-long-repository-name-for-testing-this-connect-failure-library.git/': Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server";
+    const reason = "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server";
+    expect(hostRefusalWords(unreachable)).toBe(reason);
+    h.s.publish.mockRejectedValueOnce(new Error(unreachable));
+    const later = new Date((await h.rows("ci_preflight_deferred"))[0]!.at.getTime() + DEFER_RETRY_MS + 60_000);
+    expect(await h.pf.retryDeferred(later)).toEqual({ started: 1 });
+    await vi.waitFor(async () => expect((await h.rows("ci_preflight_deferred"))[0]!.detail).toContain(reason), { timeout: 5000 });
+    expect((await activeDeferredFor(h.s.db, [h.s.ticket])).get(h.s.ticket)).toEqual({ why: "push", fixes: [], hostWords: reason });
+    await h.s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, h.s.ticket));
   });
 
   it("activeDeferredFor drops a held row once a newer commit's pre-review check or GitHub CI has started", async () => {

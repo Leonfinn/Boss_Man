@@ -80,9 +80,9 @@ describe("ticket page wait line (BOS-3077)", () => {
   });
 
   it("a held ticket whose quick check passed says it is held for GitHub CI and what it waits on (BOS-4231)", async () => {
-    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [] } });
+    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [], hostWords: "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server" } });
     const line = await screen.findByTestId("ticket-wait-line");
-    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached/);
+    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached \(Failed to connect to github\.com port 443 after 75001 ms: Couldn't connect to server\)/);
     expect(line.textContent).toMatch(/tries it again by itself/);
     expect(line.textContent).not.toContain("queued or running");
     expect(line.textContent).toMatch(/Nothing for you to do/);
