@@ -118,8 +118,14 @@ const Status = z.object({
   // written only then: what the owner approved, and whether what really went out changes the runner ("true"/"false").
   requested_commit: z.string().optional(),
   runner_changed: z.string().optional(),
+  // BOS-5101: a re-sent request id the host had already handled ("true"): a refusal of a replay, not a real run.
+  replayed: z.string().optional(),
 });
 export type DeployStatus = z.infer<typeof Status>;
+/** BOS-5101: a refusal of a request the host had already handled (a re-sent id) says nothing about how the update ended. */
+export function isReplayRefusal(s: Pick<DeployStatus, "result" | "message"> & { replayed?: string } | null | undefined): boolean {
+  return !!s && s.result === "rejected" && (s.replayed === "true" || /already handled/i.test(s.message));
+}
 
 /** BOS-3980: plain-words outcome for each deploy result the server stores (never a raw enum code). */
 export const DIAGNOSIS_RESULT_WORDS: Record<DeployStatus["result"], string> = {
@@ -346,7 +352,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    * result" sees a refusal as before; the panel also gets the real run it did not replace (`previousRun`).
    */
   const status = async () => {
-    const [real, refused] = [await realStatus(), await refusal()];
+    const [realRaw, refusedRaw] = [await realStatus(), await refusal()];
+    // BOS-5101: a host refusal for a re-played id ("this request was already handled") is not how an update ended.
+    // Ignore it even when an older host script wrote it over status.json, so it can't hide a live update or lift a wrap-up.
+    const [real, refused] = [isReplayRefusal(realRaw) ? null : realRaw, isReplayRefusal(refusedRaw) ? null : refusedRaw];
     if (!refused) return real;
     if (!real || real.result === "running") return real ?? refused;
     return Date.parse(refused.ended || refused.started) >= Date.parse(real.ended || real.started) ? refused : real;

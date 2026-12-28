@@ -1108,22 +1108,24 @@ has "$D/outbox/status.json" '"soak_seconds": "0"' # not blue/green: no standby w
 [[ $(wc -l <"$D/outbox/history.jsonl") == 1 ]] || fail "history"
 [[ ! -s $T/hook.out ]] || fail "webhook posted on success while off"
 
-# 3. The same request id again is refused.
+# 3. The same request id again is refused. BOS-5101: a replay refusal goes to refused.json and never overwrites the last real result.
 req server "$c1" 11111111-1111-1111-1111-111111111111
 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/refused.json" "already handled"
+has "$D/outbox/refused.json" '"replayed": "true"'
+[[ $(status result) == deployed ]] || fail "a replay refusal replaced the last real result: $(cat "$D/outbox/status.json")"
 
 # 3b. A history line written with a space after the colon is still recognised.
 printf '{"id": "22222222-2222-2222-2222-222222222222", "result": "deployed"}\n' >>"$D/outbox/history.jsonl"
 req server "$c1" 22222222-2222-2222-2222-222222222222
 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/refused.json" "already handled"
 
 # 3c. A compact history line (no space) is still recognised.
 printf '{"id":"33333333-3333-3333-3333-333333333333","result":"deployed"}\n' >>"$D/outbox/history.jsonl"
 req server "$c1" 33333333-3333-3333-3333-333333333333
 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/refused.json" "already handled"
 
 # 3d. BOS-4101: history.jsonl has a size limit. Past BOSSMAN_HISTORY_MAX_BYTES (here 4000 bytes, 5 MB by default) the next entry
 # cuts it to its newest half from a whole line: the oldest entries go, the newest stay, and the cut is logged. On the old code the
@@ -1132,7 +1134,7 @@ for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "resul
 [[ $(stat -c %s "$D/outbox/history.jsonl") -gt 10000 ]] || fail "3d: the fixture history is not over the limit"
 req server "$c1" 33333333-3333-3333-3333-333333333333
 BOSSMAN_HISTORY_MAX_BYTES=4000 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/refused.json" "already handled"
 [[ $(stat -c %s "$D/outbox/history.jsonl") -le 4000 ]] || fail "3d: history.jsonl was not cut: $(stat -c %s "$D/outbox/history.jsonl") bytes"
 has "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000200"'
 hasnt "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000001"'
@@ -1152,7 +1154,7 @@ host
 # BOS-1469: the refusal is its own record and never replaces the last real result in status.json.
 [[ $(jget "$D/outbox/refused.json" result) == rejected ]] || fail "rate limit result"
 has "$D/outbox/refused.json" "only one server deploy every 10 minutes"
-has "$D/outbox/status.json" "already handled" # the step before's result is still there
+[[ $(status result) == deployed ]] || fail "the last real result was overwritten: $(cat "$D/outbox/status.json")"
 ! grep -q "only one server deploy" "$D/outbox/status.json" || fail "refusal text leaked into status.json"
 [[ $(calls) == 1 ]] || fail "deploy ran despite the rate limit"
 has "$T/hook.out" '"result": "rejected"'

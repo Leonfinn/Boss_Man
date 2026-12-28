@@ -3158,7 +3158,10 @@ main() {
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
+  # BOS-5101: a refused replay is a refusal, not a real run: it goes to refused.json and never overwrites the last result.
   if [[ -s $OUTBOX/history.jsonl ]] && grep -qE "\"id\":[[:space:]]*\"$REQ_ID\"" "$OUTBOX/history.jsonl"; then
+    REFUSAL=1
+    REQ_KV=(replayed="true")
     finish rejected "Rejected: this request was already handled."
   fi
 
