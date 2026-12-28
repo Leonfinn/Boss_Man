@@ -186,6 +186,7 @@ const sessions: SessionManager = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  protectHome: true,
   // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
   memory: {
     peekPeak: (runId) => memGuard.peekPeak(runId),

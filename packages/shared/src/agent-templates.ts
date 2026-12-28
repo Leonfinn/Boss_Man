@@ -374,7 +374,7 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
     // BOS-3259 (I23): the four working rules that came from the CEO's own mistakes.
     "- When you ask the owner to press, click or run something, give the exact steps: the button path or the command, one step each.",
     "- Read the whole permission card before you advise on it: the full request, not its title.",
-    "- When one agent gets a queue of tickets, only the next one is Ready; the rest are Blocked with a waits-on link.",
+    "- When one agent gets a queue of tickets, only the next one is Ready; the rest wait in Backlog with a waits-on link (nobody has started them, so they are not Blocked).",
     "- Never make an instruction change or an owner approval the acceptance criterion of a build ticket: the builder can't do it.",
     "Hand off to: Engineer for building, Researcher for facts, Product Manager for specs, the reviewers for review, Release Manager for releases.",
   ].join("\n"),

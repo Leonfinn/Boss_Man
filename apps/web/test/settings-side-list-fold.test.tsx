@@ -3,7 +3,7 @@
 // it only on a short window). The old one-page address lands on Updates, so "Server and runner" is the current group.
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Settings, settingsRedirect } from "../src/pages/Settings";
+import { Settings, SETTINGS_PAGES, settingsRedirect } from "../src/pages/Settings";
 
 afterEach(() => {
   cleanup();
@@ -35,6 +35,6 @@ describe("Settings side list groups", () => {
     const c = menu(undefined);
     expect(c.querySelectorAll(".set-group-fold")).toHaveLength(0);
     expect(c.querySelectorAll(".set-group-current")).toHaveLength(0);
-    expect(c.querySelectorAll(".set-nav li")).toHaveLength(17);
+    expect(c.querySelectorAll(".set-nav li")).toHaveLength(SETTINGS_PAGES.length);
   });
 });
