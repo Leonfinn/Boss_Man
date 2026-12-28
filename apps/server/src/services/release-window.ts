@@ -315,6 +315,17 @@ export function windowCloses(w: ReleaseWindowOpen): string {
   return `closes when a Release run releases or is refused, or at ${hhmm(w.closesBy)}`;
 }
 
+/** The closing sentence that follows `windowWhy` on the Merges tab (BOS-4881): never repeats the half-made release opening and always reads as its own sentence. */
+export function windowClosesSentence(w: ReleaseWindowOpen): string {
+  const at = hhmm(w.closesBy);
+  if (w.halfMade) {
+    const going = w.runGoing ? "A Release run is going now. " : "";
+    return `${going}It closes when a Release run finishes the release, or at ${at}.`;
+  }
+  if (w.runGoing) return `It closes when the Release run going now releases or is refused, or at ${at}.`;
+  return `It closes when a Release run releases or is refused, or at ${at}.`;
+}
+
 /** Why it is open, for the Merges tab and server_status. */
 export function windowWhy(w: ReleaseWindowOpen): string {
   if (w.halfMade) {
@@ -357,7 +368,7 @@ export async function companyReleaseWindows(db: Db, companyId: string, now: Date
   const out = [];
   for (const p of rows) {
     const w = await openReleaseWindow(db, p.id, now);
-    if (w) out.push({ projectId: p.id, project: p.name, record: w.record, openedAt: w.openedAt, closesBy: w.closesBy, label: windowLabel(w), closes: windowCloses(w), why: windowWhy(w) });
+    if (w) out.push({ projectId: p.id, project: p.name, record: w.record, openedAt: w.openedAt, closesBy: w.closesBy, label: windowLabel(w), closes: windowClosesSentence(w), why: windowWhy(w) });
   }
   return out;
 }
