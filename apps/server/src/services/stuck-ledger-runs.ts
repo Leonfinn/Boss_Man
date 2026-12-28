@@ -154,6 +154,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     actByMin: 30,
     graceMin: 5,
     source: "table",
+    closesWhen: "a run has started on the ticket, or the ticket has left Ready and In progress or waits on another ticket",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
@@ -190,6 +191,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     actByMin: 30,
     graceMin: 5,
     source: "table",
+    closesWhen: "something is booked next for the ticket (a new run, a schedule_check or a queued check), or it has left In progress or been handed to someone else",
     async met(db, row) {
       const ref = row.subjectRef as RunRef;
       const [run] = UUID.test(row.subject) ? await db.select().from(runs).where(eq(runs.id, row.subject)) : [];
@@ -241,6 +243,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     actByMin: 30,
     graceMin: 3,
     source: "table",
+    closesWhen: "a run has started on the ticket, or the ticket has left Ready",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
@@ -274,6 +277,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     dueAfterMin: 15,
     actByMin: 30,
     source: "table",
+    closesWhen: "the held wake has started or its hold is lifted",
     async met(db, row) {
       const [w] = UUID.test(row.subject) ? await db.select().from(wakes).where(eq(wakes.id, row.subject)) : [];
       if (!w) return "that wake is gone";
@@ -438,6 +442,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     dueAfterMin: 15,
     actByMin: 30,
     source: "table",
+    closesWhen: "the agent the answer woke has started a run (or, where the alert says no result has reached the owner's chat, once that agent has told the owner the result there), or the ticket is in Watching or Done",
     async met(db, row) {
       const ref = row.subjectRef as Partial<AnswerRef>;
       const [d] = UUID.test(row.subject) ? await db.select().from(decisions).where(eq(decisions.id, row.subject)) : [];
