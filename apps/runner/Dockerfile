@@ -12,7 +12,7 @@
 # OpenCode (MIT) is the official opencode-ai npm package, unmodified, run as `opencode acp`.
 # Updates inside the container are off: new versions arrive by rebuilding (R9), e.g. weekly,
 # with scripts/update-runner.sh, which promotes a build only once its canary passes (R52):
-#   docker run --rm --network none boss-man-runner:candidate node_modules/.bin/tsx src/canary-main.ts
+#   docker run --rm --network none boss-man-runner:candidate node --disable-sigusr1 --import tsx src/canary-main.ts
 #
 # Optional build secret "extra_ca": a CA bundle for networks with a TLS-inspecting proxy.
 FROM node:22-bookworm-slim
@@ -102,6 +102,11 @@ RUN --mount=type=secret,id=extra_ca,required=false \
 # Docker copies a path's ownership into a fresh named volume only when the path exists in the image, so
 # without this a new volume mounts root-owned and the installer (uid 1000) can't create its folder in it.
 RUN mkdir -p /opt/bossman-claude && chown node:node /opt/bossman-claude
+# BOS-4417: root-owned managed policy locks for Claude Code and Codex so an agent (running as node)
+# cannot relax permission checks, enable hooks or start login shells mid-run or across runs.
+RUN mkdir -p /etc/claude-code /etc/codex && chmod 0755 /etc/claude-code /etc/codex
+COPY --chown=root:root --chmod=0644 apps/runner/managed-policy/claude-managed-settings.json /etc/claude-code/managed-settings.json
+COPY --chown=root:root --chmod=0644 apps/runner/managed-policy/codex-requirements.toml /etc/codex/requirements.toml
 # The container is the sandbox (agents already run shell commands in it); Chromium's own sandbox
 # needs privileges the runner doesn't have. Both are ignored when the add-on isn't installed.
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \
@@ -225,4 +230,6 @@ ENV NODE_ENV=production BOSSMAN_IMAGE_VERSION=${BOSSMAN_IMAGE_VERSION} BOSSMAN_I
 # Healthy while the runner holds a live connection to the server.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
   CMD test -f /home/node/runner-data/connected && test $(( $(date +%s) - $(stat -c %Y /home/node/runner-data/connected) )) -lt 90
-CMD ["node_modules/.bin/tsx", "src/main.ts"]
+# BOS-4628: one Node process with --disable-sigusr1 (never the tsx CLI wrapper, which is a second Node without
+# the switch, and never NODE_OPTIONS, which check jobs and a project's older Node would inherit).
+CMD ["node", "--disable-sigusr1", "--import", "tsx", "src/main.ts"]

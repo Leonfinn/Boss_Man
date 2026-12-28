@@ -248,6 +248,14 @@ sections:
 reads: 
   - /api/companies/:id/recommended-setup
 
+## #/settings/<company>/delete
+sections: 
+  - Delete a company
+  - Deleting … didn't finish
+  - Deleting ……
+reads: 
+  - /api/company-deletes
+
 ## #/settings/<company>/devices
 sections: 
   - Private details to block
@@ -278,6 +286,7 @@ reads:
   - /api/budgets
   - /api/companies/:id/projects
   - /api/funding-sources
+  - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status
   - /api/projects/:id/spend
   - /api/secrets

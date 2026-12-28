@@ -7,7 +7,6 @@
     "apps/runner/test/opencode.test.ts": 1,
     "apps/runner/test/review-concurrent.test.ts": 1,
     "apps/runner/test/session-manager.test.ts": 2,
-    "apps/runner/test/stop.test.ts": 1,
     "apps/server/test/background.test.ts": 5,
     "apps/server/test/chapters.test.ts": 1,
     "apps/server/test/chat-trace-route.test.ts": 1,

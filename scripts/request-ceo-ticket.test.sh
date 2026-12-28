@@ -25,9 +25,9 @@ set -e
 [ "$status" -ne 0 ] || fail "the hook should exit non-zero so the agent notices: status $status"
 lines="$(printf '%s\n' "$out" | grep -c . || true)"
 [ "$lines" -eq 1 ] || fail "the hook should print one line, got $lines: $out"
-printf '%s\n' "$out" | grep -q '^RAISE-CEO-TICKET: ' || fail "the line should start RAISE-CEO-TICKET: $out"
-printf '%s\n' "$out" | grep -qF 'HTTP 403' || fail "the reason is not in the line: $out"
-printf '%s\n' "$out" | grep -qi 'create_ticket' || fail "the line should say how to report it (create_ticket): $out"
+grep -q '^RAISE-CEO-TICKET: ' <<<"$out" || fail "the line should start RAISE-CEO-TICKET: $out"
+grep -qF 'HTTP 403' <<<"$out" || fail "the reason is not in the line: $out"
+grep -qi 'create_ticket' <<<"$out" || fail "the line should say how to report it (create_ticket): $out"
 grep -qF 'HTTP 403' "$t/err" || fail "the same line should be on stderr too: $(cat "$t/err")"
 [ -e "$t/called" ] && fail "the hook must not call curl or node: $(cat "$t/called")"
 
@@ -36,7 +36,7 @@ set +e
 out="$(env -u INDEXNOW_FAILURE "$s" 2>&1)"; status=$?
 set -e
 [ "$status" -eq 0 ] || fail "no reason should exit 0: status $status"
-printf '%s\n' "$out" | grep -q 'RAISE-CEO-TICKET' && fail "no reason should print no request: $out"
+grep -q 'RAISE-CEO-TICKET' <<<"$out" && fail "no reason should print no request: $out"
 [ -e "$t/called" ] && fail "the hook must not call curl or node: $(cat "$t/called")"
 
 # 3. The hook is written for `sh` (no bash-only syntax), so the shell the publish step supplies runs it cleanly.

@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, decisions, ticketDependencies, ticketMessages, tickets, wakes, reviewRequests } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { blockedSplit } from "../src/services/go-live-note.js";
-import { OVERLAP_HOLD_KIND, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
+import { attributeLegacyHoldLinks, OVERLAP_HOLD_KIND, releaseLeftOverlapHolds, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 import { returnHeldToReview } from "../src/services/overlap-return.js";
 import { restoreNoReviewerCard } from "../src/services/signoff.js";
 import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
@@ -165,7 +165,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
 });
 
 describe("tickets an older server held in Blocked move to Review with their hold kept (BOS-3884)", () => {
-  /** What the hold wrote before this change: Blocked, a waits-on link, an overlap_hold row. */
+  /** What the hold wrote before this change: Blocked, a waits-on link with no maker recorded, an overlap_hold row. */
   const heldTheOldWay = async (blocker: string, over: Partial<typeof tickets.$inferInsert> = {}) => {
     const b = await mk("Held the old way", { systemState: "blocked", diffFiles: DEPLOYER, stateNote: "Held before review: waits for APP-1 to merge (same files). Its reviews open after that.", ...over });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: blocker, until: "merged" });
@@ -292,5 +292,129 @@ describe("tickets an older server held in Blocked move to Review with their hold
     expect(await unblocked(b.id)).toHaveLength(1);
     const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
     expect(notes.some((n) => n.text.startsWith("Held before review"))).toBe(true);
+  });
+});
+
+describe("BOS-4383: links made before the origin column (upgrade, restart and blue/green swap)", () => {
+  it("the attribution step stamps old hold and remerge links from their hold rows, and leaves later hand links and unrelated links null", async () => {
+    const t0 = new Date(Date.now() - 3_600_000);
+    const t1 = new Date(Date.now() - 60_000);
+    const old = async (title: string) => mk(title, { systemState: "blocked", diffFiles: DEPLOYER });
+    const a1 = await old("A old hold");
+    const b1 = await old("B old hold");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b1.id, blockerTicketId: a1.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b1.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a1.id], files: DEPLOYER }, at: t0 });
+    const a2 = await old("A old remerge");
+    const b2 = await old("B old remerge");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b2.id, blockerTicketId: a2.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b2.id, kind: OVERLAP_HOLD_KIND, summary: "Waits for urgent ticket", detail: { blockerIds: [a2.id], files: DEPLOYER, yieldTo: true, remerge: true }, at: t0 });
+    const a3 = await old("A later hand link");
+    const b3 = await old("B later hand link");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b3.id, blockerTicketId: a3.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b3.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a3.id], files: DEPLOYER }, at: t0 });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b3.id, kind: "dependency", summary: `Now waits on ticket ${a3.id} until it is merged`, at: t1 });
+    const a4 = await old("A later hand update");
+    const b4 = await old("B later hand update");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b4.id, blockerTicketId: a4.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b4.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a4.id], files: DEPLOYER }, at: t0 });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b4.id, kind: "dependency", summary: `Waits on ticket ${a4.id} until it is done`, at: t1 });
+    const a5 = await old("A manual only");
+    const b5 = await old("B manual only");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b5.id, blockerTicketId: a5.id, until: "merged" });
+
+    await attributeLegacyHoldLinks(ctx.db);
+
+    const origin = async (id: string) => (await ctx.db.select({ origin: ticketDependencies.origin }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, id)))[0]!.origin;
+    expect(await origin(b1.id)).toBe("overlap_hold");
+    expect(await origin(b2.id)).toBe("remerge_hold");
+    expect(await origin(b3.id)).toBeNull();
+    expect(await origin(b4.id)).toBeNull();
+    expect(await origin(b5.id)).toBeNull();
+  });
+
+  it("takes the label from the newest hold row for the pair, so an old remerge yield does not relabel a live same-files hold", async () => {
+    const a = await mk("Approved A newest hold", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B newest hold", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
+    // Rewrite the link as an old server wrote it (no maker), and add an older clash-remerge yield row for the same pair.
+    await ctx.db.update(ticketDependencies).set({ origin: null, createdAt: null }).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.insert(activity).values({
+      companyId: ctx.co.company.id,
+      ticketId: b.id,
+      kind: OVERLAP_HOLD_KIND,
+      summary: "Waits for APP-1 to land first (sent back for a clash, keeps its place)",
+      detail: { blockerIds: [a.id], files: DEPLOYER, yieldTo: true, remerge: true },
+      at: new Date(Date.now() - 24 * 3_600_000),
+    });
+
+    await attributeLegacyHoldLinks(ctx.db);
+
+    expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
+    expect(await settleHeldBeforeReview(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toEqual({ moved: 0, released: 0 });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+  });
+
+  it("an old-format hold in Review stays held after the upgrade while the ticket ahead is still approved, and releases when it leaves", async () => {
+    const a = await mk("Approved A old hold", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B old hold", { diffFiles: DEPLOYER, reviewHeldAt: new Date(), stateNote: `Held: clashes with APP-1 in ${DEPLOYER[0]}. It stays in Review; its reviews open after APP-1 merges.` });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a.id], files: DEPLOYER } });
+    await attributeLegacyHoldLinks(ctx.db);
+    expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
+
+    // The first sweep must not read the old hold as lifted while A is still approved and ahead.
+    expect(await settleHeldBeforeReview(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toEqual({ moved: 0, released: 0 });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await reviews(b.id)).toEqual([]);
+
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
+    expect(await links(b.id)).toEqual([]);
+    expect((await row(b.id)).systemState).toBe("ready");
+  });
+
+  it("an old-format hold parked in Blocked is released when the ticket ahead is sent back", async () => {
+    const a = await mk("Approved A old parked", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Parked B old hold", { systemState: "blocked", diffFiles: DEPLOYER });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a.id], files: DEPLOYER } });
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+
+    await ctx.sweeps.run();
+
+    expect(await links(b.id)).toEqual([]);
+    expect((await row(b.id)).systemState).toBe("ready");
+    const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
+    expect(notes.some((n) => n.text.includes("left the merge line without merging"))).toBe(true);
+  });
+
+  it("a server restart partway through an old-format hold keeps it held while the clash stands, then releases it on merge", async () => {
+    const a = await mk("Approved A across restart", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B across restart", { diffFiles: DEPLOYER, reviewHeldAt: new Date(), stateNote: "Held before review: waits for APP-1 to merge (same files). Its reviews open after that." });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a.id], files: DEPLOYER } });
+
+    // Restart on the same database: the new server's first sweep attributes the old link before releasing anything.
+    await ctx.app.close();
+    const rebuilt = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    ctx = { ...ctx, ...rebuilt, db: ctx.db };
+    await ctx.sweeps.run();
+    expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await reviews(b.id)).toEqual([]);
+    expect(await unblocked(b.id)).toEqual([]);
+
+    await merge(a.id, "abc1234");
+    expect((await row(b.id)).systemState).toBe("ready");
+    expect(await unblocked(b.id)).toHaveLength(1);
   });
 });

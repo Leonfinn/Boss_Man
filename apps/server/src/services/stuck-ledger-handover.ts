@@ -90,6 +90,7 @@ export const HANDOVER_RULES: Record<HandoverKind, ExpectRule> = {
     dueAfterMin: 30,
     actByMin: 30,
     source: "table",
+    closesWhen: "a run has started on the ticket after its re-check date, the ticket has moved, or that date is changed or cleared",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
@@ -116,6 +117,7 @@ export const HANDOVER_RULES: Record<HandoverKind, ExpectRule> = {
     dueAfterMin: 120,
     actByMin: 30,
     source: "table",
+    closesWhen: "the review's verdict is given or the ticket has left Review (a run alone does not close it)",
     async met(db, row) {
       const ref = row.subjectRef as Partial<ReviewRef>;
       const [req] = /^[0-9a-f-]{36}$/i.test(row.subject) ? await db.select().from(reviewRequests).where(eq(reviewRequests.id, row.subject)) : [];
@@ -152,6 +154,7 @@ export const HANDOVER_RULES: Record<HandoverKind, ExpectRule> = {
     dueAfterMin: 10,
     actByMin: 30,
     source: "table",
+    closesWhen: "the ticket is back in Review or has merged, a reviewer has sent it back for changes since the sign-off, or the owner has answered again (a run alone does not close it)",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
@@ -189,6 +192,7 @@ export const HANDOVER_RULES: Record<HandoverKind, ExpectRule> = {
     dueAfterMin: 5,
     actByMin: 30,
     source: "table",
+    closesWhen: "the ticket is back in Review or has merged, has a waits-on link, or a reviewer has asked for changes since the move",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);

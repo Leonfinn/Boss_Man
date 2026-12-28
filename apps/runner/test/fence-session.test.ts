@@ -2,7 +2,7 @@
 // not asked to be fenced starts exactly as before.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -124,8 +124,11 @@ describe.skipIf(!live)("a fenced run", () => {
       CODEX_HOME: path.join(r.home, ".codex"),
       XDG_CACHE_HOME: path.join(r.home, ".cache"),
       CHECK_ALL_LOCK: path.join(r.coordDir, "queue", "check-all"),
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "gc.auto",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_COUNT: "5",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_KEY_4: "gc.auto",
     });
     expect(r.reach.env.npm_config_store_dir).toBe(r.sharedStore);
     // The shared store (BOS-568) is the one writable place outside HOME, so installs don't make a new store per run.
@@ -213,7 +216,7 @@ describe("a run that isn't asked to be fenced", () => {
     const r = await reachRun({ runnerLevel: live ? level : "full" });
     // Today's reach: the agent can change another ticket's file and read other agents' transcripts.
     expect(r.reach).toMatchObject({ wroteInside: true, wroteOutside: true, readSharedClaude: true });
-    expect(r.reach.env).toMatchObject({ HOME: r.sharedHome, TMPDIR: process.env.TMPDIR ?? null, CLAUDE_CONFIG_DIR: path.join(r.sharedHome, ".claude"), CODEX_HOME: null, npm_config_store_dir: null, GIT_CONFIG_COUNT: null });
+    expect(r.reach.env).toMatchObject({ HOME: r.sharedHome, TMPDIR: process.env.TMPDIR ?? null, CLAUDE_CONFIG_DIR: path.join(r.sharedHome, ".claude"), CODEX_HOME: null, npm_config_store_dir: null, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "4", GIT_CONFIG_KEY_0: "core.hooksPath" });
     // The check queue's folder is the one change every session gets, so fenced and unfenced checks take turns.
     expect(r.reach.env.CHECK_ALL_LOCK).toBe(path.join(r.coordDir, "queue", "check-all"));
     expect(r.events.find((e) => e.type === "run.started")).not.toHaveProperty("fenced");
@@ -296,7 +299,8 @@ describe.skipIf(!live)("the shared memory link", () => {
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
-  it("refuses to start when the agent turned a harness folder into a link", async () => {
+  // BOS-4417: it used to refuse, so one planted link stopped every later run of that agent.
+  it("starts with a real folder where the agent left a link, and writes nothing through it", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-fence-link-"));
     const agentsRoot = path.join(root, "agents");
     const agentId = randomUUID();
@@ -317,7 +321,8 @@ describe.skipIf(!live)("the shared memory link", () => {
     });
     manager.handle({ type: "run.start", runId: randomUUID(), agentId, agentKind: "claude", model: null, fundingSourceId: null, cwd: path.join(root, "work"), prompt: "probe", mcpToken: "t", fence: true });
     await ended;
-    expect((events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^This run didn't start because the agent's private folder couldn't be prepared\. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help\. Details: \.cache /);
+    expect(events.find((e) => e.type === "run.ended")).toMatchObject({ error: null });
+    expect(lstatSync(path.join(agentsRoot, agentId, ".cache")).isDirectory()).toBe(true);
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
