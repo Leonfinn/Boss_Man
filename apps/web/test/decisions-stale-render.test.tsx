@@ -69,7 +69,7 @@ const base: Decision = {
   context: { type: "question" },
 };
 const title = "Rework the footer so that every link in it still fits on the smallest phone we sell".slice(0, 80);
-const LONG = `BOS-1201 "${title}" is now in review; BOS-1202 "${title}" was moved to Backlog; BOS-1203 "${"x".repeat(80)}" is back in progress; and 2 more.`;
+const LONG = `BOS-1201 "${title}" is now in review; BOS-1202 "${title}" was moved to Backlog; BOS-1203 "${"x".repeat(80)}" is now in progress; and 2 more.`;
 const changed: Decision = { ...base, id: "changed", question: "Should the footer be blue?", staleReason: LONG };
 // Cards whose ticket is back with an agent: folded under "With team, nothing to do yet".
 const waiting: Decision[] = [

@@ -105,10 +105,22 @@ describe("open cards whose facts have changed (BOS-5038)", () => {
     // Sent back after the run: that is news to the card.
     await c.move(t.id, "in_progress", 20);
     await c.sweeps.run();
-    expect((await c.shown(d.id)).staleReason).toMatch(/is back in progress\.$/);
+    expect((await c.shown(d.id)).staleReason).toMatch(/is now in progress\.$/);
   });
 
-  it("reads only the live runs and the day before the card, so an agent's old run history never adds to the sweep", async () => {
+  it("words a ticket taken out of Backlog by where it is now: Ready is not in progress", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Fix the footer", "backlog");
+    const d = await c.card(t.id, "Should the footer be blue?");
+    await c.move(t.id, "ready", 20);
+    await c.sweeps.run();
+    expect((await c.shown(d.id)).staleReason).toMatch(/"Fix the footer" was moved to Ready\.$/);
+    await c.move(t.id, "in_progress", 30);
+    await c.sweeps.run();
+    expect((await c.shown(d.id)).staleReason).toMatch(/"Fix the footer" is now in progress\.$/);
+  });
+
+  it("finds the run that raised the card however many days it lasted, live or over", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Fix the footer");
     const d = await c.card(t.id, "Should the footer be blue?");
@@ -118,10 +130,13 @@ describe("open cards whose facts have changed (BOS-5038)", () => {
     // Still going: however long ago it started, the card waits for it. The card pass alone, since the full sweep would end a run this old.
     await markStaleCards(c.db);
     expect((await c.shown(d.id)).staleReason).toBeNull();
-    // Over: a run that began days before the card is outside the read, so the card counts from its own time.
+    // Over: the move it made before it ended is still its own work, not news to its card.
     await c.db.update(runs).set({ status: "ended", endedAt: c.at(15) } as Partial<typeof runs.$inferInsert>).where(eq(runs.id, old!.id));
     await c.sweeps.run();
-    expect((await c.shown(d.id)).staleReason).toMatch(/is now in review\.$/);
+    expect((await c.shown(d.id)).staleReason).toBeNull();
+    await c.move(t.id, "backlog", 20);
+    await c.sweeps.run();
+    expect((await c.shown(d.id)).staleReason).toMatch(/was moved to Backlog\.$/);
   });
 
   it("marks a card the team still holds, on the page's team list too", async () => {
