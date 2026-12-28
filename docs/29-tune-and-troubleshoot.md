@@ -200,7 +200,7 @@ Run the first command again: it should print nothing.
 
 ## Memory limits
 
-Every container Boss Man starts has a memory limit and a kill priority, so one runaway container (a headless browser, say) can't use up the whole host's memory. They are set in `.env`. All of these are optional; the defaults are below.
+Every container Boss Man starts has a memory limit and a kill priority, so one runaway container (a headless browser, say) can't use up the whole host's memory. They are set in `.env`. All of these are optional; the defaults are below. A host with memory limits turned off, such as 64-bit Raspberry Pi OS, applies none of them: see [64-bit Raspberry Pi OS](35-install-from-images.md#64-bit-raspberry-pi-os).
 
 | Setting in `.env` | What it limits | Default |
 | --- | --- | --- |

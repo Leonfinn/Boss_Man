@@ -50,12 +50,26 @@ The last line lets you run Docker without `sudo`; it takes effect at your next l
 
 | | Platform |
 |---|---|
-| **Supported** | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
+| **Supported** | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer with Landlock. Kernel 6.12 or newer gives the full agent fence. |
+| **Installs, protections missing** | **64-bit Raspberry Pi OS**: no agent fence and no memory limits ([below](#64-bit-raspberry-pi-os)). |
 | **Preview** | Docker Desktop 4.60 or newer on macOS and Windows. **Apple silicon Mac: preview, fence and guard proven** (Docker Desktop 4.99, tested on a real Mac on 29 Nov 2026). Intel Mac and Windows: expected to work, not yet proven. Expect rough edges. Docker Desktop's Enhanced Container Isolation must be off, or the Boss Man images allowed. |
 | **Preview, not yet confirmed on a real host** | **Proxmox LXC container** (BOS-3691: with Nesting and keyctl turned on, and only with the network guard on "enforce"; a virtual machine is still the better choice, see [docs/32-proxmox.md](32-proxmox.md)) and **TrueNAS SCALE 24.10 or newer** (installed as an app from its Apps screen with Install via YAML, as [TrueNAS SCALE](#truenas-scale) below says; the one command is a preview there). |
-| **Not yet** | Podman, rootless Docker, Docker Desktop before 4.60, and **32-bit ARM** (Raspberry Pi OS 32-bit; use a 64-bit OS). |
+| **Not yet** | Podman, rootless Docker, Docker Desktop before 4.60, and **32-bit ARM** (Raspberry Pi OS 32-bit). |
 
 On a setup that is not in the first list, Boss Man still refuses to run agents unless the network guard and the agent fence are proven on that machine, or you choose otherwise in Settings → Server and runner.
+
+To check a machine before installing: `cat /sys/kernel/security/lsm` must list `landlock`, and `docker info --format '{{.MemoryLimit}}'` must print `true`. The kernel version alone does not show either.
+
+#### 64-bit Raspberry Pi OS
+
+Seen on a Raspberry Pi 4 (Debian 13, Raspberry Pi kernel 6.18, Docker 29.10.2), 26 and 28 December 2026. The install starts.
+
+- **Fence: none.** The kernel has `CONFIG_SECURITY_LANDLOCK` unset (`landlock.pl --probe` gives `ENOSYS`), so agent work is held until the owner chooses on **Decisions** to keep agents stopped or run them without the fence.
+- **Memory limits: none.** The boot line has `cgroup_disable=memory`. Docker then discards every container's memory limit (`HostConfig.Memory` reads 0): the runners', and each `mem_limit` in the compose files. The kill priority (`oom_score_adj`) does not depend on it and still applies.
+- **What Boss Man's own guards do without a limit:** the runner reads no limit, so the per-agent memory stop is at its 12 GB default and cannot act on a smaller machine (`BOSSMAN_AGENT_MEMORY`, [docs/29](29-tune-and-troubleshoot.md#memory-limits), sets it; not tried on such a host), the "runner is nearly full" stop and the runner's out-of-memory alert have nothing to read, and check threads are not capped by memory. Read in the code, not run out of memory on the Pi.
+- **Up to 0.1.0-beta.7** the server also replaces the runner about every 10 minutes on such a host, because it reads "no limit" as the wrong size. BOS-5070 changes that.
+
+Not tried: another system on a Pi, a kernel with Landlock, or turning the memory controller on.
 
 ## Install with one command
 

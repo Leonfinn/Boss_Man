@@ -95,12 +95,13 @@ Your choice is kept for this machine. A new machine or kernel asks again.
 
 ## Which machines give the full fence
 
-Both locks need Linux. The agent fence needs a Linux kernel that has a feature called Landlock, which limits what files a program can touch (version 5.19 or newer). A kernel of 6.12 or newer gives the full fence. On older kernels, one run can still send signals to another run's programs, and some kernels also miss a few file limits.
+Both locks need Linux. The agent fence needs a Linux kernel that has a feature called Landlock, which limits what files a program can touch (version 5.19 or newer). A kernel of 6.12 or newer gives the full fence. On older kernels, one run can still send signals to another run's programs, and some kernels also miss a few file limits. A new enough version number is not enough on its own, because some systems are built without Landlock.
 
 | Machine | Agent fence | Network guard |
 |---|---|---|
-| 64-bit Linux, on a VM or on bare metal, kernel 6.12 or newer | full | yes |
-| 64-bit Linux, kernel 5.19 to 6.11 | partly | yes |
+| 64-bit Linux, on a VM or on bare metal, kernel 6.12 or newer with Landlock | full | yes |
+| 64-bit Linux, kernel 5.19 to 6.11 with Landlock | partly | yes |
+| 64-bit Raspberry Pi OS ([see below](#64-bit-raspberry-pi-os)) | none | not checked yet |
 | TrueNAS SCALE, or a Proxmox virtual machine | if its kernel has it (see above) | yes |
 | Docker Desktop on a Mac with Apple silicon (preview) | yes | not proven yet |
 | Docker Desktop on Windows (preview) | not tested yet | not proven yet |
@@ -108,6 +109,31 @@ Both locks need Linux. The agent fence needs a Linux kernel that has a feature c
 | 32-bit ARM, Podman, rootless Docker | not supported yet | not supported yet |
 
 To check your own machine, look at **Settings → Permissions → Agent fence** after the runner has started. For the full platform list, see [Which platforms work](/guides/install-boss-man#which-platforms-work).
+
+### Check a machine before you install
+
+Run this in a terminal on the machine:
+
+```
+cat /sys/kernel/security/lsm
+```
+
+The list it prints must include `landlock`. Once Docker is installed, run this too:
+
+```
+docker info --format '{{.MemoryLimit}}'
+```
+
+It must print `true`. If it prints `false`, the memory limits Boss Man sets do not apply on this machine.
+
+### 64-bit Raspberry Pi OS
+
+This was seen on a Raspberry Pi 4 with Debian 13 and the Raspberry Pi kernel 6.18, on 26 December 2026. Boss Man installs and starts there, but two protections are missing.
+
+- **No agent fence.** The kernel is new enough, but it is built without Landlock. Boss Man holds agent work until you choose on **Decisions**: keep agents stopped, or run them without the fence. Without the fence an agent can read the runner's key and your company's git login.
+- **No memory limits.** The system starts with them turned off, so Docker ignores every memory limit Boss Man sets. An agent or a check can use all the machine's memory, and then an agent or Boss Man itself may stop. Boss Man's own stop for one agent that uses too much memory is set at 12 GB when there is no limit, so it does not act on a machine with less memory than that.
+
+For the fence and the limits, use a machine that passes both checks above. We have not tried another system on a Raspberry Pi, or a way to turn these two on.
 
 ## What the locks don't cover
 

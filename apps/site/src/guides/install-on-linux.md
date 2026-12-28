@@ -21,7 +21,7 @@ A terminal is a window where you paste a command and press Enter. To paste, righ
 - **A machine with a screen.** Open its Terminal app.
 - **From your laptop.** Open Terminal (macOS) or PowerShell (Windows). Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then type its password.
 
-Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence.
+Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence. Then type `cat /sys/kernel/security/lsm`. The list it prints should include `landlock`. 64-bit Raspberry Pi OS does not have it: read [what you get on a Raspberry Pi](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os) before you go on.
 
 ### 2. Install Docker
 

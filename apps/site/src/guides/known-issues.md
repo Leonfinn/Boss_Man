@@ -23,7 +23,7 @@ Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and cha
 
 **What you see:** if the machine runs short of memory, everything on it slows down, and Boss Man may restart.
 
-**What Boss Man already does:** each runner has its own memory limit, and runners are the first thing stopped if the machine runs out, never the server or the database. An agent run that uses too much memory is stopped on its own, and its work is picked up again on the next run.
+**What Boss Man already does:** each runner has its own memory limit, and runners are the first thing stopped if the machine runs out, never the server or the database. An agent run that uses too much memory is stopped on its own, and its work is picked up again on the next run. None of the limits apply on a system that has memory limits turned off, such as [64-bit Raspberry Pi OS](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os).
 
 **Who it affects:** anyone running Boss Man on a machine with little spare memory, or next to other programs.
 
