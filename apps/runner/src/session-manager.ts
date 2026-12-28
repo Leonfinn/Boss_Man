@@ -1543,7 +1543,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.instructionFiles(command.projectId, command.target, command.max, command.withContent ?? false, secrets))
+          .then((secrets) => ws.instructionFiles(command.projectId, command.target, command.max, command.withContent ?? false, secrets, { repoUrl: command.repoUrl, fetch: command.fetch }))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),

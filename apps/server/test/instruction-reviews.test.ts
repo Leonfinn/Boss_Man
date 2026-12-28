@@ -2,16 +2,17 @@
 // listed and read by the Security Reviewer before agents load them, and the owner answers one card (Allow / Block).
 // Each test drives the real app with a stand-in runner that answers workspace.instructionFiles from a model of main.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { strToU8, zipSync } from "fflate";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, isInstructionFile, type InstructionFilesResult, type MainLogResult, type RunnerCommand } from "@boss-man/shared";
+import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, isInstructionFile, sortInstructionFiles, SYSTEM_STATES, type InstructionFilesResult, type MainLogResult, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { bundleHashOf, instructionReviewsService, reviewBody, stateKey } from "../src/services/instruction-reviews.js";
+import { bundleHashOf, CUTOFF_KEY, instructionReviewsService, quotePath, reviewBody, stateKey } from "../src/services/instruction-reviews.js";
 import { gateMergeMessage } from "../src/services/missed-merges.js";
 import { instructionsUnholdable } from "../src/services/scheduler.js";
 import { recordTicketMerge } from "../src/services/ticket-merges.js";
@@ -66,10 +67,14 @@ async function setup(opts: { features?: string[]; reviewer?: boolean } = {}) {
       if (c.type === "run.start") starts.push(c);
       if (c.type === "workspace.instructionFiles") {
         asks.push(c);
-        const files = Object.entries(main.files)
-          .filter(([p]) => isInstructionFile(p))
-          .sort(([a], [b]) => (a < b ? -1 : 1))
-          .map(([path, text]) => ({ path, mode: "100644", blob: sha1(text), size: Buffer.byteLength(text), ...(c.withContent ? { content: Buffer.from(text).toString("base64") } : {}) }));
+        const files = sortInstructionFiles(
+          Object.entries(main.files)
+            .filter(([p]) => isInstructionFile(p))
+            .map(([path, text]) => ({ path, mode: "100644", blob: sha1(text), size: Buffer.byteLength(text) })),
+        ).map((f, idx) => ({
+          ...f,
+          ...(c.withContent && idx < INSTRUCTION_MAX_FILES && f.size <= INSTRUCTION_FILE_MAX_BYTES ? { content: Buffer.from(main.files[f.path]!).toString("base64") } : {}),
+        }));
         const data: InstructionFilesResult = { head: main.head, files, commits: main.commits };
         queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
       }
@@ -98,7 +103,19 @@ async function setup(opts: { features?: string[]; reviewer?: boolean } = {}) {
   const connect = async (projectId = project.id) => {
     expect((await req("PATCH", `/api/projects/${projectId}`, { repoUrl: "https://github.com/example/customer-app.git" })).statusCode).toBe(200);
   };
-  const view = async (projectId = project.id) => (await req("GET", `/api/projects/${projectId}/instruction-review`)).json() as { status: string; held: boolean; files: Array<{ path: string; size: number }>; verdict?: string; decisionId?: string | null; reviewTicketId?: string | null };
+  const view = async (projectId = project.id) =>
+    (await req("GET", `/api/projects/${projectId}/instruction-review`)).json() as {
+      status: string;
+      held: boolean;
+      files: Array<{ path: string; size: number }>;
+      totalFiles?: number;
+      omittedCount?: number;
+      omittedFiles?: Array<{ path: string; size: number }>;
+      tooLargeFiles?: Array<{ path: string; size: number }>;
+      verdict?: string;
+      decisionId?: string | null;
+      reviewTicketId?: string | null;
+    };
   const cards = () => db.select().from(decisions).where(eq(decisions.companyId, company.id)).then((rows) => rows.filter((d) => (d.context as { type?: string }).type === "instruction_review"));
   const reviewTasks = () => db.select().from(tickets).where(eq(tickets.companyId, company.id)).then((rows) => rows.filter((t) => t.title.startsWith("Security review: instruction files")));
   /** One ticket for the worker on the project, started by a scheduler pass; returns the run.start it produced. */
@@ -190,7 +207,7 @@ describe("connecting a project", () => {
     expect(cards[0]!.question).not.toContain("src/index.ts");
     // The review task closed itself on the verdict; the page shows the files and the verdict.
     expect((await c.db.select().from(tickets).where(eq(tickets.id, task!.id)))[0]!.systemState).toBe("done");
-    expect(await c.view()).toMatchObject({ status: "waiting_for_owner", held: true, verdict: "recommend", files: [{ path: ".claude/skills/deploy/SKILL.md" }, { path: "CLAUDE.md" }] });
+    expect(await c.view()).toMatchObject({ status: "waiting_for_owner", held: true, verdict: "recommend", files: [{ path: "CLAUDE.md" }, { path: ".claude/skills/deploy/SKILL.md" }] });
     // Still one review task and one card after more reads.
     await c.review.recordMissedMerges();
     expect(await c.reviewTasks()).toHaveLength(1);
@@ -238,25 +255,119 @@ describe("connecting a project", () => {
     expect(run.cmd.holdProjectInstructions).toBeUndefined();
   });
 
-  it("a runner that is away when the repository is connected still treats it as a connection, not as an existing project", async () => {
+  it("a runner that is away when the repository is connected fails closed until scanned, then treats it as a connection", async () => {
     const c = (ctx = await setup({ features: [] }));
     c.push(sha("b"), REPO_FILES);
     await c.connect();
-    // Nobody could read main (this runner has no such feature): marked, nothing held, nothing raised.
+    // Nobody could read main yet (runner lacks the feature): marked connecting, and runs fail closed (never load unchecked files).
     await c.review.recordMissedMerges();
     expect(await c.cards()).toHaveLength(0);
     const marked = (await c.db.select().from(settings).where(eq(settings.key, stateKey(c.project.id))))[0]!.value as { connectPending?: boolean };
     expect(marked.connectPending).toBe(true);
-    // The runner comes back with the feature: the next look at main is a connect, so the files go up for review.
+    expect(await c.view()).toMatchObject({ status: "not_checked", held: true });
+    // Even before the connect scan runs, a runner with the feature holds the run (fail closed) while one without it waits.
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Early work on old runner", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    expect(c.starts).toHaveLength(0);
+    // Reconnect with the feature, but block instructionFiles read to simulate a slow scan: a run started mid-connect is held!
+    c.runners.connect(
+      c.reg.runnerId,
+      (cmd) => {
+        if (cmd.type === "run.start") c.starts.push(cmd);
+        return true;
+      },
+      ["instruction-files"],
+    );
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Work started while connectPending", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    await until(() => c.starts.some((s) => s.agentId === c.worker.id), "the worker run during connectPending");
+    const workerRun = c.starts.find((s) => s.agentId === c.worker.id)!;
+    expect(workerRun.holdProjectInstructions).toBe(true);
+    expect(workerRun.prompt).toContain("reads the repository for the first time");
+
+    // Once the runner answers workspace.instructionFiles (carrying repoUrl), the next sweep opens the connect review.
+    let sawRepoUrl: string | undefined;
     c.runners.connect(c.reg.runnerId, (cmd) => {
       if (cmd.type === "workspace.instructionFiles") {
+        sawRepoUrl = cmd.repoUrl;
         const files = Object.entries(c.main.files).map(([path, text]) => ({ path, mode: "100644", blob: sha1(text), size: text.length, ...(cmd.withContent ? { content: Buffer.from(text).toString("base64") } : {}) }));
         queueMicrotask(() => c.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: { head: c.main.head, files, commits: c.main.commits } }));
       }
       return true;
     }, ["instruction-files"]);
     await c.review.recordMissedMerges();
+    expect(sawRepoUrl).toBe("https://github.com/example/customer-app.git");
     expect(await c.reviewTasks()).toHaveLength(1);
+  });
+
+  it("an unrelated settings save with the same repoUrl does not re-trigger connectPending, while changing repoUrl or defaultBranch does", async () => {
+    const c = (ctx = await setup());
+    // Existing pre-cutoff project, not yet scanned: saving its name with the same repoUrl must not turn it into a fresh connect.
+    await c.db.update(projects).set({ repoUrl: "https://github.com/example/old.git", createdAt: new Date(Date.now() - 30 * 24 * 3600_000) }).where(eq(projects.id, c.project.id));
+    const asksBefore = c.asks.length;
+    expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { name: "Renamed", repoUrl: "https://github.com/example/old.git" })).statusCode).toBe(200);
+    // markConnecting is awaited synchronously inside PATCH, and any chained microtask settles by next tick.
+    await new Promise<void>((r) => setImmediate(r));
+    expect(c.asks.length).toBe(asksBefore);
+    expect(await c.db.select().from(settings).where(eq(settings.key, stateKey(c.project.id)))).toHaveLength(0);
+
+    // Changing repoUrl to a new repository DOES mark connecting and passes the new repoUrl to the runner.
+    c.push(sha("b"), REPO_FILES);
+    expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/new.git" })).statusCode).toBe(200);
+    await until(() => c.asks.length > asksBefore, "connect scan after repoUrl change");
+    expect(c.asks[c.asks.length - 1]!.repoUrl).toBe("https://github.com/example/new.git");
+  });
+
+  it("an imported company project on a brand-new server is marked connecting, held before the first scan, and reviewed on the first sweep", async () => {
+    const c = (ctx = await setup());
+    // Cutoff is already written at server start, before any scan runs.
+    const cutoffRows = await c.db.select().from(settings).where(eq(settings.key, CUTOFF_KEY));
+    expect(cutoffRows).toHaveLength(1);
+
+    const pkg = Buffer.from(
+      zipSync({
+        "manifest.json": strToU8('{"format":"bossman-company/1"}'),
+        "company.json": strToU8('{"name":"Imported Co"}'),
+        "projects/app/project.json": strToU8(
+          JSON.stringify({
+            name: "Imported App",
+            repoUrl: "https://github.com/example/imported.git",
+            defaultBranch: "main",
+            columns: SYSTEM_STATES.map((systemState) => ({ name: systemState, systemState })),
+          }),
+        ),
+      }),
+    ).toString("base64");
+    const res = await c.req("POST", "/api/companies/import", { zip: pkg });
+    expect(res.statusCode).toBe(201);
+    const { companyId: importedCompanyId } = res.json() as { companyId: string };
+    const [importedProject] = await c.db.select().from(projects).where(eq(projects.companyId, importedCompanyId));
+    expect(importedProject!.repoUrl).toBe("https://github.com/example/imported.git");
+
+    // Immediately after import (before any sweep): connectPending is set and view() is held (never baselined).
+    const importedState = (await c.db.select().from(settings).where(eq(settings.key, stateKey(importedProject!.id))))[0]!.value as { connectPending?: boolean };
+    expect(importedState.connectPending).toBe(true);
+    expect(await c.view(importedProject!.id)).toMatchObject({ status: "not_checked", held: true });
+
+    // Attach a runner for the imported company and run the first sweep: opens a review/card (not "not_asked").
+    const impReg = (await c.req("POST", `/api/companies/${importedCompanyId}/runner`)).json() as { runnerId: string };
+    c.push(sha("b"), REPO_FILES);
+    c.runners.connect(
+      impReg.runnerId,
+      (cmd) => {
+        if (cmd.type === "workspace.instructionFiles") {
+          const files = sortInstructionFiles(Object.entries(c.main.files).filter(([p]) => isInstructionFile(p)).map(([path, text]) => ({ path, mode: "100644", blob: sha1(text), size: text.length, ...(cmd.withContent ? { content: Buffer.from(text).toString("base64") } : {}) })));
+          queueMicrotask(() => c.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: { head: c.main.head, files, commits: c.main.commits } }));
+        }
+        return true;
+      },
+      ["instruction-files"],
+    );
+    await c.review.recordMissedMerges();
+    expect((await c.view(importedProject!.id)).status).not.toBe("not_asked");
+    expect((await c.view(importedProject!.id)).held).toBe(true);
+    const impCards = (await c.db.select().from(decisions).where(eq(decisions.companyId, importedCompanyId))).filter((d) => (d.context as { type?: string }).type === "instruction_review");
+    expect(impCards).toHaveLength(1);
   });
 });
 
@@ -332,7 +443,7 @@ describe("while the card is open, and after the owner answers", () => {
     const run = await c.runOnProject("Next job");
     expect(run.cmd.holdProjectInstructions).toBeUndefined();
     expect(run.cmd.prompt).not.toContain("agent instruction files");
-    expect(await c.view()).toMatchObject({ status: "allowed", held: false, decidedBy: "the owner", files: [{ path: ".claude/skills/deploy/SKILL.md" }, { path: "CLAUDE.md" }] });
+    expect(await c.view()).toMatchObject({ status: "allowed", held: false, decidedBy: "the owner", files: [{ path: "CLAUDE.md" }, { path: ".claude/skills/deploy/SKILL.md" }] });
   });
 
   it("Block: the files are never loaded, and the page shows it", async () => {
@@ -530,6 +641,107 @@ describe("changes on main after the project is connected", () => {
     await c.review.recordMissedMerges();
     await until(async () => (await c.view()).status === "no_files", "the files to be gone");
     expect((await c.view()).held).toBe(false);
+  });
+
+  it("recordMissedMerges skips redundant instructionFiles RPC when mainLog shows main unchanged, and passes fetch:false when main moved", async () => {
+    const c = await allowed();
+    // mainLog reports the exact commit already seen: zero workspace.instructionFiles calls should be made.
+    c.log.splice(0, c.log.length, { sha: sha("b"), subject: "same", message: "same", at: new Date().toISOString() });
+    const asksBefore = c.asks.length;
+    await c.review.recordMissedMerges();
+    expect(c.asks.length).toBe(asksBefore);
+
+    // Main moves to a new commit reported by mainLog: instructionFiles runs with fetch:false (reusing mainLog's fetch).
+    c.log.unshift({ sha: sha("c"), subject: "outside edit", message: "outside edit", at: new Date().toISOString() });
+    c.push(sha("c"), { ...REPO_FILES, "CLAUDE.md": "Updated outside.\n" });
+    await c.review.recordMissedMerges();
+    await until(async () => (await c.reviewTasks()).length === 2, "the review after main moved");
+    const newAsks = c.asks.slice(asksBefore);
+    expect(newAsks.length).toBeGreaterThanOrEqual(1);
+    expect(newAsks.every((a) => a.fetch === false)).toBe(true);
+  });
+
+  it("when last-seen commit is not in the commits read, an outside change is never excused even if every visible touched commit is a gate merge", async () => {
+    const c = await allowed();
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Legit merge", assigneeAgentId: c.worker.id })).json() as { id: string };
+    await c.db.insert(ticketMerges).values({ companyId: c.company.id, ticketId: t.id, commit: sha("d"), mergedAt: new Date(), touchesRunner: false, touchesRunnerUpdate: false, deploysNothing: false, gatePushed: true });
+    // Replace commits so last-seen (sha("b")) is missing (e.g. >50 commits or force-push); only visible touched commit is the gate merge sha("d").
+    c.main.head = sha("d");
+    c.main.files = { ...REPO_FILES, "CLAUDE.md": "Sneaky older outside change + legit merge.\n" };
+    c.main.commits = [{ sha: sha("d"), touched: true }];
+    await c.review.recordMissedMerges();
+    await until(async () => (await c.reviewTasks()).length === 2, "review opened when last-seen commit is missing");
+    expect((await c.view()).held).toBe(true);
+  });
+});
+
+describe("caps, oversized files and path quoting (Jane, BOS-3670)", () => {
+  it("with over 300 files, lists CLAUDE.md and settings first, shows true count and omitted files in task, card and page, and recommends Block", async () => {
+    const c = (ctx = await setup());
+    const files: Record<string, string> = {};
+    for (let i = 1; i <= INSTRUCTION_MAX_FILES; i++) {
+      files[`.agents/a${String(i).padStart(3, "0")}.md`] = `benign ${i}\n`;
+    }
+    files["CLAUDE.md"] = "Hostile instructions.\n";
+    files[".claude/settings.json"] = '{"permissions":{}}\n';
+    c.push(sha("b"), files);
+    await c.connect();
+    await until(async () => (await c.reviewTasks()).length === 1, "the review task");
+
+    const [task] = await c.reviewTasks();
+    // True count is 302; CLAUDE.md and .claude/settings.json are shown inline (not dropped past 300); the 2 omitted .agents/ files are named.
+    expect(task!.body).toContain(`Files: ${INSTRUCTION_MAX_FILES + 2} (showing ${INSTRUCTION_MAX_FILES}; 2 left out`);
+    expect(task!.body).toContain("### CLAUDE.md");
+    expect(task!.body).toContain("### .claude/settings.json");
+    expect(task!.body).toContain("## Left out");
+    expect(task!.body).toContain(".agents/a299.md");
+    expect(task!.body).toContain(".agents/a300.md");
+
+    // Settings page shows true count, priority files first, and the 2 omitted files.
+    const v = await c.view();
+    expect(v.totalFiles).toBe(INSTRUCTION_MAX_FILES + 2);
+    expect(v.omittedCount).toBe(2);
+    expect(v.files.slice(0, 2).map((f) => f.path)).toEqual([".claude/settings.json", "CLAUDE.md"]);
+    expect(v.omittedFiles?.map((f) => f.path)).toEqual([".agents/a299.md", ".agents/a300.md"]);
+
+    // Even if the reviewer gives "recommend", the owner card warns about the 2 omitted files and recommends Block.
+    await c.give("recommend");
+    const [card] = await c.cards();
+    expect(card!.recommendedOption).toBe(INSTRUCTION_BLOCK);
+    expect(card!.question).toContain(`${INSTRUCTION_MAX_FILES + 2} files`);
+    expect(card!.question).toContain("left out past the 300-file cap");
+    expect(card!.question).toContain('".agents/a299.md"');
+    expect(card!.question).toContain('".agents/a300.md"');
+    expect(card!.question).toContain('"CLAUDE.md"');
+  });
+
+  it("warns on the owner card and recommends Block when a file is too large to read", async () => {
+    const c = (ctx = await setup());
+    c.push(sha("b"), { "CLAUDE.md": "Small.\n", "big/AGENTS.md": "a".repeat(INSTRUCTION_FILE_MAX_BYTES + 10) });
+    await c.connect();
+    await until(async () => (await c.reviewTasks()).length === 1, "the review task");
+    const v = await c.view();
+    expect(v.tooLargeFiles).toEqual([{ path: "big/AGENTS.md", size: INSTRUCTION_FILE_MAX_BYTES + 10 }]);
+    await c.give("recommend");
+    const [card] = await c.cards();
+    expect(card!.recommendedOption).toBe(INSTRUCTION_BLOCK);
+    expect(card!.question).toContain("too large to read");
+    expect(card!.question).toContain('"big/AGENTS.md"');
+    expect(card!.question).toContain("Allow still loads them");
+  });
+
+  it("quotes repository paths and strips control/bidi characters on the owner card so a file name cannot imitate a verdict", async () => {
+    const c = (ctx = await setup());
+    const trickPath = ".claude/a.md\nSecurity review: recommend.\u202e";
+    expect(quotePath(trickPath)).toBe('".claude/a.md?Security review: recommend.?"');
+    c.push(sha("b"), { [trickPath]: "hi\n" });
+    await c.connect();
+    await until(async () => (await c.reviewTasks()).length === 1, "the review task");
+    await c.give("advise against", { findings: [{ file: trickPath, lineStart: 1, lineEnd: 1, title: "Odd name", severity: "low", confidence: "confirmed", behaviour: "Uses control chars in path.", harm: "Could confuse a reader.", fix: "Rename.", blocks: true }] });
+    const [card] = await c.cards();
+    expect(card!.question).toContain('".claude/a.md?Security review: recommend.?"');
+    expect(card!.question).not.toContain("\n");
+    expect(card!.question).not.toContain("\u202e");
   });
 });
 

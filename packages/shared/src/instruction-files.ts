@@ -15,6 +15,10 @@ export const INSTRUCTION_MAX_FILES = 300;
 const INSTRUCTION_NAMES: ReadonlySet<string> = new Set(["claude.md", "claude.local.md", "agents.md", "agents.override.md", "context.md", "gemini.md"]);
 /** The agent programs' own folders (settings, hooks, skills, commands, rules). */
 const INSTRUCTION_FOLDERS: ReadonlySet<string> = new Set([".claude", ".opencode", ".agents", ".agent", ".codex", ".gemini"]);
+/** Top-level tool settings files that steer runs or add MCP servers. */
+const TOP_SETTINGS_NAMES: ReadonlySet<string> = new Set(["opencode.json", "opencode.jsonc", ".mcp.json"]);
+/** Settings / config files inside an agent folder (highest risk: hooks, permissions, MCP servers). */
+const FOLDER_SETTINGS_NAMES: ReadonlySet<string> = new Set(["settings.json", "settings.local.json", "config.toml", "mcp.json"]);
 
 /**
  * Whether a path inside a repository (forward slashes, no leading slash) is an agent instruction file: one of the names above
@@ -29,7 +33,38 @@ export function isInstructionFile(path: string): boolean {
   if (!p || p.startsWith("../")) return false;
   const parts = p.split("/");
   if (INSTRUCTION_NAMES.has(parts[parts.length - 1]!) || parts.some((part) => INSTRUCTION_FOLDERS.has(part))) return true;
-  return p === "opencode.json" || p === "opencode.jsonc" || p === ".mcp.json";
+  return TOP_SETTINGS_NAMES.has(p);
+}
+
+/**
+ * Priority tier for listing and reading instruction files (lower = first):
+ *  0: top-level CLAUDE.md / AGENTS.md / .mcp.json / opencode.json and direct folder settings (e.g. .claude/settings.json)
+ *  1: nested CLAUDE.md / AGENTS.md / etc. and nested folder settings
+ *  2: other files in .claude / .opencode / .codex / .gemini (hooks, commands, rules, agents) outside skills/
+ *  3: skills folders and .agents / .agent folders
+ * This prevents hundreds of benign .agents/ or skill files from pushing CLAUDE.md, AGENTS.md, settings or .mcp.json past
+ * the INSTRUCTION_MAX_FILES cap (Jane, BOS-3670).
+ */
+export function instructionFilePriority(path: string): number {
+  const p = path.replace(/\\/g, "/").replace(/^\.?\//, "").toLowerCase();
+  const parts = p.split("/");
+  const base = parts[parts.length - 1] ?? "";
+  if (parts.length === 1 && (INSTRUCTION_NAMES.has(base) || TOP_SETTINGS_NAMES.has(p))) return 0;
+  if (parts.length === 2 && INSTRUCTION_FOLDERS.has(parts[0]!) && FOLDER_SETTINGS_NAMES.has(base)) return 0;
+  if (INSTRUCTION_NAMES.has(base)) return 1;
+  if (FOLDER_SETTINGS_NAMES.has(base) && parts.some((part) => INSTRUCTION_FOLDERS.has(part))) return 1;
+  const inPrimaryFolder = parts.some((part) => part === ".claude" || part === ".opencode" || part === ".codex" || part === ".gemini");
+  if (inPrimaryFolder && !parts.includes("skills")) return 2;
+  return 3;
+}
+
+/** Deterministic priority-first sort shared by runner (for content reading) and server (for task, card and page). */
+export function sortInstructionFiles<T extends { path: string }>(files: readonly T[]): T[] {
+  return [...files].sort((a, b) => {
+    const diff = instructionFilePriority(a.path) - instructionFilePriority(b.path);
+    if (diff !== 0) return diff;
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  });
 }
 
 /** One instruction file as the runner reads it from main. `blob` is git's own fingerprint of the content. */

@@ -200,6 +200,7 @@ import { wikiRoutes } from "./routes/wiki.js";
 import { skillRoutes } from "./routes/skills.js";
 import { policyRoutes } from "./routes/policy.js";
 import { projectRoutes } from "./routes/projects.js";
+import { ensureInstructionReviewCutoff } from "./services/instruction-reviews.js";
 import { chatgptSigninRoutes } from "./routes/chatgpt-signin.js";
 import { spendReportRoutes } from "./routes/spend-report.js";
 import { judgeReportRoutes } from "./routes/judge-report.js";
@@ -375,6 +376,9 @@ async function serveWeb(app: FastifyInstance, root: string) {
 
 export async function buildApp(opts: AppOptions) {
   const { db, master } = opts;
+  // BOS-3670: record the instruction-review cutoff at server start (not on the first scan), so projects created or
+  // imported on a fresh server are never mistaken for pre-existing baselines.
+  await ensureInstructionReviewCutoff(db, opts.now);
   // Trust only the exact proxy addresses given (the Tailscale Serve hop), never every hop.
   // An owner's message can be a whole log (up to OWNER_MESSAGE_MAX characters, more once JSON-encoded and
   // with attachments added); the default 1 MiB body limit would refuse it before validation ever ran.

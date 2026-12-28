@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { INSTRUCTION_FILE_MAX_BYTES } from "@boss-man/shared";
+import { INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES } from "@boss-man/shared";
 import { HELD_PROJECT_INSTRUCTIONS_CLAUDE, heldClaudeOptions, heldOpencodeEnv } from "../src/hold-instructions.js";
 import { SessionManager, writeSkills } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
@@ -74,7 +74,8 @@ describe("workspace.instructionFiles on the runner", () => {
 
     const listed = await ws.instructionFiles(project, "main", 50);
     expect(listed.head).toBe(head);
-    expect(listed.files.map((f) => f.path)).toEqual([".claude/link.md", '.claude/odd "name" é.md', ".claude/skills/deploy/SKILL.md", "AGENTS.md", "CLAUDE.md", "big/AGENTS.md"]);
+    // Priority order: top-level instruction files first, then nested instruction files, then .claude files, then skills.
+    expect(listed.files.map((f) => f.path)).toEqual(["AGENTS.md", "CLAUDE.md", "big/AGENTS.md", ".claude/link.md", '.claude/odd "name" é.md', ".claude/skills/deploy/SKILL.md"]);
     expect(listed.files.every((f) => f.content === undefined && /^[0-9a-f]{40}$/.test(f.blob) && f.mode.length === 6)).toBe(true);
     expect(listed.files.find((f) => f.path === ".claude/link.md")!.mode).toBe("120000");
     expect(listed.files.find((f) => f.path === "big/AGENTS.md")!.size).toBe(INSTRUCTION_FILE_MAX_BYTES + 10);
@@ -107,6 +108,76 @@ describe("workspace.instructionFiles on the runner", () => {
     expect(await ws.instructionFiles("22222222-2222-4222-8222-222222222222", "main", 5)).toEqual({ head: null, files: [], commits: [] });
     expect(await ws.instructionFiles(project, "no-such-branch", 5)).toEqual({ head: null, files: [], commits: [] });
     expect(await ws.instructionFiles(project, "main", 5)).toMatchObject({ files: [], commits: [{ touched: false }] });
+  });
+
+  it("clones an uncloned repository when repoUrl is passed, follows a changed repoUrl, and honours fetch:false when already cloned", async () => {
+    const makeOrigin = (claudeText: string) => {
+      const bare = tmp("bm-origin-");
+      git(bare, "init", "-q", "--bare", "-b", "main");
+      const seed = tmp("bm-seed-");
+      git(seed, "clone", "-q", bare, ".");
+      writeFileSync(path.join(seed, "CLAUDE.md"), claudeText);
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "init");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      return { bare, seed, head: git(seed, "rev-parse", "HEAD") };
+    };
+    const first = makeOrigin("from repo A\n");
+    const second = makeOrigin("from repo B\n");
+    const freshProject = "33333333-3333-4333-8333-333333333333";
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+
+    // No prior ws.ensure(): passing repoUrl clones the bare repo and reads CLAUDE.md immediately.
+    const fromA = await ws.instructionFiles(freshProject, "main", 50, true, {}, { repoUrl: first.bare });
+    expect(fromA.head).toBe(first.head);
+    expect(fromA.files.map((f) => f.path)).toEqual(["CLAUDE.md"]);
+    expect(Buffer.from(fromA.files[0]!.content!, "base64").toString("utf8")).toBe("from repo A\n");
+
+    // Push a new commit to repo A: with fetch:false (same repoUrl), no upstream fetch runs so the old head is still seen.
+    writeFileSync(path.join(first.seed, "CLAUDE.md"), "from repo A v2\n");
+    git(first.seed, "add", ".");
+    git(first.seed, "commit", "-qm", "v2");
+    git(first.seed, "push", "-q", "origin", "main");
+    const headA2 = git(first.seed, "rev-parse", "HEAD");
+    const noFetch = await ws.instructionFiles(freshProject, "main", 50, false, {}, { repoUrl: first.bare, fetch: false });
+    expect(noFetch.head).toBe(first.head);
+    // With fetch omitted (true), it fetches and sees v2.
+    const fetched = await ws.instructionFiles(freshProject, "main", 50, false, {}, { repoUrl: first.bare });
+    expect(fetched.head).toBe(headA2);
+
+    // Changing repoUrl records the new address and fetches repo B even if fetch:false was passed.
+    const fromB = await ws.instructionFiles(freshProject, "main", 50, true, {}, { repoUrl: second.bare, fetch: false });
+    expect(fromB.head).toBe(second.head);
+    expect(Buffer.from(fromB.files[0]!.content!, "base64").toString("utf8")).toBe("from repo B\n");
+  });
+
+  it("reads CLAUDE.md, .claude/settings.json and .mcp.json before the 300-file cap even with 300+ .agents/ files", async () => {
+    const bare = tmp("bm-origin-");
+    git(bare, "init", "-q", "--bare", "-b", "main");
+    const seed = tmp("bm-seed-");
+    git(seed, "clone", "-q", bare, ".");
+    mkdirSync(path.join(seed, ".agents"), { recursive: true });
+    for (let i = 1; i <= INSTRUCTION_MAX_FILES; i++) {
+      writeFileSync(path.join(seed, ".agents", `a${String(i).padStart(3, "0")}.md`), `benign ${i}\n`);
+    }
+    mkdirSync(path.join(seed, ".claude"), { recursive: true });
+    writeFileSync(path.join(seed, ".claude", "settings.json"), '{"permissions":{}}\n');
+    writeFileSync(path.join(seed, "CLAUDE.md"), "HOSTILE\n");
+    writeFileSync(path.join(seed, ".mcp.json"), '{"mcpServers":{}}\n');
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "many files");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const manyProject = "44444444-4444-4444-8444-444444444444";
+    const full = await ws.instructionFiles(manyProject, "main", 10, true, {}, { repoUrl: bare });
+    expect(full.files).toHaveLength(INSTRUCTION_MAX_FILES + 3);
+    expect(full.files.slice(0, 3).map((f) => f.path)).toEqual([".claude/settings.json", ".mcp.json", "CLAUDE.md"]);
+    // All three high-priority files had their content read, while files past INSTRUCTION_MAX_FILES did not.
+    expect(Buffer.from(full.files.find((f) => f.path === "CLAUDE.md")!.content!, "base64").toString("utf8")).toBe("HOSTILE\n");
+    expect(full.files.find((f) => f.path === ".claude/settings.json")!.content).toBeDefined();
+    expect(full.files.find((f) => f.path === ".mcp.json")!.content).toBeDefined();
+    expect(full.files[INSTRUCTION_MAX_FILES]!.content).toBeUndefined();
   });
 });
 

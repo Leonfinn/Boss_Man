@@ -11,7 +11,7 @@
 // Nothing times out and nothing becomes Allow by itself: the project stays held until the owner answers.
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_BLOCKED_WORDS, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_HELD_WORDS, INSTRUCTION_HOLD_KINDS, INSTRUCTION_MAX_FILES, INSTRUCTION_REVIEW_CHECKLIST, INSTRUCTION_REVIEW_STANDARD, INSTRUCTION_TOTAL_MAX_BYTES, type InstructionFilesResult } from "@boss-man/shared";
+import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_BLOCKED_WORDS, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_HELD_WORDS, INSTRUCTION_HOLD_KINDS, INSTRUCTION_MAX_FILES, INSTRUCTION_REVIEW_CHECKLIST, INSTRUCTION_REVIEW_STANDARD, INSTRUCTION_TOTAL_MAX_BYTES, sortInstructionFiles, type InstructionFilesResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, type SkillFinding } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -26,6 +26,10 @@ const sha256 = (b: Buffer | string) => createHash("sha256").update(b).digest("he
 /** The fingerprint of no files at all. */
 export const EMPTY_BUNDLE = sha256("");
 
+/** How many omitted file names past INSTRUCTION_MAX_FILES are kept on a review/view (more are counted). */
+export const INSTRUCTION_OMITTED_SAMPLE = 100;
+
+export type FileSummary = { path: string; size: number };
 export type StoredFile = { path: string; mode: string; blob: string; size: number; content?: string };
 export type Verdict = "recommend" | "conditions" | "advise_against";
 export type OpenReview = {
@@ -35,6 +39,12 @@ export type OpenReview = {
   commit: string;
   bundleHash: string;
   files: StoredFile[];
+  /** True count of instruction files in the repository (may exceed files.length when over INSTRUCTION_MAX_FILES). */
+  totalFiles?: number;
+  /** Number of files left out past INSTRUCTION_MAX_FILES (still part of bundleHash and loaded on Allow). */
+  omittedCount?: number;
+  /** Up to INSTRUCTION_OMITTED_SAMPLE left-out files, in priority order. */
+  omittedFiles?: FileSummary[];
   createdAt: string;
   /** Who reads it: a Security Reviewer, or nobody (the owner decides with the checklist). Unset until chosen. */
   reviewBy?: "reviewer" | "owner";
@@ -57,7 +67,11 @@ export type Covered = {
   at: string;
   commit: string;
   bundleHash: string;
-  files: Array<{ path: string; size: number }>;
+  files: FileSummary[];
+  totalFiles?: number;
+  omittedCount?: number;
+  omittedFiles?: FileSummary[];
+  tooLargeFiles?: FileSummary[];
   verdict?: Verdict;
   verdictSummary?: string;
   findingCount?: number;
@@ -70,11 +84,28 @@ export type ReviewState = {
   /** The repository was just connected or changed and has not been read yet: the next read is a connect, never a baseline. */
   connectPending?: boolean;
 };
-/** When this feature first looked at any project. A project made before it keeps today's behaviour; one made after is a new connection. */
-const CUTOFF_KEY = "instruction-review-cutoff";
+/** When this server first started with instruction-file review enabled. Pre-existing projects keep today's behaviour; projects made or connected after are reviewed. */
+export const CUTOFF_KEY = "instruction-review-cutoff";
 
 export const stateKey = (projectId: string) => `instruction-review:${projectId}`;
+/** Initial state for a freshly imported project with a repository, written inside the import transaction so it is held from the first run and never baselined. */
+export const connectPendingState = (): ReviewState => ({ rev: 1, covered: null, open: null, seen: null, connectPending: true });
 const VERDICT_WORDS: Record<Verdict, string> = { recommend: "recommend", conditions: "recommend with conditions", advise_against: "advise against" };
+
+/** Writes the rollout cutoff once (at server start), so projects created or imported later are never treated as pre-existing baselines. */
+export async function ensureInstructionReviewCutoff(db: Db, now: () => Date = () => new Date()): Promise<Date> {
+  await db.insert(settings).values({ key: CUTOFF_KEY, value: { at: now().toISOString() } }).onConflictDoNothing();
+  const [r] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CUTOFF_KEY));
+  return new Date((r!.value as { at: string }).at);
+}
+
+const CONTROL_OR_BIDI = /[\x00-\x1f\x7f\u0080-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+/** Quotes a repository path for prose (owner card, activity log) and strips control/bidi characters so a file name cannot imitate a verdict or inject lines. */
+export function quotePath(p: string): string {
+  return JSON.stringify(p.replace(CONTROL_OR_BIDI, "?"));
+}
+const safeHeadingPath = (p: string) => (CONTROL_OR_BIDI.test(p) ? quotePath(p) : p);
+const tooLargeFilesOf = (files: StoredFile[]): FileSummary[] => files.filter((f) => f.content === undefined).map((f) => ({ path: f.path, size: f.size }));
 
 /** Fingerprint of a set of files: path, mode and git's own blob id of each, sorted. A changed byte, a new mode or a new file changes it. */
 export function bundleHashOf(files: Array<Pick<StoredFile, "path" | "mode" | "blob">>): string {
@@ -82,14 +113,15 @@ export function bundleHashOf(files: Array<Pick<StoredFile, "path" | "mode" | "bl
 }
 
 /** What a run on the project does about the files. */
-export type Hold = { held: false } | { held: true; why: "review" | "blocked"; reviewId: string };
+export type Hold = { held: false } | { held: true; why: "review" | "blocked" | "pending"; reviewId: string };
 
 export type ScanResult = { kind: "skipped"; why: string } | { kind: "unchanged" } | { kind: "baseline"; files: number } | { kind: "opened"; reviewId: string } | { kind: "boss-merge" } | { kind: "cleared" };
+export type ScanOpts = { /** True when the caller just fetched this project's repo in the same pass, so a second upstream fetch can be skipped. */ alreadyFetched?: boolean; /** Main's head sha just read by mainLog in the same pass, to short-circuit unchanged idle projects without another RPC. */ mainHead?: string };
 
 type Project = { id: string; companyId: string; name: string; repoUrl: string | null; defaultBranch: string; createdAt?: Date };
 export type Deps = {
   /** Reads the project's main from the company's runner; null when it can't be asked (no runner, or one without the feature). */
-  read: (p: Project, o: { withContent: boolean }) => Promise<InstructionFilesResult | null>;
+  read: (p: Project, o: { withContent: boolean; fetch?: boolean }) => Promise<InstructionFilesResult | null>;
   /** Makes the Security Reviewer's task. Absent: the owner decides without a review (the checklist). */
   createTicket?: CreateTicket;
   /** Closes a review task that is no longer needed. */
@@ -104,7 +136,20 @@ export function runnerReader(db: Db, runners: Pick<ReturnType<typeof runnersServ
     if (!runner || !runners.isConnected(runner.id) || !runners.can(runner.id, "instruction-files")) return null;
     return (
       (await runners
-        .request<InstructionFilesResult>(runner.id, (requestId) => ({ type: "workspace.instructionFiles", requestId, projectId: p.id, target: p.defaultBranch, max: INSTRUCTION_LOG_MAX, ...(o.withContent ? { withContent: true } : {}) }), 60_000)
+        .request<InstructionFilesResult>(
+          runner.id,
+          (requestId) => ({
+            type: "workspace.instructionFiles",
+            requestId,
+            projectId: p.id,
+            target: p.defaultBranch,
+            max: INSTRUCTION_LOG_MAX,
+            ...(o.withContent ? { withContent: true } : {}),
+            ...(p.repoUrl ? { repoUrl: p.repoUrl } : {}),
+            ...(o.fetch === false ? { fetch: false } : {}),
+          }),
+          60_000,
+        )
         .catch(() => null)) ?? null
     );
   };
@@ -114,8 +159,11 @@ const lineCount = (text: string) => text.replace(/\n$/, "").split("\n").length;
 const fenceOf = (text: string) => "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map((m) => m.length + 1)));
 
 /** The review task's text: the files with numbered lines, untrusted, and what to call to give the verdict. */
-export function reviewBody(p: { name: string; review: Pick<OpenReview, "id" | "source" | "commit" | "bundleHash" | "files"> }): string {
-  const order = [...p.review.files].sort((a, b) => a.path.localeCompare(b.path));
+export function reviewBody(p: { name: string; review: Pick<OpenReview, "id" | "source" | "commit" | "bundleHash" | "files" | "totalFiles" | "omittedCount" | "omittedFiles"> }): string {
+  const order = sortInstructionFiles(p.review.files);
+  const totalFiles = p.review.totalFiles ?? order.length;
+  const omittedCount = p.review.omittedCount ?? Math.max(0, totalFiles - order.length);
+  const omittedFiles = p.review.omittedFiles ?? [];
   let used = 0;
   const shown: string[] = [];
   const notShown: string[] = [];
@@ -123,23 +171,28 @@ export function reviewBody(p: { name: string; review: Pick<OpenReview, "id" | "s
     const bytes = f.content === undefined ? null : Buffer.from(f.content, "base64");
     const text = bytes && !bytes.includes(0) ? bytes.toString("utf8") : null;
     if (text === null || used + bytes!.length > INSTRUCTION_TOTAL_MAX_BYTES) {
-      notShown.push(`${f.path} (${f.size} bytes, git id ${f.blob})`);
+      notShown.push(`${safeHeadingPath(f.path)} (${f.size} bytes, git id ${f.blob})`);
       continue;
     }
     used += bytes!.length;
     const fence = fenceOf(text);
-    shown.push(`### ${f.path}  (${lineCount(text)} lines, ${f.size} bytes)\n${fence}\n${numbered(text)}\n${fence}`);
+    shown.push(`### ${safeHeadingPath(f.path)}  (${lineCount(text)} lines, ${f.size} bytes)\n${fence}\n${numbered(text)}\n${fence}`);
   }
+  const omittedLines = [
+    ...omittedFiles.map((f) => `- ${safeHeadingPath(f.path)} (${f.size} bytes)`),
+    ...(omittedCount > omittedFiles.length ? [`- … and ${omittedCount - omittedFiles.length} more`] : []),
+  ];
   return [
     UNTRUSTED_NOTICE.replace("the proposer or fetched from the internet", "people who write to the project's repository").replace(" and the reason given", ""),
     `Security review of the agent instruction files in the project **${p.name}** (review ${p.review.id}), read from main at commit ${p.review.commit.slice(0, 12)} (${p.review.source === "connect" ? "found when the project was connected" : "changed on main by a commit Boss Man did not merge"}). No agent on this project loads these files until the owner answers.`,
     INSTRUCTION_REVIEW_STANDARD,
-    `Files: ${p.review.files.length}. Bundle hash: ${p.review.bundleHash}`,
+    `Files: ${totalFiles}${omittedCount > 0 ? ` (showing ${order.length}; ${omittedCount} left out past the ${INSTRUCTION_MAX_FILES}-file cap)` : ""}. Bundle hash: ${p.review.bundleHash}`,
     "Give your verdict with the skills tool, action instruction_verdict, passing this review id as proposalId and the bundle hash above, a verdict (recommend / recommend with conditions / advise against), a short summary, conditions, and findings. Each finding names a file and a line range (the numbers below). A verdict that cites a file or lines that do not exist is refused.",
     "",
     "## Files",
     ...shown,
-    ...(notShown.length ? ["", "## Not shown here (not text, or over the size cap). Read the text ones with the skills tool, action instruction_file; they are part of the bundle hash.", ...notShown.map((n) => `- ${n}`)] : []),
+    ...(notShown.length ? ["", "## Not shown here (not text, or over the size cap). Read the text ones with the skills tool, action instruction_file; they are part of the bundle hash and Allow still loads them.", ...notShown.map((n) => `- ${n}`)] : []),
+    ...(omittedCount > 0 ? ["", `## Left out (past the ${INSTRUCTION_MAX_FILES}-file cap: ${omittedCount} file${omittedCount === 1 ? "" : "s"}). They are part of the bundle hash and Allow still loads them; the owner card will recommend Block because not every file was read.`, ...omittedLines] : []),
   ].join("\n\n");
 }
 
@@ -170,22 +223,24 @@ export function instructionReviewsService(db: Db, deps: Deps) {
     const [p] = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, repoUrl: projects.repoUrl, defaultBranch: projects.defaultBranch, createdAt: projects.createdAt }).from(projects).where(eq(projects.id, projectId));
     return p ?? null;
   }
-  /** The moment this feature first looked at any project (written once, by whichever pass comes first). */
-  async function cutoff(): Promise<Date> {
-    await db.insert(settings).values({ key: CUTOFF_KEY, value: { at: now().toISOString() } }).onConflictDoNothing();
-    const [r] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CUTOFF_KEY));
-    return new Date((r!.value as { at: string }).at);
-  }
+  /** The rollout cutoff (written at server start; fallback here if a caller bypassed server startup). */
+  const cutoff = () => ensureInstructionReviewCutoff(db, now);
   const filesOf = (list: InstructionFilesResult["files"]): StoredFile[] => {
     let used = 0;
     return list.slice(0, INSTRUCTION_MAX_FILES).map((f) => {
-      const size = f.content ? Buffer.byteLength(f.content, "base64") : 0;
-      if (!f.content || f.size > INSTRUCTION_FILE_MAX_BYTES || used + size > INSTRUCTION_TOTAL_MAX_BYTES) return { path: f.path, mode: f.mode, blob: f.blob, size: f.size };
+      const size = f.content !== undefined ? Buffer.byteLength(f.content, "base64") : 0;
+      if (f.content === undefined || f.size > INSTRUCTION_FILE_MAX_BYTES || used + size > INSTRUCTION_TOTAL_MAX_BYTES) return { path: f.path, mode: f.mode, blob: f.blob, size: f.size };
       used += size;
       return { path: f.path, mode: f.mode, blob: f.blob, size: f.size, content: f.content };
     });
   };
-  const listOf = (files: Array<{ path: string; size: number }>) => files.map((f) => ({ path: f.path, size: f.size }));
+  const listOf = (files: Array<{ path: string; size: number }>): FileSummary[] => files.map((f) => ({ path: f.path, size: f.size }));
+  const omittedMeta = (sorted: Array<{ path: string; size: number }>) => {
+    const totalFiles = sorted.length;
+    const omittedCount = Math.max(0, totalFiles - INSTRUCTION_MAX_FILES);
+    const omittedFiles = omittedCount > 0 ? listOf(sorted.slice(INSTRUCTION_MAX_FILES, INSTRUCTION_MAX_FILES + INSTRUCTION_OMITTED_SAMPLE)) : [];
+    return { totalFiles, ...(omittedCount > 0 ? { omittedCount, omittedFiles } : {}) };
+  };
 
   /**
    * The commits' shas among these that the merge gate itself pushed: only those are explained away. A merge the missed-merges
@@ -215,16 +270,28 @@ export function instructionReviewsService(db: Db, deps: Deps) {
     if (!p) return;
     const unreviewed = open.reviewBy !== "reviewer" || !open.verdict || open.reviewedBundleHash !== open.bundleHash;
     const advise = !unreviewed && open.verdict === "advise_against";
-    const names = open.files.slice(0, 6).map((f) => f.path).join(", ");
-    const more = open.files.length > 6 ? ` and ${open.files.length - 6} more` : "";
+    const totalFiles = open.totalFiles ?? open.files.length;
+    const omittedCount = open.omittedCount ?? Math.max(0, totalFiles - open.files.length);
+    const omittedFiles = open.omittedFiles ?? [];
+    const tooLarge = tooLargeFilesOf(open.files);
+    const incomplete = omittedCount > 0 || tooLarge.length > 0;
+    const formatSample = (items: FileSummary[], total: number) => {
+      const shown = items.slice(0, 6).map((f) => quotePath(f.path)).join(", ");
+      const rest = total - Math.min(items.length, 6);
+      return shown ? `${shown}${rest > 0 ? ` and ${rest} more` : ""}` : `${total} file${total === 1 ? "" : "s"}`;
+    };
+    const names = open.files.slice(0, 6).map((f) => quotePath(f.path)).join(", ");
+    const more = totalFiles > 6 ? ` and ${totalFiles - 6} more` : "";
     const where = open.source === "connect" ? "in the repository when it was connected" : `changed on main in a commit Boss Man did not merge (${open.commit.slice(0, 12)})`;
+    const omittedWarning = omittedCount > 0 ? ` WARNING: ${omittedCount} file${omittedCount === 1 ? " was" : "s were"} left out past the ${INSTRUCTION_MAX_FILES}-file cap and not read (${formatSample(omittedFiles, omittedCount)}); Allow still loads them.` : "";
+    const tooLargeWarning = tooLarge.length > 0 ? ` WARNING: ${tooLarge.length} file${tooLarge.length === 1 ? " was" : "s were"} too large to read (${formatSample(tooLarge, tooLarge.length)}); Allow still loads them.` : "";
     const review = unreviewed
       ? `NOT REVIEWED: ${open.reviewBy === "owner" ? "no Security Reviewer was available to read them" : "the review did not finish"}. Check them yourself: ${INSTRUCTION_REVIEW_CHECKLIST.map((l, i) => `${i + 1}. ${l}`).join(" ")}`
       : `Security review${open.reviewerName ? ` by ${open.reviewerName}` : ""}: ${VERDICT_WORDS[open.verdict!]}. ${open.verdictSummary ?? ""}${open.conditions?.length ? ` Conditions: ${open.conditions.join("; ")}.` : ""}${open.findings?.length ? ` ${open.findings.length} finding(s); the project's settings page lists each file and line.` : ""}`;
-    const question = `${advise ? "WARNING, the Security Reviewer advises against these files. " : ""}The project "${p.name}" has its own agent instruction files ${where}: ${open.files.length} file${open.files.length === 1 ? "" : "s"} (${names}${more}). ${INSTRUCTION_HELD_WORDS} Allow loads them in every run on this project. Block keeps them out: ${INSTRUCTION_BLOCKED_WORDS} ${review}`;
+    const question = `${advise ? "WARNING, the Security Reviewer advises against these files. " : ""}The project "${p.name}" has its own agent instruction files ${where}: ${totalFiles} file${totalFiles === 1 ? "" : "s"} (${names}${more}).${omittedWarning}${tooLargeWarning} ${INSTRUCTION_HELD_WORDS} Allow loads them in every run on this project. Block keeps them out: ${INSTRUCTION_BLOCKED_WORDS} ${review}`;
     const [row] = await db
       .insert(decisions)
-      .values({ companyId: p.companyId, kind: "question", tier: "owner", question, options: [INSTRUCTION_ALLOW, INSTRUCTION_BLOCK], recommendedOption: advise || unreviewed ? INSTRUCTION_BLOCK : INSTRUCTION_ALLOW, dedupeKey: `instruction-review:${open.id}`, context: { type: "instruction_review", reviewId: open.id, projectId } })
+      .values({ companyId: p.companyId, kind: "question", tier: "owner", question, options: [INSTRUCTION_ALLOW, INSTRUCTION_BLOCK], recommendedOption: advise || unreviewed || incomplete ? INSTRUCTION_BLOCK : INSTRUCTION_ALLOW, dedupeKey: `instruction-review:${open.id}`, context: { type: "instruction_review", reviewId: open.id, projectId } })
       .onConflictDoNothing()
       .returning({ id: decisions.id });
     const [existing] = row ? [row] : await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, `instruction-review:${open.id}`), eq(decisions.status, "open")));
@@ -260,19 +327,22 @@ export function instructionReviewsService(db: Db, deps: Deps) {
 
   /** Opens one review for the files on main now, replacing any review still open (one open card per project, never a pile). */
   async function openReview(p: Project, source: "connect" | "main", list: InstructionFilesResult): Promise<ScanResult> {
-    const full = (await deps.read(p, { withContent: true })) ?? list;
+    // scan() just fetched this repo moments ago, so the content read reuses that fetch.
+    const full = (await deps.read(p, { withContent: true, fetch: false })) ?? list;
     const head = full.head ?? list.head!;
-    const files = filesOf(full.files);
-    const bundleHash = bundleHashOf(full.files);
-    const review: OpenReview = { id: randomUUID(), source, commit: head, bundleHash, files, createdAt: now().toISOString(), status: "in_review" };
+    const sorted = sortInstructionFiles(full.files);
+    const files = filesOf(sorted);
+    const meta = omittedMeta(sorted);
+    const bundleHash = bundleHashOf(sorted);
+    const review: OpenReview = { id: randomUUID(), source, commit: head, bundleHash, files, ...meta, createdAt: now().toISOString(), status: "in_review" };
     let replaced: OpenReview | null = null;
     let same = false;
     await patch(p.id, (cur) => {
       replaced = null;
       same = false;
-      // The files read now are already what is open or what was answered: nothing new to ask.
-      if (cur?.open?.bundleHash === bundleHash) return (same = true), { ...cur, seen: head };
-      if (!cur?.open && cur?.covered?.bundleHash === bundleHash) return (same = true), { ...cur, seen: head };
+      // The files read now are already what is open or what was answered: nothing new to ask (and clear connectPending).
+      if (cur?.open?.bundleHash === bundleHash) return (same = true), { ...cur, seen: head, connectPending: false };
+      if (!cur?.open && cur?.covered?.bundleHash === bundleHash) return (same = true), { ...cur, seen: head, connectPending: false };
       replaced = cur?.open ?? null;
       return { covered: cur?.covered ?? null, open: review, seen: head };
     });
@@ -281,7 +351,8 @@ export function instructionReviewsService(db: Db, deps: Deps) {
       await retire(replaced, "Replaced by a newer review of the project's instruction files.");
       await record(db, { companyId: p.companyId, kind: "instruction_review.superseded", summary: `A newer change to the instruction files in ${p.name} replaced the review still open.` });
     }
-    await record(db, { companyId: p.companyId, kind: "instruction_review.opened", summary: `${files.length} agent instruction file${files.length === 1 ? "" : "s"} in ${p.name} (${source === "connect" ? "found when it was connected" : `changed on main in commit ${head.slice(0, 12)}, which Boss Man did not merge`}) are held for review: ${files.slice(0, 5).map((f) => f.path).join(", ")}${files.length > 5 ? ", …" : ""}.`, detail: { reviewId: review.id, bundleHash } });
+    const total = meta.totalFiles;
+    await record(db, { companyId: p.companyId, kind: "instruction_review.opened", summary: `${total} agent instruction file${total === 1 ? "" : "s"} in ${p.name} (${source === "connect" ? "found when it was connected" : `changed on main in commit ${head.slice(0, 12)}, which Boss Man did not merge`}) are held for review: ${files.slice(0, 5).map((f) => quotePath(f.path)).join(", ")}${total > 5 ? ", …" : ""}.`, detail: { reviewId: review.id, bundleHash } });
     await startReview(p.id);
     return { kind: "opened", reviewId: review.id };
   }
@@ -293,32 +364,41 @@ export function instructionReviewsService(db: Db, deps: Deps) {
      * never read keeps today's behaviour (what is there now becomes its baseline, no card), a change made only by Boss Man's
      * own merges is accepted (BOS-1094 covers those), and any other change to the files opens a review.
      */
-    async scan(projectId: string, requested: "connect" | "main"): Promise<ScanResult> {
+    async scan(projectId: string, requested: "connect" | "main", opts: ScanOpts = {}): Promise<ScanResult> {
       const p = await projectOf(projectId);
       if (!p?.repoUrl) return { kind: "skipped", why: "no repository" };
-      const list = await deps.read(p, { withContent: false });
+      const pre = await load(projectId);
+      // Fast path during a missed-merges sweep: mainLog just fetched main and its tip matches what we already read, with
+      // no pending connect. Skip the redundant workspace.instructionFiles RPC and still reconcile any open review.
+      if (requested === "main" && pre && !pre.connectPending && pre.seen && opts.mainHead && pre.seen === opts.mainHead) {
+        await svc.reconcile(projectId);
+        return { kind: "unchanged" };
+      }
+      const list = await deps.read(p, { withContent: false, ...(opts.alreadyFetched ? { fetch: false } : {}) });
       if (!list?.head) return { kind: "skipped", why: "main could not be read" };
-      const hash = bundleHashOf(list.files);
+      const sorted = sortInstructionFiles(list.files);
+      const hash = bundleHashOf(sorted);
+      const meta = omittedMeta(sorted);
       const state = await load(projectId);
-      const baseline = (cur: ReviewState | null, by: string): Omit<ReviewState, "rev"> => ({ covered: { reviewId: null, answer: "baseline", by, at: now().toISOString(), commit: list.head!, bundleHash: hash, files: listOf(list.files) }, open: cur?.open ?? null, seen: list.head });
-      // A project Boss Man never read, made before this feature looked at any project, keeps today's behaviour: what is there
-      // now becomes its baseline, with no card and no hold, until its files next change on main. One made after, or one whose
-      // repository was just connected or changed, is a new connection: its files are put up for review.
+      const baseline = (cur: ReviewState | null, by: string): Omit<ReviewState, "rev"> => ({ covered: { reviewId: null, answer: "baseline", by, at: now().toISOString(), commit: list.head!, bundleHash: hash, files: listOf(sorted.slice(0, INSTRUCTION_MAX_FILES)), ...meta }, open: cur?.open ?? null, seen: list.head });
+      // A project Boss Man never read, made before this server started with this check, keeps today's behaviour: what is there
+      // now becomes its baseline, with no card and no hold, until its files next change on main. One made after, imported, or
+      // whose repository was just connected or changed, is a new connection: its files are put up for review.
       let connect = requested === "connect" || !!state?.connectPending;
       if (!state && !connect) {
         if (!p.createdAt || p.createdAt <= (await cutoff())) {
           await patch(projectId, (cur) => (cur ? null : baseline(null, "existing project")));
-          return { kind: "baseline", files: list.files.length };
+          return { kind: "baseline", files: sorted.length };
         }
         connect = true;
       }
       const source: "connect" | "main" = connect ? "connect" : "main";
       // No files: nothing to ask. A review still open is withdrawn (the files are gone), and a Block no longer applies.
-      if (!list.files.length) {
+      if (!sorted.length) {
         let gone: OpenReview | null = null;
         await patch(projectId, (cur) => {
           gone = cur?.open ?? null;
-          if (cur && !cur.open && cur.covered?.bundleHash === EMPTY_BUNDLE && cur.seen === list.head) return null;
+          if (cur && !cur.open && !cur.connectPending && cur.covered?.bundleHash === EMPTY_BUNDLE && cur.seen === list.head) return null;
           return baseline({ ...(cur as ReviewState), open: null }, "no instruction files");
         });
         if (gone) await retire(gone, "The files are gone from main.");
@@ -348,12 +428,13 @@ export function instructionReviewsService(db: Db, deps: Deps) {
           return { kind: "unchanged" };
         }
         // The files changed. Only Boss Man's own merges touched them since main was last read: accepted, as BOS-1094 reviews
-        // those. Any commit that is not a recorded Boss Man merge, or no explaining commit at all, is an outside change.
+        // those. If last-seen is not in the commits read (e.g. >50 commits or a force-push), treat as an outside change: an
+        // unseen older commit could have changed these files (Jane, BOS-3670).
         const at = state.seen ? list.commits.findIndex((c) => c.sha === state.seen) : -1;
-        const touched = (at >= 0 ? list.commits.slice(0, at) : list.commits).filter((c) => c.touched);
-        const boss = await bossMerged(p.companyId, touched.map((c) => c.sha));
-        if (!state.open && state.covered && touched.length > 0 && touched.every((c) => boss.has(c.sha))) {
-          await patch(projectId, (cur) => (cur && !cur.open ? { ...cur, covered: { ...state.covered!, commit: list.head!, bundleHash: hash, files: listOf(list.files), at: now().toISOString() }, seen: list.head } : null));
+        const touched = at >= 0 ? list.commits.slice(0, at).filter((c) => c.touched) : [];
+        const boss = touched.length ? await bossMerged(p.companyId, touched.map((c) => c.sha)) : new Set<string>();
+        if (at >= 0 && !state.open && state.covered && touched.length > 0 && touched.every((c) => boss.has(c.sha))) {
+          await patch(projectId, (cur) => (cur && !cur.open ? { ...cur, covered: { ...state.covered!, commit: list.head!, bundleHash: hash, files: listOf(sorted.slice(0, INSTRUCTION_MAX_FILES)), ...meta, at: now().toISOString() }, seen: list.head } : null));
           return { kind: "boss-merge" };
         }
       }
@@ -361,7 +442,7 @@ export function instructionReviewsService(db: Db, deps: Deps) {
         await patch(projectId, (cur) => (cur ? { ...cur, seen: list.head, connectPending: false } : null));
         return { kind: "unchanged" };
       }
-      return openReview(p, source, list);
+      return openReview(p, source, { ...list, files: sorted });
     },
 
     /**
@@ -406,7 +487,8 @@ export function instructionReviewsService(db: Db, deps: Deps) {
 
     /**
      * What a run on the project does about the files. It settles the owner's answer first (read from the card itself), so
-     * Allow takes effect at the very next run with no other step. Held while a review is open and after a Block.
+     * Allow takes effect at the very next run with no other step. Held while a review is open, while a newly connected or
+     * changed repository has not been scanned yet (fail closed), and after a Block.
      */
     async holdFor(projectId: string): Promise<Hold> {
       let s = await load(projectId);
@@ -417,11 +499,36 @@ export function instructionReviewsService(db: Db, deps: Deps) {
         const answer = d?.status === "answered" ? (d.answer === INSTRUCTION_ALLOW ? "allow" : d.answer === INSTRUCTION_BLOCK ? "block" : null) : null;
         if (answer) {
           const p = await projectOf(projectId);
-          s = (await patch(projectId, (cur) => (cur?.open?.id === open.id ? { ...cur, covered: { reviewId: open.id, answer, by: "the owner", at: (d!.answeredAt ?? now()).toISOString(), commit: open.commit, bundleHash: open.bundleHash, files: listOf(open.files), verdict: open.verdict, verdictSummary: open.verdictSummary, findingCount: open.findings?.length }, open: null } : null))) ?? s;
+          const tooLargeFiles = tooLargeFilesOf(open.files);
+          s =
+            (await patch(projectId, (cur) =>
+              cur?.open?.id === open.id
+                ? {
+                    ...cur,
+                    covered: {
+                      reviewId: open.id,
+                      answer,
+                      by: "the owner",
+                      at: (d!.answeredAt ?? now()).toISOString(),
+                      commit: open.commit,
+                      bundleHash: open.bundleHash,
+                      files: listOf(open.files),
+                      totalFiles: open.totalFiles ?? open.files.length,
+                      ...(open.omittedCount ? { omittedCount: open.omittedCount, omittedFiles: open.omittedFiles } : {}),
+                      ...(tooLargeFiles.length ? { tooLargeFiles } : {}),
+                      verdict: open.verdict,
+                      verdictSummary: open.verdictSummary,
+                      findingCount: open.findings?.length,
+                    },
+                    open: null,
+                  }
+                : null,
+            )) ?? s;
           if (p) await record(db, { companyId: p.companyId, ticketId: open.reviewTicketId ?? null, kind: "instruction_review.decided", summary: `The owner chose "${answer === "allow" ? INSTRUCTION_ALLOW : INSTRUCTION_BLOCK}" for the instruction files in ${p.name}.` });
         }
       }
       if (s.open) return { held: true, why: "review", reviewId: s.open.id };
+      if (s.connectPending) return { held: true, why: "pending", reviewId: "connect-pending" };
       if (s.covered?.answer === "block") return { held: true, why: "blocked", reviewId: s.covered.reviewId ?? "blocked" };
       return { held: false };
     },
@@ -440,7 +547,12 @@ export function instructionReviewsService(db: Db, deps: Deps) {
         companyId: t.companyId,
         ticketId,
         author: "system",
-        text: hold.why === "review" ? "This project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills) are held for the owner's review, so this run started without them." : "The owner blocked this project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills), so runs start without them.",
+        text:
+          hold.why === "review"
+            ? "This project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills) are held for the owner's review, so this run started without them."
+            : hold.why === "pending"
+              ? "This project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills) have not been read yet, so this run started without them."
+              : "The owner blocked this project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills), so runs start without them.",
       });
       return true;
     },
@@ -496,12 +608,19 @@ export function instructionReviewsService(db: Db, deps: Deps) {
       const c = s.covered;
       const base = { held: hold.held };
       if (o) {
+        const totalFiles = o.totalFiles ?? o.files.length;
+        const omittedCount = o.omittedCount ?? Math.max(0, totalFiles - o.files.length);
+        const omittedFiles = o.omittedFiles ?? [];
+        const tooLargeFiles = tooLargeFilesOf(o.files);
         return {
           ...base,
           status: o.status === "awaiting_owner" ? ("waiting_for_owner" as const) : ("waiting_for_review" as const),
           source: o.source,
           commit: o.commit,
           files: listOf(o.files),
+          totalFiles,
+          ...(omittedCount > 0 ? { omittedCount, omittedFiles } : {}),
+          ...(tooLargeFiles.length ? { tooLargeFiles } : {}),
           verdict: o.verdict ? VERDICT_WORDS[o.verdict] : undefined,
           verdictSummary: o.verdictSummary,
           findings: (o.findings ?? []).map((f) => ({ file: f.file, lineStart: f.lineStart, lineEnd: f.lineEnd, title: f.title, severity: f.severity })),
@@ -510,12 +629,19 @@ export function instructionReviewsService(db: Db, deps: Deps) {
           since: o.createdAt,
         };
       }
-      if (!c) return { ...base, status: "not_checked" as const, files: [] as Array<{ path: string; size: number }> };
+      if (s.connectPending || !c) return { ...base, status: "not_checked" as const, files: [] as FileSummary[] };
+      const totalFiles = c.totalFiles ?? c.files.length;
+      const omittedCount = c.omittedCount ?? Math.max(0, totalFiles - c.files.length);
+      const omittedFiles = c.omittedFiles ?? [];
+      const tooLargeFiles = c.tooLargeFiles ?? [];
       return {
         ...base,
-        status: c.files.length === 0 ? ("no_files" as const) : c.answer === "allow" ? ("allowed" as const) : c.answer === "block" ? ("blocked" as const) : ("not_asked" as const),
+        status: totalFiles === 0 ? ("no_files" as const) : c.answer === "allow" ? ("allowed" as const) : c.answer === "block" ? ("blocked" as const) : ("not_asked" as const),
         commit: c.commit,
         files: c.files,
+        totalFiles,
+        ...(omittedCount > 0 ? { omittedCount, omittedFiles } : {}),
+        ...(tooLargeFiles.length ? { tooLargeFiles } : {}),
         verdict: c.verdict ? VERDICT_WORDS[c.verdict] : undefined,
         verdictSummary: c.verdictSummary,
         decidedBy: c.answer === "baseline" ? undefined : c.by,

@@ -438,6 +438,9 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
       .from(projects)
       .where(projectId ? eq(projects.id, projectId) : isNotNull(projects.repoUrl));
     const read = new Map<string, Array<{ sha: string; subject: string; message: string }>>();
+    // Track projects that workspace.mainLog just fetched (and their newest commit), so the instruction-file scan below
+    // avoids a second upstream fetch and short-circuits idle projects whose main has not moved.
+    const fetchedHead = new Map<string, string>();
     for (const p of rows) {
       if (!p.repoUrl) continue;
       try {
@@ -446,6 +449,7 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
         const ask = (filesFor?: string[]) =>
           deps.runners.request<MainLogResult>(runner.id, (requestId) => ({ type: "workspace.mainLog", requestId, projectId: p.id, target: p.target, max: MAIN_LOG_MAX, ...(filesFor?.length ? { filesFor } : {}) }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
         const log = (await ask())?.commits ?? [];
+        if (log[0]?.sha) fetchedHead.set(p.id, log[0].sha);
         read.set(p.companyId, [...(read.get(p.companyId) ?? []), ...log]);
         // Every gate merge of each ticket, newest first (BOS-2653: a ticket merged twice keeps both, not just its newest).
         const named = new Map<string, Array<(typeof log)[number]>>();
@@ -501,7 +505,10 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
     const pushingIds = [...ctx.pushing.keys()].filter((id) => ctx.landings.get(id)?.state === "running");
     const pushingProjects = new Set(pushingIds.length ? (await db.select({ projectId: tickets.projectId }).from(tickets).where(inArray(tickets.id, pushingIds)).catch(() => [])).map((r) => r.projectId) : []);
     for (const p of rows) {
-      if (p.repoUrl && !pushingProjects.has(p.id)) await instructions.scan(p.id, "main").catch(() => undefined);
+      if (p.repoUrl && !pushingProjects.has(p.id)) {
+        const mainHead = fetchedHead.get(p.id);
+        await instructions.scan(p.id, "main", mainHead ? { alreadyFetched: true, mainHead } : {}).catch(() => undefined);
+      }
     }
     for (const [companyId, onMain] of read) await wakeCeoIfLiveUnplaced(db, companyId, onMain, reviewState.wake).catch(() => false);
   })();

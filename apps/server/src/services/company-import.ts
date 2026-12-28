@@ -8,10 +8,11 @@ import { z } from "zod";
 import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, harnessLabel, harnessProviderProblem, providerLabel, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
-import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
+import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, settings, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { EXPORT_FORMAT } from "./company-export.js";
 import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
+import { connectPendingState, stateKey as instructionStateKey } from "./instruction-reviews.js";
 import { COMPANY_LESSONS_SLUG, MAX_BODY, LESSON_MAX, LESSONS_CAP, companyLessonsWriteProblem, normalizeLesson, slugify } from "./wiki.js";
 import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
 import { sha256 } from "./skill-files.js";
@@ -784,6 +785,9 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         .values({ companyId, githubCi, ...fields,allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
         .returning();
       projectId.set(slug, row!.id);
+      // BOS-3670: imported projects with a repository are marked connecting inside the import transaction so runs fail
+      // closed until the repository's instruction files are scanned, reviewed and answered (never baselined as existing).
+      if (row!.repoUrl) await tx.insert(settings).values({ key: instructionStateKey(row!.id), value: connectPendingState() }).onConflictDoNothing();
       columnsOf.set(row!.id, await tx.insert(workflowColumns).values(columns.map((col, i) => ({ projectId: row!.id, name: col.name, systemState: col.systemState, wipLimit: col.wipLimit ?? null, position: i }))).returning({ id: workflowColumns.id, systemState: workflowColumns.systemState }));
     }
 

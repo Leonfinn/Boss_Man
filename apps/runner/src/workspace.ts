@@ -29,7 +29,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type InstructionFilesResult, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, isInstructionFile, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type InstructionFilesResult, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, isInstructionFile, sortInstructionFiles, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
@@ -2879,23 +2879,41 @@ export class Workspaces {
    * content and is never followed. `withContent` also reads each text (base64) up to INSTRUCTION_FILE_MAX_BYTES; a larger file
    * is listed by size and git fingerprint only, so a change to it still changes the set's fingerprint.
    */
-  async instructionFiles(projectId: string, target: string, max: number, withContent = false, secrets: Record<string, string | undefined> = {}): Promise<InstructionFilesResult> {
+  async instructionFiles(
+    projectId: string,
+    target: string,
+    max: number,
+    withContent = false,
+    secrets: Record<string, string | undefined> = {},
+    opts: { repoUrl?: string; fetch?: boolean } = {},
+  ): Promise<InstructionFilesResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(projectId, async () => {
       const repo = this.repoDir(projectId);
-      if (!existsSync(path.join(repo, "HEAD"))) return { head: null, files: [], commits: [] };
-      await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+      const hadRepo = existsSync(path.join(repo, "HEAD"));
+      let urlChanged = false;
+      if (opts.repoUrl) {
+        const prevUrl = hadRepo && existsSync(this.urlFile(repo)) ? readFileSync(this.urlFile(repo), "utf8") : null;
+        urlChanged = hadRepo && prevUrl !== opts.repoUrl;
+        await this.cloneIfMissing({ projectId, repoUrl: opts.repoUrl }, auth);
+      } else if (!hadRepo) {
+        return { head: null, files: [], commits: [] };
+      }
+      if (!hadRepo || urlChanged || opts.fetch !== false) {
+        await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+      }
       const ref = `refs/remotes/origin/${target}`;
       const head = (await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo })).stdout.trim();
       if (!/^[0-9a-f]{40}$/.test(head)) return { head: null, files: [], commits: [] };
       const tree = await this.git(["ls-tree", "-r", "-z", "--long", head], { cwd: repo });
-      const files: InstructionFilesResult["files"] = [];
+      const raw: InstructionFilesResult["files"] = [];
       for (const rec of tree.split("\0")) {
         const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64}) +(\d+|-)\t([\s\S]+)$/.exec(rec);
         if (!m || m[2] !== "blob" || !isInstructionFile(m[5]!)) continue;
-        files.push({ path: m[5]!, mode: m[1]!, blob: m[3]!, size: Number(m[4]) || 0 });
+        raw.push({ path: m[5]!, mode: m[1]!, blob: m[3]!, size: Number(m[4]) || 0 });
       }
-      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      // Priority-first sort so CLAUDE.md, AGENTS.md, settings and .mcp.json are read before the INSTRUCTION_MAX_FILES cap.
+      const files = sortInstructionFiles(raw);
       if (withContent) {
         for (const f of files.slice(0, INSTRUCTION_MAX_FILES)) {
           if (f.size > INSTRUCTION_FILE_MAX_BYTES) continue;

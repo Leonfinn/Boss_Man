@@ -332,6 +332,10 @@ export type InstructionReviewView = {
   status: "not_checked" | "no_files" | "not_asked" | "waiting_for_review" | "waiting_for_owner" | "allowed" | "blocked";
   held: boolean;
   files: Array<{ path: string; size: number }>;
+  totalFiles?: number;
+  omittedCount?: number;
+  omittedFiles?: Array<{ path: string; size: number }>;
+  tooLargeFiles?: Array<{ path: string; size: number }>;
   verdict?: string;
   verdictSummary?: string;
   findings?: Array<{ file: string; lineStart: number; lineEnd: number; title: string; severity: string }>;
@@ -345,7 +349,9 @@ export function instructionReviewWords(v: InstructionReviewView): string {
   const when = v.decidedAt ? ` on ${new Date(v.decidedAt).toLocaleDateString()}` : "";
   switch (v.status) {
     case "not_checked":
-      return "Not read yet. Boss Man reads them when the project is connected, and again whenever main changes.";
+      return v.held
+        ? `Held until read. Boss Man has not read this repository's instruction files yet. ${INSTRUCTION_HELD_WORDS}`
+        : "Not read yet. Boss Man reads them when the project is connected, and again whenever main changes.";
     case "no_files":
       return "None found. This repository has no CLAUDE.md, AGENTS.md or agent settings and skills folders, so there is nothing to review.";
     case "not_asked":
@@ -396,6 +402,37 @@ export function InstructionFilesPanel({ v, failed }: { v: InstructionReviewView 
                 </li>
               ))}
             </ul>
+          ) : null}
+          {v.omittedCount ? (
+            <div style={{ display: "grid", gap: 4 }}>
+              <p className="error" style={{ fontSize: 13, margin: 0 }}>
+                {v.totalFiles ?? v.files.length + v.omittedCount} instruction files in all; showing the first {v.files.length}. {v.omittedCount} file{v.omittedCount === 1 ? " was" : "s were"} left out past the cap and not read (Allow still loads them):
+              </p>
+              {v.omittedFiles?.length ? (
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, overflowWrap: "anywhere" }}>
+                  {v.omittedFiles.map((f) => (
+                    <li key={f.path}>
+                      <span className="mono">{f.path}</span> <span className="muted">({f.size} bytes)</span>
+                    </li>
+                  ))}
+                  {v.omittedCount > v.omittedFiles.length ? <li className="muted">and {v.omittedCount - v.omittedFiles.length} more</li> : null}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+          {v.tooLargeFiles?.length ? (
+            <div style={{ display: "grid", gap: 4 }}>
+              <p className="error" style={{ fontSize: 13, margin: 0 }}>
+                {v.tooLargeFiles.length} file{v.tooLargeFiles.length === 1 ? " was" : "s were"} too large to read (Allow still loads them):
+              </p>
+              <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, overflowWrap: "anywhere" }}>
+                {v.tooLargeFiles.map((f) => (
+                  <li key={f.path}>
+                    <span className="mono">{f.path}</span> <span className="muted">({f.size} bytes)</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           ) : null}
           {v.findings?.length ? (
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, overflowWrap: "anywhere" }}>

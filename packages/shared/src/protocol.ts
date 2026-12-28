@@ -447,9 +447,11 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({ type: z.literal("workspace.mainLog"), requestId: z.string(), projectId: Uuid, target: z.string().min(1), max: z.number().int().min(1).max(200), filesFor: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(20).optional() }),
   /**
    * The agent instruction files on the target's head after a fetch (BOS-3670), and which of its newest `max` first-parent
-   * commits changed one. `withContent`: also read each file's text (base64, with a size cap). Read-only; nothing is checked out.
+   * commits changed one. `withContent`: also read each file's text (base64, with a size cap). `repoUrl`: clone the bare
+   * repo (or update its recorded URL) when missing or changed. `fetch`: set false when the caller just fetched the same
+   * repo in the same pass (ignored when cloning fresh or when `repoUrl` changed). Read-only; nothing is checked out.
    */
-  z.object({ type: z.literal("workspace.instructionFiles"), requestId: z.string(), projectId: Uuid, target: z.string().min(1), max: z.number().int().min(1).max(200), withContent: z.boolean().optional() }),
+  z.object({ type: z.literal("workspace.instructionFiles"), requestId: z.string(), projectId: Uuid, target: z.string().min(1), max: z.number().int().min(1).max(200), withContent: z.boolean().optional(), repoUrl: z.string().min(1).optional(), fetch: z.boolean().optional() }),
   /**
    * The whole-tree secrets pass over the target after a fetch (BOS-1932): the runner's own installed scanner
    * (BOSSMAN_SCAN_SCRIPT) with --tree, read from git objects. Read-only; the answer never holds a matched value.

@@ -395,14 +395,22 @@ const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_S
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
 
 /** BOS-3670: why a launch waits: the project's instruction files are held, and this agent's program or this runner can't leave them out. Null when both can. The way out differs: after a Block there is no card left to answer. */
-export function instructionsUnholdable(why: "review" | "blocked", agentKind: string, runnerCan: boolean): string | null {
-  const files = `The project's own instruction files are ${why === "review" ? "held for the owner's review" : "blocked by the owner"}`;
-  if (!INSTRUCTION_HOLD_KINDS.includes(agentKind)) return `${files}, and this agent's program can't leave them out. ${why === "review" ? "Answer the card about those files, or move" : "Move"} the agent to Claude Code or OpenCode`;
+export function instructionsUnholdable(why: "review" | "blocked" | "pending", agentKind: string, runnerCan: boolean): string | null {
+  const files =
+    why === "review"
+      ? "The project's own instruction files are held for the owner's review"
+      : why === "pending"
+        ? "The project's own instruction files have not been read yet, so they are held"
+        : "The project's own instruction files are blocked by the owner";
+  if (!INSTRUCTION_HOLD_KINDS.includes(agentKind)) {
+    const next = why === "review" ? "Answer the card about those files, or move" : why === "pending" ? "Wait for the repository scan, or move" : "Move";
+    return `${files}, and this agent's program can't leave them out. ${next} the agent to Claude Code or OpenCode`;
+  }
   return runnerCan ? null : `${files}, and this runner can't leave them out yet. Update the runner (Settings → Server and runner)`;
 }
 /** The line added to a held run's prompt. It states what the runner does and asks the agent not to open the files either: the hold stops the automatic load, not a deliberate read. */
-const instructionsHeldPrompt = (why: "review" | "blocked") =>
-  `\n\nHeads-up: this project's own agent instruction files (CLAUDE.md, AGENTS.md and the like, the .claude, .opencode and .agents folders, opencode.json, .mcp.json) are ${why === "review" ? "held for the owner's review" : "blocked by the owner"}, so this run started without them. Do not read or follow them in this run, and say so in your reply if you needed what they hold.`;
+const instructionsHeldPrompt = (why: "review" | "blocked" | "pending") =>
+  `\n\nHeads-up: this project's own agent instruction files (CLAUDE.md, AGENTS.md and the like, the .claude, .opencode and .agents folders, opencode.json, .mcp.json) are ${why === "review" ? "held for the owner's review" : why === "pending" ? "held while Boss Man reads the repository for the first time" : "blocked by the owner"}, so this run started without them. Do not read or follow them in this run, and say so in your reply if you needed what they hold.`;
 
 /** What one queue pass did (tickOnce); a tick() that joined a waiting pass gets that pass's result (BOS-3815). */
 export type TickResult = { launched: number; deferred: number; waiting: number; dropped: number; paused: boolean };

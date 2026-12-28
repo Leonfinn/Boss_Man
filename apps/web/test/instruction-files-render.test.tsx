@@ -65,6 +65,17 @@ const views: Record<string, InstructionReviewView> = {
   blocked: { status: "blocked", held: true, decidedBy: "the owner", decidedAt: "2026-12-05T12:00:00Z", files: [{ path: "AGENTS.md", size: 902 }] },
   none: { status: "no_files", held: false, files: [] },
   legacy: { status: "not_asked", held: false, files: [{ path: "CLAUDE.md", size: 1840 }] },
+  pending: { status: "not_checked", held: true, files: [] },
+  capped: {
+    status: "waiting_for_owner",
+    held: true,
+    decisionId: "eeeeeeee-1111-4111-8111-111111111111",
+    files: [{ path: "CLAUDE.md", size: 1840 }, { path: ".claude/settings.json", size: 311 }],
+    totalFiles: 302,
+    omittedCount: 2,
+    omittedFiles: [{ path: ".agents/a299.md", size: 42 }, { path: long, size: 88 }],
+    tooLargeFiles: [{ path: "big/AGENTS.md", size: 250000 }],
+  },
 };
 
 const panel = (name: string, v: InstructionReviewView | null, failed = false) => `<section data-state="${name}" style="margin-bottom:16px">${renderToStaticMarkup(<InstructionFilesPanel v={v} failed={failed} />)}</section>`;
@@ -92,6 +103,7 @@ describe("the words for each state", () => {
     for (const s of ["waiting_for_review", "waiting_for_owner"] as const) expect(instructionReviewWords({ status: s, held: true, files: [] })).toMatch(/other programs \(Codex, Antigravity\).*they wait/);
     expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toMatch(/other programs \(Codex, Antigravity\).*don't start here/);
     for (const s of ["not_checked", "no_files", "not_asked", "waiting_for_review", "waiting_for_owner", "allowed", "blocked"] as const) expect(instructionReviewWords({ status: s, held: false, files: [] })).not.toMatch(/hash|bundle|sha/i);
+    expect(instructionReviewWords({ status: "not_checked", held: true, files: [] })).toContain("Held until read.");
   });
 });
 
@@ -115,6 +127,12 @@ describe.skipIf(!browser)("the instruction files panel in a real browser (BOS-36
         expect(by("blocked").text).toMatch(/Blocked by you on /);
         expect(by("none").text).toContain("None found.");
         expect(by("legacy").text).toContain("already here when this project was set up");
+        expect(by("pending").text).toContain("Held until read.");
+        expect(by("capped").text).toContain("302 instruction files in all");
+        expect(by("capped").text).toContain("2 files were left out past the cap");
+        expect(by("capped").text).toContain(".agents/a299.md");
+        expect(by("capped").text).toContain("1 file was too large to read");
+        expect(by("capped").text).toContain("big/AGENTS.md");
         expect(by("loading").text).toContain("Loading.");
         expect(by("failed").text).toContain("tries again in a minute");
         for (const g of got) {
