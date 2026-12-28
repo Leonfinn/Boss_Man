@@ -7,6 +7,7 @@ import { useState } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { Company } from "../api";
 import { api } from "../api";
+import { linked } from "../components/MessageText";
 import { hashQuery, usePoll, useRoute } from "../hooks";
 import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
@@ -29,7 +30,7 @@ type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: 
 type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; ci?: CiWaitInfo; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
 type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; clearTickets?: Array<{ ticketId: string; ref: string }>; estimateUnreliable?: EstimateUnreliable | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
-/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
+/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). `closes` is its own closing sentence. */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 
 /** BOS-3211: one line per open release window: what waits, why, and when it closes. Nothing when none is open. */
@@ -38,7 +39,7 @@ export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
     <>
       {windows.map((w) => (
         <p key={w.projectId} className="mq-held-fix" role="status" data-release-window="true">
-          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} It {w.closes}.
+          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} {w.closes}
         </p>
       ))}
     </>
@@ -242,7 +243,7 @@ function needsButton(r: WaitingRow): { text: string; href: string } | null {
  * The card that holds this merge (BOS-1078): its question, who raised it and a link straight to it. When the owner
  * has already signed off, it says so, so a different card holding the merge never reads as a second sign-off.
  */
-function HeldBy({ row }: { row: WaitingRow }) {
+function HeldBy({ row, companyId }: { row: WaitingRow; companyId?: string }) {
   const card = row.card;
   if (!card || card.kind === "merge") return null;
   const link = (
@@ -260,7 +261,7 @@ function HeldBy({ row }: { row: WaitingRow }) {
   return (
     <p className="mq-line" data-held-by="card">
       {row.signedOffAt ? <>You signed this off at {clockText(row.signedOffAt)}. It's held by a different card: </> : <>Held by a card: </>}
-      <q>{card.question}</q>, raised by {who}. {link}
+      <q>{linked(card.question, companyId)}</q>, raised by {who}. {link}
       {card.staleHint ? (
         <>
           {" "}
@@ -553,7 +554,7 @@ export function Waiting({ rows: given, companyId, onMoved, serverHost, firstNumb
                     to merge first.
                   </p>
                 ) : null}
-                <HeldBy row={r} />
+                <HeldBy row={r} companyId={companyId} />
               </article>
             );
           })}

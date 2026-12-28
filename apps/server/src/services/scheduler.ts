@@ -61,7 +61,7 @@ import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, probeGapMs, unclaimProbe, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, FAIR_TURN_REVIEWS_IN_A_ROW, FAIR_TURN_WAIT_MS, fairTurnDue, isOwnWorkWake, OWN_WORK_FAIR_TURN, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { loadWakeModelRunState, loadWakeModelSources, readWakeModelSettings, wakeModelApplies, wakeModelChoiceFor, type WakeModelChoice, type WakeModelPass } from "./wake-models.js";
 import { isNoBranchHeadError, START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -361,6 +361,9 @@ function takeDelivered(reports: DeliveredReport[], message: string, sentAt: Date
 
 /** A message the owner didn't send via a run counts as the owner's; one an agent sent is agent-started. */
 const wakeClassOf = (w: { reason: string; causedByRunId?: string | null }): WakeClass => (fromOwner(w) ? "waiting" : w.reason === "message" ? "agent" : wakeClass(w.reason));
+
+/** A live run doing a ticket's work: not a chat, a short reply or a watch. It gets the wrap-up message when the ticket is done (BOS-2309) and keeps the ticket's working copy until it ends (BOS-4305). */
+const liveWorkRun = () => and(isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)));
 
 /** Runs still going that an update waits for: not the owner's chat, the CEO's reply lane (BOS-349) or a run that passed the hold (BOS-2088). */
 const liveWorkRuns = async (db: Db) => (await db.select({ id: runs.id }).from(runs).where(and(isNull(runs.endedAt), updateWaitCountsRun()))).length;
@@ -2727,11 +2730,14 @@ export function schedulerService(
       // A wake for an urgent ticket gains 1 more, within its class (BOS-346): the ticket's flag counts, not only the reason.
       const queuedTicketIds = [...new Set(queue.flatMap((w) => (w.ticketId ? [w.ticketId] : [])))];
       // BOS-2088: the same read gives what the update hold needs (urgent or fixes-live, and still open and unmerged).
-      const ticketFacts = new Map<string, HoldTicketFacts>(
-        queuedTicketIds.length
-          ? (await db.select({ id: tickets.id, urgent: tickets.urgent, fixesLive: tickets.fixesLive, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, queuedTicketIds))).map(({ id, ...f }) => [id, f])
-          : [],
-      );
+      const ticketRows = queuedTicketIds.length
+        ? await db
+            .select({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, fixesLive: tickets.fixesLive, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit })
+            .from(tickets)
+            .where(inArray(tickets.id, queuedTicketIds))
+        : [];
+      const ticketFacts = new Map<string, HoldTicketFacts>(ticketRows.map(({ id, assigneeAgentId: _assignee, ...f }) => [id, f]));
+      const ticketAssignee = new Map<string, string | null>(ticketRows.map((r) => [r.id, r.assigneeAgentId]));
       const urgentIds = new Set([...ticketFacts].filter(([, f]) => f.urgent).map(([id]) => id));
       // BOS-3133: a resume of a cut-off run on a ticket goes ahead of fresh work, however long that has aged: the agent was
       // told it would be woken, and a newly assigned ticket must not take its slot. Still behind the someone-is-waiting class.
@@ -2739,6 +2745,60 @@ export function schedulerService(
         Math.max(agedRank(w.priority, wakeClassOf(w), t.getTime() - w.createdAt.getTime()) + (w.ticketId && urgentIds.has(w.ticketId) ? 1 : 0), w.reason === "resume" && w.ticketId ? AGE_RANK_CAP + 2 : 0);
       const first = (w: (typeof queue)[number]) => (wakeClassOf(w) === "waiting" ? 1 : 0);
       queue.sort((a, b) => first(b) - first(a) || rank(b) - rank(a) || a.createdAt.getTime() - b.createdAt.getTime());
+
+      // BOS-4706: a review request is class waiting, so it always sorted ahead of the agent's own work wakes and an
+      // agent who also reviews never got to work that had waited hours. Once an agent with an ordinary review queued is
+      // due a fair turn (own work has waited long enough, or its last work runs were reviews), its own work wakes move
+      // ahead of its own ordinary review requests, within the queue positions that agent already holds. Other agents'
+      // and other companies' wakes never move, other waiting wakes (urgent and fixes-live reviews, cards, messages)
+      // stay ahead, and all the agent's own work wakes go together so one held by a check result, cost cap or quota
+      // does not spend the turn without the wake that can start getting its chance.
+      const fairTurnPromoted = new Set<string>();
+      if (OWN_WORK_FAIR_TURN) {
+        const protectedTicket = (w: (typeof queue)[number]) => !!w.ticketId && passesForTicket(ticketFacts.get(w.ticketId));
+        const ordinaryReview = (w: (typeof queue)[number]) => w.reason === REVIEW_REASON && !protectedTicket(w);
+        const agentsWithReview = new Set(queue.filter(ordinaryReview).map((w) => w.agentId));
+        for (const agentId of agentsWithReview) {
+          const slots: number[] = [];
+          const mine: (typeof queue)[number][] = [];
+          for (let i = 0; i < queue.length; i++) {
+            if (queue[i]!.agentId !== agentId) continue;
+            slots.push(i);
+            mine.push(queue[i]!);
+          }
+          // Class-waiting wakes (the owner's Run now, message or answer, and card wakes) already sort first; they are not part of the fair turn and must never be promoted or re-ordered.
+          const ownWork = mine.filter((w) => isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null) && wakeClassOf(w) !== "waiting");
+          if (!ownWork.length) continue;
+          const waited = (w: (typeof queue)[number]) => t.getTime() - w.createdAt.getTime();
+          let reviewsInARow = 0;
+          if (!ownWork.some((w) => waited(w) >= FAIR_TURN_WAIT_MS)) {
+            const recent = await db
+              .select({ origin: runs.origin })
+              .from(runs)
+              .where(and(eq(runs.agentId, agentId), or(isNull(runs.purpose), and(ne(runs.purpose, "chat"), ne(runs.purpose, REPLY_PURPOSE))), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON))))
+              .orderBy(desc(runs.startedAt))
+              .limit(FAIR_TURN_REVIEWS_IN_A_ROW);
+            for (const r of recent) {
+              if (r.origin === REVIEW_REASON) reviewsInARow++;
+              else break;
+            }
+          }
+          // A turn starts only when an own work wake is really due: a young check result or resume alone never goes ahead of a review.
+          if (!ownWork.some((w) => fairTurnDue(waited(w), reviewsInARow))) continue;
+          // Keep the order the queue already gave (resumes first per BOS-3133, then urgent work and age), and carry with the turn
+          // a young resume, a check result (BOS-1555) and an urgent or fixes-live own ticket so each keeps its place.
+          const promoted = ownWork.filter((w) => fairTurnDue(waited(w), reviewsInARow) || w.reason === "resume" || w.reason === CHECK_RESULT_REASON || protectedTicket(w));
+          for (const w of promoted) fairTurnPromoted.add(w.id);
+          const promotedIds = new Set(promoted.map((w) => w.id));
+          const desired = [
+            ...mine.filter((w) => wakeClassOf(w) === "waiting" && !ordinaryReview(w)),
+            ...promoted,
+            ...mine.filter(ordinaryReview),
+            ...mine.filter((w) => wakeClassOf(w) !== "waiting" && !ordinaryReview(w) && !promotedIds.has(w.id)),
+          ];
+          for (let k = 0; k < slots.length; k++) queue[slots[k]!] = desired[k]!;
+        }
+      }
 
       // BOS-1555: of several unstarted wakes of one reason for the same agent and ticket (a check result, a
       // "check due", a "checking an old card"), only the newest is worth a run: it says what is true now. The older
@@ -3317,7 +3377,8 @@ export function schedulerService(
         const stepChoice = waker ? (stepByWake.get(w.id) ?? null) : null;
         const backgroundWake = !isChat && !isReply && isInfiniteModel(stepChoice?.model ?? waker?.model);
         // Chats with the owner are held only by their agent's one chat slot; work wakes face all three limits.
-        const spare = wakeClassOf(w) === "waiting" ? 0 : reserved;
+        // BOS-4706: a promoted own-work wake takes the slot the agent's own waiting review would have taken.
+        const spare = wakeClassOf(w) === "waiting" || fairTurnPromoted.has(w.id) ? 0 : reserved;
         // The most specific limit that holds the wake is the one named, so server_status tells the
         // all-companies limit apart from the company's own (BOS-582). A company with nothing running
         // may use the slot kept for cards across all companies, as a card may: otherwise a busy
@@ -3523,8 +3584,17 @@ export function schedulerService(
       if (!t?.repoUrl) return false;
       // Merged work that still has live checks to show keeps its working copy until it is really done.
       if (t.state !== "done") return false;
+      // BOS-4305: a run still working the ticket keeps its working copy; the release goes once that last run ends.
+      const [working] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, ticketId), liveWorkRun())).limit(1);
+      if (working) return false;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
+    },
+
+    /** BOS-4305: a run ended: if its ticket is done and no other run is on it, that ticket's working copy is freed now. */
+    async releaseAfterRun(runId: string) {
+      const [run] = await db.select({ ticketId: runs.ticketId }).from(runs).where(eq(runs.id, runId));
+      return run?.ticketId ? this.releaseWorkspace(run.ticketId) : false;
     },
 
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
@@ -3548,7 +3618,7 @@ export function schedulerService(
      * ticket is left where it is (BOS-742). Safe to call again: a released ticket no longer matches, and the
      * notice is keyed on the ticket. Returns whether it released, noticed or told a parked ticket's assignee.
      */
-    async releaseIfUnblocked(ticketId: string, causedByRunId?: string | null): Promise<boolean> {
+    async releaseIfUnblocked(ticketId: string, causedByRunId?: string | null, freedReason = "Boss Man: its last blocker finished"): Promise<boolean> {
       const [cur] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       // BOS-3884: finished work held before review waits in Review; its release is its own (the same outcomes as from Blocked).
       if (cur?.systemState === "review" && cur.reviewHeldAt) return this.releaseHeldReview(cur, causedByRunId);
@@ -3621,10 +3691,21 @@ export function schedulerService(
           .returning({ id: decisions.id });
         return rows.length > 0;
       }
-      const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
+      const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: freedReason, now: now() });
       if (!t?.assigneeAgentId) return false;
       await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
       return true;
+    },
+
+    /**
+     * BOS-3890: a waiting Backlog ticket whose last open link has been taken off is released as if the blocker had finished,
+     * or nothing would ever start it. Call only for a ticket that was waiting: any other unlinked Backlog ticket is parked
+     * there on purpose. A Blocked one has its own release (releaseStrandedBlocked).
+     */
+    async releaseUnlinked(ticketId: string, causedByRunId?: string | null): Promise<boolean> {
+      const [cur] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      if (cur?.systemState !== "backlog" || !cur.assigneeAgentId || parkedOnPurpose(cur, now())) return false;
+      return this.releaseIfUnblocked(ticketId, causedByRunId, "Boss Man: it no longer waits on anything");
     },
 
     /**
@@ -3842,17 +3923,19 @@ export function schedulerService(
      * releasing the tickets held behind any of them.
      */
     async onTicketDone(ticketId: string, causedByRunId?: string | null, opts?: { deferDependents?: boolean }) {
-      await this.releaseWorkspace(ticketId);
       // BOS-2309: a run still working this ticket (another agent's, or the old assignee's) is asked to wrap up and free its slot (a request, not a forced end).
       // The runner is found by company, as the steer path does: the runs table records no runner, and a company has one.
       const stillOn = await db
         .select({ id: runs.id, companyId: runs.companyId })
         .from(runs)
-        .where(and(eq(runs.ticketId, ticketId), isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)), causedByRunId ? ne(runs.id, causedByRunId) : undefined));
+        .where(and(eq(runs.ticketId, ticketId), liveWorkRun(), causedByRunId ? ne(runs.id, causedByRunId) : undefined));
       for (const r of stillOn) {
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, r.companyId));
         if (runner) deps.runners.send(runner.id, { type: "run.message", runId: r.id, text: FINISHED_TICKET_MESSAGE, interrupt: false });
       }
+      // BOS-4305: the working copy is freed only once no run is still using it (else it was deleted from under a live run):
+      // releaseWorkspace holds it back while one is, and the run.ended handler asks again when that run is over.
+      await this.releaseWorkspace(ticketId);
       // A ticket finishing may make "waiting on it" notes and cards out of date (BOS-123).
       const [finished] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
       if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, rootEvent: "done", now: now() });

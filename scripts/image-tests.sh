@@ -2,7 +2,7 @@
 # Container tests for the built images, run natively on each CPU architecture by CI's `images` job (BOS-971).
 # Needs Docker and the images boss-man-runner:ci and boss-man-netguard:current (build them first).
 #   scripts/image-tests.sh                 all tests
-#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
+#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, sigusr1, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
 # The no-Anthropic check is a normal one now that the Claude pack has landed (BOS-972). XFAIL_NO_ANTHROPIC=1
 # still marks it as expected to fail, for trying an old image.
 # Safe to run twice: it removes the containers and the network it makes, even when a test fails.
@@ -11,25 +11,57 @@ set -euo pipefail
 RUNNER_IMAGE="${RUNNER_IMAGE:-boss-man-runner:ci}"
 GUARD_IMAGE="${GUARD_IMAGE:-boss-man-netguard:current}"
 XFAIL_NO_ANTHROPIC="${XFAIL_NO_ANTHROPIC:-0}"
-ARCH="$(docker version --format '{{.Server.Arch}}' 2>/dev/null || uname -m)"
+ARCH="${ARCH:-}"
 tag="bm-imgtest-$$"
 net="$tag-net"
 made=()
 vols=()
+tmpfiles=()
 
 say() { echo "image-tests[$ARCH]: $*"; }
 fail() { echo "image-tests[$ARCH]: FAIL: $*" >&2; exit 1; }
 cleanup() {
   local c
-  for c in "${made[@]}"; do docker rm -f "$c" >/dev/null 2>&1 || true; done
+  for c in "${made[@]}"; do docker rm -f -v "$c" >/dev/null 2>&1 || true; done
   for c in "${vols[@]}"; do docker volume rm "$c" >/dev/null 2>&1 || true; done
+  for c in "${tmpfiles[@]}"; do rm -f "$c" >/dev/null 2>&1 || true; done
   docker network rm "$net" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT
+
+# BOS-5032: pulls a short, names-only summary of every failing session/check out of canary-main.ts's JSON output.
+# Without this, a failure after sessions.codex is cut off by CI log-line clipping and shows only "exit code 1".
+canary_failure_summary() {
+  node -e '
+    const raw = process.argv[1] || "";
+    const line = raw.split(/\r?\n/).find((l) => l.startsWith("{"));
+    if (!line) process.exit(0);
+    let r;
+    try { r = JSON.parse(line); } catch { process.exit(0); }
+    const parts = [];
+    if (r.managedPolicies && !r.managedPolicies.ok) parts.push("managedPolicies: " + (r.managedPolicies.errors || []).join("; "));
+    for (const [group, map] of [["sessions", r.sessions], ["fenceOff", r.fenceOff]]) {
+      for (const [kind, res] of Object.entries(map || {})) {
+        if (res && !res.ok) parts.push(group + "." + kind + ": " + res.detail + " [" + (res.report || []).join(" | ") + "]");
+      }
+    }
+    if (r.addons && !r.addons.ok) parts.push("addons: " + (r.addons.failures || []).join("; "));
+    if (parts.length) console.log(parts.join(" ; ").replace(/[\r\n%]/g, " ").slice(0, 1500));
+  ' "$1" 2>/dev/null || true
+}
 
 # The same canary update-runner.sh gates a rebuild on: a session of each agent kind works with no network.
 test_canary() {
-  docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true "$RUNNER_IMAGE" node_modules/.bin/tsx src/canary-main.ts
+  local out rc=0 summary=""
+  out="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true "$RUNNER_IMAGE" node --disable-sigusr1 --import tsx src/canary-main.ts)" || rc=$?
+  printf '%s\n' "$out"
+  if ((rc != 0)); then
+    summary="$(canary_failure_summary "$out")"
+    if [[ -n "$summary" ]]; then
+      echo "image-tests[$ARCH]: canary failure summary: $summary" >&2
+      if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::error title=canary failed ($ARCH)::$summary"; fi
+    fi
+    return "$rc"
+  fi
   say "canary ok"
 }
 
@@ -37,9 +69,106 @@ test_canary() {
 # syscall numbers. Uses the default Docker seccomp profile and no added privileges, as the live runner does.
 test_fence() {
   local out
-  out="$(docker run --rm --cap-drop ALL --security-opt no-new-privileges:true "$RUNNER_IMAGE" node_modules/.bin/tsx src/fence-probe-main.ts)" \
+  out="$(docker run --rm --cap-drop ALL --security-opt no-new-privileges:true "$RUNNER_IMAGE" node --disable-sigusr1 --import tsx src/fence-probe-main.ts)" \
     || fail "the Landlock fence doesn't work in the runner image: $out"
   say "fence ok: $out"
+}
+
+# BOS-4628: watches a signalled Node process (real container or local process) and fails if SIGUSR1 opens
+# Node's debugger ("Debugger listening") or stops the process. Node opens a debugger within milliseconds;
+# default watch is 3 s (30 tenths), matching hardened's signal_opens.
+# Arguments: <logs_fn> <alive_fn> [watch_tenths]
+sigusr1_watch() {
+  local logs_fn="$1" alive_fn="$2" watch="${3:-30}"
+  local i=0 logs=""
+  while ((i++ < watch)); do
+    logs="$("$logs_fn")"
+    if grep -q "Debugger listening" <<<"$logs"; then
+      echo "SIGUSR1 opened Node's debugger:" >&2
+      grep -m 3 "Debugger listening" <<<"$logs" >&2
+      return 1
+    fi
+    if ! "$alive_fn"; then
+      echo "SIGUSR1 stopped the process instead of keeping it running" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  logs="$("$logs_fn")"
+  if grep -q "Debugger listening" <<<"$logs"; then
+    echo "SIGUSR1 opened Node's debugger:" >&2
+    grep -m 3 "Debugger listening" <<<"$logs" >&2
+    return 1
+  fi
+  if ! "$alive_fn"; then
+    echo "SIGUSR1 stopped the process instead of keeping it running" >&2
+    return 1
+  fi
+  return 0
+}
+
+# BOS-4628: the runner's own Node process (started by the image's default CMD) ignores SIGUSR1 without
+# opening a debugger and stays up, as one Node process (no tsx CLI wrapper).
+test_sigusr1() {
+  local tokfile c tries=0 ready="" logs="" pids_out="" line="" pid="" cmdline=""
+  tokfile="$(mktemp)"
+  tmpfiles+=("$tokfile")
+  printf 'sigusr1-image-test-token\n' >"$tokfile"
+  chmod 0644 "$tokfile"
+  c="$tag-sigusr1"
+  made+=("$c")
+  docker run -d --init --name "$c" --network none --cap-drop ALL --security-opt no-new-privileges:true \
+    --tmpfs /home/node/workspaces:uid=1000,gid=1000 \
+    --tmpfs /home/node/runner-data:uid=1000,gid=1000 \
+    --tmpfs /home/node/.claude:uid=1000,gid=1000 \
+    --tmpfs /home/node/.local/share/opencode:uid=1000,gid=1000 \
+    -v "$tokfile:/run/secrets/runner_token:ro" \
+    -e BOSSMAN_RUNNER_TOKEN_FILE=/run/secrets/runner_token \
+    -e BOSSMAN_URL=ws://127.0.0.1:1/api/runner/connect \
+    "$RUNNER_IMAGE" >/dev/null
+  while ((tries++ < 225)); do
+    logs="$(docker logs "$c" 2>&1)"
+    if grep -qF "[runner] connection error:" <<<"$logs"; then
+      ready=1
+      break
+    fi
+    [[ "$(docker inspect --format '{{.State.Running}}' "$c")" == true ]] || fail "the runner stopped before ready: $(tail -10 <<<"$logs")"
+    sleep 0.2
+  done
+  [[ -n "$ready" ]] || fail "the runner did not reach its main loop within 45s: $(tail -10 <<<"$logs")"
+  # Note for docker exec commands here: they can only use what the plain runner image has.
+  # The plain runner image has no kill or ps (procps) unless add-ons are built, so use bash
+  # builtins (e.g. `bash -c 'kill …'`) and /proc + coreutils (cat, tr) rather than external procps binaries.
+  # Find every Node process running src/main.ts inside the container and signal it as uid 1000 (the same
+  # user as an agent's command). Must be exactly one Node process (no tsx CLI wrapper) started with --disable-sigusr1.
+  pids_out="$(docker exec "$c" bash -c '
+    set -eu
+    found=()
+    for p in /proc/[0-9]*; do
+      pid="${p#/proc/}"
+      [ "$(cat "$p/comm" 2>/dev/null || true)" = node ] || continue
+      cmd="$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true)"
+      case "$cmd" in *"src/main.ts"*) found+=("$pid");; esac
+    done
+    if ((${#found[@]})); then printf "%s\n" "${found[@]}"; fi
+  ')" || fail "could not inspect runner processes inside $c"
+  local -a pids=()
+  while IFS= read -r line; do [[ -n "$line" ]] && pids+=("$line"); done <<<"$pids_out"
+  ((${#pids[@]} == 1)) || fail "expected exactly 1 runner Node process (no tsx wrapper), found ${#pids[@]} (${pids[*]:-none})"
+  pid="${pids[0]}"
+  cmdline="$(docker exec "$c" bash -c 'tr "\0" " " < "/proc/$1/cmdline"' _ "$pid")" \
+    || fail "could not read /proc/$pid/cmdline inside $c"
+  case " $cmdline " in
+    *" --disable-sigusr1 "*) ;;
+    *) fail "runner pid $pid was not started with --disable-sigusr1: $cmdline" ;;
+  esac
+  docker exec "$c" bash -c 'kill -USR1 "$1"' _ "$pid" || fail "could not send SIGUSR1 to runner pid $pid"
+  sigusr1_container_logs() { docker logs "$c" 2>&1; }
+  sigusr1_container_alive() { [[ "$(docker inspect --format '{{.State.Running}}' "$c")" == true ]]; }
+  sigusr1_watch sigusr1_container_logs sigusr1_container_alive 30 \
+    || fail "runner SIGUSR1 check failed; logs:"$'\n'"$(docker logs "$c" 2>&1 | tail -15)"
+  docker exec "$c" bash -c 'kill -0 "$1"' _ "$pid" || fail "runner pid $pid is no longer running after SIGUSR1"
+  say "sigusr1 ok (runner pid $pid ignored SIGUSR1, no debugger opened, stayed up)"
 }
 
 ip_of() { docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
@@ -99,6 +228,7 @@ test_no_anthropic() {
   local hits
   hits="$(docker run --rm --entrypoint sh "$RUNNER_IMAGE" -c '
     find / -xdev \( -path /proc -o -path /sys \) -prune -o \
+      ! -path /etc/claude-code \
       \( -type d -path "*/node_modules/@anthropic-ai" -o -name claude -o -name "claude-code*" -o -name "claude-agent-sdk*" \) -print 2>/dev/null | head -20
     test -z "${CLAUDE_CODE_EXECUTABLE:-}" || echo "env CLAUDE_CODE_EXECUTABLE=$CLAUDE_CODE_EXECUTABLE"
   ')"
@@ -132,9 +262,16 @@ test_hardened() {
     test "$(id -u)" = 1000 || bad "not uid 1000"
     test "${BOSSMAN_HARDENED_PROGRAMS:-}" = 1 || bad "BOSSMAN_HARDENED_PROGRAMS is not 1"
     t=$(case "$(dpkg --print-architecture)" in amd64) echo x86_64-unknown-linux-musl;; arm64) echo aarch64-unknown-linux-musl;; esac)
-    files=("$h/node-private/node" "$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe")
+    files=("$h/node-private/node" "$h/sh-private/sh" "$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe")
     for f in "$h"/app/node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/*; do files+=("$f"); done
-    test "${#files[@]}" -ge 4 || bad "expected the private Node, OpenCode and at least two Codex programs, found ${#files[@]}"
+    test "${#files[@]}" -ge 5 || bad "expected the private Node, private sh, OpenCode and at least two Codex programs, found ${#files[@]}"
+    # BOS-5032: OpenCode'\''s command wrapper is root-owned 0755 and runs on the execute-only shell above.
+    wrap="$h/app/apps/runner/src/fence/strip-env-shell.sh"
+    test "$(stat -c "%a %U %G" "$wrap")" = "755 root root" || bad "$wrap is $(stat -c "%a %U %G" "$wrap"), not 755 root root"
+    test "$(head -n 1 "$wrap")" = "#!$h/sh-private/sh" || bad "$wrap shebang is $(head -n 1 "$wrap"), not #!$h/sh-private/sh"
+    if chmod 0700 "$wrap" 2> /dev/null; then bad "$wrap mode could be changed"; fi
+    if (: > "$wrap") 2> /dev/null; then bad "$wrap could be overwritten"; fi
+    if mv "$wrap" "$wrap.x" 2> /dev/null; then bad "$wrap could be renamed"; fi
     # The link codex-acp is pointed at (CODEX_PATH): root-owned, and it leads to one of the execute-only Codex programs above.
     test "$(stat -c %U "$h/codex")" = root || bad "$h/codex is not root-owned"
     case "$(readlink -f "$h/codex")" in "$h"/app/node_modules/.pnpm/*/vendor/"$t"/bin/codex) ;; *) bad "$h/codex does not lead to Codex'"'"'s program for $t" ;; esac
@@ -145,13 +282,13 @@ test_hardened() {
       if (: > "$f") 2> /dev/null; then bad "$f could be overwritten"; fi
       if mv "$f" "$f.x" 2> /dev/null; then bad "$f could be renamed"; fi
     done
-    d="$(dirname "${files[1]}")"
+    d="$(dirname "${files[2]}")"
     while [ "$d" != / ]; do
       test "$(stat -c %U "$d")" = root || bad "$d is not root-owned"
       if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
       d="$(dirname "$d")"
     done
-    for d in "$h" "$h/app" "$h/app/node_modules" "$h/node-private" "$h/opencode"; do
+    for d in "$h" "$h/app" "$h/app/node_modules" "$h/node-private" "$h/sh-private" "$h/opencode"; do
       if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
     done
     test -z "$(find "$h" -xdev ! -user root -print -quit)" || bad "a file under $h is not root-owned"
@@ -167,6 +304,17 @@ test_hardened() {
     kill "$p"
     self="$("$h/node-private/node" -e "try { require(\"fs\").readFileSync(\"/proc/self/environ\"); console.log(\"read\") } catch (e) { console.log(e.code) }")"
     test "$self" = EACCES || bad "the private Node program could read its own environment ($self)"
+    # 2b (BOS-5032): the private sh keeps its environment and memory refused while strip-env-shell.sh unsets logins, and execs the real shell with them gone.
+    FAKE_LOGIN=dummy "$h/sh-private/sh" -c "sleep 20; true" &
+    p=$!
+    for _ in $(seq 100); do grep -qx sh "/proc/$p/comm" 2> /dev/null && break; sleep 0.1; done
+    grep -qx sh "/proc/$p/comm" || bad "the private sh did not start"
+    if tr "\0" "\n" < "/proc/$p/environ" 2> /dev/null | grep -q FAKE_LOGIN; then bad "the private sh'\''s environment can be read"; fi
+    if (exec < "/proc/$p/mem") 2> /dev/null; then bad "the private sh'\''s memory can be opened"; fi
+    kill "$p" 2> /dev/null || true
+    wait "$p" 2> /dev/null || true
+    stripped="$(BOSSMAN_REAL_SHELL=/bin/bash BOSSMAN_STRIP_NAMES=FAKE_LOGIN FAKE_LOGIN=dummy "$wrap" -c '\''printf "%s:%s" "${FAKE_LOGIN:-gone}" "$SHELL"'\'')"
+    test "$stripped" = "gone:/bin/bash" || bad "strip-env-shell.sh did not strip FAKE_LOGIN and exec /bin/bash (got: $stripped)"
     # 3: the private Node as the runner starts an adapter (--disable-sigusr1) opens no debugger on SIGUSR1 (the signal then
     # ends it, which is fine: no login leaves it). Node opens a debugger within milliseconds; the watch is 3 s. The control,
     # without the switch, must open one, so a probe that sees nothing proves something. Each Node is signalled only once it
@@ -254,19 +402,24 @@ test_updater() {
   say "updater ok (group 0 writes nothing; settings are required; /status needs the key)"
 }
 
-tests=("$@")
-((${#tests[@]})) || tests=(canary fence netguard no-anthropic)
-for t in "${tests[@]}"; do
-  case "$t" in
-    # BOS-4449: the hardened check runs with the canary too, so CI's existing `canary` step (main's workflow, which a
-    # branch's pre-review GitHub run uses) proves it before sign-off; `hardened` alone runs just it.
-    canary) test_canary; test_hardened ;;
-    hardened) test_hardened ;;
-    fence) test_fence ;;
-    netguard) test_netguard ;;
-    no-anthropic) test_no_anthropic ;;
-    updater) test_updater ;;
-    *) fail "unknown test $t (canary, hardened, fence, netguard, no-anthropic, updater)" ;;
-  esac
-done
-say "all requested tests passed"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  ARCH="${ARCH:-$(docker version --format '{{.Server.Arch}}' 2>/dev/null || uname -m)}"
+  trap cleanup EXIT
+  tests=("$@")
+  ((${#tests[@]})) || tests=(canary fence netguard no-anthropic)
+  for t in "${tests[@]}"; do
+    case "$t" in
+      # BOS-4449 & BOS-4628: hardened and sigusr1 run with canary too, so CI's existing `canary` step proves
+      # them on both architectures before sign-off and publish; `hardened` and `sigusr1` alone run just each.
+      canary) test_canary; test_hardened; test_sigusr1 ;;
+      hardened) test_hardened ;;
+      sigusr1) test_sigusr1 ;;
+      fence) test_fence ;;
+      netguard) test_netguard ;;
+      no-anthropic) test_no_anthropic ;;
+      updater) test_updater ;;
+      *) fail "unknown test $t (canary, hardened, sigusr1, fence, netguard, no-anthropic, updater)" ;;
+    esac
+  done
+  say "all requested tests passed"
+fi

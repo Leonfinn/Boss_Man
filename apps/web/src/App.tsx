@@ -15,6 +15,7 @@ import { wrapUpWords, type Purpose, type WrapTieView } from "@boss-man/shared";
 import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
 import { inLineOf, MergesStuckAlarmFor, MergesStuckBannerFor } from "./components/MergesStuckBanner";
 import { useStartBlock } from "./components/StartBlock";
+import { plainText } from "./components/MessageText";
 import { SearchPalette } from "./components/SearchPalette";
 import { Shortcuts } from "./components/Shortcuts";
 import { PinnedProvider, ShortcutGone } from "./pinned-pages";
@@ -103,7 +104,7 @@ function useFeedNotifications(feed: NoticeFeed | null) {
     const loud = fresh.filter((n) => n.level !== "note" && !n.readAt);
     if (!loud.length || document.visibilityState === "visible" || !notifySupported() || Notification.permission !== "granted") return;
     const top = loud[0]!;
-    const n = new Notification(loud.length === 1 ? top.title : `${loud.length} new notifications`, { body: loud.length === 1 ? (top.body ?? "") : top.title, tag: "boss-man" });
+    const n = new Notification(loud.length === 1 ? top.title : `${loud.length} new notifications`, { body: loud.length === 1 ? plainText(top.body ?? "") : top.title, tag: "boss-man" });
     n.onclick = () => {
       window.focus();
       window.location.hash = loud.length === 1 ? top.link : "#/notifications";
