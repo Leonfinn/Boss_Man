@@ -161,20 +161,46 @@ describe("unreadable command refusal (BOS-5036)", () => {
       ["git push origin main", "git $o push origin main"],
       ["git reset --hard", "git -c core.sshCommand=\"$X\" reset --hard"],
       ["docker rm web", "docker $o rm web"],
+      ["docker compose down -v", "docker $o compose down -v"],
+      ["docker compose rm", "docker $o compose rm"],
+      ["docker exec c kubectl delete pod x", "docker $o exec c kubectl delete pod x"],
       ["kubectl delete pod x", "kubectl $o delete pod x"],
+      ["kubectl exec pod -- gcloud compute instances delete vm1", "kubectl $o exec pod -- gcloud compute instances delete vm1"],
+      ["lxc exec c -- kubectl delete pod x", "lxc $o exec c -- kubectl delete pod x"],
       ["terraform destroy", "terraform $o destroy"],
+      ["terraform state rm aws_instance.x", "terraform $o state rm aws_instance.x"],
+      ["terraform state push terraform.tfstate", "terraform $o state push terraform.tfstate"],
+      ["terraform workspace delete prod", "terraform $o workspace delete prod"],
+      ["pulumi stack rm prod", "pulumi $o stack rm prod"],
+      ["pulumi state delete urn:1", "pulumi $o state delete urn:1"],
       ["terragrunt destroy", "terragrunt destroy -var x=$V"],
       ["helm uninstall web", "helm $OPTS uninstall web"],
       ["gcloud compute instances delete vm1", "gcloud compute instances delete $NAME"],
       ["az group delete rg1", "az group delete $G"],
+      ["az storage remove --account-name a", "az $o storage remove --account-name a"],
+      ["az storage remove --account-name a", "az storage $o remove --account-name a"],
+      ["az storage blob sync -c c -s .", "az $o storage blob sync -c c -s ."],
       ["aws s3 rm s3://b/x", "aws $OPTS s3 rm s3://b/x"],
       ["gh repo delete a/b", "gh $OPTS repo delete a/b"],
       ["redis-cli flushall", "redis-cli $o flushall"],
+      [`npx -c "gcloud compute instances delete vm1"`, `npx -c "gcloud compute instances delete $NAME"`],
+      [`su -c "gcloud compute instances delete vm1"`, `su -c "gcloud compute instances delete $NAME"`],
+      [`entr -s "gcloud compute instances delete vm1"`, `entr -s "gcloud compute instances delete $NAME"`],
+      [`trap "gcloud compute instances delete vm1" EXIT`, `trap "gcloud compute instances delete $NAME" EXIT`],
     ];
     for (const [plain, withVar] of toolPairs) {
       expect(evaluatePermission({ title: plain, kind: "execute", rawInput: { command: plain } }, []).outcome, plain).toBe("owner");
       expect(unreadableCommandRefusal(withVar), withVar).toBeNull();
       expect(evaluatePermission({ title: withVar, kind: "execute", rawInput: { command: withVar } }, []).outcome, withVar).toBe("owner");
+    }
+  });
+
+  it("checks readable pushes in linear time on repeated program names (BOS-5036)", () => {
+    for (const word of ["gh ", "npm ", "docker "]) {
+      const long = "node $f && " + word.repeat(Math.floor(49_900 / word.length));
+      const start = performance.now();
+      expect(unreadableCommandRefusal(long), word).not.toBeNull();
+      expect(performance.now() - start, word).toBeLessThan(250);
     }
   });
 

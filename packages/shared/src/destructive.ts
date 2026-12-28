@@ -1072,17 +1072,28 @@ function hasInlineGitPush(text: string): boolean {
   return false;
 }
 
+const PKG_PUBLISH_PROG_RE = /\b(?:npm|pnpm|yarn|yarnpkg)\b/i;
+const PUBLISH_WORD_RE = /\bpublish\b/i;
+const DOCKER_WORD_RE = /\bdocker\b/i;
+const PUSH_WORD_RE = /\bpush\b/i;
+const GH_WORD_RE = /\bgh\b/i;
+const PR_MERGE_RE = /\bpr\s+merge\b/i;
+
 /**
- * True when command text contains a readable push or publish command, including with options
+ * Linear-time check for a readable push or publish command, including with options
  * between the program and subcommand (e.g. `git -C $d push`, `npm --prefix $d publish`) (BOS-5036).
  */
 export function hasReadablePush(text: string): boolean {
-  return (
-    hasInlineGitPush(text) ||
-    /\b(?:npm|pnpm|yarn|yarnpkg)\b[^;\n&|]*\bpublish\b/i.test(text) ||
-    /\bdocker\b[^;\n&|]*\bpush\b/i.test(text) ||
-    /\bgh\b[^;\n&|]*\bpr\s+merge\b/i.test(text)
-  );
+  if (hasInlineGitPush(text)) return true;
+  for (const seg of text.split(/[;\n&|]/)) {
+    const pkg = PKG_PUBLISH_PROG_RE.exec(seg);
+    if (pkg && PUBLISH_WORD_RE.test(seg.slice(pkg.index + pkg[0].length))) return true;
+    const docker = DOCKER_WORD_RE.exec(seg);
+    if (docker && PUSH_WORD_RE.test(seg.slice(docker.index + docker[0].length))) return true;
+    const gh = GH_WORD_RE.exec(seg);
+    if (gh && PR_MERGE_RE.test(seg.slice(gh.index + gh[0].length))) return true;
+  }
+  return false;
 }
 
 /** Linear-time check for `git [global-opts] branch [args] (-d|-D|--delete)` inside inline interpreter code (BOS-4329). */
@@ -3172,7 +3183,7 @@ function readCommand(
           if (call >= 0) {
             const a = w[call]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : w[call + 1];
-            if (script?.dynamic) return unreadable("runs a script only known when it runs");
+            if (script?.dynamic) unreadable("runs a script only known when it runs");
             const key = [wordId(a), depth, !!cmd.elsewhere, scriptEnv.length, roots, scratch].join("/");
             if (script && !scriptsRead.has(key)) readScript(script.text, depth + 1, cmd.elsewhere);
             scriptsRead.add(key);
@@ -3192,7 +3203,7 @@ function readCommand(
         if (prog === "entr" && args.some((a) => /^-[a-zA-Z]*s/.test(a.text))) {
           // entr -s 'cmd' hands its one argument to a shell.
           const script = afterOptions(args)[0];
-          if (script?.dynamic) return unreadable("runs a script only known when it runs");
+          if (script?.dynamic) unreadable("runs a script only known when it runs");
           return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
         }
         if (prog === "bwrap") {
@@ -3273,7 +3284,7 @@ function readCommand(
           if (at >= 0) {
             const a = args[at]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : args[at + 1];
-            if (script?.dynamic) return unreadable("runs a script only known when it runs");
+            if (script?.dynamic) unreadable("runs a script only known when it runs");
             return script ? readScript(script.text, depth + 1, cmd.elsewhere) : undefined;
           }
           if (args.some(mayBeOption)) return unreadable("may be given a script by an option only known when it runs");
@@ -3283,7 +3294,7 @@ function readCommand(
           continue;
         }
         if (prog === "trap") {
-          if (args[0]?.dynamic) return unreadable("runs a script only known when it runs");
+          if (args[0]?.dynamic) unreadable("runs a script only known when it runs");
           return args[0] && !args[0].text.startsWith("-") ? readScript(args[0].text, depth + 1, cmd.elsewhere) : undefined;
         }
         if (prog === "ssh") {
@@ -3593,13 +3604,13 @@ function readCommand(
           const group = /^(system|volume|container|image|network|builder)$/.test(rest[0]?.text ?? "");
           if (a === "rm" || a === "rmi" || (/^(system|volume|container|image|network|builder)$/.test(a ?? "") && (b === "prune" || b === "rm"))) destroys(`removes containers, images or volumes (${prog} ${a})`);
           if (a === "push" || (a === "image" && b === "push")) pushes(`publishes an image (${prog} push)`);
-          if (rest[0]?.dynamic || (group && afterOptions(rest.slice(1))[0]?.dynamic)) return unreadable(`runs a ${prog} command only known when it runs`);
-          if (a === "compose") return compose(rest.slice(1), `${prog} compose`);
+          if (rest[0]?.dynamic || (group && afterOptions(rest.slice(1))[0]?.dynamic)) unreadable(`runs a ${prog} command only known when it runs`);
+          if (a === "compose") return compose(eff.slice(1), `${prog} compose`);
           // docker exec/run and docker container exec/run: see `inside` above.
-          const runAt = a === "exec" || a === "run" ? 0 : a === "container" ? rest.findIndex((x, i) => i > 0 && (x.text === "exec" || x.text === "run")) : -1;
+          const runAt = a === "exec" || a === "run" ? 0 : a === "container" ? eff.findIndex((x, i) => i > 0 && (x.text === "exec" || x.text === "run")) : -1;
           if (runAt < 0) return;
-          showsInside(rest[runAt]!.text === "run" ? "run" : "exec", rest.slice(runAt + 1));
-          inside(rest.slice(runAt + 1));
+          showsInside(eff[runAt]!.text === "run" ? "run" : "exec", eff.slice(runAt + 1));
+          inside(eff.slice(runAt + 1));
           return;
         }
         if (prog === "docker-compose" || prog === "podman-compose") return compose(args, prog);
@@ -3612,7 +3623,7 @@ function readCommand(
           const verb = cmdWords[0]?.dynamic ? cmdWords.find((a) => !a.dynamic && !a.text.startsWith("-"))?.text : cmdWords[0]?.text;
           if (verb === "apply" && args.some((a) => longOf(a.text, ["prune"]) || a.text.startsWith("--prune-"))) return destroys("deletes resources missing from the manifests (kubectl apply --prune)");
           if (verb === "replace" && args.some((a) => longOf(a.text, ["force"]))) return destroys("deletes and recreates a resource (kubectl replace --force)");
-          if (cmdWords[0]?.dynamic) return unreadable(`runs a ${prog} command only known when it runs`);
+          if (cmdWords[0]?.dynamic) unreadable(`runs a ${prog} command only known when it runs`);
           // kubectl exec runs a command in a pod: see `inside` above. So do the other verbs that take a command after
           // `--` (debug, run, create job): the words from the first `--` on are judged the same way (BOS-4034).
           if (at >= 0) {
@@ -3628,7 +3639,7 @@ function readCommand(
         // lxc/incus/crictl `exec`, and lxc-attach/lxc-execute (`lxc-attach -n c -- cmd`): the command runs in the
         // container, judged with `inside` like docker exec (BOS-4034).
         if (Object.hasOwn(EXEC_TOOLS, prog)) {
-          if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return unreadable(`runs a ${prog} command only known when it runs`);
+          if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) unreadable(`runs a ${prog} command only known when it runs`);
           const at = args.findIndex((a) => a.text === "exec");
           if (at >= 0) {
             showsInside("lxc", args.slice(at + 1));
@@ -3670,23 +3681,24 @@ function readCommand(
           // terraform destroy, and apply/plan -destroy, delete the infrastructure the state describes (BOS-571).
           const cmdWords = afterOptions(args, ["-chdir", "-var", "-var-file", "--var", "--var-file"]);
           const verb = cmdWords[0];
-          const litVerb = verb?.dynamic ? cmdWords.find((a) => !a.dynamic && !a.text.startsWith("-")) : verb;
+          const litVerbIdx = verb?.dynamic ? cmdWords.findIndex((a) => !a.dynamic && !a.text.startsWith("-")) : 0;
+          const litVerb = litVerbIdx >= 0 ? cmdWords[litVerbIdx] : undefined;
           if (litVerb?.text === "destroy") return destroys("destroys the infrastructure it manages (terraform destroy)");
           if (litVerb?.text === "apply" && args.some((a) => /^-{1,2}destroy(=true)?$/.test(a.text))) return destroys("destroys the infrastructure it manages (terraform apply -destroy)");
           // BOS-856: -replace destroys and recreates a resource. An unquoted $FLAGS (or a -… word holding one) may
           // become -destroy or -replace; a quoted "$PLAN" stays one plan-file operand, so it is left alone.
           if (litVerb?.text === "apply" && args.some((a) => /^-{1,2}replace(=|$)/.test(a.text))) return destroys("destroys and recreates resources (terraform apply -replace)");
-          if (verb?.dynamic) return unreadable("runs a terraform command only known when it runs");
-          if (verb?.text === "apply" && cmdWords.slice(1).some((a) => a.dynamic && (a.split || a.text.startsWith("-")))) return unreadable("terraform apply with an option only known when it runs");
           // BOS-856: state rm makes terraform forget resources (a later apply recreates them beside the old ones), and
           // workspace delete drops a workspace's state. state push overwrites the remote state with a local file, with
           // -force even when the lineage or serial is older (BOS-1061).
-          const subWords = verb?.text === "state" || verb?.text === "workspace" ? afterOptions(cmdWords.slice(1)) : [];
+          const subWords = litVerb?.text === "state" || litVerb?.text === "workspace" ? afterOptions(cmdWords.slice(litVerbIdx + 1)) : [];
           const sub = subWords[0];
           const litSub = sub?.dynamic ? subWords.find((a) => !a.dynamic && !a.text.startsWith("-")) : sub;
-          if (verb?.text === "state" && litSub?.text === "rm") return destroys("makes terraform forget resources (terraform state rm)");
-          if (verb?.text === "state" && litSub?.text === "push") return destroys("overwrites the stored infrastructure state (terraform state push)");
-          if (verb?.text === "workspace" && litSub?.text === "delete") return destroys("deletes a workspace's state (terraform workspace delete)");
+          if (litVerb?.text === "state" && litSub?.text === "rm") return destroys("makes terraform forget resources (terraform state rm)");
+          if (litVerb?.text === "state" && litSub?.text === "push") return destroys("overwrites the stored infrastructure state (terraform state push)");
+          if (litVerb?.text === "workspace" && litSub?.text === "delete") return destroys("deletes a workspace's state (terraform workspace delete)");
+          if (verb?.dynamic) return unreadable("runs a terraform command only known when it runs");
+          if (verb?.text === "apply" && cmdWords.slice(1).some((a) => a.dynamic && (a.split || a.text.startsWith("-")))) return unreadable("terraform apply with an option only known when it runs");
           if (sub?.dynamic) return unreadable(`runs a terraform ${verb!.text} command only known when it runs`);
           return;
         }
@@ -3695,16 +3707,17 @@ function readCommand(
           const rest = afterOptions(args, ["-C", "--cwd", "--stack", "-s", "--color", "-v", "--verbose"]);
           const at = rest.findIndex((a) => !a.text.startsWith("-"));
           const verb = rest[at];
-          const litVerb = verb?.dynamic ? rest.find((a) => !a.dynamic && !a.text.startsWith("-")) : verb;
+          const litVerbIdx = verb?.dynamic ? rest.findIndex((a) => !a.dynamic && !a.text.startsWith("-")) : at;
+          const litVerb = litVerbIdx >= 0 ? rest[litVerbIdx] : undefined;
           if (litVerb?.text === "destroy" || litVerb?.text === "down" || litVerb?.text === "dn") return destroys("destroys the infrastructure it manages (pulumi destroy)");
-          if (verb?.dynamic) return unreadable("runs a pulumi command only known when it runs");
           // BOS-856: stack rm (alias of stack remove) deletes a stack's state and history; state delete (now state
           // remove) drops resources from the state, so pulumi no longer manages them.
-          const subWords = verb?.text === "stack" || verb?.text === "state" ? afterOptions(rest.slice(at + 1), ["-s", "--stack"]) : [];
+          const subWords = litVerb?.text === "stack" || litVerb?.text === "state" ? afterOptions(rest.slice(litVerbIdx + 1), ["-s", "--stack"]) : [];
           const sub = subWords[0];
           const litSub = sub?.dynamic ? subWords.find((a) => !a.dynamic && !a.text.startsWith("-")) : sub;
-          if (verb?.text === "stack" && (litSub?.text === "rm" || litSub?.text === "remove")) return destroys("deletes a stack and its state (pulumi stack rm)");
-          if (verb?.text === "state" && (litSub?.text === "delete" || litSub?.text === "remove")) return destroys("drops resources from the stack's state (pulumi state delete)");
+          if (litVerb?.text === "stack" && (litSub?.text === "rm" || litSub?.text === "remove")) return destroys("deletes a stack and its state (pulumi stack rm)");
+          if (litVerb?.text === "state" && (litSub?.text === "delete" || litSub?.text === "remove")) return destroys("drops resources from the stack's state (pulumi state delete)");
+          if (verb?.dynamic) return unreadable("runs a pulumi command only known when it runs");
           if (sub?.dynamic) return unreadable(`runs a pulumi ${verb!.text} command only known when it runs`);
           return;
         }
@@ -3750,13 +3763,14 @@ function readCommand(
           // az GROUP … delete: same shape as gcloud (BOS-571). BOS-856 adds the other delete-* verbs (delete-batch),
           // purge (a soft-deleted key vault or secret, gone for good) and az storage remove.
           const words = gcloudWords(args);
+          const lit = words.filter((a) => !a.dynamic);
           // Any delete-* among the command's words, but only exact verbs anywhere else, so a value such as
           // `-n delete-me` after an option this list doesn't know doesn't raise a card.
           if (words.some((a) => /^(delete(-|$)|purge$)/.test(a.text)) || args.some((a) => !a.dynamic && /^(delete|delete-batch|purge)$/.test(a.text))) return destroys("deletes cloud resources (az … delete)");
-          if (words[0]?.text === "storage" && words[1]?.text === "remove") return destroys("deletes in the cloud (az storage remove)");
+          if (lit[0]?.text === "storage" && lit[1]?.text === "remove") return destroys("deletes in the cloud (az storage remove)");
           // az storage blob sync deletes destination blobs the source lacks unless --delete-destination is false
           // (its default is true), so every value given must be a plain false.
-          if (words[0]?.text === "storage" && words[1]?.text === "blob" && words[2]?.text === "sync") {
+          if (lit[0]?.text === "storage" && lit[1]?.text === "blob" && lit[2]?.text === "sync") {
             const values = args.flatMap((a, i) =>
               a.text === "--delete-destination" ? [args[i + 1]] : a.text.startsWith("--delete-destination=") ? [{ ...a, text: a.text.slice(21) }] : [],
             );
