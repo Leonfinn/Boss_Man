@@ -8,7 +8,7 @@ const calls: Array<{ path: string; method: string; body?: unknown }> = [];
 vi.mock("../src/api", () => ({
   api: async (path: string, opts?: { method?: string; body?: unknown }) => {
     calls.push({ path, method: opts?.method ?? "GET", ...(opts?.body !== undefined ? { body: opts.body } : {}) });
-    if (path === "/api/funding-sources") return [{ id: "old", name: "App Co Claude plan", kind: "subscription", secretId: "s1" }, { id: "new", name: "App Co Ollama Cloud", kind: "api", secretId: "s2" }];
+    if (path === "/api/funding-sources") return [{ id: "old", name: "App Co Claude plan", kind: "subscription", secretId: "s1" }, { id: "new", name: "App Co Ollama Cloud", kind: "api", secretId: "s2" }, { id: "google", name: "App Co Google AI plan", kind: "subscription", secretId: null }];
     if (path === "/api/secrets") return { secret: { id: "s2" } };
     return {};
   },
@@ -24,8 +24,8 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
   it("leaves the CEO on its old account and names both, with no code word", async () => {
     const msg = await runConnect(ollama as never, company("old"), "key", { sourceId: "new" }, {});
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
-    expect(msg).toContain("App Co Ollama Cloud");
-    expect(msg).toContain("still paid from App Co Claude plan");
+    expect(msg).toContain("App Co Ollama Cloud is saved, but your CEO still runs on App Co Claude plan.");
+    expect(msg).toContain('To use App Co Ollama Cloud instead, choose it on the "What pays for the CEO" step.');
     expect(msg).toContain("pay as you go");
     expect(msg).not.toContain("confirm_payg");
   });
@@ -48,9 +48,9 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
   });
   it("leaves the CEO on its old account when a sign-in plan row is picked", async () => {
     const google = CONNECT_OPTIONS.find((o) => o.id === "google-plan")!;
-    const msg = await runPlan(google, company("old"), { sourceId: "new" });
+    const msg = await runPlan(google, company("old"), { sourceId: "google" });
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
-    expect(msg).toContain("still paid from App Co Claude plan");
+    expect(msg).toBe("App Co Google AI plan is added, but you still need to sign in. Go to Settings → Funding and press Sign in to Google. Your CEO still runs on App Co Claude plan.");
   });
   it("re-picking the account the CEO already runs on keeps the program and model the owner chose (BOS-4794)", async () => {
     const onOllama: Company = {

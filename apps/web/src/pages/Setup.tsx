@@ -662,12 +662,19 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
   const [savedName, setSavedName] = useState<string | null>(null);
+  const hasAccounts = (sources.data?.length ?? 0) > 0;
   return (
     <>
       {/* Nothing saved from the connect step yet: say where it is set up, above the general form (BOS-2815). */}
       {goTo && !saved && !ceo?.fundingSourceId && (
         <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
-          <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Connect an account</button>
+          {hasAccounts ? (
+            <span>An account is saved, but it isn't chosen for your CEO yet. Choose it in the list below.</span>
+          ) : (
+            <>
+              <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Connect an account</button>
+            </>
+          )}
         </p>
       )}
       <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />
@@ -712,7 +719,7 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
               </option>
             ))}
           </select>
-          {!ceo.fundingSourceId && <small className="muted">Your CEO can't start until you choose one.</small>}
+          {!ceo.fundingSourceId && <small className="muted">Choose the account your CEO should run on.</small>}
           {savedName && <small role="status" className="muted">Saved. Your CEO now runs on {savedName}.</small>}
           {error && <small className="error">{error}</small>}
         </div>

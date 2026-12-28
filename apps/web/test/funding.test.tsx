@@ -40,13 +40,21 @@ describe("funding source provider", () => {
     expect(text).toContain("OLLAMA_HOST=0.0.0.0:11434");
     expect(text).toContain("Settings → Server and runner → This server → Network guard → Extra addresses for a company");
     expect(text).toContain("192.168.1.50:11434");
+    expect(text).toContain("Monthly plan + Anthropic");
+    expect(text).toContain("API key kinds");
+    expect(text).not.toContain("Subscription +");
+    expect(text).not.toMatch(/\bAPI kinds\b/);
   });
 });
 
 describe("editing and deleting a funding source", () => {
   const source = { id: "f1", name: "Router", kind: "api_payg", provider: "openai", monthlyGrantMicros: null, cycleAnchor: null };
   const setup = (reply: (url: string, method: string) => Response) => {
-    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => (init?.method !== "GET" ? reply(url, init!.method!) : new Response(JSON.stringify([source]), { status: 200 })));
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method !== "GET") return reply(url, init!.method!);
+      if (url.endsWith("/status")) return new Response(JSON.stringify({ source, assignedAgents: [] }), { status: 200 });
+      return new Response(JSON.stringify([source]), { status: 200 });
+    });
     vi.stubGlobal("fetch", fetchMock);
     render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] } as Company} onChanged={() => {}} />);
     return fetchMock;
@@ -67,7 +75,7 @@ describe("editing and deleting a funding source", () => {
     const confirm = vi.fn(() => false);
     vi.stubGlobal("confirm", confirm);
     fireEvent.click(await screen.findByLabelText("Delete Router"));
-    expect(confirm).toHaveBeenCalledWith("Delete Router? No agents run on it.");
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith("Delete Router? No agents run on it."));
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
 
     confirm.mockReturnValue(true);
@@ -76,45 +84,57 @@ describe("editing and deleting a funding source", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/funding-sources/f1", expect.objectContaining({ method: "DELETE" }));
   });
 
-  it("says how many agents stop when the source is deleted, in the singular and plural (BOS-5078)", async () => {
-    const agents = [
-      { id: "a1", companyId: "c1", name: "CEO", role: "ceo", fundingSourceId: "f1", paused: false, starred: false, duty: null },
-      { id: "a2", companyId: "c1", name: "Dev", role: null, fundingSourceId: "f1", paused: false, starred: false, duty: null },
-    ] as Company["agents"];
+  it("counts agents in every company when confirming a delete (BOS-5078)", async () => {
     const confirm = vi.fn(() => true);
     vi.stubGlobal("confirm", confirm);
+    const assignedAgents = [
+      { id: "a1", name: "CEO", companyId: "c2", companyName: "Other Co" },
+      { id: "a2", name: "Dev", companyId: "c3", companyName: "Third Co" },
+    ];
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
-      init?.method === "DELETE" ? new Response(JSON.stringify({ agentsUnlinked: 2 }), { status: 200 }) : new Response(JSON.stringify([source]), { status: 200 }),
+      init?.method === "DELETE"
+        ? new Response(JSON.stringify({ agentsUnlinked: 2 }), { status: 200 })
+        : url.endsWith("/status")
+          ? new Response(JSON.stringify({ source, assignedAgents }), { status: 200 })
+          : new Response(JSON.stringify([source]), { status: 200 }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents }} onChanged={() => {}} />);
+    // This company's own agent list is empty: the count comes from the shared status, not company.agents.
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] }} onChanged={() => {}} />);
     fireEvent.click(await screen.findByLabelText("Delete Router"));
-    expect(confirm).toHaveBeenCalledWith("Delete Router? 2 agents run on it. They can't start again until you choose another account for them.");
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith("Delete Router? 2 agents run on it. You'll need to choose another account for them on the Agents page."));
     expect(await screen.findByText("Deleted. 2 agents need another account: choose one on the Agents page.")).toBeTruthy();
   });
 
   it("uses the singular for one agent and the plain words for none (BOS-5078), and uses the plain kind names", async () => {
-    const one = [{ id: "a1", companyId: "c1", name: "CEO", role: "ceo", fundingSourceId: "f1", paused: false, starred: false, duty: null }] as Company["agents"];
     const confirm = vi.fn(() => true);
     vi.stubGlobal("confirm", confirm);
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
-      init?.method === "DELETE" ? new Response(JSON.stringify({ agentsUnlinked: 1 }), { status: 200 }) : new Response(JSON.stringify([source]), { status: 200 }),
+      init?.method === "DELETE"
+        ? new Response(JSON.stringify({ agentsUnlinked: 1 }), { status: 200 })
+        : url.endsWith("/status")
+          ? new Response(JSON.stringify({ source, assignedAgents: [{ id: "a1", name: "CEO", companyId: "c2", companyName: "Other Co" }] }), { status: 200 })
+          : new Response(JSON.stringify([source]), { status: 200 }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: one }} onChanged={() => {}} />);
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] }} onChanged={() => {}} />);
     expect(await screen.findByText(/Choose which of your accounts the CEO runs on/)).toBeTruthy();
     const kind = screen.getByLabelText("Kind") as HTMLSelectElement;
     expect([...kind.options].map((o) => o.textContent)).toEqual(["Monthly plan", "API key with a monthly credit", "API key, pay for what you use", "Extra usage credits"]);
     fireEvent.click(screen.getByLabelText("Delete Router"));
-    expect(confirm).toHaveBeenCalledWith("Delete Router? 1 agent runs on it. It can't start again until you choose another account for it.");
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith("Delete Router? 1 agent runs on it. You'll need to choose another account for it on the Agents page."));
     expect(await screen.findByText("Deleted. 1 agent needs another account: choose one on the Agents page.")).toBeTruthy();
     cleanup();
   });
 
   it("says no agents were using a deleted source (BOS-5078)", async () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) =>
-      init?.method === "DELETE" ? new Response(JSON.stringify({ agentsUnlinked: 0 }), { status: 200 }) : new Response(JSON.stringify([source]), { status: 200 }),
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) =>
+      init?.method === "DELETE"
+        ? new Response(JSON.stringify({ agentsUnlinked: 0 }), { status: 200 })
+        : url.endsWith("/status")
+          ? new Response(JSON.stringify({ source, assignedAgents: [] }), { status: 200 })
+          : new Response(JSON.stringify([source]), { status: 200 }),
     ));
     render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] }} onChanged={() => {}} />);
     fireEvent.click(await screen.findByLabelText("Delete Router"));
@@ -140,6 +160,8 @@ describe("Settings → Funding page", () => {
     expect(container.querySelector(".source-card")!.textContent).toContain("42%");
     expect((await screen.findAllByText(/^Caps/)).length).toBeGreaterThan(0);
     expect(screen.getByText("All companies")).toBeTruthy();
+    expect(screen.getByText("These are the accounts your agents run on. Add one here, then choose it for an agent on the Agents page.")).toBeTruthy();
+    expect(screen.queryByText(/Choose which of your accounts the CEO runs on/)).toBeNull();
     const urls = fetchMock.mock.calls.map(([u]) => String(u));
     expect(urls.some((u) => /^\/api\/funding-sources\/f1\/status/.test(u))).toBe(true);
     expect(urls).toContain("/api/budgets");

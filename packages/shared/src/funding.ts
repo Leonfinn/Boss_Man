@@ -310,8 +310,12 @@ const INSTALL = { mac: "curl -fsSL https://claude.ai/install.sh | bash", windows
  * The names are the ones the runner reads (`apps/runner/src/claude-auth.ts`) and the Funding help lists; a test
  * keeps all three in step.
  */
-export const OTHER_PROVIDER_INTRO =
-  'These need more than one value, so you set them up in Settings instead of here. 1. Go to Settings → Secrets, choose Add, then Other, and add each value below under exactly this name. 2. Go to Settings → Funding and add a funding source for the provider. 3. Come back to the "What pays for the CEO" step and choose it.';
+export const OTHER_PROVIDER_INTRO = "These need more than one value, so you set them up in Settings instead of here.";
+export const OTHER_PROVIDER_STEPS = [
+  "Go to Settings → Secrets, choose Other under Add, and add each value below under exactly this name.",
+  "Go to Settings → Funding and add a funding source for the provider.",
+  'Come back to the "What pays for the CEO" step and choose it.',
+] as const;
 export const OTHER_PROVIDER_VALUES = [
   {
     provider: "Amazon Bedrock",
@@ -416,7 +420,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     steps: {
       site: "platform.openai.com",
       url: "https://platform.openai.com/api-keys",
-      actions: ["Go to Billing.", "Go to API keys and press Create new secret key."],
+      actions: ["Go to Billing and add some credit.", "Go to API keys and press Create new secret key."],
       spendingLimit: true,
       checkedLine: "We haven't walked through these steps in a signed-in account yet, so OpenAI's page may look different. The key you need is the one it calls an API key.",
     },
@@ -508,7 +512,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     steps: {
       site: "openrouter.ai",
       url: "https://openrouter.ai/keys",
-      actions: ["Go to Credits.", "Go to Keys and press Create key."],
+      actions: ["Go to Credits and add some credit.", "Go to Keys and press Create key."],
       spendingLimit: true,
       checkedLine: "We haven't walked through these steps in a signed-in account yet, so OpenRouter's page may look different. The key you need is the one it calls an API key.",
     },

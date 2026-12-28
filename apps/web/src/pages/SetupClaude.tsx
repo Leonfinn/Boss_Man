@@ -2,7 +2,7 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, OTHER_PROVIDER_INTRO, OTHER_PROVIDER_VALUES, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, OTHER_PROVIDER_INTRO, OTHER_PROVIDER_STEPS, OTHER_PROVIDER_VALUES, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -82,7 +82,7 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
  * alone; the owner moves it on the "What pays for the CEO" step, or the Agents page, which asks first. Null when
  * the CEO has no account (or its account is gone), so the new one can be set.
  */
-export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, newId: string, fallbackName: string): Promise<string | null> {
+export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, newId: string, fallbackName: string, google = false): Promise<string | null> {
   if (!ceo.fundingSourceId || ceo.fundingSourceId === newId) return null;
   const all = await api<Array<{ id: string; name: string; kind: string }>>("/api/funding-sources");
   const list = Array.isArray(all) ? all : [];
@@ -90,8 +90,9 @@ export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, ne
   if (!old) return null;
   const fresh = list.find((s) => s.id === newId);
   const newName = fresh?.name ?? fallbackName;
+  if (google) return `${newName} is added, but you still need to sign in. Go to Settings → Funding and press Sign in to Google. Your CEO still runs on ${old.name}.`;
   const payg = fresh && fresh.kind !== "subscription" ? ` ${newName} is pay as you go, so you are charged for each use.` : "";
-  return `${newName} is connected, but the CEO is still paid from ${old.name}; nothing was changed there.${payg} To pay for the CEO with ${newName} instead, choose it on the "What pays for the CEO" step.`;
+  return `${newName} is saved, but your CEO still runs on ${old.name}. To use ${newName} instead, choose it on the "What pays for the CEO" step.${payg}`;
 }
 
 /**
@@ -125,7 +126,7 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
     made.sourceId = found ?? (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider } })).id;
   }
   const ceo = company.agents.find((a) => a.role === "ceo");
-  const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
+  const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`, o.provider === "google") : null;
   if (kept) return kept;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
   // as that program reads this account's login.
@@ -147,17 +148,19 @@ function KeySteps({ o }: { o: ConnectOption }) {
   const s = o.steps;
   if (!s) return null;
   return (
-    <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-      <li>
-        Open <a href={s.url} target="_blank" rel="noreferrer">{s.site}</a> and sign in.
-      </li>
-      {s.actions.map((a) => (
-        <li key={a}>{a}</li>
-      ))}
-      {s.spendingLimit && <li>If the site lets you set a spending limit, set one now. Agents can use this key without asking you each time.</li>}
-      <li>Copy the whole key; the site shows it once. Paste it below.</li>
-      <li className="muted">{s.checkedLine}</li>
-    </ol>
+    <>
+      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+        <li>
+          Open <a href={s.url} target="_blank" rel="noreferrer">{s.site}</a> and sign in.
+        </li>
+        {s.actions.map((a) => (
+          <li key={a}>{a}</li>
+        ))}
+        {s.spendingLimit && <li>If the site lets you set a spending limit, set one now. Agents can use this key without asking you each time.</li>}
+        <li>Copy the whole key; the site shows it once. Paste it below.</li>
+      </ol>
+      <p className="muted" style={{ margin: 0, fontSize: 13 }}>{s.checkedLine}</p>
+    </>
   );
 }
 
@@ -263,6 +266,11 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <p style={{ margin: 0 }}>{OTHER_PROVIDER_INTRO}</p>
+        <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+          {OTHER_PROVIDER_STEPS.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
         <ul style={{ margin: 0, paddingLeft: 20 }}>
           {OTHER_PROVIDER_VALUES.map((g) => (
             <li key={g.provider}>
@@ -420,11 +428,23 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {saved && (
         <p role="status">
-          <span className="tag green">Connected</span>{" "}
-          {ceoAccountInUse ? (
-            <>Your CEO runs on {ceoAccountInUse}. To change this, go to <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.</>
+          {saved.id === "claude-plan" ? (
+            <>
+              <span className="tag green">Connected</span>{" "}
+              {ceoAccountInUse ? (
+                <>Your CEO runs on {ceoAccountInUse}. To change this, go to <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.</>
+              ) : (
+                <>An account is saved, but your CEO isn't using it yet, so the CEO can't start. Choose it on the "What pays for the CEO" step.</>
+              )}
+            </>
+          ) : ceoAccountInUse ? (
+            <>
+              <span className="tag green">Connected</span> Your CEO runs on {ceoAccountInUse}. To change this, choose another account on the "What pays for the CEO" step.
+            </>
           ) : (
-            <>An account is saved, but your CEO isn't using it yet, so the CEO can't start. Choose it on the "What pays for the CEO" step.</>
+            <>
+              <span className="tag">Saved</span> An account is saved, but it isn't chosen for your CEO yet. Choose it on the "What pays for the CEO" step.
+            </>
           )}
         </p>
       )}

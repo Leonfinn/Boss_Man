@@ -419,7 +419,7 @@ describe("setup wizard refresh", () => {
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
     await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Choose an account", "Our Claude"]));
-    expect(screen.getByText("Your CEO can't start until you choose one.")).toBeTruthy();
+    expect(screen.getByText("Choose the account your CEO should run on.")).toBeTruthy();
     expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
   });
 
@@ -584,7 +584,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     { name: "Other API provider", meta: "Pay as you go · You only need a browser" },
   ];
 
-  const stub = (opts: { grants?: unknown; sources?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
+  const stub = (opts: { grants?: unknown; sources?: unknown; secrets?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -594,6 +594,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
           url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
           : url.endsWith("/grants") ? (opts.grants ?? [])
           : url === "/api/funding-sources" && method === "GET" ? (opts.sources ?? [])
+          : url === "/api/secrets" && method === "GET" ? (opts.secrets ?? [])
           : url === "/api/secrets" && method === "POST" ? { secret: { id: "s9" }, warnings: [] }
           : url === "/api/funding-sources" && method === "POST" ? { id: "f9" }
           : url.endsWith("/setup-checklist") ? [] : [];
@@ -646,6 +647,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(detail.textContent).toContain("Go to Spend limits and set the most you want to spend in a month.");
     expect(detail.textContent).toContain("Go to API keys and press Create key.");
     expect(detail.textContent).not.toContain("If the site lets you set a spending limit");
+    expect(detail.querySelector("ol")!.textContent).not.toContain("Checked against Anthropic's help pages");
     expect(detail.textContent).toContain("Checked against Anthropic's help pages on 27 November 2026, but not in a signed-in account. The page may look different.");
     fireEvent.change(screen.getByLabelText("Anthropic key"), { target: { value: "sk-ant-api03-made-up" } });
     fireEvent.click(screen.getByText("Save and connect"));
@@ -656,6 +658,57 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[1]!.body).toMatchObject({ envName: "ANTHROPIC_API_KEY", companyId: "c1" });
     expect(mine[2]!.body).toMatchObject({ kind: "api_payg", provider: "anthropic", secretId: "s9" });
     expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: null });
+  });
+
+  it("OpenAI and OpenRouter key steps say to add credit, with the checked note outside the numbered steps (BOS-5078)", async () => {
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("OpenAI API key"));
+    const openAi = screen.getByTestId("setup-connect-row-openai-key").querySelector(".connect-detail")!;
+    expect(Array.from(openAi.querySelectorAll("ol li")).map((li) => li.textContent)).toEqual([
+      "Open platform.openai.com and sign in.",
+      "Go to Billing and add some credit.",
+      "Go to API keys and press Create new secret key.",
+      "If the site lets you set a spending limit, set one now. Agents can use this key without asking you each time.",
+      "Copy the whole key; the site shows it once. Paste it below.",
+    ]);
+    expect(openAi.querySelector("ol")!.textContent).not.toContain("We haven't walked through these steps");
+    expect(openAi.textContent).toContain("We haven't walked through these steps in a signed-in account yet, so OpenAI's page may look different. The key you need is the one it calls an API key.");
+    cleanup();
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("OpenRouter"));
+    const openRouter = screen.getByTestId("setup-connect-row-openrouter").querySelector(".connect-detail")!;
+    const items = Array.from(openRouter.querySelectorAll("ol li")).map((li) => li.textContent);
+    expect(items[1]).toBe("Go to Credits and add some credit.");
+    expect(items[2]).toBe("Go to Keys and press Create key.");
+  });
+
+  it("shows a saved account as Saved (not Connected) when it isn't chosen for the CEO, and names the step to choose it (BOS-5078)", async () => {
+    stub({
+      grants: [{ id: "g9", envName: "ANTHROPIC_API_KEY", secretId: "s5", secretName: "App Co Anthropic API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Anthropic", kind: "api_payg", provider: "anthropic", secretId: "s5" }],
+      secrets: [{ id: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/An account is saved, but it isn't chosen for your CEO yet/)).closest("p")!;
+    expect(line.textContent).toContain("Saved");
+    expect(line.textContent).not.toContain("Connected");
+    expect(line.textContent).toContain('An account is saved, but it isn\'t chosen for your CEO yet. Choose it on the "What pays for the CEO" step.');
+  });
+
+  it("when the CEO runs on a saved account, says to change it on the What pays for the CEO step (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f5" } as Company["agents"][number]] };
+    stub({
+      grants: [{ id: "g9", envName: "ANTHROPIC_API_KEY", secretId: "s5", secretName: "App Co Anthropic API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Anthropic", kind: "api_payg", provider: "anthropic", secretId: "s5" }],
+      secrets: [{ id: "s5" }],
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Your CEO runs on App Co Anthropic/)).closest("p")!;
+    expect(line.textContent).toContain("Connected");
+    expect(line.textContent).toBe('Connected Your CEO runs on App Co Anthropic. To change this, choose another account on the "What pays for the CEO" step.');
+    expect(line.textContent).not.toContain("Settings → Funding");
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {
@@ -734,9 +787,12 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     const otherDetail = screen.getByTestId("setup-connect-row-other").querySelector(".connect-detail")!;
     const otherText = otherDetail.textContent!;
     expect(otherText).toContain("These need more than one value, so you set them up in Settings instead of here.");
-    expect(otherText).toContain("1. Go to Settings → Secrets, choose Add, then Other, and add each value below under exactly this name.");
-    expect(otherText).toContain("2. Go to Settings → Funding and add a funding source for the provider.");
-    expect(otherText).toContain('3. Come back to the "What pays for the CEO" step and choose it.');
+    const otherSteps = Array.from(otherDetail.querySelectorAll("ol li")).map((li) => li.textContent!);
+    expect(otherSteps).toEqual([
+      "Go to Settings → Secrets, choose Other under Add, and add each value below under exactly this name.",
+      "Go to Settings → Funding and add a funding source for the provider.",
+      'Come back to the "What pays for the CEO" step and choose it.',
+    ]);
     expect(otherText).toContain("CLAUDE_CODE_USE_BEDROCK");
     expect(otherText).toContain("AWS_REGION");
     expect(otherText).toContain("AWS_BEARER_TOKEN_BEDROCK");
@@ -826,6 +882,30 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(hint.textContent).toContain("No account is connected yet, so your CEO has nothing to run on. Connect one and this step is done for you.");
     fireEvent.click(screen.getByText("Connect an account"));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("How do you want to connect your first agent?");
+  });
+
+  it("step 7 asks to choose an existing account in the list below, with no connect button, when accounts exist (BOS-5078)", async () => {
+    const existing = { id: "f9", name: "Our Claude", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null, cycleAnchor: null };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
+            : url.endsWith("/setup-checklist") ? []
+            : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? [existing]
+            : url.endsWith("/projects") ? [project]
+            : url.includes("check-presets") ? { standard: [], none: { id: "none", label: "Nothing", command: "", needs: [] }, detected: [], tools: null, error: null }
+            : [],
+          ),
+          { status: 200 },
+        ),
+      ),
+    );
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const hint = await screen.findByTestId("setup-funding-hint");
+    await waitFor(() => expect(hint.textContent).toBe("An account is saved, but it isn't chosen for your CEO yet. Choose it in the list below."));
+    expect(screen.queryByText("Connect an account")).toBeNull();
   });
 });
 
