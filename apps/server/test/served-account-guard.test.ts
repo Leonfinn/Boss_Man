@@ -38,6 +38,7 @@ export function agentSettingReads(text: string): number {
  */
 const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "services/account-used-up.ts": { reads: 2, why: "BOS-3701: which agents' NEXT runs wait on a used-up account (the hold, and the companies its card goes to); no run is counted by it" },
+  "services/ceo-start-cause.ts": { reads: 1, why: "BOS-5088: whether the CEO is set to pay from an account for its NEXT run, which decides whether the owner gets the no-account card; no run is counted by it" },
   "app.ts": { reads: 2, why: "the held-ticket banner names the account the assignee will be paid from, and the card for a runner that isn't starting Google's tool names the agents whose NEXT runs wait on it (BOS-4616); no run is counted by either" },
   "services/agents.ts": { reads: 3, why: "the Agents page and the agent card show the account the agent is set to pay from; their month figures are per agent, not per account. The one-time start-up backfill (linkUnpaidDefaultAgentsOnce, BOS-3586) finds a default-model agent with no account and links a subscription for its NEXT run; it counts no run." },
   "services/agent-setup.ts": { reads: 1, why: "BOS-3921: the 'paid from' line of a colleague's setup is the account the agent is set to pay from now; its runs' bookings come from runOriginQuery (the run's own account), not from this column" },
