@@ -195,12 +195,17 @@ describe("unreadable command refusal (BOS-5036)", () => {
     }
   });
 
+  // CPU time, not wall clock: the linear segment scan takes a few ms CPU here, so a slower GitHub runner still
+  // passes under LIMIT_MS, while quadratic regex backtracking on 49,900-char repeated names exceeds it (e.g. >900 ms).
   it("checks readable pushes in linear time on repeated program names (BOS-5036)", () => {
+    const LIMIT_MS = 500;
     for (const word of ["gh ", "npm ", "docker "]) {
       const long = "node $f && " + word.repeat(Math.floor(49_900 / word.length));
-      const start = performance.now();
+      const start = process.cpuUsage();
       expect(unreadableCommandRefusal(long), word).not.toBeNull();
-      expect(performance.now() - start, word).toBeLessThan(250);
+      const used = process.cpuUsage(start);
+      const cpuMs = (used.user + used.system) / 1000;
+      expect(cpuMs, `${word.trim()} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(LIMIT_MS);
     }
   });
 
