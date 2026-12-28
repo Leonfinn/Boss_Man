@@ -1,4 +1,6 @@
 // The model list without a chat message: session/new only, no prompt.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -45,10 +47,17 @@ describe("models.probe", () => {
   it("starts OpenCode with a run's settings, so its hosted provider's models aren't listed", async () => {
     const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-env.mjs");
     const granted = JSON.stringify({ provider: { ollama: { options: { baseURL: "http://192.168.1.2:11434/v1" } } } });
-    const err = await probeModels("opencode", { OPENCODE_CONFIG_CONTENT: granted }, { adapterBin: bin, timeoutMs: 10_000 }).catch((e: Error) => e);
-    const config = JSON.parse(String((err as Error).message).split("config=")[1]!);
-    expect(config.disabled_providers).toEqual(["opencode"]);
-    expect(config.provider.ollama.options.baseURL).toBe("http://192.168.1.2:11434/v1");
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-models-env-"));
+    const out = path.join(dir, "config.json");
+    try {
+      await probeModels("opencode", { OPENCODE_CONFIG_CONTENT: granted, FAKE_ENV_OUT: out }, { adapterBin: bin, timeoutMs: 10_000 }).catch(() => undefined);
+      const config = JSON.parse(readFileSync(out, "utf8"));
+      expect(config.disabled_providers).toEqual(["opencode"]);
+      expect(config.provider.ollama.options.baseURL).toBe("http://192.168.1.2:11434/v1");
+      expect(config.permission.bash).toBe("deny");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("withholds the git credential from a probe too, in any form git reads it (BOS-322)", async () => {

@@ -34,7 +34,7 @@ export function packInstallerSpec(cfg: LauncherConfig, slug: string) {
   return {
     Image: runnerImage(cfg.stack),
     User: "1000:1000",
-    Cmd: ["node_modules/.bin/tsx", "src/claude-pack-main.ts"],
+    Cmd: ["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"],
     Env: [`BOSSMAN_CLAUDE_PACK=${PACK_ROOT}`, `BOSSMAN_CLAUDE_PACK_SOURCE=${PACK_SOURCE}`],
     Labels: { "boss-man.claude-pack": "1", "boss-man.company": slug, ...(cfg.stack ? { "boss-man.stack": cfg.stack } : {}), ...installLabels(cfg) },
     HostConfig: {

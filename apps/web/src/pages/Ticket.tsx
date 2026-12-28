@@ -28,7 +28,7 @@ import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
 import { blockedUntilWords, checkDeferredReason, checkDeferredStarts, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
-import { TicketWaitChain } from "../components/TicketWaitChain";
+import { plainText } from "../components/MessageText";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
@@ -881,7 +881,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
     t,
     open.length > 0,
     (links.data?.waitsOn ?? []).map((w) => ({ ...w, ref: ticketRef(prefix, w.number) })),
-    openCard ? { id: openCard.id, question: openCard.title.split("\n")[0]!.trim() } : null,
+    openCard ? { id: openCard.id, question: plainText(openCard.title.split("\n")[0]!.trim()) } : null,
   );
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
@@ -1343,7 +1343,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
 
           {/* The pending decision box stays above the conversation (BOS-1159): it is the owner's main action
               on a ticket that waits on a card, and a long feed must not push it out of sight. */}
-          <TicketOpenCards ticketId={t.id} />
+          <TicketOpenCards ticketId={t.id} companyId={t.companyId} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
           <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <TicketRecord ticketId={t.id} />
