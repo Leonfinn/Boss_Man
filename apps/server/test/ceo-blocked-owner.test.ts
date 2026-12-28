@@ -119,6 +119,21 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(open[0]!.question).not.toContain("under Add");
   });
 
+  it("a repeated refusal on another agent keeps the card's steps instead of replacing them with a count", async () => {
+    const source = await workingFunding();
+    const dev = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Developer" })).json() as { id: string };
+    const makeRun = async () => {
+      const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: dev.id, fundingSourceId: source.id, startedAt: ctx.now(), endedAt: ctx.now() }).returning({ id: runs.id });
+      return run!.id;
+    };
+    const text = "Claude Max: invalid api key: authentication failed";
+    for (let i = 0; i < 4; i++) await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: dev.id, runId: await makeRun(), text, what: "An agent run" });
+    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = 'alert:account_limit'`));
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(REFUSED_CLAUDE("Developer"));
+    expect(open[0]!.question).not.toMatch(/2 runs|1 agent/);
+  });
+
   it("the same failure repeated or several failure kinds with the same cause leave one open owner card", async () => {
     await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-1`);
     await failCard("repeated_failure", `circular:${ctx.ceo.id}:same`);
