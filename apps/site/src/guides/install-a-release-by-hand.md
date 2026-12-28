@@ -13,7 +13,7 @@ lead: If you installed Boss Man from the ready-made images before the Install bu
 
 Follow this guide only if both are true:
 
-- You installed Boss Man from the ready-made images (`docker-compose.images.yml` and `images.env`), for example 0.1.0-beta.3.
+- You installed Boss Man from the ready-made images (`docker-compose.images.yml` and `images.env`) of an early release, such as 0.1.0-beta.3.
 - **Settings → Server and runner → Updates** names a new version and says "This server was made before the Install button existed".
 
 The release you install must have the fixed updater. In 0.1.0-beta.7 and earlier, and in any later release made before the fix, the updater can't download or check a release by itself, so nothing would happen after step 3. Step 2 has a check that tells you.

@@ -79,6 +79,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "ci-branch-sweep": "a card dedupe key for the leftover CI branch sweep alert, not a setting (BOS-4308)",
   "runner-events-size-over": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
   "runner-events-size-trimmed": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
+  "chatgpt-signin": "a card dedupe key for the ChatGPT sign-in lapsed alert, not a setting (BOS-4885); the sign-in itself stays on the runner",
+  "company-lesson-replace": "a card dedupe key for replacing a company-wide lesson when the cap is full, not a setting (BOS-3462)",
 };
 
 /**

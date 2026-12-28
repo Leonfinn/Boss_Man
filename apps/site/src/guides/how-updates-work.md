@@ -36,7 +36,7 @@ A blue/green install keeps two copies of the server, called blue and green, and 
 - When a runner update follows a server update, Boss Man asks agents to finish up by itself, 10 minutes before the server's trial ends. A banner says so and ends with "Nothing for you to press."
 - To make it quicker, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)).
 - If work is still going after 30 minutes, a card asks what to do. **Swap as soon as these finish** is the usual answer. If nobody answers, new work starts again 90 minutes after the update began, and the swap still happens once each company is idle.
-- To see how much time updates took, look at the table **Updates and held starts** in **Settings → Server and runner → Updates**. It covers the last 14 days.
+- To see how much time updates took, look at the table **Updates and held starts** in **Settings → Server and runner → Updates**. It covers the last 14 days. From 0.1.0-beta.8, a merge counts as "restarted" there only if its check was running when the update came and had to start again.
 
 ## On an image install
 
