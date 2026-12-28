@@ -67,7 +67,7 @@ Seen on a Raspberry Pi 4 (Debian 13, Raspberry Pi kernel 6.18, Docker 29.10.2), 
 - **Fence: none.** The kernel has `CONFIG_SECURITY_LANDLOCK` unset (`landlock.pl --probe` gives `ENOSYS`), so agent work is held until the owner chooses on **Decisions** to keep agents stopped or run them without the fence.
 - **Memory limits: none.** The boot line has `cgroup_disable=memory`. Docker then discards every container's memory limit (`HostConfig.Memory` reads 0): the runners', and each `mem_limit` in the compose files. The kill priority (`oom_score_adj`) does not depend on it and still applies.
 - **What Boss Man's own guards do without a limit:** the runner reads no limit, so the per-agent memory stop is at its 12 GB default and cannot act on a smaller machine (`BOSSMAN_AGENT_MEMORY`, [docs/29](29-tune-and-troubleshoot.md#memory-limits), sets it; not tried on such a host), the "runner is nearly full" stop and the runner's out-of-memory alert have nothing to read, and check threads are not capped by memory. Read in the code, not run out of memory on the Pi.
-- **Up to 0.1.0-beta.7** the server also replaces the runner about every 10 minutes on such a host, because it reads "no limit" as the wrong size. BOS-5070 changes that.
+- **On 0.1.0-beta.7** the server also replaces the runner about every 10 minutes on such a host, because it reads "no limit" as the wrong size. BOS-5070 changes that.
 
 Not tried: another system on a Pi, a kernel with Landlock, or turning the memory controller on.
 
