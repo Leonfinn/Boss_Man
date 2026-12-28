@@ -1274,7 +1274,10 @@ export class Workspaces {
       if (opts.keepScratch) {
         mkdirSync(path.dirname(marker), { recursive: true });
         writeFileSync(marker, `${new Date().toISOString()}\n`);
-      } else rmSync(marker, { force: true });
+      } else {
+        rmSync(marker, { force: true });
+        this.dropNoCheckoutMark(spec.ticketId);
+      }
       const result = await this.releaseCopy(spec, opts);
       this.releaseFailures.delete(spec.ticketId);
       return result;
@@ -1291,7 +1294,19 @@ export class Workspaces {
   /** BOS-3938: its presence keeps a released ticket's scratch past the 6-hour rule (a merged ticket still being watched). */
   private scratchKeepMarker = (ticketId: string) => path.join(this.root, "scratch-keep", ticketId);
 
+  /** BOS-5007: a finished ticket's no-checkout folder falls under the quiet-hours rule again; its age is kept. */
+  private dropNoCheckoutMark(ticketId: string) {
+    const dir = this.scratchDir(ticketId);
+    const mark = path.join(dir, NO_CHECKOUT_SCRATCH_MARK);
+    if (!existsSync(mark)) return;
+    const { atime, mtime } = statSync(dir);
+    rmSync(mark, { force: true });
+    utimesSync(dir, atime, mtime);
+  }
+
   private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, opts: { keepScratch?: boolean } = {}): Promise<{ savedPatch: boolean }> {
+    // A project with no code has no repo, copy or review copy to release (BOS-5007).
+    if (![this.repoDir(spec.projectId), this.ticketDir(spec.ticketId), this.reviewDir(spec.ticketId)].some((d) => existsSync(d))) return { savedPatch: false };
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
@@ -3095,7 +3110,7 @@ export class Workspaces {
       const staleReason = () => {
         // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
         const kept = existsSync(this.scratchKeepMarker(ticketId));
-        // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
+        // A no-checkout scratch (BOS-4472) has no checkout, so it is not "released" until a release drops its mark (BOS-5007).
         const released =
           !kept &&
           !existsSync(this.ticketDir(ticketId)) &&
@@ -3111,7 +3126,8 @@ export class Workspaces {
         if (outcome === "removed") removed.push(ticketId);
         continue;
       }
-      scratch.push({ ticketId, bytes: await diskUsage(dir, seen) });
+      const noCheckout = existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
+      scratch.push({ ticketId, bytes: await diskUsage(dir, seen), ...(noCheckout ? { noCheckout: true } : {}) });
     }
 
     // A keep marker whose scratch is gone has nothing left to keep.

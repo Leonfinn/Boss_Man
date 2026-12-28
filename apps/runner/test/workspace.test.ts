@@ -720,6 +720,26 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(() => ws.openNoCheckoutScratch("../../etc")).toThrow();
   });
 
+  it("lets a released no-checkout scratch go after the quiet hours, with no code repo to release (BOS-5007)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    const dir = ws.openNoCheckoutScratch(ids.a);
+    writeFileSync(path.join(dir, "payload.bin"), "x");
+    expect((await ws.housekeeping()).scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number), noCheckout: true }]);
+    const lastWrite = new Date(Date.now() - 3600_000);
+    utimesSync(dir, lastWrite, lastWrite);
+
+    expect(await ws.release({ projectId: ids.project, ticketId: ids.a })).toEqual({ savedPatch: false });
+    // Releasing it is not a write: the folder's quiet time still counts from the last one.
+    expect(Math.abs(statSync(dir).mtimeMs - lastWrite.getTime())).toBeLessThan(2000);
+    const soon = await ws.housekeeping(lastWrite.getTime() + RELEASED_SCRATCH_KEEP_MS - 1000);
+    expect(soon.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
+    expect(soon.releaseFailures).toEqual([]);
+    const later = await ws.housekeeping(lastWrite.getTime() + RELEASED_SCRATCH_KEEP_MS + 2000);
+    expect(later.removed).toContain(ids.a);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it("only ever touches per-ticket folders of its own scratch, and counts them as used disk", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
     const ws = new Workspaces(root);

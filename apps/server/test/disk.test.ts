@@ -138,6 +138,55 @@ describe("workspace clean-up and disk caps (R54)", () => {
     ]);
   });
 
+  // BOS-5007: a finished ticket holds nothing past the quiet spell, merged or not. An unfinished one, or one with a run, is left.
+  it("frees a finished, unmerged, quiet ticket's copy, and never an unfinished ticket's or one with a run going", async () => {
+    const c = (ctx = await setup());
+    const start = new Date("2026-10-16T09:00:00Z");
+    const set = async (title: string, systemState: "backlog" | "in_progress" | "blocked" | "review" | "watching" | "done", lastActivityAt = start) => {
+      const t = await c.ticket(title);
+      await c.db.update(tickets).set({ systemState, lastActivityAt }).where(eq(tickets.id, t.id));
+      return t.id;
+    };
+    const finished = await set("Finished, never merged", "done");
+    const running = await set("Finished, run going", "done");
+    const recent = await set("Just finished", "done", new Date("2026-10-16T15:00:00Z"));
+    const unfinished = [await set("Waiting", "backlog"), await set("Being built", "in_progress"), await set("Stuck", "blocked"), await set("Being reviewed", "review"), await set("Watched, not merged", "watching")];
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: running, startedAt: start });
+
+    c.advance(7 * 3_600_000);
+    await c.reportNew([finished, running, recent, ...unfinished].map((ticketId) => ({ ticketId, bytes: 1000 })));
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: finished }]);
+  });
+
+  // BOS-5007: a no-code ticket's folder is marked to last a week; finishing the ticket now ends that.
+  it("removes a finished no-code ticket's kept folder, keeping an open one's, a running one's and an agent's", async () => {
+    const c = (ctx = await setup());
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-disk-runner-")));
+    const start = new Date("2026-10-16T09:00:00Z");
+    const [done, open, running] = [await c.ticket("Done"), await c.ticket("Still open"), await c.ticket("Done, run going")];
+    for (const t of [done, running]) await c.db.update(tickets).set({ systemState: "done", lastActivityAt: start }).where(eq(tickets.id, t.id));
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: running.id, startedAt: start });
+    const agent = randomUUID();
+    const all = [done.id, open.id, running.id, agent];
+    for (const id of all) writeFileSync(path.join(ws.openNoCheckoutScratch(id), "proof.log"), "kept\n");
+    const kept = () => all.map((id) => existsSync(ws.scratchDir(id)));
+    // One hourly pass on a folder 6 quiet hours old: the runner cleans up, the server answers its report, the runner obeys.
+    const pass = async () => {
+      c.sent.length = 0;
+      await c.hourly(await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000));
+      for (const cmd of c.sent) if (cmd.type === "workspace.release") await ws.release(cmd, { keepScratch: cmd.keepScratch });
+      return c.sent.map((cmd) => (cmd.type === "workspace.release" ? cmd.ticketId : cmd.type));
+    };
+
+    // Finished less than 6 hours ago by the server's clock: nothing yet.
+    expect(await pass()).toEqual([]);
+    c.advance(7 * 3_600_000);
+    expect(await pass()).toEqual([done.id]);
+    expect((await ws.housekeeping()).releaseFailures).toEqual([]);
+    expect(await pass()).toEqual([]);
+    expect(kept()).toEqual([false, true, true, true]);
+  });
+
   // BOS-4774: markers already written, acted on by the runner's real release and clean-up.
   it("drops a done ticket's keep marker so its folder goes after 6 quiet hours, keeping watching and open tickets' folders", async () => {
     const c = (ctx = await setup());

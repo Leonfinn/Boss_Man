@@ -184,7 +184,8 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     tickets: z.array(z.object({ ticketId: Uuid, projectId: Uuid, bytes: z.number().nonnegative() })),
     repos: z.array(z.object({ projectId: z.string(), bytes: z.number().nonnegative() })),
     /** Each ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592); absent from an older runner. */
-    scratch: z.array(z.object({ ticketId: Uuid, bytes: z.number().nonnegative() })).optional(),
+    // noCheckout (BOS-5007): the folder carries the no-checkout mark. Only a runner that sends it can release one with no repo.
+    scratch: z.array(z.object({ ticketId: Uuid, bytes: z.number().nonnegative(), noCheckout: z.boolean().optional() })).optional(),
     /** Free and total bytes on the workspace volume (BOS-2182); absent from an older runner. */
     freeBytes: z.number().nonnegative().optional(),
     totalBytes: z.number().nonnegative().optional(),
