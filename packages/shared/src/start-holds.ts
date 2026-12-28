@@ -49,7 +49,7 @@ export type StartHoldCode = (typeof START_HOLD_CODES)[number];
 export type StartHoldTone = "act" | "wait" | "starting";
 
 /** Variants Soo's words give for the same hold code. */
-export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "question";
+export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "question" | "reset" | "noReset";
 
 export type StartHold = {
   code: StartHoldCode;
@@ -63,7 +63,7 @@ export type StartHold = {
   cardId?: string | null;
   /** The stored reason text for an unknown hold. */
   reason?: string | null;
-  /** Optional ending after which the wait ends, already written by the server (e.g. ", at 07:00"). */
+  /** Optional ending after which the wait ends, already written by the server in UTC (e.g. ", at 07:00 UTC"). */
   until?: string | null;
   /** False when only a worker is blocked and the fix is on the Agents page. */
   ceoBlocked?: boolean;
@@ -193,9 +193,14 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
   budget: {
     tone: "act",
     short: "Not started: spending limit reached",
-    full: "A spending limit has been reached. This starts when you raise it{until}.",
+    full: "A spending limit has been reached. This starts when you raise it.",
     button: "Open Funding",
     href: settings("funding"),
+    variants: {
+      reset: {
+        full: "A spending limit has been reached. This starts when you raise it, or when it resets{until}.",
+      },
+    },
   },
   project_cap: {
     tone: "act",
@@ -331,6 +336,11 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
     tone: "wait",
     short: "Waiting: usage limit reached",
     full: "The account that pays for {who} has little or no usage left for now. This starts when it resets{until}.",
+    variants: {
+      noReset: {
+        full: "The account that pays for {who} has little or no usage left for now. Boss Man tries again{until}.",
+      },
+    },
   },
   share: {
     tone: "wait",
@@ -379,7 +389,7 @@ type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "pro
 type HoldSourced = Pick<StartHold, "code" | "variant"> & HoldFields;
 
 function fill(template: string, hold: HoldFields, who?: string): string {
-  const atStart = template.startsWith("{who}") || template.startsWith("{company}") || template.startsWith("{project}");
+  const atStart = template.startsWith("{who}");
   const whoText = who ? (atStart ? who.charAt(0).toUpperCase() + who.slice(1) : who) : holdWho(hold.agentName, atStart);
   const company = hold.companyName?.trim() || "The company";
   const project = hold.projectName?.trim() || "this project";

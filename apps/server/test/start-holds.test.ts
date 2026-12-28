@@ -125,13 +125,33 @@ describe("the shared start check (BOS-5074)", () => {
     const t = await c.ticket();
     const now = new Date("2026-12-28T21:00:00Z");
     await c.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: new Date("2026-12-29T07:00:00Z") }).where(eq(wakes.ticketId, t.id));
-    expect(await c.board(t.id)).toMatchObject({ code: "quiet_hours", until: ", on 29 Dec at 07:00" });
+    expect(await c.board(t.id)).toMatchObject({ code: "quiet_hours", until: ", on 29 Dec at 07:00 UTC" });
     await c.db.update(wakes).set({ notBefore: new Date("2026-12-28T23:30:00Z") }).where(eq(wakes.ticketId, t.id));
     const same = await c.board(t.id);
-    expect(same).toMatchObject({ code: "quiet_hours", until: ", at 23:30" });
+    expect(same).toMatchObject({ code: "quiet_hours", until: ", at 23:30 UTC" });
     await c.db.update(wakes).set({ notBefore: null }).where(eq(wakes.ticketId, t.id));
     expect((await c.board(t.id))?.until ?? null).toBeNull();
-    expect(untilWords(new Date("2026-12-28T14:05:00Z"), now)).toBe(", at 14:05");
-    expect(untilWords(new Date("2026-12-30T14:05:00Z"), now)).toBe(", on 30 Dec at 14:05");
+    expect(untilWords(new Date("2026-12-28T14:05:00Z"), now)).toBe(", at 14:05 UTC");
+    expect(untilWords(new Date("2026-12-30T14:05:00Z"), now)).toBe(", on 30 Dec at 14:05 UTC");
+  });
+
+  it("words budget resets and a used-up probe without claiming a reset that was not given", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    const t = await c.ticket();
+    await c.db.update(wakes).set({ status: "deferred", statusReason: "budget limit reached", notBefore: new Date("2026-12-28T23:00:00Z") }).where(eq(wakes.ticketId, t.id));
+    expect(await c.board(t.id)).toMatchObject({ code: "budget", variant: "reset", until: " at 23:00 UTC" });
+    await c.db.update(wakes).set({ statusReason: "budget limit reached", notBefore: null }).where(eq(wakes.ticketId, t.id));
+    expect(await c.board(t.id)).toMatchObject({ code: "budget", variant: null, until: null });
+    await c.db
+      .update(wakes)
+      .set({ statusReason: "subscription used up: waiting for Claude Max to reset (no reset time given; Boss Man tries one run on it at 14:00 UTC)", notBefore: new Date("2026-12-28T23:30:00Z") })
+      .where(eq(wakes.ticketId, t.id));
+    expect(await c.board(t.id)).toMatchObject({ code: "used_up", variant: "noReset", until: " at 23:30 UTC" });
+    await c.db
+      .update(wakes)
+      .set({ statusReason: "subscription used up: waiting for Claude Max to reset at Mon 28 Dec 23:30 UTC", notBefore: new Date("2026-12-28T23:30:00Z") })
+      .where(eq(wakes.ticketId, t.id));
+    expect(await c.board(t.id)).toMatchObject({ code: "used_up", variant: null, until: ", at 23:30 UTC" });
   });
 });

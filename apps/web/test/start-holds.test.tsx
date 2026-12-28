@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resumeFailWords, startPromise, type StartHold } from "@boss-man/shared";
+import { resumeFailWords, startHoldFull, startPromise, type StartHold } from "@boss-man/shared";
 import type { BoardTicket, Company } from "../src/api";
 import { StartBlockBar, type StartBlock } from "../src/components/StartBlock";
 import { StartHoldAction } from "../src/components/StartHoldAction";
@@ -18,6 +18,25 @@ afterEach(() => {
 });
 
 const fence = (extra: Partial<StartHold> = {}): StartHold => ({ code: "fence", companyName: "App Co", ...extra });
+
+describe("Soo's wording fixes for the shared holds", () => {
+  const base = { agentName: "CEO", companyName: "App Co" };
+  it("capitalises {who} only at the start of the sentence", () => {
+    expect(startHoldFull({ ...base, code: "share", variant: "firm" })).toBe("App Co has no share of the account that pays for the CEO, so this can't start.");
+    expect(startHoldFull({ ...base, code: "share", until: ", at 07:00 UTC" })).toBe("App Co has used its share of the account that pays for the CEO. This starts when there is room again, at 07:00 UTC.");
+    expect(startHoldFull({ ...base, code: "account" })).toBe("The CEO can't start this yet: there is no working account to pay for the work.");
+  });
+
+  it("words a budget limit with and without a reset time", () => {
+    expect(startHoldFull({ ...base, code: "budget" })).toBe("A spending limit has been reached. This starts when you raise it.");
+    expect(startHoldFull({ ...base, code: "budget", variant: "reset", until: " at 07:00 UTC" })).toBe("A spending limit has been reached. This starts when you raise it, or when it resets at 07:00 UTC.");
+  });
+
+  it("does not call the next try a reset when no reset time is known for a used-up account", () => {
+    expect(startHoldFull({ ...base, code: "used_up", variant: "noReset", until: " at 14:00 UTC" })).toBe("The account that pays for the CEO has little or no usage left for now. Boss Man tries again at 14:00 UTC.");
+    expect(startHoldFull({ ...base, code: "used_up", until: ", at 14:00 UTC" })).toBe("The account that pays for the CEO has little or no usage left for now. This starts when it resets, at 14:00 UTC.");
+  });
+});
 
 describe("the red bar reads the shared holds (BOS-5074)", () => {
   const block = (holds: StartHold[], extra: Partial<StartBlock> = {}): StartBlock => ({ items: [], noFunding: [], holds, companyId: "c1", companyName: "App Co", ...extra });
@@ -195,14 +214,16 @@ describe("the Board card leaves the start line out when the card already says it
   });
 
   it("leaves out a quota wait when the quota line shows, but not the firm 'no share' hold", () => {
-    expect(line({ code: "quota", agentName: "CEO" }, { quotaHeldUntil: new Date(Date.now() + 60000).toISOString() })).not.toContain("board-start-hold");
-    expect(line({ code: "share", variant: "firm", agentName: "CEO" }, { quotaHeldUntil: new Date(Date.now() + 60000).toISOString() })).toContain("Not started: no share of the account");
+    const now = Date.now();
+    expect(line({ code: "quota", agentName: "CEO" }, { quotaHeldUntil: new Date(now + 60000).toISOString() })).not.toContain("board-start-hold");
+    expect(line({ code: "share", variant: "firm", agentName: "CEO" }, { quotaHeldUntil: new Date(now + 60000).toISOString() })).toContain("Not started: no share of the account");
   });
 
   it("leaves out working hours and next up when the card's own lines show them, and a parked recurring task", () => {
+    const now = Date.now();
     expect(line({ code: "working_hours", agentName: "CEO" }, { workingHoursNote: "Waiting for the CEO's working hours, from 08:00" })).not.toContain("board-start-hold");
     expect(line({ code: "next_up", agentName: "CEO" }, { systemState: "ready", nextUp: true })).not.toContain("board-start-hold");
-    expect(line({ code: "no_start", agentName: "CEO" }, { systemState: "blocked", recurring: true, blockedUntil: new Date(Date.now() + 86400000).toISOString() })).not.toContain("board-start-hold");
+    expect(line({ code: "no_start", agentName: "CEO" }, { systemState: "blocked", recurring: true, blockedUntil: new Date(now + 86400000).toISOString() })).not.toContain("board-start-hold");
     expect(line({ code: "no_start", agentName: "CEO" })).toContain("Not started");
   });
 });

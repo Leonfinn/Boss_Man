@@ -5,7 +5,7 @@ import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { WORKING_HOURS_REASON, SHARE_HELD_PREFIX, readShareHold, shareHoldEnds, type SandboxReport, type StartHold, type StartHoldCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
-import { USED_UP_PREFIX } from "./account-used-up.js";
+import { USED_UP_NO_RESET, USED_UP_PREFIX } from "./account-used-up.js";
 import { agentWipHold } from "./agent-wip.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_COMPANY } from "./fair-share.js";
 import { agentHold, FENCE_HELD, FENCE_KEEP_STOPPED, fenceUnavailableKey, GUARD_HELD, GUARD_KEEP_STOPPED, guardUnavailableKey, REPORT_STALE_MS, UNPROVEN_HELD } from "./fence-default.js";
@@ -16,12 +16,12 @@ export type StartHoldDeps = { isConnected: (runnerId: string) => boolean; requir
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/** Soo's {time}: "at 14:00" today, "on 30 Dec at 14:00" on another day (BOS-5074). */
-export function untilWords(at: Date, now: Date): string {
+/** Soo's {time}: "at 14:00 UTC" today, "on 30 Dec at 14:00 UTC" on another day (BOS-5074). */
+export function untilWords(at: Date, now: Date, lead = ", "): string {
   const sameDay = at.getUTCFullYear() === now.getUTCFullYear() && at.getUTCMonth() === now.getUTCMonth() && at.getUTCDate() === now.getUTCDate();
   const hm = `${String(at.getUTCHours()).padStart(2, "0")}:${String(at.getUTCMinutes()).padStart(2, "0")}`;
-  if (sameDay) return `, at ${hm}`;
-  return `, on ${at.getUTCDate()} ${MONTHS[at.getUTCMonth()]} at ${hm}`;
+  if (sameDay) return `${lead}at ${hm} UTC`;
+  return `${lead}on ${at.getUTCDate()} ${MONTHS[at.getUTCMonth()]} at ${hm} UTC`;
 }
 
 /** What setup.startBlock returns for a company; the per-task check reads its legacy account/funding facts too. */
@@ -143,6 +143,7 @@ export type TicketRow = { id: string; companyId?: string; projectName?: string |
  * unassigned, or one that has already run).
  */
 export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRow[], block: CompanyStartBlock, deps: StartHoldDeps): Promise<Map<string, StartHold>> {
+  // not state: built for this call and returned to the caller.
   const out = new Map<string, StartHold>();
   const candidates = rows.filter((t) => (t.systemState === "backlog" || t.systemState === "ready") && t.assigneeAgentId);
   if (!candidates.length) return out;
@@ -232,7 +233,16 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
       }
       if (wakeCode === "queue" && /need you/.test(wake.statusReason ?? "")) variant = "ownerQueue";
       // Soo's {time}: when the wait has a known end, say when it ends; leave it out when unknown or already past.
-      const until = wake.notBefore && wake.notBefore.getTime() > deps.now.getTime() ? untilWords(wake.notBefore, deps.now) : null;
+      const hasUntil = !!wake.notBefore && wake.notBefore.getTime() > deps.now.getTime();
+      let until = hasUntil ? untilWords(wake.notBefore!, deps.now) : null;
+      if (wakeCode === "budget" && until) {
+        variant = "reset";
+        until = untilWords(wake.notBefore!, deps.now, " ");
+      }
+      if (wakeCode === "used_up" && (wake.statusReason ?? "").includes(USED_UP_NO_RESET)) {
+        variant = "noReset";
+        if (until) until = untilWords(wake.notBefore!, deps.now, " ");
+      }
       out.set(t.id, hold(wakeCode, { variant, until }));
       continue;
     }

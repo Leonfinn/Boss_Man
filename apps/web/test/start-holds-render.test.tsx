@@ -31,7 +31,7 @@ const guardGate: StartHold = { code: "guard", companyName: "App Co", cardId: "d2
 const stoppedHold: StartHold = { code: "fence", variant: "stopped", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" };
 const runnerHold: StartHold = { code: "runner", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" };
 const startingHold: StartHold = { code: "starting", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" };
-const waitingHold: StartHold = { code: "quiet_hours", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site", until: ", on 29 Dec at 07:00" };
+const waitingHold: StartHold = { code: "quiet_hours", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site", until: ", on 29 Dec at 07:00 UTC" };
 
 const ticket = (hold: StartHold) => ({
   id: "t1", ref: "APP-1", title: "Draft a one-page proposal template", number: 1, systemState: "backlog", outcome: null, assigneeAgentId: "ceo1", assignee: "CEO", assignedToOwner: false,
