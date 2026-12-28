@@ -268,6 +268,11 @@ if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
   exit "$fail"
 fi
 docker info >/dev/null 2>&1 || { bad "INSTALL_RELEASE_JSON is set but there is no Docker daemon"; exit 1; }
+# BOS-5082: a real image install has no local boss-man-runner:current. CI's images job tags one for an earlier step, which hid a
+# launcher that asked for that name, so take the tag away (on GitHub only: elsewhere it is somebody's source build).
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$(docker images -q boss-man-runner:current)" ]; then
+  docker rmi boss-man-runner:current >/dev/null || bad "couldn't remove the local boss-man-runner:current tag, which would hide an installer that uses it"
+fi
 # test-shell.sh scrubs the environment, so GITHUB_REPOSITORY is not set here; the updater's compose needs BOSSMAN_UPDATER_REPO.
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-example/boss-man}" scripts/render-image-env.sh "$INSTALL_RELEASE_JSON" ${INSTALL_REGISTRY:+"$INSTALL_REGISTRY"} > "$T/real.env" || { bad "images.env from release.json"; exit 1; }
 P="bminstall$$"
@@ -463,6 +468,17 @@ find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "lab
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
+# BOS-5082: the launcher installs Claude Code with a one-shot container before the runner starts. A failed install still starts the
+# runner, so only the launcher's runner list says so. Releases made before the Update fix (BOS-4805) all have this fault too.
+runners="$(call GET /runners 2>&1)"
+pack_log() { docker logs "$NL" 2>&1 | grep -i 'claude pack' | tail -3 | cut -c1-400 | tr '\n' ' '; }
+case "$runners" in
+  *'"packFault"'*)
+    if [ "${INSTALL_BEFORE_UPDATER_FIX:-}" = 1 ]; then echo "NOTE Claude Code didn't install on the runner. This release was made before the fix (BOS-5082): $(pack_log)"
+    else bad "Claude Code didn't install on the runner: $(pack_log)"; fi ;;
+  *'"slug":"smoke"'*) ok "Claude Code installed on the runner" ;;
+  *) bad "the launcher's runner list: $runners" ;;
+esac
 # BOS-2528 (BOS-1227 criterion 4): with INSTALL_HELPER_MOVE=1 the live stack is used once more, before the runner is removed: the updater's
 # helper move recreates the launcher while this runner lives, then a move whose guard fails its check changes nothing. Needs a registry
 # that takes pushes (CI's local one); see scripts/helper-move-live.sh.
