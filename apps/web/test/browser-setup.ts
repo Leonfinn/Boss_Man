@@ -27,10 +27,6 @@ import { tmpdir } from "node:os";
 import { beforeAll, expect, vi } from "vitest";
 import { testMs } from "./load-scaled-wait";
 
-// BOS-3508: the default test timeout (30 s in vite.config.ts) grows with the machine's load, so a load-scaled wait
-// (waitMs) is never cut short by vitest's own limit.
-vi.setConfig({ testTimeout: testMs(30_000) });
-
 export const LAUNCH_DEADLINE_MS = 45_000;
 export const LAUNCH_ATTEMPTS = 3;
 const WARM_UP_HOOK_MS = LAUNCH_DEADLINE_MS * LAUNCH_ATTEMPTS + 15_000;
@@ -158,9 +154,20 @@ const wantsBrowser = (file: string | undefined) => {
   }
 };
 
+export function browserTestTimeout(isBrowser: boolean): number {
+  return testMs(30_000) + (isBrowser ? CLOSE_LIMIT_MS : 0);
+}
+
+// BOS-3508: the default test timeout (30 s in vite.config.ts) grows with the machine's load, so a load-scaled wait
+// (waitMs) is never cut short by vitest's own limit. Browser test files also add CLOSE_LIMIT_MS (BOS-5015) so a
+// browser closed inside a test body can outlast Playwright's 30 s force-kill and still fail with browser-setup's
+// named 45 s close error before Vitest's bare test timeout fires.
+const browserFile = wantsBrowser(expect.getState().testPath);
+vi.setConfig({ testTimeout: browserTestTimeout(browserFile) });
+
 // Patch playwright before Vitest imports the test file: most web browser tests call `launch()` at module top level,
 // before any `beforeAll` hook runs (BOS-5015).
-if (wantsBrowser(expect.getState().testPath)) {
+if (browserFile) {
   patchPlaywright();
 }
 

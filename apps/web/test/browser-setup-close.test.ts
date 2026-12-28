@@ -6,16 +6,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import viteConfig from "../vite.config";
-import { CLOSE_HOOK_LIMIT_MS, CLOSE_LIMIT_MS, patchPlaywright, wrapBrowserClose, type PlaywrightLike } from "./browser-setup";
+import { browserTestTimeout, CLOSE_HOOK_LIMIT_MS, CLOSE_LIMIT_MS, patchPlaywright, wrapBrowserClose, type PlaywrightLike } from "./browser-setup";
 
 const PLAYWRIGHT_FORCE_KILL_MS = 30_000;
 
 describe("web browser close limits (BOS-5015)", () => {
-  it("gives browser close room above Playwright's 30 s force-kill, and gives hookTimeout room above that", () => {
+  it("gives browser close room above Playwright's 30 s force-kill, and gives hookTimeout and browser testTimeout room above that", () => {
     expect(CLOSE_LIMIT_MS).toBeGreaterThan(PLAYWRIGHT_FORCE_KILL_MS);
     const hookTimeout = (viteConfig as { test?: { hookTimeout?: number } }).test?.hookTimeout;
     expect(hookTimeout).toBe(CLOSE_HOOK_LIMIT_MS);
     expect(hookTimeout).toBeGreaterThan(CLOSE_LIMIT_MS);
+    expect(browserTestTimeout(true) - browserTestTimeout(false)).toBe(CLOSE_LIMIT_MS);
   });
 
   it("lets a slow browser close finish within the limit and logs slow closes to stderr", async () => {
