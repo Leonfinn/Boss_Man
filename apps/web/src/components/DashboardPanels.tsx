@@ -8,7 +8,7 @@ import type { MergeHealthView, SlowSummary, StuckSummary } from "./MergesStuckBa
 import { heldSummary, heldText, inLineOf, pausedSlotsText, pausedSummary, pausedText, slowText, waitedText } from "./MergesStuckBanner";
 // R43 (BOS-1716): each count in these panels is written with its one label from the shared list.
 import { effectiveRecommendation, figureText, whyUnderRecommended } from "@boss-man/shared";
-import { inForceHeadline, inForceReason, quietWaitEnds, type LimitInForce, type QuietWaitView } from "../limit-in-force";
+import { inForceAfterUpdate, inForceHeadline, inForceReason, quietWaitEnds, type LimitInForce, type QuietWaitView } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
 
 export const NEEDS_YOU_MAX = 3;
@@ -120,7 +120,7 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
   // server's numbers and reason, and links to the waiting update. It also covers the standby window after an update
   // goes live, when the hold is still on.
   const held = inForceHeadline(health?.runLimit);
-  if (held && health?.runLimit) update = { key: "update", tone: "warn", symbol: "↑", state: `Agents at once: ${held}`, pill: `Agents ${health.runLimit.inForce} of ${health.runLimit.saved}`, text: `${up?.waiting ? `${updateWaitText(up, now)} ` : ""}${inForceReason(health.runLimit)}`, href: `#/settings/${companyId}/updates`, linkText: "the waiting update" };
+  if (held && health?.runLimit) update = { key: "update", tone: "warn", symbol: "↑", state: `Agents at once: ${held}`, pill: `Agents ${health.runLimit.inForce} of ${health.runLimit.saved}`, text: up?.waiting ? `${updateWaitText(up, now)} ${inForceAfterUpdate(health.runLimit, !!up.endsBy && !!up.endsAt)}` : inForceReason(health.runLimit), href: `#/settings/${companyId}/updates`, linkText: "the waiting update" };
 
   // BOS-2538: every line carries its own interval, so the heading names none (the Merges line is read every 20 s).
   return [runner, ...(input.hasCode === false ? [] : [mergesLine]), usage, update].map((l) => ({ ...l, refresh: refreshNote(l.key) }));

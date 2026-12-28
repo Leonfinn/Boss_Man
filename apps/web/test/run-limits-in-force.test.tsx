@@ -55,8 +55,22 @@ describe("Dashboard Right now: the update line carries the run limit in force", 
     const line = healthLines(input(holdOn.allCompanies)).find((l) => l.key === "update")!;
     expect(line.tone).toBe("warn");
     expect(line.state).toBe("Agents at once: Saved 16 · in force 3 until the update goes in");
-    expect(line.text).toContain("Lower because a server update is waiting for a quiet machine");
+    expect(line.text).toContain("Server update waits for a quiet machine.");
+    expect(line.text).toContain("The limit goes back to 16 when the update's hold lifts");
     expect(line.href).toBe("#/settings/c1/updates");
+  });
+
+  it("gives the reason and the end time once each, and still gives the step's end once the update is sent", () => {
+    const now = Date.parse("2026-11-16T10:40:00.000Z");
+    const at = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    const end = "2026-11-16T11:00:00.000Z";
+    const text = (update: object | null) => healthLines({ ...input(null), health: { runner: null, usage: null, update, runLimit: { ...holdOn.allCompanies, until: end } } as never, now }).find((l) => l.key === "update")!.text;
+    const quiet = { waiting: true, phase: "waiting", deadline: "2026-11-16T10:30:00.000Z", endsAt: end, endsBy: "go-ahead" };
+    const same = "Nothing to change: runs already going carry on, and your number comes back by itself.";
+    expect(text(quiet)).toBe(`Server update waits for a quiet machine. It goes ahead by itself by ${at(end)} at the latest. The limit goes back to 16 when the update's hold lifts. ${same}`);
+    expect(text({ ...quiet, phase: "sent", endsBy: undefined })).toBe(`The server update has gone to the machine. The limit goes back to 16 when the update's hold lifts; the step it is on now ends by ${at(end)} at the latest. ${same}`);
+    // No update in the reading (it could not be read): the limit gives its own reason.
+    expect(text(null)).toContain("Lower because a server update is waiting for a quiet machine");
   });
 
   // BOS-4330: both forms of the line (with and without the lower limit) say when the wait ends, never an asking time after it.
