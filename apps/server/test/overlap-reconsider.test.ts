@@ -190,4 +190,30 @@ describe("marking a held ticket urgent or as a live fix re-checks the hold at on
     expect((await deps(a.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
     expect((await reviews(b.id)).length).toBeGreaterThan(0);
   });
+
+  it("tries again while the runner still gives no answer, then stops once an answer keeps the hold", async () => {
+    await skipRetest();
+    const a = await mk("Approved, already urgent", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id, urgent: true });
+    const b = await mk("Held fix", { diffFiles: DEPLOYER });
+    await holdBehind(a, b);
+    ctx.trial.setGate(async () => {
+      throw new Error("The runner didn't answer in time.");
+    });
+
+    await ctx.work.updateTicket(b.id, { urgent: true });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const before = ctx.trial.requests.length;
+    await ctx.sweeps.run();
+    expect(ctx.trial.requests.length).toBeGreaterThan(before);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+
+    // The runner answers now, but the ticket ahead is urgent too, so the same hold stands: later passes don't ask again.
+    ctx.trial.setGate(null);
+    await ctx.sweeps.run();
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+    const answered = ctx.trial.requests.length;
+    await ctx.sweeps.run();
+    expect(ctx.trial.requests.length).toBe(answered);
+  });
 });

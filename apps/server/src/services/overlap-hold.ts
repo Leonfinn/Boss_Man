@@ -409,6 +409,7 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
 }
 
 export const OVERLAP_PRIORITY_RELEASED_KIND = "overlap_priority_released";
+export const OVERLAP_PRIORITY_HELD_KIND = "overlap_priority_held";
 
 export type ReconsiderOutcome = "not_held" | "held" | "retry" | "lifted";
 export type ReconsiderResult = {
@@ -439,10 +440,13 @@ export async function reconsiderOverlapHold(db: Db, ticketId: string, o: { trial
     // A same-files hold still stands (for example the ticket ahead is urgent too, or its branch could not be read).
     const after = await heldBeforeReviewBy(db, ticketId);
     if (after.length) {
+      const at = now();
+      // A real answer was given and the hold still stands (for example the ticket ahead is urgent too). Record it so
+      // the sweep retries only a hold whose trial merge got no answer, not this one every minute.
+      await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_PRIORITY_HELD_KIND, summary: `Still held after being marked urgent or as a live fix: waits on ${list(after.map(name))}`, detail: { blockerIds: after.map((b) => b.id) }, at }).catch(() => undefined);
       // Another ordinary ticket ahead yielded, but one that is urgent too (or could not be tested) still holds it:
       // keep the hold and say what still holds it, once (a repeat pass yields nothing new and posts nothing).
       if (r.yielded?.length) {
-        const at = now();
         const first = after[0]!;
         const behind = name(first);
         const clash = await openClashFile(db, ticketId, [first.id]).catch(() => null);
@@ -497,9 +501,18 @@ export async function heldPriorityTickets(db: Db, limit = 3): Promise<string[]> 
         isNull(tickets.mergedAt),
         isNull(tickets.checkHoldAt),
         or(eq(tickets.urgent, true), sql`coalesce(trim(${tickets.fixesLive}), '') <> ''`),
-        // Only one whose trial merge got no answer (overlapHold logs that); a hold that properly stands behind an urgent
-        // ticket too is not tried again every pass.
-        sql`exists (select 1 from "activity" a where a."ticket_id" = ${tickets.id} and a."kind" = ${OVERLAP_TRIAL_UNAVAILABLE_KIND})`,
+        // Only one whose latest re-check got no answer (overlapHold logs that): a real answer that keeps the hold, or
+        // lifts it, is recorded after it and stops the retry.
+        sql`exists (select 1 from "activity" a where a."ticket_id" = ${tickets.id} and a."kind" = ${OVERLAP_TRIAL_UNAVAILABLE_KIND})
+          and not exists (
+            select 1 from "activity" a2
+            where a2."ticket_id" = ${tickets.id}
+              and a2."kind" in (${OVERLAP_PRIORITY_HELD_KIND}, ${OVERLAP_PRIORITY_RELEASED_KIND})
+              and a2."at" >= (
+                select max(a3."at") from "activity" a3
+                where a3."ticket_id" = ${tickets.id} and a3."kind" = ${OVERLAP_TRIAL_UNAVAILABLE_KIND}
+              )
+          )`,
       ),
     )
     .orderBy(asc(tickets.reviewHeldAt), asc(tickets.id))
