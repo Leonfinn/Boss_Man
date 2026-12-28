@@ -93,9 +93,9 @@ There is no reset email. You can set a new owner password from a terminal on the
   ```
 
 - **If it stops with `Cannot find module`:** your install runs `0.1.0-beta.7` or another release made before this reset tool was added (check [What's new](/whats-new) for which release first includes it). You do not need to sign in to update first:
-  - **Image install (Linux or Proxmox):** update from the machine with [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails) (or [Install a release by hand](/guides/install-a-release-by-hand) for installs from before `0.1.0-beta.5`), wait a few minutes for the updater to move the server to the new release, and then run the reset command again.
+  - **Image install (Linux or Proxmox):** follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails) (or [Install a release by hand](/guides/install-a-release-by-hand) for installs from before `0.1.0-beta.5`). That paste block applies even though you never pressed **Install**; skip step 1 under "Before you start" (which reads Settings), copy off your keys and backups from the terminal as step 3 shows, and paste the block in the folder with `images.env`. To see when the update has finished without signing in, run `docker logs --tail 20 boss-man-updater` (replace `boss-man` with your project name if you set `COMPOSE_PROJECT_NAME`) and wait for a line containing `The server was moved to the release` (about 15–20 minutes including the safety watch), then run the reset command again.
   - **TrueNAS app:** copy your keys and daily database backups off the machine, install a newer release that includes the tool, restore onto it ([Install on TrueNAS SCALE](/guides/install-on-truenas#restore-onto-a-fresh-install)), and then run the reset command there.
-  - **Build-from-source install:** update with `cd $B/src && scripts/deploy.sh`, then run the reset command again.
+  - **Build-from-source install:** run `cd $B/src && scripts/deploy.sh` from the terminal (skip any browser steps in the update guide; wait until it reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
 
 From: [Install Boss Man](/guides/install-boss-man).
 

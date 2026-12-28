@@ -211,7 +211,7 @@ docker compose exec server node dist/reset-password.js
 
 It prints your owner username, prompts twice for a new password of at least 12 characters with nothing echoed, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host.
 
-If it stops with `Cannot find module`, your build predates the reset tool: update from `$B/src` with `scripts/deploy.sh` (no browser sign-in needed; see [Updating and backups](/guides/updates-and-backups#update-the-server)), then run the reset command again.
+If it stops with `Cannot find module`, your build predates the reset tool: run `cd $B/src && scripts/deploy.sh` from the terminal (no browser sign-in needed; skip any browser wrap-up steps in [Updating and backups](/guides/updates-and-backups#update-the-server) and wait until the script reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
 
 ### If the build install goes wrong
 

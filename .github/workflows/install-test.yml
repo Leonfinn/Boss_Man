@@ -227,10 +227,31 @@ jobs:
             echo "::notice::v$VERSION was made before the Update fix (BOS-4805): it installs, but its Update button cannot work. That is only noted here, and the Update press is left out."
           fi
           echo "BEFORE_UPDATER_FIX=$before" >> "$GITHUB_ENV"
+      # BOS-4985: a release made before the host password-reset tool (0.1.0-beta.7 and older) has no dist/reset-password.js.
+      # Decided by the release's own tag, which has apps/server/src/reset-password.ts since the tool was added, and not by the
+      # container alone: a later release that loses dist/reset-password.js must still fail. When GitHub gives no clear answer
+      # the strict rule stays.
+      - name: Was this release made before the password-reset tool?
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        run: |
+          set -euo pipefail
+          before=no
+          for attempt in 1 2 3; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/apps/server/src/reset-password.ts?ref=v$VERSION" --jq .path 2>"$RUNNER_TEMP/reset.err"; then break; fi
+            cat "$RUNNER_TEMP/reset.err"
+            if grep -qF 'Not Found (HTTP 404)' "$RUNNER_TEMP/reset.err"; then before=yes; break; fi
+            [ "$attempt" != 3 ] || echo "::warning::Could not tell whether v$VERSION was made before the password-reset tool (BOS-4985); testing it as a release that has it."
+            sleep "${RESET_RETRY_SLEEP:-5}"
+          done
+          if [ "$before" = yes ]; then
+            echo "::notice::v$VERSION was made before the host password-reset tool (BOS-4985); skipping the password-reset check."
+          fi
+          echo "BEFORE_RESET_PASSWORD=$before" >> "$GITHUB_ENV"
       - name: Install from the images (real Docker, ${{ matrix.arch }})
         if: ${{ env.INSTALLABLE == 'yes' }}
         env:
           INSTALL_BEFORE_UPDATER_FIX: ${{ env.BEFORE_UPDATER_FIX == 'yes' && '1' || '' }}
+          INSTALL_BEFORE_RESET_PASSWORD: ${{ env.BEFORE_RESET_PASSWORD == 'yes' && '1' || '' }}
         run: |
           set -euo pipefail
           # The test reads the signed compose file from the release, not the one in this checkout, so it tests what people download.

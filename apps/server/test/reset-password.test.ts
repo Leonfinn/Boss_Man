@@ -71,7 +71,7 @@ function fakeTty(chunks: string[]) {
 
 async function setupServer(opts: { maxFailures?: number; windowMs?: number; startTime?: number } = {}) {
   const { db, close } = await openPglite();
-  let clock = opts.startTime ?? Date.parse("2026-12-28T12:00:00Z"); // test-clock-ok: pinned injectable clock, never compared to real Date.now()
+  let clock = opts.startTime ?? Date.now();
   const built = await buildApp({
     db,
     master: { version: 1, key: randomBytes(32) },
@@ -97,7 +97,7 @@ async function setupServer(opts: { maxFailures?: number; windowMs?: number; star
 
 async function seedOwner(db: Db, opts: { username?: string; sessionCount?: number; now?: Date } = {}) {
   const [owner] = await db.insert(owners).values({ username: opts.username ?? "alex", passwordHash: initialPasswordHash }).returning();
-  const baseTime = (opts.now ?? new Date("2026-12-28T12:00:00Z")).getTime();
+  const baseTime = (opts.now ?? new Date()).getTime();
   const expiresAt = new Date(baseTime + SESSION_DAYS * 86_400_000);
   const cookies: string[] = [];
   for (let i = 0; i < (opts.sessionCount ?? 0); i++) {
@@ -539,7 +539,7 @@ describe("host-only owner password reset (BOS-4985)", () => {
         stdout: stdout.stream,
         stderr: stderr.stream,
         openDb: async () => ({ db, close: async () => {} }),
-        now: new Date("2026-12-28T12:00:00Z"),
+        now: new Date(),
       });
 
       expect(rc).toBe(1);

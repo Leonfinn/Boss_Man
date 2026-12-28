@@ -121,13 +121,13 @@ export type TtyInput = Readable & { isTTY?: boolean; setRawMode?: (mode: boolean
  * query and bound parameters (including `password_hash`); unwrap to the underlying driver cause.
  */
 export function formatResetError(err: unknown): string {
-  const seen = new Set<unknown>();
+  const seen: unknown[] = [];
   let current: unknown = err;
   let deepestMessage: string | null = null;
   let fallbackCode: string | null = null;
 
-  for (let depth = 0; depth < 6 && current && typeof current === "object" && !seen.has(current); depth++) {
-    seen.add(current);
+  for (let depth = 0; depth < 6 && current && typeof current === "object" && !seen.includes(current); depth++) {
+    seen.push(current);
     const obj = current as { message?: unknown; code?: unknown; cause?: unknown };
     if (typeof obj.code === "string" && obj.code.length > 0) fallbackCode = obj.code;
     if (typeof obj.message === "string" && obj.message.trim().length > 0) {
