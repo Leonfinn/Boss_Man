@@ -823,7 +823,7 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
   return (
     <>
       <form onSubmit={add} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
-        <p style={{ margin: 0 }}>
+        <p style={{ margin: 0, overflowWrap: "anywhere" }}>
           This adds a task to the Board, in your project <strong>{project.name}</strong>.
         </p>
         <div className="field">
@@ -837,7 +837,7 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
         {ceo && (
           <div className="field" style={{ gap: 4 }}>
             <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
-              <input type="checkbox" checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
+              <input type="checkbox" style={{ minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
               {tickLabel}
             </label>
             <small className="muted">
