@@ -462,6 +462,18 @@ describe("a source is only ever read with its own companies' key", () => {
     const o = await ctx.source("Idle Ollama", "ollama", "subscription", null);
     expect((await ctx.status(o.id)).readback.none).toContain("no run has used this source in the last 7 days");
   });
+
+  it("a deleted company's kept cost row with no company is not a company needing a key", async () => {
+    const o = await ctx.source("Our Ollama", "ollama", "subscription", null);
+    await ctx.run(o.id, "2026-12-01T10:00:00", 1, 1_000_000);
+    await ctx.grant(await ctx.secret("our key", "our-key"), ctx.companyId, "OLLAMA_API_KEY");
+    await ctx.cost(o.id, "2026-12-01T11:00:00", 1, { companyId: null });
+    ctx.ollama([ollamaDay("2026-12-01", 2, 2_000_000)], "our-key");
+    await ctx.built.ledger.pass();
+    expect((await ctx.status(o.id)).readback.none).toBeNull();
+    expect(ctx.ollamaCalls().length).toBeGreaterThan(0);
+    expect(new Set(ctx.ollamaCalls().map((c) => c.auth))).toEqual(new Set(["Bearer our-key"]));
+  });
 });
 
 describe("the daily readback, OpenRouter day on day", () => {

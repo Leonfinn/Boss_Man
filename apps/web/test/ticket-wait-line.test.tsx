@@ -80,9 +80,9 @@ describe("ticket page wait line (BOS-3077)", () => {
   });
 
   it("a held ticket whose quick check passed says it is held for GitHub CI and what it waits on (BOS-4231)", async () => {
-    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [] } });
+    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [], hostWords: "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server" } });
     const line = await screen.findByTestId("ticket-wait-line");
-    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached/);
+    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached \(Failed to connect to github\.com port 443 after 75001 ms: Couldn't connect to server\)/);
     expect(line.textContent).toMatch(/tries it again by itself/);
     expect(line.textContent).not.toContain("queued or running");
     expect(line.textContent).toMatch(/Nothing for you to do/);
@@ -119,6 +119,50 @@ describe("ticket page wait line (BOS-3077)", () => {
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toContain("asks anything of you");
     expect(within(line).queryByTestId("ticket-wait-line-card-link")).toBeNull();
+  });
+
+  it("a page link in the open card's question shows as words, never raw Markdown or the page address (BOS-4167)", async () => {
+    const slug = "engineering/bos-3455-where-the-253-gb-goes";
+    show(
+      { systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [
+        {
+          dependencyId: "d1",
+          kind: "decision",
+          id: "card-1",
+          title: `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/c1/${slug}).`,
+          state: "open",
+          open: true,
+          link: "#/decisions/card-1",
+        },
+      ],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain('One question needs your answer: BOS-3455 "Where the 253 GB goes" is done. The report: Where the 253 GB goes.');
+    expect(line.textContent).not.toContain("#/wiki");
+    expect(line.textContent).not.toContain("[Where");
+    expect(line.textContent).not.toContain("](http");
+  });
+
+  it("a [[]] page name in the open card's question shows as its slug words, never the brackets (BOS-4167)", async () => {
+    show(
+      { systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [
+        {
+          dependencyId: "d1",
+          kind: "decision",
+          id: "card-1",
+          title: "Plan written up on [[engineering/architecture/plans]]. Shall I go ahead?",
+          state: "open",
+          open: true,
+          link: "#/decisions/card-1",
+        },
+      ],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain("One question needs your answer: Plan written up on engineering/architecture/plans. Shall I go ahead?.");
+    expect(line.textContent).not.toContain("[[");
+    expect(line.textContent).not.toContain("]]");
   });
 });
 

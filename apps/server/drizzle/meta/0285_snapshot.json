@@ -1,5 +1,5 @@
 {
-  "id": "8ff324bc-5cf0-47ba-89ae-5b4687440dcd",
+  "id": "c45d6bdb-8063-4d68-8ca1-96ef1f515c9b",
   "prevId": "14be4a24-f8ae-44f5-904e-1ba97dc84a06",
   "version": "7",
   "dialect": "postgresql",
@@ -71,6 +71,21 @@
             },
             {
               "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_ticket": {
+          "name": "activity_ticket",
+          "columns": [
+            {
+              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2981,7 +2996,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "project_id": {
           "name": "project_id",
@@ -3153,7 +3168,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -9746,12 +9761,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "secret_id": {
-          "name": "secret_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "used": {
           "name": "used",
           "type": "integer",
@@ -9808,19 +9817,6 @@
           "tableTo": "funding_sources",
           "columnsFrom": [
             "funding_source_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "provider_quota_readings_secret_id_secrets_id_fk": {
-          "name": "provider_quota_readings_secret_id_secrets_id_fk",
-          "tableFrom": "provider_quota_readings",
-          "tableTo": "secrets",
-          "columnsFrom": [
-            "secret_id"
           ],
           "columnsTo": [
             "id"
@@ -11610,6 +11606,21 @@
             },
             {
               "expression": "ended_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runs_run_ticket": {
+          "name": "runs_run_ticket",
+          "columns": [
+            {
+              "expression": "run_ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -15013,6 +15024,21 @@
           "columns": [
             {
               "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "wakes_ticket": {
+          "name": "wakes_ticket",
+          "columns": [
+            {
+              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

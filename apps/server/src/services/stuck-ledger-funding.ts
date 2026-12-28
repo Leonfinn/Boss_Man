@@ -329,6 +329,7 @@ export const FUNDING_RULES: Record<FundingKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "adapter",
+    closesWhen: "the daily check finds the two figures agree again",
     met: async () => "a funding-figure mismatch is a reading, not a wait to end",
     // The CEO decides what a mismatch means (a wrongly booked run, a stale reading, the owner's own use).
     fixer: async () => null,
