@@ -133,7 +133,7 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
   fence: {
     tone: "act",
     short: "Not started: your choice needed",
-    full: "{who} can't start this yet: this machine can't provide the agent fence, the lock that keeps each agent to its own files. Choose whether agents may work without it.",
+    full: "{who} can't start this yet: the agent fence, the lock that keeps each agent to its own files, isn't working on this machine. Choose whether agents may work without it.",
     button: "Choose",
     href: (h, c) => (h.cardId ? `#/decisions/${h.cardId}` : runnerPage(h, c)),
     bar: { heading: "Your agents can't start yet.", text: " The agent fence, the lock that keeps each agent to its own files, isn't working on this machine. Nothing starts until you choose what to do.", button: "Choose" },
@@ -153,7 +153,7 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
   guard: {
     tone: "act",
     short: "Not started: your choice needed",
-    full: "{who} can't start this yet: Boss Man can't keep agents off your home network on this machine. Choose whether agents may work anyway.",
+    full: "{who} can't start this yet: the network guard, which keeps agents off your home network, isn't working on this machine. Choose whether agents may work without it.",
     button: "Choose",
     href: (h, c) => (h.cardId ? `#/decisions/${h.cardId}` : runnerPage(h, c)),
     bar: { heading: "Your agents can't start yet.", text: " The network guard, which keeps agents off your home network, isn't working on this machine. Nothing starts until you choose what to do.", button: "Choose" },

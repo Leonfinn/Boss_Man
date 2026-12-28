@@ -114,6 +114,30 @@ describe("the red bar reads the shared holds (BOS-5074)", () => {
     expect(usage.text).toBe("No usage limit holds.");
     expect(usage.tone).toBe("ok");
   });
+
+  it("with an update or a fresh safety check waiting, the Dashboard usage line does not say every agent can start", async () => {
+    for (const hold of [{ code: "update", companyName: "App Co" }, { code: "unproven", companyName: "App Co" }, { code: "wrapup", companyName: "App Co" }] as StartHold[]) {
+      stubFetchByUrl({
+        "/api/companies/c1/dashboard": {
+          agents: [],
+          health: { usage: { agents: 0, accounts: [], firstResetAt: null } },
+          stats: { agents: 1, running: 0, paused: 0, inProgress: 0, inReview: 0, open: 0, blocked: 0, decisionsWaiting: 0, monthCostMicros: 0, monthSubscriptionTokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, monthSubscriptionRuns: 0, monthSubscriptionUnrecorded: 0 },
+          runsByDay: [],
+          ticketsByDay: [],
+          recentTickets: [],
+        },
+        "/api/companies/c1/merge-queue": { waitingCount: 0, stuckCount: 0 },
+        "/api/companies/c1/start-block": { items: [], noFunding: [], holds: [hold], companyId: "c1", companyName: "App Co", someCanStart: false },
+        "/api/companies/c1/import-checklist": { steps: [] },
+      });
+      const company = { id: "c1", name: "App Co", mission: null, paused: false, ticketPrefix: "APP", agents: [] } as unknown as Company;
+      render(<Dashboard company={company} decisions={[]} tally={{ open: 0, waiting: 0 }} />);
+      expect(await screen.findByText("No usage limit holds.")).toBeTruthy();
+      expect(screen.queryByText("Every agent can start when it has work.")).toBeNull();
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("the Dashboard agrees with a new hold (Sooty's layout note)", () => {

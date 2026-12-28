@@ -317,7 +317,7 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
             overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           };
         });
-        expect(r.text).toContain("The CEO can't start this yet: this machine can't provide the agent fence, the lock that keeps each agent to its own files. Choose whether agents may work without it.");
+        expect(r.text).toContain("The CEO can't start this yet: the agent fence, the lock that keeps each agent to its own files, isn't working on this machine. Choose whether agents may work without it.");
         expect(r.href).toBe("#/decisions/d1");
         expect(r.visible).toBe(true);
         expect(r.inside).toBe(true);
@@ -371,6 +371,18 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
         await shot(stopped, "ticket-stopped", width);
       } finally {
         await stopped.close();
+      }
+      const guard = await open("ticket", ticketApi(guardHold), width);
+      try {
+        const r = await guard.evaluate(() => {
+          const banner = document.querySelector('[data-testid="not-started"]') as HTMLElement;
+          return { text: banner.innerText, href: banner.querySelector("a")?.getAttribute("href") ?? "" };
+        });
+        expect(r.text).toContain("The CEO can't start this yet: the network guard, which keeps agents off your home network, isn't working on this machine. Choose whether agents may work without it.");
+        expect(r.href).toBe("#/decisions/d2");
+        await shot(guard, "ticket-guard", width);
+      } finally {
+        await guard.close();
       }
     });
 
