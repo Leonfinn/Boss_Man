@@ -49,11 +49,20 @@ for line in '      UPDATER_GITHUB_BASE: "http://192.0.2.10:8765"' '      UPDATER
 done
 # Those four lines are the whole change.
 [ "$(diff "$S/published/docker-compose.images.yml" "$C" | grep -c '^[<>]')" = 4 ] || fail "only four lines should be added"
+case "$out" in *"temporary folder"*) fail "nothing to repair here: $out" ;; esac
 grep -qF "run -d --name qa-release-mirror --restart unless-stopped -p 8765:80 -v $M:/www:ro busybox httpd -f -h /www" "$S/docker-args" || fail "should serve the folder: $(cat "$S/docker-args")"
 case "$out" in *"BOSSMAN_INSTALL_FILES=\"$W/previous\" bash \"$W/install-images.sh\" --version \"0.1.0-beta.8\""*) ;; *) fail "should print the install command: $out" ;; esac
 
 # It never writes over an earlier run.
 if out="$(run 0.1.0-beta.9 "$S/candidate" 0.1.0-beta.8 192.0.2.10)"; then fail "should not write over a run: $out"; fi
+
+# A previous release whose updater has no temporary folder gets one, in the updater only, and the run says so.
+rm -rf "$W"
+grep -v '^    tmpfs: \["/tmp:' "$REPO_ROOT/docker-compose.images.yml" >"$S/published/docker-compose.images.yml"
+out="$(run 0.1.0-beta.9 "$S/candidate" 0.1.0-beta.7 192.0.2.10)" || fail "should repair an old compose file: $out"
+[ "$(diff "$S/published/docker-compose.images.yml" "$C" | grep -c '^[<>]')" = 5 ] || fail "five lines should be added to an old file"
+[ "$(awk '/^  [^ #]/ { s = $0 } /^    tmpfs: \["\/tmp:size=16m,mode=1777"\]$/ { print s }' "$C")" = "  updater:" ] || fail "the temporary folder belongs to the updater alone"
+case "$out" in *"Update button of 0.1.0-beta.7 cannot work as published"*) ;; *) fail "should say it repaired the copy: $out" ;; esac
 
 # A compose file laid out another way is left alone, and nothing is served.
 rm -rf "$W"; : >"$S/docker-args"

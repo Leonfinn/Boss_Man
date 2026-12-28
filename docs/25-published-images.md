@@ -49,6 +49,8 @@ bash qa-update-test.sh "$V" candidate <previous version> <this machine's address
 
 It adds four settings to a copy of the previous release's compose file, which point the updater and the server at a list of releases served from that machine. The download, the signature check and the image digests are the real ones. Wipe that install afterwards.
 
+Up to 0.1.0-beta.7 the updater had no temporary folder, so its Update button cannot work as published. For such a previous release the script adds the folder to its copy too and says so; QA writes that on the `update` line of the record. It is the closest honest test there is: no new release can repair the button an old one shipped with.
+
 ## Settings
 
 Variables: repository Settings → Secrets and variables → Actions → Variables. Secrets: the `publish` environment (Settings → Environments → publish).

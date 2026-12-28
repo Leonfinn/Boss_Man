@@ -43,13 +43,20 @@ pre=false; case "$version" in *-*) pre=true ;; esac
 printf '[{"tag_name":"v%s","prerelease":%s,"draft":false,"published_at":"%s","html_url":"https://github.com/%s/releases/tag/v%s","body":"QA update test: not published yet.","assets":[{"name":"release.json"}]}]\n' \
   "$version" "$pre" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$repo" "$version" >"$mirror/repos/$repo/releases"
 
+# Up to 0.1.0-beta.7 the updater had no temporary folder, so it could not check any signature and its button could not work.
+repair=0
+updater="$(awk '/^  updater:$/ { on = 1; next } on && /^  [^ #]/ { on = 0 } on' "$files/$compose")"
+case $'\n'"$updater" in *$'\n    tmpfs:'*) ;; *) repair=1 ;; esac
+
 # The updater reads its own two settings; the server it makes reads the other two, from the block the updater builds it from.
 url="http://$address:$port"
-awk -v url="$url" -v host="$address" '
+awk -v url="$url" -v host="$address" -v repair="$repair" '
   { print }
+  /^  [^ #]/ { service = $0 }
+  repair && service == "  updater:" && /^    read_only: true$/ { print "    tmpfs: [\"/tmp:size=16m,mode=1777\"]"; c++ }
   /^      UPDATER_REPO: / { print "      UPDATER_GITHUB_BASE: \"" url "\""; print "      UPDATER_ALLOWED_HOSTS: \"" host "\""; a++ }
   /^      UPDATER_SPEC_ENV: \|/ { print "        BOSSMAN_RELEASE_API=" url; print "        BOSSMAN_RELEASE_DOWNLOAD=" url; b++ }
-  END { exit !(a == 1 && b == 1) }
+  END { exit !(a == 1 && b == 1 && c + 0 == repair) }
 ' "$files/$compose" >"$files/$compose.new" || die "$compose of $previous is not laid out as this script expects, so it was not changed. Say so in the walk record."
 mv "$files/$compose.new" "$files/$compose"
 chmod -R a+rX "$mirror"
@@ -60,7 +67,7 @@ docker run -d --name qa-release-mirror --restart unless-stopped -p "$port:80" -v
 cat <<EOF
 
 Ready. $previous will be offered $version from $url.
-
+$([ "$repair" = 0 ] || printf '\nThe Update button of %s cannot work as published: its updater has no temporary folder. This test copy adds one.\nWrite that on the "update" line of the walk record.\n' "$previous")
 1. Install the previous release (on a machine with no Boss Man on it):
    BOSSMAN_INSTALL_FILES="$files" bash "$work/install-images.sh" --version "$previous"
 2. Open Boss Man, finish setup, and do one task so there is something to lose.
