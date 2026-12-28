@@ -19,7 +19,7 @@ import { record } from "./activity.js";
 import { inMergeLine, mergeLineApproved, remergePending } from "./merge-line-conflicts.js";
 import { clearPauseDates, pendingPreflight } from "./review-holds.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView } from "./review-common.js";
+import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView, type MainClash } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { justPassedLandings, LANDING_END_MS, landingsThatCount, PASS_TO_PUSH_MS } from "./update-waits.js";
@@ -550,14 +550,14 @@ export function landingActive(this: ReviewSelf, ctx: ReviewCtx, ticketId: string
 }
 
 /**
- * The files this ticket's branch would clash with on the default branch. Null when it merges cleanly
+ * The files this ticket's branch would clash with on the default branch, with the renumber reason if any. Null when it merges cleanly
  * or when that can't be told (no repo, no connected runner, an older runner, or a failed check): null
  * means "carry on as if it merges", so a check that can't answer never holds a reviewer back (BOS-426).
- * A real clash whose file list is unknown is an empty array, which callers must read as a clash.
- * A clean merge must never come back as [] (BOS-1074: [] is truthy, so every idle review woke its
- * author with "no longer merges").
+ * A real clash whose file list is unknown has empty `files`, which callers must read as a clash.
+ * A clean merge must never come back as an object (BOS-1074: it is truthy, so every idle review woke
+ * its author with "no longer merges").
  */
-export async function branchClash(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<string[] | null> {
+export async function branchClash(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<MainClash | null> {
   const { ticketWithRepo, clashOnMain } = ctx;
   try {
     const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId);

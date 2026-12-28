@@ -105,6 +105,8 @@ export type LauncherConfig = {
   opencodeSessionDays?: number;
   /** BOSSMAN_OPENCODE_MAX_DB_GB: per-database size cap in GB for each OpenCode session database (BOS-4049). Unset = the runner's default (10); 0 = size cap off. */
   opencodeMaxDbGb?: number;
+  /** BOSSMAN_OPENCODE_TOTAL_MAX_GB: combined size limit in GB across all OpenCode session databases on a runner (BOS-4776). Unset = the runner's default (35); 0 = total limit off. */
+  opencodeTotalMaxGb?: number;
   /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts untouched this many days, in agents' homes and its own Claude folder. Unset = the runner's default (14); 0 = never. */
   agentHistoryDays?: number;
   /** BOSSMAN_CHECK_CPU_LANES: "on" gives each queued check on the company runner its own CPUs (BOS-3871). Unset or off = as before. */
@@ -586,6 +588,7 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       ...(plan.slots > 1 ? [`BOSSMAN_CHECK_SLOTS=${plan.slots}`] : []),
       ...(cfg.opencodeSessionDays !== undefined ? [`BOSSMAN_OPENCODE_SESSION_DAYS=${cfg.opencodeSessionDays}`] : []),
       ...(cfg.opencodeMaxDbGb !== undefined ? [`BOSSMAN_OPENCODE_MAX_DB_GB=${cfg.opencodeMaxDbGb}`] : []),
+      ...(cfg.opencodeTotalMaxGb !== undefined ? [`BOSSMAN_OPENCODE_TOTAL_MAX_GB=${cfg.opencodeTotalMaxGb}`] : []),
       ...(cfg.agentHistoryDays !== undefined ? [`BOSSMAN_AGENT_HISTORY_DAYS=${cfg.agentHistoryDays}`] : []),
       ...(cfg.cpuLanes === "on" ? ["BOSSMAN_CHECK_CPU_LANES=on"] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
@@ -675,6 +678,13 @@ function parseKeepDays(name: string, v: string | undefined): number | undefined 
 export function parseOpencodeMaxDbGb(v: string | undefined): number | undefined {
   if (!v || v.trim() === "") return undefined;
   if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 1024) throw new Error(`BOSSMAN_OPENCODE_MAX_DB_GB should be a whole number of GB from 0 to 1024, not ${v}`);
+  return Number(v);
+}
+
+/** BOS-4776: combined limit in GB for all OpenCode session databases on one runner: a whole number from 0 (limit off) to 1024; unset = the runner's default (35). */
+export function parseOpencodeTotalMaxGb(v: string | undefined): number | undefined {
+  if (!v || v.trim() === "") return undefined;
+  if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 1024) throw new Error(`BOSSMAN_OPENCODE_TOTAL_MAX_GB should be a whole number of GB from 0 to 1024, not ${v}`);
   return Number(v);
 }
 

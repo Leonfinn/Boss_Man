@@ -14,6 +14,11 @@ import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js
 import { checkRequestService } from "../src/services/check-request.js";
 import { DEC7_CHECK_ROWS } from "./fixtures/check-line-7-dec.js";
 
+// The replay is about 10,000 small queries with no slow one among them: 13 to 19 s on a busy machine, about 80 s on one CPU
+// shared with busy loops, so the old 30 s limit failed merge checks of unrelated tickets (BOS-4770). This limit catches only a
+// replay that never ends (a queue that stops serving); how fast the queue answers is not what this test is about.
+const LIMIT_MS = 150_000;
+
 const shared = openPglite();
 afterAll(async () => (await shared).close());
 
@@ -183,5 +188,5 @@ describe("24h live check-line replay (BOS-3943 / BOS-3955)", () => {
 
     // No merge check waited behind a later-queued pre-review check.
     expect(mergeWaitViolations).toEqual([]);
-  }, 30_000);
+  }, LIMIT_MS);
 });
