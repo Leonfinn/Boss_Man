@@ -43,6 +43,8 @@ const WAKE_TABLE = {
   "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
+  // A ticket three or more finished ones wait on is marked urgent and the CEO is told once (BOS-3715). Never dropped.
+  "blocker marked urgent": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
   "idle check slot": "waiting",
   // Line holder sent back (BOS-1669): a ticket others wait on to merge failed the gate; the CEO may have promised the owner word.
@@ -251,6 +253,7 @@ const CEO_TREATMENT = {
   // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
   "run repeating": "immediate",
   "milestone at risk": "immediate",
+  "blocker marked urgent": "immediate",
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",

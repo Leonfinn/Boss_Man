@@ -29,9 +29,43 @@ type CarriedHold = { ticketId: string | null; ref: string | null; title: string 
 type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: string; raisedBy: string | null; raisedAt: string; staleHint: string | null };
 type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; ci?: CiWaitInfo; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
-type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; clearTickets?: Array<{ ticketId: string; ref: string }>; estimateUnreliable?: EstimateUnreliable | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
-/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
+type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; clearTickets?: Array<{ ticketId: string; ref: string }>; estimateUnreliable?: EstimateUnreliable | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[]; crowdedBlockers?: CrowdedBlocker[] };
+/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). `closes` is its own closing sentence. */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
+/** BOS-3715: an open ticket three finished or more are waiting on, shown at the top of the Merge queue. */
+export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
+
+const BLOCKER_STATE: Record<string, string> = { backlog: "in Backlog", ready: "Ready to start", in_progress: "in progress", blocked: "Blocked", watching: "Watching", review: "in review", done: "Done" };
+
+function listWords(xs: string[]): string {
+  if (xs.length <= 1) return xs[0] ?? "";
+  return `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
+}
+
+/** BOS-3715: finished tickets held behind one open ticket. Shown above the rest of the queue, so that ticket is seen first. */
+export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
+  if (!rows.length) return null;
+  return (
+    <section className="mq-crowded" aria-labelledby="mq-crowded-h" data-crowded-blockers="true">
+      <SectionHead title="Finished work waiting on one ticket" fact={rows.some((r) => r.urgent) ? "shown first, marked urgent" : "shown first"} />
+      <div className="mq-list">
+        {rows.map((r) => (
+          <article key={r.ticketId} className="card mq-item" data-crowded-blocker={r.ticketId}>
+            <div className="mq-head">
+              <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
+              {r.urgent && <span className="tag amber">urgent</span>}
+            </div>
+            <p className="mq-line">
+              {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}
+              {BLOCKER_STATE[r.state] ?? r.state.replace(/_/g, " ")}
+              {r.assignee ? ` with ${r.assignee}` : ", with nobody assigned"}.
+            </p>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 /** BOS-3211: one line per open release window: what waits, why, and when it closes. Nothing when none is open. */
 export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
@@ -39,7 +73,7 @@ export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
     <>
       {windows.map((w) => (
         <p key={w.projectId} className="mq-held-fix" role="status" data-release-window="true">
-          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} It {w.closes}.
+          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} {w.closes}
         </p>
       ))}
     </>
@@ -865,6 +899,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
             <Loader label="Loading the merge queue" />
           ) : data ? (
             <>
+              <CrowdedBlockers rows={data.crowdedBlockers ?? []} />
               {heldBehind && (
                 <div id="mq-held-fix" tabIndex={-1}>
                   <HeldBehindFixLine held={heldBehind} />

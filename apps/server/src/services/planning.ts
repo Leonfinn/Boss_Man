@@ -8,6 +8,7 @@ import { agents, companies, decisions, engagements, features, keyResults, milest
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
 import { linkFinished, openBlockers, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { waitChain } from "./wait-chain.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
 import { ticketLaneFacts } from "./ticket-lane.js";
@@ -431,7 +432,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       // BOS-3455 as Decisions does, while a number inside a page address stays plain.
       const cardRefs = await resolveRefs(db, ds.map((d) => ({ id: d.id, companyId: d.companyId, text: d.question })));
       const t = (id: string) => ts.find((x) => x.id === id);
+      const chain = await waitChain(db, ticketId);
       return {
+        chain,
         waitsOn: rows
           .filter((r) => r.blockedTicketId === ticketId)
           .map((r) => {

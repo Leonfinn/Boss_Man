@@ -38,6 +38,8 @@ import {
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
+  unreadableCommandRefusal,
+  UNREADABLE_COMMAND_REFUSAL_RULE,
   commandOf,
   activeJudgeMode,
   type JudgeReading,
@@ -2515,6 +2517,26 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             return { outcome: "deny" as const, rule: INLINE_CODE_REFUSAL_RULE, decisionId: null };
           }
           // The runner dropped off: carry on to the usual CEO-first card, so the verdict is not lost.
+        }
+      }
+      // BOS-5036: a command whose only risk is a part Boss Man couldn't read (a program, script path, option, find/tar option
+      // or inline code held in a shell variable, or syntax it couldn't parse) is refused at once with how to retype it in full,
+      // raising no card. Kept after PROTECTED_FILE_RULE and falls through to today's card if the runner is offline.
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE) {
+        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const rawVal = raw?.["command"] ?? raw?.["cmd"];
+        const rawCmd =
+          Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
+            ? rawVal
+            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+        const refusal = rawCmd ? unreadableCommandRefusal(rawCmd) : null;
+        if (refusal) {
+          send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
+          if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "deny" })) {
+            record(null, "deny", UNREADABLE_COMMAND_REFUSAL_RULE);
+            return { outcome: "deny" as const, rule: UNREADABLE_COMMAND_REFUSAL_RULE, decisionId: null };
+          }
+          // The runner dropped off: carry on to today's card, so the verdict is not lost.
         }
       }
       // BOS-376: the same tool call can come back as a new request (a harness retry, or a second run of the
