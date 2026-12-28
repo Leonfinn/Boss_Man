@@ -5,7 +5,7 @@
 import { and, count, eq, gt } from "drizzle-orm";
 import { AGY_SIGNIN_NEEDED, failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { decisions, failureSignatures, fundingSources, runs, ticketReviews, tickets } from "../db/schema.js";
+import { agents, decisions, failureSignatures, fundingSources, runs, ticketReviews, tickets } from "../db/schema.js";
 import { servedAccounts } from "./served-account.js";
 import { DEFAULT_LOGIN_ID, defaultLogin, usedUpView } from "./account-used-up.js";
 import { addTicketDependency } from "./ticket-links.js";
@@ -19,14 +19,15 @@ export const SEND_BACK = "Send it back anyway";
 export const STOP_WORK = "Stop work on it";
 
 /** Where the owner makes a new Claude token and pastes it in (BOS-2825); the one place the card sends them. */
-export const CLAUDE_TOKEN_PLACE = "Settings → Secrets → Add, choose Claude setup-token";
+export const CLAUDE_TOKEN_PLACE = "Settings → Secrets, choose Claude setup-token under Add";
 
 /**
- * A refused Claude token's own words (BOS-2825): what Claude said, then the two steps that fix it. Kept apart from
- * the usage-limit card so the owner isn't told to wait for room that a dead token will never find.
+ * A refused Claude token's own words (BOS-2825, BOS-5088): the one next step for the owner, with no raw error
+ * text or wake names. Kept apart from the usage-limit card so the owner isn't told to wait for room that a
+ * dead token will never find. `who` is "The CEO" or the failing agent's name.
  */
-export const REFUSED_CLAUDE = (what: string) =>
-  `Claude refused the account's token: make a new one and paste it in ${CLAUDE_TOKEN_PLACE}. A run's Claude login is no longer accepted (wrong, expired or revoked), so this isn't a usage limit and waiting won't clear it. On your own computer run \`claude setup-token\`, sign in with the same Claude account, and paste the token it prints. This closes by itself once a run on the account works again.\n\n${what}`;
+export const REFUSED_CLAUDE = (who = "The CEO") =>
+  `${who} can't work: Claude refused its token\n\nThe token is wrong, has expired or was cancelled, so waiting won't fix it. On your own computer, run \`claude setup-token\` and sign in with the same Claude account. Then go to ${CLAUDE_TOKEN_PLACE}, paste the new token, choose which agents get it and press Save.\n\nThis card closes by itself once the account works again.`;
 
 /** Whether the failing account is a Claude account, which a refusal fixes by a new token rather than waiting for room. */
 function refusedClaude(source: { id: string; name: string; provider?: string } | null): boolean {
@@ -127,8 +128,6 @@ export function loopGuards(
       const scope = input.ticketId ? eq(failureSignatures.ticketId, input.ticketId) : eq(failureSignatures.agentId, input.agentId ?? "00000000-0000-0000-0000-000000000000");
       const [row] = await db.select({ n: count() }).from(failureSignatures).where(and(scope, eq(failureSignatures.signature, signature), gt(failureSignatures.createdAt, since)));
       const n = Number(row?.n ?? 0);
-      if (n < limits.circularFailures) return { count: n, circular: false };
-      const [t] = input.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, input.ticketId)) : [];
       // An account limit or auth error is the owner's, one card per account naming the agents who hit it
       // (DR-015 D, DR-017 B, BOS-469 point 3): the same failure for three agents on one plan is one problem,
       // not three cards and three CEO runs.
@@ -137,6 +136,17 @@ export function loopGuards(
       // A refused Claude token reads as its own problem, not as a usage limit (BOS-2825): the owner's next step is a
       // new token, and saying "usage limit or auth error" would send them to wait for room that never comes.
       const refused = !!named?.auth && refusedClaude(source);
+      // BOS-5088: a refused Claude token on the CEO itself opens its owner card on the first failure: with the
+      // CEO as the only agent there may never be a third, and a dead token never retries itself.
+      let ceoRefusal = false;
+      let refusedWho = "An agent";
+      if (refused && input.agentId) {
+        const [who] = await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, input.agentId));
+        ceoRefusal = who?.role === "ceo";
+        if (who) refusedWho = who.role === "ceo" || who.name === "CEO" ? "The CEO" : who.name;
+      }
+      if (ceoRefusal ? n !== 1 : n < limits.circularFailures) return { count: n, circular: ceoRefusal && n > 1 };
+      const [t] = input.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, input.ticketId)) : [];
       // An auth or credit failure closes only on a clean run on the account; a revoked key leaves the quota
       // windows empty, so "room again" would close it at once (BOS-469, security review).
       const outage = named && source ? { fundingSourceId: source.id, name: source.name, ...(named.window ? { window: named.window } : {}), ...(named.auth ? { auth: true } : {}) } : null;
@@ -148,7 +158,7 @@ export function loopGuards(
         if (held?.usedUpSince && usedUpView(held, now()).state !== "free") return { count: n, circular: false };
       }
       const plain = `${input.what} has hit the same failure ${n} times in ${Math.round(limits.circularWindowMs / 3_600_000)} hours${t ? ` on "${t.title}"` : ""}. It has been told to try a different approach. Last output: ${input.text.slice(-300)}`;
-      const question = refused ? REFUSED_CLAUDE(plain) : plain;
+      const question = refused ? REFUSED_CLAUDE(refusedWho) : plain;
       if (outage) {
         if (opts.alert) {
           await opts.alert({

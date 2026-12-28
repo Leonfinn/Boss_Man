@@ -1906,17 +1906,17 @@ export function schedulerService(
     },
 
     /**
-     * Whether the CEO could run right now (DR-015 A, BOS-469 point 1 and 7): an account with room and no
-     * usage/auth failure standing in the way. Used by the alert ladder so a card that stops at the CEO
-     * waits instead of landing on the owner.
+     * Why the CEO can't run right now, or null when it can (BOS-5088): "usage" clears by itself (a quota
+     * window or used-up hold passes), "refused" is a refused key, sign-in or credit and waits for a new
+     * credential, and "google" waits for Google's tool on the runner.
      */
-    async ceoCanRun(companyId: string): Promise<boolean> {
+    async ceoRunBlock(companyId: string): Promise<"usage" | "refused" | "google" | null> {
       const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, agentKind: agents.agentKind, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (!ceo) return true;
+      if (!ceo) return null;
       // BOS-3730: a CEO on the company's default login can't run while that login is used up.
       if (onDefaultLogin(ceo)) {
         const login = await defaultLogin(db, companyId);
-        if (login && usedUpView(login, now()).state !== "free") return false;
+        if (login && usedUpView(login, now()).state !== "free") return "usage";
       }
       // A clean run since the last usage/auth failure says the account has room again.
       const since = new Date(now().getTime() - 24 * 3_600_000);
@@ -1930,17 +1930,21 @@ export function schedulerService(
       // BOS-3701: a usage-limit refusal is tracked by the used-up hold below, per account, so a CEO whose ranked list still
       // has an account with room can run; the run history decides only for login problems and an agent with no account set.
       const trackedByHold = lastFail !== -1 && !!ceo.fundingSourceId && !isInfiniteModel(ceo.model) && !!usedUpLimit(recent[lastFail]!.outcome);
-      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) return false;
+      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) {
+        const outcome = recent[lastFail]!.outcome ?? "";
+        // A short rate limit and a quota window reset by themselves; a refused key, sign-in or credit does not.
+        return !!usedUpLimit(outcome) || /rate limit/i.test(outcome) ? "usage" : "refused";
+      }
       // The account test the scheduler uses for a routine run: soft hold only, and no window at its limit.
       // A CEO on an Infinite-mode model is never held by the quota (BOS-279), so the plan's reading doesn't stop it.
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          if (source.provider === "google" && !(await companyAgyReady(companyId))) return false;
+          if (source.provider === "google" && !(await companyAgyReady(companyId))) return "google";
           // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
           // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
           const accounts = await accountsFor(db, source);
-          if (holdOf(accounts, now())) return false;
+          if (holdOf(accounts, now())) return "usage";
           let room = false;
           for (const a of accounts) {
             if (usedUpView(a, now()).state !== "free") continue;
@@ -1948,10 +1952,19 @@ export function schedulerService(
             const full = holdingWindows(a, await sourceSamplesFor(a, await latestQuotaWindows(a), ceo.model), now());
             if (!(full.length && (a.quotaOverage !== "all" || full.some((s) => s.utilization >= 1)))) room = true;
           }
-          if (!room) return false;
+          if (!room) return "usage";
         }
       }
-      return true;
+      return null;
+    },
+
+    /**
+     * Whether the CEO could run right now (DR-015 A, BOS-469 point 1 and 7): an account with room and no
+     * usage/auth failure standing in the way. Used by the alert ladder so a card that stops at the CEO
+     * waits instead of landing on the owner.
+     */
+    async ceoCanRun(companyId: string): Promise<boolean> {
+      return (await this.ceoRunBlock(companyId)) === null;
     },
 
     /**

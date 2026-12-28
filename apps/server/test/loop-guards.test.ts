@@ -146,9 +146,10 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     const { raised, servedId } = await guardRuns(["App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed"], CLAUDE);
     expect(raised).toHaveLength(1);
     const q = String(raised[0]!.question);
-    expect(q).toContain("Claude refused the account's token: make a new one and paste it in Settings → Secrets → Add, choose Claude setup-token");
-    expect(q).toContain("isn't a usage limit and waiting won't clear it");
+    expect(q).toContain("Engineer can't work: Claude refused its token");
+    expect(q).toContain("waiting won't fix it");
     expect(q).not.toContain("usage limit or auth error");
+    expect(q).not.toContain("Last output:");
     expect(raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: servedId } });
   });
 

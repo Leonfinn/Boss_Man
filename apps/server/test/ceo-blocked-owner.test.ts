@@ -1,0 +1,159 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { buildApp } from "../src/app.js";
+import { signedInOwner } from "./helpers/owner-session.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, decisions, fundingSources, runs } from "../src/db/schema.js";
+import { alertLadder, type Ladder } from "../src/services/alert-ladder.js";
+import { REFUSED_CLAUDE } from "../src/services/loop-guards.js";
+
+let ctx: Awaited<ReturnType<typeof setup>>;
+
+async function setup() {
+  let clock = new Date("2026-12-28T12:00:00Z");
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const cookie = await signedInOwner(db);
+  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const co = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+  const companyId = co.company.id;
+  const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+  const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * 60_000));
+  return { ...built, db, close, req, companyId, ceo: ceo!, advance, now: () => clock };
+}
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+afterEach(async () => {
+  await ctx.app.close();
+  await ctx.close();
+});
+
+const ownerBlockedCards = () =>
+  ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = 'alert:ceo_blocked_owner'`));
+
+async function workingFunding() {
+  const source = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
+  await ctx.db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, ctx.ceo.id));
+  return source;
+}
+
+async function failCard(kind: "could_not_start" | "repeated_failure", key: string) {
+  return ctx.alerts.raise({
+    companyId: ctx.companyId,
+    kind,
+    about: [ctx.ceo.id],
+    question: "The CEO could not start on \"First task\": the cause will not clear by itself. Boss Man will keep trying; look into it if the reason does not clear.",
+    dedupeKey: key,
+  });
+}
+
+describe("the one owner card when the CEO can't work (BOS-5088)", () => {
+  it("a company whose only agent is the CEO opens exactly one owner card for a cause that won't clear itself", async () => {
+    // No account is chosen to pay for the CEO: a cause only the owner can fix, and the failure card would park with the CEO.
+    const raised = await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-1`);
+    expect(raised).not.toBeNull();
+    // The original failure card still parks with the CEO; the owner gets one card saying what to do.
+    const [parked] = await ctx.db.select().from(decisions).where(eq(decisions.id, raised!.id));
+    expect((parked!.context as { ladder: Ladder }).ladder).toMatchObject({ rung: "ceo", parked: expect.stringContaining("can't start") });
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ tier: "owner", status: "open" });
+    expect(cards[0]!.question).toBe(
+      "The CEO can't work: no account chosen\n\nApp Co's tasks are waiting because no account is chosen to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then choose an account.\n\nThis card closes by itself once the CEO can work again.",
+    );
+    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    expect(ownerTier).toHaveLength(1);
+  });
+
+  it("a refused Claude token on the CEO opens the account_limit owner card on the first failure, once", async () => {
+    const source = await workingFunding();
+    const makeRun = async () => {
+      const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, fundingSourceId: source.id, startedAt: ctx.now(), endedAt: ctx.now() }).returning({ id: runs.id });
+      return run!.id;
+    };
+    const text = "Claude Max: invalid api key: authentication failed";
+    for (let i = 0; i < 3; i++) {
+      await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await makeRun(), text, what: "An agent run" });
+    }
+    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ tier: "owner", status: "open" });
+    expect((open[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_limit");
+    expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
+    expect(open[0]!.question).toContain("Settings → Secrets, choose Claude setup-token under Add");
+  });
+
+  it("the same failure repeated or several failure kinds with the same cause leave one open owner card", async () => {
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-1`);
+    await failCard("repeated_failure", `circular:${ctx.ceo.id}:same`);
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-2`);
+    expect(await ownerBlockedCards()).toHaveLength(1);
+    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    expect(ownerTier).toHaveLength(1);
+  });
+
+  it("a usage limit that resets by itself opens no new owner card (BOS-469)", async () => {
+    const source = await workingFunding();
+    const until = new Date(ctx.now().getTime() + 3_600_000);
+    await ctx.db.update(fundingSources).set({ usedUpUntil: until, usedUpSince: ctx.now(), usedUpResetKnown: true }).where(eq(fundingSources.id, source.id));
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-usage`);
+    expect(await ownerBlockedCards()).toHaveLength(0);
+    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    expect(ownerTier).toHaveLength(0);
+  });
+
+  it("a cause Boss Man is still retrying opens no new owner card", async () => {
+    const ladder = alertLadder(ctx.db, {
+      notify: async () => ({ id: randomUUID(), status: "queued" }),
+      answer: (id, answer) => ctx.decisions.answer(id, answer),
+      watchdog: ctx.watchdog,
+      ceoCanRun: async () => true,
+      ceoStartCause: async () => ({ code: "claude_code", retrying: true, question: "Claude Code is still being retried." }),
+      now: ctx.now,
+    });
+    const raised = await ladder.raise({
+      companyId: ctx.companyId,
+      kind: "could_not_start",
+      from: "ceo",
+      about: [ctx.ceo.id],
+      question: "The CEO could not start: Claude Code is not installed yet.",
+      dedupeKey: `start-fail:${ctx.ceo.id}:retrying`,
+    });
+    expect(raised).not.toBeNull();
+    expect(await ownerBlockedCards()).toHaveLength(0);
+    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    expect(ownerTier).toHaveLength(0);
+  });
+
+  it("another agent's failure opens the card about the CEO's cause when the CEO can't run for it", async () => {
+    const dev = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Developer" })).json() as { id: string };
+    const raised = await ctx.alerts.raise({
+      companyId: ctx.companyId,
+      kind: "could_not_start",
+      about: [dev.id],
+      question: "Developer could not start on \"First task\": no runner.",
+      dedupeKey: `start-fail:${dev.id}:wake-1`,
+    });
+    expect(raised).not.toBeNull();
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("The CEO can't work: no account chosen");
+    expect((cards[0]!.context as { ladder: Ladder }).ladder.about).toEqual([dev.id]);
+  });
+
+  it("the card closes by itself once the CEO can work again", async () => {
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-close`);
+    expect(await ownerBlockedCards()).toHaveLength(1);
+    await workingFunding();
+    await ctx.alerts.sweep();
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(0);
+    const [after] = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.context}->>'decisionsKind' = 'alert:ceo_blocked_owner'`));
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/CEO can work again/);
+  });
+});

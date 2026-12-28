@@ -62,7 +62,9 @@ export type ClearWhen =
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again. */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
-  | { kind: "ceoCanAct"; companyId: string };
+  | { kind: "ceoCanAct"; companyId: string }
+  /** BOS-5088: the CEO-cannot-work owner card's cause (a shared start-hold code) is gone. */
+  | { kind: "ceoStartCauseGone"; companyId: string; cause: string };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -96,6 +98,8 @@ export type AlertCause = {
   /** DR-085 (BOS-3245): a stuck-work fault's key (one card per key) and the words its folded heading starts with. */
   faultKey?: string;
   faultWords?: string;
+  /** BOS-5088: the shared start-hold code that stops the CEO working (one owner card per company and code). */
+  ceoBlockedCause?: string;
 };
 
 /** DR-085: both fault kinds fold on the fault key and say how many times the ledger found it. */
@@ -490,6 +494,16 @@ export const ALERT_KINDS = {
   review_hold_unreleased_owner: {
     topRung: "owner",
     startsWithOwner: "the CEO holds it (or nobody does), so there is no CEO card to follow; only the owner is above the CEO",
+  },
+  // alert-ladder.ts openOwnerCardForCeoBlock (BOS-5088): a failure card (could_not_start, no_serving_source,
+  // repeated_failure) would park with a CEO that can't run for a cause that will not clear by itself. One card per
+  // company and cause, with Soo's words and next step; closes once that cause is gone. The agent fence and network
+  // guard have their own cards, so they never open this one.
+  ceo_blocked_owner: {
+    topRung: "owner",
+    startsWithOwner: "the CEO can't run for a cause that only the owner can fix, so the failure card would otherwise wait unread with the CEO (BOS-5088)",
+    groupBy: (c) => (c.companyId && c.ceoBlockedCause ? `ceo-blocked:${c.companyId}:${c.ceoBlockedCause}` : null),
+    clearWhen: (c) => (c.companyId && c.ceoBlockedCause ? [{ kind: "ceoStartCauseGone", companyId: c.companyId, cause: c.ceoBlockedCause }] : []),
   },
   // stuck-ledger.ts raiseFault (DR-085, BOS-3245): a deadline in the stuck-work ledger passed with its wait not over. It
   // starts with the rule's fixer, skips the Scrum Master, and climbs once to the CEO, where it stops. One card per fault
