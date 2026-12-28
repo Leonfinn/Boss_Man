@@ -1867,8 +1867,15 @@
     {
       "idx": 285,
       "version": "7",
-      "when": 1798400845314,
-      "tag": "0285_decisions_shared_gate_fault",
+      "when": 1798383935450,
+      "tag": "0285_company_delete",
+      "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798445072514,
+      "tag": "0286_decisions_shared_gate_fault",
       "breakpoints": true
     }
   ]

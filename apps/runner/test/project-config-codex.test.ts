@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { standingFilesReviewed } from "../src/canary.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const HOOK = pathToFileURL(fileURLToPath(new URL("../src/codex-untrusted-hook.mjs", import.meta.url))).href;
@@ -146,6 +147,9 @@ async function run(at: { home: string; cwd: string }, verdict: "allow" | "deny",
       CODEX_HOME: path.join(at.home, ".codex"),
     },
     resolveEnv: async () => ({ OPENAI_API_KEY: "sk-not-a-real-key", STANDIN_TOKEN: "stand-in", NO_PROXY: local }),
+    // BOS-4417's run-start reset would remove these settings before Codex starts. Left in place, the hook has to hold on its own.
+    reviewed: standingFilesReviewed(at.cwd),
+    protectHome: false,
     emit: (e: Event) => {
       events.push(e);
       if (e.type === "run.permission_request") {

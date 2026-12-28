@@ -110,7 +110,8 @@ const DIRECT_INSERTS: Listed = [
   ["services/decisions.ts raise", "per card"],
   // `store.insert(entry)` writes the permission log; what it writes to can't be read from the call.
   ["services/permission-log.ts decision", "not a card"],
-  ...Array<Listed[number]>(5).fill(["services/disk.ts onReport", "host step"]),
+  // Disk cap, low host disk, scratch-total, OpenCode over-cap, prune-failure and combined total-over cards: each warns about host disk use and names the runner settings to change.
+  ...Array<Listed[number]>(6).fill(["services/disk.ts onReport", "host step"]),
   // The repeated-failure and review-loop fallbacks (null) and the account-limit one: used only with no alert ladder.
   ["services/loop-guards.ts failure", "secret"],
   ["services/loop-guards.ts failure", null],

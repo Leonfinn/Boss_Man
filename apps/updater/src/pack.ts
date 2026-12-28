@@ -16,7 +16,7 @@ export function packInstallerSpec(cfg: Pick<Config, "installLabel" | "packVolume
   return {
     Image: runnerRef,
     User: "1000:1000",
-    Cmd: ["node_modules/.bin/tsx", "src/claude-pack-main.ts"],
+    Cmd: ["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"],
     Env: [`BOSSMAN_CLAUDE_PACK=${PACK_ROOT}`, "BOSSMAN_CLAUDE_PACK_SOURCE=/opt/bossman-claude-pack"],
     Labels: { [key]: value, [PACK_LABEL]: "1" },
     HostConfig: {

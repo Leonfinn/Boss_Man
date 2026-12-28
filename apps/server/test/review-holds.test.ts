@@ -227,7 +227,7 @@ describe("quiet while held (BOS-808)", () => {
     await ctx.slot(id, "pending", "security", ctx.other.id, new Date(Date.now() - 4 * HOUR));
     await ctx.review.submit(id, { verdict: "approved", reviewer: "Reviewer", reviewerAgentId: ctx.reviewer.id, hold: ctx.hold(), kind: "code" });
     await ctx.db.delete(wakes);
-    const spy = vi.spyOn(ctx.review, "branchClash").mockResolvedValue(["src/a.ts"]);
+    const spy = vi.spyOn(ctx.review, "branchClash").mockResolvedValue({ files: ["src/a.ts"] });
     const pass = await ctx.sweeps.run();
     expect(pass.stalledReviews).toEqual({ woken: 0, gaveUp: 0 });
     expect(await ctx.wakesFor(ctx.worker.id, "review clash")).toHaveLength(0);

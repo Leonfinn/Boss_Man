@@ -1,5 +1,5 @@
 {
-  "id": "2afc753d-10c2-40bd-ba80-cc509843692e",
+  "id": "c45d6bdb-8063-4d68-8ca1-96ef1f515c9b",
   "prevId": "14be4a24-f8ae-44f5-904e-1ba97dc84a06",
   "version": "7",
   "dialect": "postgresql",
@@ -71,6 +71,21 @@
             },
             {
               "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_ticket": {
+          "name": "activity_ticket",
+          "columns": [
+            {
+              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2981,7 +2996,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "project_id": {
           "name": "project_id",
@@ -3153,7 +3168,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -3466,28 +3481,6 @@
           ],
           "isUnique": false,
           "where": "\"decisions\".\"status\" = 'answered'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "decisions_shared_gate_fault": {
-          "name": "decisions_shared_gate_fault",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "(\"decisions\".\"context\"->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and \"decisions\".\"context\"->'fault'->>'kind' = 'shared-gate-fault'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -11623,6 +11616,21 @@
           "method": "btree",
           "with": {}
         },
+        "runs_run_ticket": {
+          "name": "runs_run_ticket",
+          "columns": [
+            {
+              "expression": "run_ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "runs_live": {
           "name": "runs_live",
           "columns": [
@@ -15016,6 +15024,21 @@
           "columns": [
             {
               "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "wakes_ticket": {
+          "name": "wakes_ticket",
+          "columns": [
+            {
+              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
