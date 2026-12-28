@@ -3,7 +3,12 @@ import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { ReleaseWindowLines, type ReleaseWindow } from "../src/pages/MergeQueue";
-import { windowClosesSentence, windowLabel, windowWhy, type ReleaseWindowOpen } from "../../server/src/services/release-window";
+import {
+  releaseWindowClosesSentence as windowClosesSentence,
+  releaseWindowLabel as windowLabel,
+  releaseWindowWhy as windowWhy,
+  type ReleaseWindowOpen,
+} from "@boss-man/shared";
 
 // BOS-3211: while a release window is open, the Merges tab says so above the line: workflow-file changes wait, why (the
 // docs check on main) and when it closes. This renders the real component with the real styles.css in a headless browser at
