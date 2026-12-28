@@ -29,7 +29,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { composeReviewDiff, createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { composeReviewDiff, createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceBranchState, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
@@ -1206,6 +1206,47 @@ export class Workspaces {
     return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
       throw new Error(none);
     });
+  }
+
+  /**
+   * BOS-3681: the ticket's branch head against the freshly fetched default branch. Read without reopening, syncing
+   * or diffing the ticket's copy, so a released copy stays released and its saved patch file is left alone. A fetch
+   * or comparison that fails comes back as `staleBase`, never as "no later commits". A squash or rebase merge counts
+   * as merged when merging the head into the default branch would change nothing.
+   */
+  async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
+    const repo = this.repoDir(spec.projectId);
+    const head = await this.head(spec);
+    const dir = this.ticketDir(spec.ticketId);
+    // A clone copy carries commits of its own that the shared repo may not have yet: compare from inside it.
+    const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+    let step = "fetching origin";
+    try {
+      const tip = await this.withRepoLock(spec.projectId, async () => {
+        await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
+        step = `reading origin/${baseRef}`;
+        return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+      });
+      step = `comparing head with origin/${baseRef}`;
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code === 0) return { head, inDefaultBranch: true, commits: [] };
+      // BOS-3681: a hand squash or rebase merge leaves the branch head outside the default branch even though its work
+      // is already in it. Merging the head into the default branch would change nothing when the merge's tree is the
+      // default branch's own tree. A clash stays "later" (an accepted limit).
+      step = `checking whether merging ${head} into origin/${baseRef} changes anything`;
+      const tried = await this.gitCode(["merge-tree", "--write-tree", "--no-messages", tip, head], opts);
+      if (tried.code === 0) {
+        const mergedTree = (tried.stdout.split("\n")[0] ?? "").trim();
+        const baseTree = await this.git(["rev-parse", `${tip}^{tree}`], opts);
+        if (mergedTree && mergedTree === baseTree) return { head, inDefaultBranch: true, commits: [] };
+      } else if (tried.code !== 1) {
+        return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: git merge-tree failed (exit ${tried.code}): ${firstLine(tried.stderr)}`.slice(0, 300) };
+      }
+      const log = await this.git(["log", "--format=%H%x09%s", `${tip}..${head}`], opts);
+      const commits = log ? log.split("\n").map((l) => ({ sha: l.slice(0, 40), subject: l.slice(41) })) : [];
+      return { head, inDefaultBranch: false, commits };
+    } catch (err) {
+      return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: ${firstLine(err)}`.slice(0, 300) };
+    }
   }
 
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {

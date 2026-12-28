@@ -43,10 +43,11 @@ describe("leaveToolLoginsOut", () => {
 });
 
 describe("what commands are kept from", () => {
-  it("Codex and OpenCode strip their model login names; Claude and Antigravity have none to strip", () => {
+  it("Codex, OpenCode, and Claude (paid API keys only, never OAuth) list their kept-out model login names; Antigravity has none", () => {
     expect(commandStripNames("codex")).toEqual(["OPENAI_API_KEY", "CODEX_API_KEY"]);
     expect(commandStripNames("opencode")).toEqual(expect.arrayContaining(["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"]));
-    expect(commandStripNames("claude")).toEqual([]);
+    expect(commandStripNames("claude")).toEqual(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"]);
+    expect(commandStripNames("claude")).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
     expect(commandStripNames("antigravity")).toEqual([]);
   });
   it("lists every model-login name the server's model probe lists for each kind, so the two can't drift", () => {
