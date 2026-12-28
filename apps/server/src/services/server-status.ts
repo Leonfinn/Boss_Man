@@ -5,6 +5,7 @@
 // company, because there is one server.
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { CAP } from "../mcp-common.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
@@ -290,10 +291,17 @@ const gib = (bytes: number) => Math.round((bytes / GIB) * 10) / 10;
  * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch + package store,
  * as the runner's hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
  * from an older runner). `tickets` are the company's own ticket copy sizes from the same report, biggest first, capped at
- * WORKSPACE_DISK_TICKET_LIMIT (total is how many the company had). `reported: false` when no report has arrived.
+ * WORKSPACE_DISK_TICKET_LIMIT (total is how many the company had). `scratch` is each ticket's kept-scratch size stored in runners.diskScratch (BOS-4051): its total, folder count and the folders
+ * over the per-ticket ceiling; reported false only when nothing has been stored (null), never for a stored empty list. `reported: false` when no report has arrived.
  */
 export function workspaceDiskView(
-  runner: { diskUsedBytes: number | null; diskCheckedAt: Date | null; diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null; diskTickets?: { total: number; tickets: { ticketId: string; bytes: number }[] } | null } | undefined,
+  runner: {
+    diskUsedBytes: number | null;
+    diskCheckedAt: Date | null;
+    diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null;
+    diskScratch: { ticketId: string; bytes: number }[] | null;
+    diskTickets?: { total: number; tickets: { ticketId: string; bytes: number }[] } | null;
+  } | undefined,
   at: Date,
   ownTicketIds?: Set<string>,
 ) {
@@ -303,13 +311,15 @@ export function workspaceDiskView(
   const f = runner.diskFolders;
   const d = runner.diskTickets ?? null;
   const listed = d ? d.tickets.filter((t) => !ownTicketIds || ownTicketIds.has(t.ticketId)) : [];
+  const scratch = runner.diskScratch;
+  const scratchTotalBytes = scratch?.reduce((sum, s) => sum + s.bytes, 0) ?? 0;
   return {
     reported: true as const,
     workspacesBytes: runner.diskUsedBytes,
     workspacesGb: gib(runner.diskUsedBytes),
     readAt: runner.diskCheckedAt.toISOString(),
     ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
-    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store.",
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. Both per-ticket figures stored from the report are listed below: ticket working-copy sizes (see tickets) and kept scratch (see scratch).",
     folders: f
       ? {
           note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not shown here.",
@@ -326,6 +336,20 @@ export function workspaceDiskView(
           list: listed.map((t) => ({ ticketId: t.ticketId, bytes: t.bytes, gb: gib(t.bytes) })),
         }
       : null,
+    scratch:
+      scratch
+        ? {
+            reported: true as const,
+            totalBytes: scratchTotalBytes,
+            totalGb: gib(scratchTotalBytes),
+            folderCount: scratch.length,
+            overCeilingBytes: SCRATCH_TICKET_CEILING_BYTES,
+            overCeiling: scratch
+              .filter((s) => s.bytes > SCRATCH_TICKET_CEILING_BYTES)
+              .sort((a, b) => b.bytes - a.bytes)
+              .map((s) => ({ ticketId: s.ticketId, bytes: s.bytes, gb: gib(s.bytes) })),
+          }
+        : { reported: false as const, note: "The runner has not reported its kept-scratch folder sizes yet; an older runner does not send them." },
   };
 }
 
@@ -342,7 +366,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
     /** The whole read-only server status, filtered to one company wherever it could name another's work. */
     async status(companyId: string) {
       const at = now();
-      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders, diskTickets: runners.diskTickets }).from(runners).where(eq(runners.companyId, companyId));
+      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders, diskScratch: runners.diskScratch, diskTickets: runners.diskTickets }).from(runners).where(eq(runners.companyId, companyId));
       // swapping: an update hold is on and the runner is away (mid-swap). It clears the moment the runner connects (BOS-382).
       // settling: the runner only just came back and is starting its queued runs; "never started" alerts wait while this is true.
       const connected = runner ? deps.isConnected(runner.id) : false;

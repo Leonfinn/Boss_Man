@@ -11,12 +11,12 @@ const NOW = new Date("2026-12-21T09:00:00Z");
 let close: (() => Promise<void>) | undefined;
 afterEach(async () => { await close?.(); close = undefined; });
 
-async function setup(runner: null | { used?: number; checkedAt?: Date; folders?: unknown; tickets?: unknown }) {
+async function setup(runner: null | { used?: number; checkedAt?: Date; folders?: unknown; scratch?: { ticketId: string; bytes: number }[] | null; tickets?: unknown }) {
   const opened = await openPglite();
   close = opened.close;
   const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning();
   if (runner) {
-    await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "h", diskUsedBytes: runner.used ?? null, diskCheckedAt: runner.checkedAt ?? null, diskFolders: runner.folders as never, diskTickets: runner.tickets as never });
+    await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "h", diskUsedBytes: runner.used ?? null, diskCheckedAt: runner.checkedAt ?? null, diskFolders: runner.folders as never, diskScratch: runner.scratch ?? null, diskTickets: runner.tickets as never });
   }
   const svc = serverStatusService(opened.db, {
     role: () => "leader", isConnected: () => false, hold: async () => null,
@@ -105,6 +105,52 @@ describe("server_status workspaceDisk section", () => {
     expect(t.limit).toBe(50);
     expect(t.note).toContain("At most 50");
     expect(t.list.map((x) => x.ticketId)).toEqual([own!.id]);
+  });
+
+  it("gives the stored kept-scratch total and lists only folders over the per-ticket ceiling", async () => {
+    const { status } = await setup({
+      used: 20 * GIB,
+      checkedAt: NOW,
+      scratch: [
+        { ticketId: "11111111-1111-4111-8111-111111111111", bytes: 6 * GIB },
+        { ticketId: "22222222-2222-4222-8222-222222222222", bytes: 2 * GIB },
+        { ticketId: "33333333-3333-4333-8333-333333333333", bytes: 5 * GIB },
+        { ticketId: "44444444-4444-4444-8444-444444444444", bytes: 8 * GIB },
+      ],
+    });
+    expect(status.workspaceDisk).toMatchObject({
+      scratch: {
+        reported: true,
+        totalBytes: 21 * GIB,
+        totalGb: 21,
+        folderCount: 4,
+        overCeilingBytes: 5 * GIB,
+        overCeiling: [
+          { ticketId: "44444444-4444-4444-8444-444444444444", bytes: 8 * GIB, gb: 8 },
+          { ticketId: "11111111-1111-4111-8111-111111111111", bytes: 6 * GIB, gb: 6 },
+        ],
+      },
+    });
+  });
+
+  it("says kept scratch is not reported, never 0, when none is stored", async () => {
+    const { status } = await setup({ used: 10 * GIB, checkedAt: NOW });
+    expect(status.workspaceDisk).toMatchObject({ scratch: { reported: false } });
+    const scratch = (status.workspaceDisk as { scratch: Record<string, unknown> }).scratch;
+    expect(scratch).not.toHaveProperty("totalGb");
+    expect(scratch).not.toHaveProperty("totalBytes");
+  });
+
+  it("gives a real 0 when the runner reported an empty kept-scratch list", async () => {
+    const { status } = await setup({ used: 10 * GIB, checkedAt: NOW, scratch: [] });
+    expect(status.workspaceDisk).toMatchObject({ scratch: { reported: true, totalBytes: 0, totalGb: 0, folderCount: 0, overCeiling: [] } });
+  });
+
+  it("says both per-ticket figures are stored below, not that sizes are missing", async () => {
+    const { status } = await setup({ used: 10 * GIB, checkedAt: NOW });
+    expect(status.workspaceDisk.note).not.toMatch(/not stored per ticket/i);
+    expect(status.workspaceDisk.note).toContain("ticket working-copy sizes");
+    expect(status.workspaceDisk.note).toContain("kept scratch");
   });
 
   it("is readable as its own section and listed in the summary", async () => {
