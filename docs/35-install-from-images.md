@@ -58,11 +58,11 @@ The last line lets you run Docker without `sudo`; it takes effect at your next l
 
 On a setup that is not in the first list, Boss Man still refuses to run agents unless the network guard and the agent fence are proven on that machine, or you choose otherwise in Settings → Server and runner.
 
-To check a machine before installing: `cat /sys/kernel/security/lsm` must list `landlock`, and `docker info --format '{{.MemoryLimit}}'` must print `true`. The kernel version alone does not show either.
+To check a machine before installing: `cat /sys/kernel/security/lsm` must list `landlock`, and `docker version >/dev/null && docker info --format '{{.MemoryLimit}}'` must print `true`. The kernel version alone does not show either.
 
 #### 64-bit Raspberry Pi OS
 
-Seen on a Raspberry Pi 4 (Debian 13, Raspberry Pi kernel 6.18, Docker 29.10.2), 26 and 28 December 2026. The install starts.
+Seen on a Raspberry Pi 4 (Debian 13, Raspberry Pi kernel 6.18, Docker 29.10.2), 26 and 28 December 2026. Boss Man installs and starts.
 
 - **Fence: none.** The kernel has `CONFIG_SECURITY_LANDLOCK` unset (`landlock.pl --probe` gives `ENOSYS`), so agent work is held until the owner chooses on **Decisions** to keep agents stopped or run them without the fence.
 - **Memory limits: none.** The boot line has `cgroup_disable=memory`. Docker then discards every container's memory limit (`HostConfig.Memory` reads 0): the runners', and each `mem_limit` in the compose files. The kill priority (`oom_score_adj`) does not depend on it and still applies.

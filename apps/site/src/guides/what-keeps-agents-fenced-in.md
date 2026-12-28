@@ -118,20 +118,21 @@ Run this in a terminal on the machine:
 cat /sys/kernel/security/lsm
 ```
 
-The list it prints must include `landlock`. Once Docker is installed, run this too:
+The list it prints should include `landlock`. If it doesn't, this machine has no agent fence. Once Docker is installed, run this too:
 
 ```
-docker info --format '{{.MemoryLimit}}'
+docker version >/dev/null && docker info --format '{{.MemoryLimit}}'
 ```
 
-It must print `true`. If it prints `false`, the memory limits Boss Man sets do not apply on this machine.
+It should print `true`. If it prints `false`, the memory limits Boss Man sets do not work on this machine.
 
 ### 64-bit Raspberry Pi OS
 
-This was seen on a Raspberry Pi 4 with Debian 13 and the Raspberry Pi kernel 6.18, on 26 December 2026. Boss Man installs and starts there, but two protections are missing.
+This was seen on a Raspberry Pi 4 with Debian 13 and the Raspberry Pi kernel 6.18, on 26 and 28 December 2026. Boss Man installs and starts there, but two protections are missing.
 
 - **No agent fence.** The kernel is new enough, but it is built without Landlock. Boss Man holds agent work until you choose on **Decisions**: keep agents stopped, or run them without the fence. Without the fence an agent can read the runner's key and your company's git login.
-- **No memory limits.** The system starts with them turned off, so Docker ignores every memory limit Boss Man sets. An agent or a check can use all the machine's memory, and then an agent or Boss Man itself may stop. Boss Man's own stop for one agent that uses too much memory is set at 12 GB when there is no limit, so it does not act on a machine with less memory than that.
+- **No memory limits.** The system starts with them turned off, so Docker ignores every memory limit Boss Man sets. An agent or a check can use all the machine's memory, and then an agent or Boss Man itself may stop. Boss Man also stops a single agent that uses too much memory. With no limit to go by, it steps in only at 12 GB, so on a machine with less memory than that it never does.
+- **The runner keeps restarting on version 0.1.0-beta.7.** Boss Man replaces it about every 10 minutes, which can interrupt agents.
 
 For the fence and the limits, use a machine that passes both checks above. We have not tried another system on a Raspberry Pi, or a way to turn these two on.
 
