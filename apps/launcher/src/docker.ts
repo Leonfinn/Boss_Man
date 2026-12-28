@@ -49,6 +49,21 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
     const msg = r.json && typeof r.json === "object" && "message" in r.json ? String((r.json as { message: unknown }).message) : `HTTP ${r.status}`;
     throw new DockerError(r.status, `${what}: ${msg}`);
   };
+  function raw(path: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ socketPath, method: "GET", path, headers: { host: "docker" }, timeout: 60_000 }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          if ((res.statusCode ?? 0) !== 200) return reject(new DockerError(res.statusCode ?? 0, `Reading the container log failed: HTTP ${res.statusCode}`));
+          resolve(demuxDockerLogs(Buffer.concat(chunks)));
+        });
+      });
+      req.on("timeout", () => req.destroy(new Error("Docker didn't answer reading the container log")));
+      req.on("error", reject);
+      req.end();
+    });
+  }
 
   return {
     async list(label: string): Promise<ContainerSummary[]> {
@@ -126,6 +141,10 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
         if (left <= 0) return { stopped: false, exitCode: null };
         await new Promise((res) => setTimeout(res, Math.min(pollMs, left)));
       }
+    },
+    /** BOS-5077: the last lines a container wrote, before it is removed; the pack installer's own failure marker is read from here. */
+    async logs(id: string, tail = 200): Promise<string> {
+      return raw(`/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1&tail=${tail}`);
     },
     async start(id: string) {
       const r = await call("POST", `/containers/${encodeURIComponent(id)}/start`);
@@ -263,6 +282,21 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
   };
 }
 
+/** Docker stream-multiplexed logs (8-byte header per frame: stream, three zero bytes, big-endian size); plain text is returned as it is. */
+export function demuxDockerLogs(buf: Buffer): string {
+  const parts: Buffer[] = [];
+  let off = 0;
+  while (off + 8 <= buf.length) {
+    const stream = buf[off]!;
+    const size = buf.readUInt32BE(off + 4);
+    if ((stream !== 0 && stream !== 1 && stream !== 2) || buf[off + 1] !== 0 || buf[off + 2] !== 0 || buf[off + 3] !== 0 || off + 8 + size > buf.length) return buf.toString("utf8");
+    parts.push(buf.subarray(off + 8, off + 8 + size));
+    off += 8 + size;
+  }
+  if (off !== buf.length) return buf.toString("utf8");
+  return Buffer.concat(parts).toString("utf8");
+}
+
 type Client = ReturnType<typeof dockerClient>;
-/** listRunning (BOS-4032) is optional so a stand-in Docker without it still fits: the launcher then sizes runners without other containers' limits. */
-export type Docker = Omit<Client, "listRunning"> & Partial<Pick<Client, "listRunning">>;
+/** listRunning (BOS-4032) and logs (BOS-5077) are optional so a stand-in Docker without them still fits: the launcher then sizes runners without other containers' limits and classifies a failed install without its log. */
+export type Docker = Omit<Client, "listRunning" | "logs"> & Partial<Pick<Client, "listRunning" | "logs">>;

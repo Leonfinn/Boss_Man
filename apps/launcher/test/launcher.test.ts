@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
+import { PACK_MAX_AUTO_RETRIES, readPackFault, readPackRetryState } from "../src/claude-pack.js";
 import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOpencodeTotalMaxGb, parsePackageImportMethod, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
@@ -466,6 +467,91 @@ describe("the runner launcher (R55)", () => {
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(true);
     await s.call("DELETE", "/runners/app-co");
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
+  });
+
+  it("BOS-5077: a failed Claude Code install is retried by itself with a gap, cleared on success, without recreating the runner", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    await api.put("homelab", TOKEN);
+    const faultOf = (slug: string) => readPackFault(path.join(cfg.dataRoot, `companies/${slug}`));
+    const runnerId = fake.containers.get("boss-man-runner-app-co")!.id;
+    // The shared pack failed: every company's runner list says why, when it will be tried again, and that it is automatic.
+    expect(faultOf("app-co")).toMatchObject({ reason: "the install stopped with an error", kind: "error", attempt: 1 });
+    expect(faultOf("homelab")).toMatchObject({ attempt: 1 });
+    const firstNext = Date.parse(faultOf("app-co")!.nextTryAt!);
+    // Not due yet: no attempt. Once the gap has passed it runs by itself, and moves the count on.
+    expect(await api.retryPackInstalls(firstNext - 1)).toBe(false);
+    expect(await api.retryPackInstalls(firstNext + 1)).toBe(true);
+    expect(faultOf("app-co")).toMatchObject({ attempt: 2, kind: "error" });
+    expect(faultOf("homelab")).toMatchObject({ attempt: 2 });
+    // Running the installer again never recreates or restarts the runner, so running work is not disturbed.
+    expect(fake.containers.get("boss-man-runner-app-co")!.id).toBe(runnerId);
+    expect(fake.calls.filter((c) => c === "create boss-man-runner-app-co")).toHaveLength(1);
+    // A later retry works: both faults and the retry state clear, still without touching the runner.
+    fake.fail.pack = false;
+    const secondNext = Date.parse(faultOf("app-co")!.nextTryAt!);
+    expect(await api.retryPackInstalls(secondNext + 1)).toBe(true);
+    expect(faultOf("app-co")).toBeNull();
+    expect(faultOf("homelab")).toBeNull();
+    expect(readPackRetryState(cfg.dataRoot)).toBeNull();
+    expect(fake.containers.get("boss-man-runner-app-co")!.id).toBe(runnerId);
+  });
+
+  it("BOS-5077: automatic retries stop at the limit, and Try again runs the installer now and restarts the count", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+    let now = Date.now();
+    // After the first failure, each automatic retry runs at its due time until the limit is reached.
+    for (let attempt = 2; attempt <= PACK_MAX_AUTO_RETRIES + 1; attempt++) {
+      const due = Date.parse(fault()!.nextTryAt!);
+      expect(due).toBeGreaterThan(now);
+      now = due + 1;
+      expect(await api.retryPackInstalls(now)).toBe(true);
+      expect(fault()).toMatchObject({ attempt });
+    }
+    expect(fault()).toMatchObject({ attempt: PACK_MAX_AUTO_RETRIES + 1, gaveUp: true });
+    expect(fault()!.nextTryAt).toBeUndefined();
+    expect(await api.retryPackInstalls(now + 24 * 60 * 60_000)).toBe(false);
+    // The button: the installer runs at once, without waiting for a gap; a failure starts the automatic retries again.
+    expect(await api.retryPack("app-co")).toMatchObject({ ok: false, attempt: 1 });
+    expect(fault()).toMatchObject({ attempt: 1 });
+    expect(fault()!.nextTryAt).toBeDefined();
+    fake.fail.pack = false;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(fault()).toBeNull();
+    expect(readPackRetryState(cfg.dataRoot)).toBeNull();
+  });
+
+  it("BOS-5077: a launcher restart resumes the retry from the saved state, and the HTTP retry route works for the server", async () => {
+    const s = await serve();
+    const list = async () => (await (await s.call("GET", "/runners")).json()) as Array<{ packFault?: { reason: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean } }>;
+    s.fail.pack = true;
+    expect((await s.call("PUT", "/runners/app-co", { token: TOKEN })).status).toBe(200);
+    expect((await list())[0]!.packFault).toMatchObject({ attempt: 1, reason: "the install stopped with an error" });
+    // A new launcher on the same data folder reads the saved state and retries when due.
+    const again = launcher(s.cfg, s.docker);
+    const due = Date.parse((await list())[0]!.packFault!.nextTryAt!);
+    s.fail.pack = false;
+    expect(await again.retryPackInstalls(due + 1)).toBe(true);
+    expect((await list())[0]).not.toHaveProperty("packFault");
+    // Try again through the HTTP route: fails, reports the plain reason and keeps the fault; then succeeds and clears it.
+    s.fail.pack = true;
+    const bad = await s.call("POST", "/runners/app-co/pack/retry");
+    expect(bad.status).toBe(200);
+    expect(await bad.json()).toMatchObject({ ok: false, reason: "the install stopped with an error", attempt: 1 });
+    expect((await list())[0]!.packFault).toMatchObject({ attempt: 1 });
+    s.fail.pack = false;
+    expect(await (await s.call("POST", "/runners/app-co/pack/retry")).json()).toEqual({ ok: true });
+    expect((await list())[0]).not.toHaveProperty("packFault");
+    // A retry for a company with no runner is refused.
+    expect((await s.call("POST", "/runners/nope/pack/retry")).status).toBe(404);
   });
 
   it("BOS-3777: a fault file that is unreadable or isn't ours is no line", async () => {

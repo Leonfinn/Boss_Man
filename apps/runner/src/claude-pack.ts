@@ -315,6 +315,71 @@ export async function installPack(opts: {
 }
 
 /**
+ * BOS-5077: why an install failed, in the same short kinds the launcher names to the owner. The installer prints
+ * one `PACK_FAULT {kind, detail}` line before it exits, so the launcher can say "no internet", "out of memory" or
+ * "the install check failed" instead of a bare "stopped with an error". `detail` stays in the log.
+ */
+export type PackInstallFailureKind = "network" | "memory" | "timeout" | "canary" | "version" | "error";
+
+export class PackInstallError extends Error {
+  constructor(
+    readonly kind: PackInstallFailureKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PackInstallError";
+  }
+}
+
+export function packFaultLine(kind: PackInstallFailureKind, detail: string): string {
+  return `PACK_FAULT ${JSON.stringify({ kind, detail: detail.replace(/\s+/g, " ").trim().slice(0, 600) })}`;
+}
+
+/** Classifies a step's error from its code, signal and words; `stage` says which step it came from. */
+export function classifyInstallError(err: unknown, stage?: "copy" | "npm" | "version" | "canary" | "executeOnly"): PackInstallFailureKind {
+  if (err instanceof PackInstallError) return err.kind;
+  if (stage === "canary") return "canary";
+  if (stage === "version") return "version";
+  const e = err as { code?: unknown; signal?: unknown; killed?: unknown; message?: unknown; stderr?: unknown } | null;
+  const code = typeof e?.code === "string" ? e.code : "";
+  const signal = typeof e?.signal === "string" ? e.signal : "";
+  const text = `${typeof e?.message === "string" ? e.message : ""} ${typeof e?.stderr === "string" ? e.stderr : ""}`;
+  if (code === "ENOMEM" || signal === "SIGKILL" || /ENOMEM|out of memory|JavaScript heap out of memory/i.test(text)) return "memory";
+  if (["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTCACHED", "ESOCKETTIMEDOUT"].includes(code) || /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTCACHED|getaddrinfo|fetch failed|socket hang up|network error/i.test(text)) return "network";
+  if (e?.killed === true || signal === "SIGTERM") return "timeout";
+  if (/is pinned|didn't match the expected version/i.test(text)) return "version";
+  return "error";
+}
+
+/**
+ * BOS-5077: watches a pack that wasn't ready at runner start; calls `onReady` once when it becomes ready, then stops.
+ * The launcher's background retry installs a failed pack into the shared volume without restarting the runner, and
+ * this lets the running runner pick it up for the next Claude run. Returns a stop function (tests drive the timer).
+ */
+export function watchClaudePack(
+  read: () => PackReadiness,
+  onReady: (pack: PackReadiness & { dir: string }) => void,
+  opts: { everyMs?: number; setTimer?: (fn: () => void, ms: number) => unknown; clearTimer?: (handle: unknown) => void } = {},
+): () => void {
+  const setTimer = opts.setTimer ?? ((fn: () => void, ms: number) => setInterval(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
+  let done = false;
+  const handle = setTimer(() => {
+    if (done) return;
+    const p = read();
+    if (!p.ready || !p.dir) return;
+    done = true;
+    clearTimer(handle);
+    onReady(p as PackReadiness & { dir: string });
+  }, opts.everyMs ?? 3_000);
+  (handle as { unref?: () => void })?.unref?.();
+  return () => {
+    done = true;
+    clearTimer(handle);
+  };
+}
+
+/**
  * The environment the pack needs so a real tool run can find it. `CLAUDE_CODE_EXECUTABLE` points the
  * adapter at the pack's Claude Code; without a ready pack it is left unset and Claude is absent.
  */

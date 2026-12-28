@@ -6,7 +6,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
-import { clearPackFault, ensurePack, ensurePackResult, PACK_FAULT_FILE, packContainerName, readPackFault, writePackFault, packInstallerSpec, packVolume } from "../src/claude-pack.js";
+import { classifyPackFailure, clearPackFault, ensurePack, ensurePackResult, PACK_FAULT_FILE, PACK_MAX_AUTO_RETRIES, packContainerName, packNextRetry, readPackFault, writePackFault, packInstallerSpec, packVolume } from "../src/claude-pack.js";
+import { demuxDockerLogs } from "../src/docker.js";
 import { launcher } from "../src/launcher.js";
 import { containerSpec, netguardSpec, type LauncherConfig } from "../src/spec.js";
 
@@ -157,28 +158,70 @@ describe("ensurePack", () => {
 
   it("BOS-3777: says why in plain words: an error exit, a start that failed, a timeout; and shares the reason with a company that waited", async () => {
     const stopped = fakeDocker(2);
-    expect(await ensurePackResult(stopped.docker, config(), "app-co", () => {})).toEqual({ ok: false, reason: "the install stopped with an error" });
+    expect(await ensurePackResult(stopped.docker, config(), "app-co", () => {})).toEqual({ ok: false, kind: "error", reason: "the install stopped with an error" });
     const noStart = fakeDocker(0);
     noStart.docker.create = async () => {
       throw new Error("no such image: boss-man-runner:current");
     };
     const lines: string[] = [];
     const bad = await ensurePackResult(noStart.docker, config(), "app-co", (m) => lines.push(m));
-    expect(bad).toEqual({ ok: false, reason: "the installer couldn't start" });
+    expect(bad).toEqual({ ok: false, kind: "installer", reason: "the installer couldn't start" });
     // The owner's words carry none of Docker's: the technical line stays in the log.
     expect(JSON.stringify(bad)).not.toMatch(/no such image/);
     expect(lines.join("\n")).toMatch(/no such image/);
     const late = fakeDocker(0);
     late.docker.wait = async () => ({ stopped: false, exitCode: null });
-    expect(await ensurePackResult(late.docker, config(), "app-co", () => {})).toEqual({ ok: false, reason: "the install didn't finish in 15 minutes" });
+    expect(await ensurePackResult(late.docker, config(), "app-co", () => {})).toEqual({ ok: false, kind: "timeout", reason: "the install didn't finish in 15 minutes" });
     const ok = fakeDocker(0);
     expect(await ensurePackResult(ok.docker, config(), "app-co", () => {})).toEqual({ ok: true });
     // Two companies starting together share one install, so the second gets the first's reason too.
     const shared = fakeDocker(1);
     const cfg = config();
     const [a, b] = await Promise.all([ensurePackResult(shared.docker, cfg, "app-co", () => {}), ensurePackResult(shared.docker, cfg, "other-co", () => {})]);
-    expect(a).toEqual({ ok: false, reason: "the install stopped with an error" });
+    expect(a).toEqual({ ok: false, kind: "error", reason: "the install stopped with an error" });
     expect(b).toEqual(a);
+  });
+
+  it("BOS-5077: a failed install is classified from the installer's marker or its log, so the owner's reason can be acted on", async () => {
+    const marker = (kind: string) => `[claude-pack] installing\nPACK_FAULT ${JSON.stringify({ kind, detail: "npm error" })}\n[claude-pack] the Claude pack couldn't be installed`;
+    expect(classifyPackFailure(marker("network"), 1)).toBe("network");
+    expect(classifyPackFailure(marker("memory"), 1)).toBe("memory");
+    expect(classifyPackFailure(marker("canary"), 1)).toBe("canary");
+    expect(classifyPackFailure("[claude-pack] npm error code ENOTFOUND", 1)).toBe("network");
+    expect(classifyPackFailure("[claude-pack] npm error code ENOTCACHED", 1)).toBe("network");
+    expect(classifyPackFailure("JavaScript heap out of memory", 1)).toBe("memory");
+    expect(classifyPackFailure("", 137)).toBe("memory");
+    expect(classifyPackFailure("[claude-pack] canary: failed (timeout)", 1)).toBe("canary");
+    expect(classifyPackFailure("[claude-pack] the pack installed Claude Code 0.0.1, but 2.1.316 is pinned", 1)).toBe("version");
+    expect(classifyPackFailure("something odd", 1)).toBe("error");
+    // Read before the installer container is removed: a network failure carries the network reason, not "an error".
+    const net = fakeDocker(1);
+    net.docker.logs = async () => marker("network");
+    expect(await ensurePackResult(net.docker, config(), "app-co", () => {})).toEqual({ ok: false, kind: "network", reason: "the installer couldn't download Claude Code (no internet, or the package registry couldn't be reached)" });
+    // Docker's multiplexed log stream (8-byte header per frame) and a plain-text log both read as text.
+    const frame = (text: string) => {
+      const body = Buffer.from(text);
+      const head = Buffer.alloc(8);
+      head[0] = 1;
+      head.writeUInt32BE(body.length, 4);
+      return Buffer.concat([head, body]);
+    };
+    expect(demuxDockerLogs(Buffer.concat([frame("line one\n"), frame("PACK_FAULT {\"kind\":\"canary\"}\n")]))).toBe("line one\nPACK_FAULT {\"kind\":\"canary\"}\n");
+    expect(demuxDockerLogs(Buffer.from("plain text\n"))).toBe("plain text\n");
+  });
+
+  it("BOS-5077: the retry schedule has a growing gap and a limit, and the fault note keeps the retry state", () => {
+    const start = new Date("2026-12-28T12:00:00Z");
+    const at = (attempt: number) => packNextRetry(attempt, start)?.getTime();
+    expect(at(1)).toBe(start.getTime() + 60_000);
+    expect(at(2)).toBe(start.getTime() + 5 * 60_000);
+    expect(at(PACK_MAX_AUTO_RETRIES)).toBe(start.getTime() + 30 * 60_000);
+    expect(at(PACK_MAX_AUTO_RETRIES + 1)).toBeUndefined();
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-cfault2-"));
+    writePackFault(dir, { reason: "the install stopped with an error", kind: "error", attempt: 2, nextTryAt: "2026-12-28T12:05:00.000Z" }, start);
+    expect(readPackFault(dir)).toEqual({ reason: "the install stopped with an error", since: start.toISOString(), kind: "error", attempt: 2, nextTryAt: "2026-12-28T12:05:00.000Z" });
+    writePackFault(dir, { reason: "the installer ran out of memory", kind: "memory", attempt: 5, gaveUp: true }, start);
+    expect(readPackFault(dir)).toMatchObject({ kind: "memory", attempt: 5, gaveUp: true });
   });
 
   it("BOS-3777: the fault note is written, read back, cleared, and a bad file reads as none", () => {

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { EXECUTE_ONLY, adapterBin, claudeBin, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, packDirFor, packEnv, packPaths, parseClaudeVersion, readPack, sourceLockHash } from "../src/claude-pack.js";
+import { EXECUTE_ONLY, PackInstallError, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, packDirFor, packEnv, packFaultLine, packPaths, parseClaudeVersion, readPack, sourceLockHash, watchClaudePack } from "../src/claude-pack.js";
 import { defaultBin } from "../src/session-manager.js";
 
 const roots: string[] = [];
@@ -385,5 +385,51 @@ describe("cleaning stale pack folders (BOS-972, Dougal/Freddy)", () => {
 
   it("never throws on a root it can't list (a gone volume): returns nothing", () => {
     expect(cleanStalePacks(path.join(root(), "does-not-exist"), "/x")).toEqual([]);
+  });
+});
+
+describe("BOS-5077: install failure kinds and watching for a pack that arrives later", () => {
+  it("classifies each install step's error into the short kind the launcher names", () => {
+    expect(classifyInstallError({ code: "ENOTFOUND", message: "getaddrinfo ENOTFOUND registry.npmjs.org" }, "npm")).toBe("network");
+    expect(classifyInstallError({ code: "ENOTCACHED", message: "request failed" }, "npm")).toBe("network");
+    expect(classifyInstallError({ code: "ENOMEM", message: "spawn ENOMEM" }, "npm")).toBe("memory");
+    expect(classifyInstallError({ signal: "SIGKILL", killed: false }, "npm")).toBe("memory");
+    expect(classifyInstallError({ killed: true, signal: "SIGTERM", message: "Command failed" }, "npm")).toBe("timeout");
+    expect(classifyInstallError(new PackInstallError("canary", "canary failed"), "canary")).toBe("canary");
+    expect(classifyInstallError({ message: "boom" }, "version")).toBe("version");
+    expect(classifyInstallError({ message: "the pack installed Claude Code 0.0.1, but 2.1.316 is pinned" })).toBe("version");
+    expect(classifyInstallError({ message: "something odd" }, "executeOnly")).toBe("error");
+    expect(packFaultLine("network", "npm error code ENOTFOUND   lots   of space")).toBe('PACK_FAULT {"kind":"network","detail":"npm error code ENOTFOUND lots of space"}');
+  });
+
+  it("calls onReady once when a pack that was missing becomes ready, and stops watching", () => {
+    let n = 0;
+    const calls: string[] = [];
+    let cleared = 0;
+    let tick: (() => void) | null = null;
+    const reads = (): { ready: false; reason: string } | { ready: true; dir: string; version: string } => {
+      n++;
+      return n < 2 ? { ready: false, reason: "no READY marker" } : { ready: true, dir: "/opt/bossman-claude/abc", version: "2.1.316" };
+    };
+    watchClaudePack(reads, (p) => calls.push(p.dir), {
+      everyMs: 1,
+      setTimer: (fn) => {
+        tick = fn;
+        return {};
+      },
+      clearTimer: () => {
+        cleared++;
+      },
+    });
+    expect(tick).not.toBeNull();
+    tick!();
+    expect(calls).toEqual([]);
+    tick!();
+    expect(calls).toEqual(["/opt/bossman-claude/abc"]);
+    expect(cleared).toBe(1);
+    // It stops after the first ready reading, even if called again.
+    tick!();
+    expect(calls).toEqual(["/opt/bossman-claude/abc"]);
+    expect(n).toBe(2);
   });
 });

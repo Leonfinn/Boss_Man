@@ -7,7 +7,7 @@ import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
 import { agentCeilingFrom, fullMessage, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
-import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
+import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack, watchClaudePack, type PackReadiness } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
 import { platformReport } from "./platform.js";
 import { applyCheckSlots, checkQueueDirs, pnpmStoreDir, pruneStores, runnerFence, sandboxSelfTest } from "./fence.js";
@@ -112,20 +112,26 @@ const checkJobs = new CheckJobs(workspaces, (m) => connection.sendDirect(m), log
 // (or the compose claude-pack service) fills it before this process starts; here we only read it. Without a
 // ready pack, Claude is absent: CLAUDE_CODE_EXECUTABLE is left unset, no Claude adapter bin is given, and a
 // Claude run ends with a clear "not installed" message. Codex and OpenCode are unaffected.
+// BOS-5077: the pack is also read again while this runner is up, so a pack the launcher installs by itself later
+// is used for the next Claude run without restarting the runner (which would cut off running work).
 const claudePackRoot = env.BOSSMAN_CLAUDE_PACK?.trim();
-const claudePack = (() => {
-  if (!claudePackRoot) return { ready: false as const, reason: "BOSSMAN_CLAUDE_PACK isn't set" };
-  let hash: string;
+let claudePackHash: string | null = null;
+let claudePackError: string | null = null;
+if (!claudePackRoot) claudePackError = "BOSSMAN_CLAUDE_PACK isn't set";
+else {
   try {
     // The pack folder is named by the same lockfile hash the image ships and the installer used.
-    hash = lockHash(readFileSync(path.join(env.BOSSMAN_CLAUDE_PACK_SOURCE ?? PACK_SOURCE, "package-lock.json")));
+    claudePackHash = lockHash(readFileSync(path.join(env.BOSSMAN_CLAUDE_PACK_SOURCE ?? PACK_SOURCE, "package-lock.json")));
   } catch {
-    return { ready: false as const, reason: "the image has no Claude pack lockfile to name the folder by" };
+    claudePackError = "the image has no Claude pack lockfile to name the folder by";
   }
-  return readPack(claudePackRoot, hash);
-})();
+}
+const readClaudePackNow = (): PackReadiness => (claudePackRoot && claudePackHash ? readPack(claudePackRoot, claudePackHash) : { ready: false, reason: claudePackError ?? "no ready pack" });
+let claudePack: PackReadiness = readClaudePackNow();
+const adapterBins: Partial<Record<string, string>> = {};
 if (claudePack.ready && claudePack.dir) {
   env.CLAUDE_CODE_EXECUTABLE = claudeBin(claudePack.dir);
+  adapterBins.claude = adapterBin(claudePack.dir);
   log(`Claude Code: ready pack at ${claudePack.dir} (${claudePack.version ?? "version unread"})`);
 } else {
   delete env.CLAUDE_CODE_EXECUTABLE;
@@ -199,8 +205,9 @@ const sessions: SessionManager = new SessionManager({
     checkOomKill: () => memGuard.checkOomKill(),
     harnessKilled: (runId, root) => memGuard.harnessKilled(runId, root),
   },
-  // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050).
-  ...(claudePack.ready && claudePack.dir ? { adapterBins: { claude: adapterBin(claudePack.dir) } } : {}),
+  // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050). The map is shared and filled
+  // when a pack arrives later, so the next Claude run uses it without a restart (BOS-5077).
+  adapterBins,
   fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), pnpmStore: storeDir },
   resolveCompanyEnv: async (purpose) => {
     const res = await fetch(`${httpBase}/api/runner/env?purpose=${purpose}`, { headers: { authorization: `Bearer ${token}` } });
@@ -233,6 +240,22 @@ connection = new RunnerConnection({
 const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
+// BOS-5077: a pack installed after this runner started (the launcher's automatic retry) is picked up without a restart.
+if (!claudePack.ready) {
+  watchClaudePack(
+    readClaudePackNow,
+    (next) => {
+      claudePack = next;
+      env.CLAUDE_CODE_EXECUTABLE = claudeBin(next.dir);
+      adapterBins.claude = adapterBin(next.dir);
+      log(`Claude Code: ready pack at ${next.dir} (${next.version ?? "version unread"}); Claude agents can start now`);
+      void harnessVersions({ claudeAdapterVersion: claudePackAdapterVersion(), agyVersion: antigravity.version() })
+        .then((v) => connection.updateHarnessVersions(v))
+        .catch((err) => log(`couldn't re-send the tool versions after Claude Code became ready: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+    },
+    { everyMs: 3_000 },
+  );
+}
 antigravity.startTimer(); // does nothing until agy was installed here once
 chatgpt.startTimer(); // says and does nothing until somebody signed in here once
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).

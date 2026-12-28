@@ -10,25 +10,45 @@ import { copyFileSync } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { PACK_ROOT, PACK_SOURCE, PINNED_CLAUDE_CODE, adapterBin, claudeBin, cleanStalePacks, installPack, sourceLockHash, type Exec } from "./claude-pack.js";
+import { PackInstallError, PACK_ROOT, PACK_SOURCE, PINNED_CLAUDE_CODE, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, installPack, packFaultLine, sourceLockHash, type Exec } from "./claude-pack.js";
 import { runCanary } from "./canary.js";
 
 const run = promisify(execFile);
 const exec: Exec = (cmd, args) => run(cmd, args, { timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 }).then((r) => r.stdout);
 const log = (m: string) => console.log(`[claude-pack] ${m}`);
 
+/** BOS-5077: a short detail for the log, without losing the child program's own error words. */
+function detailOf(err: unknown): string {
+  const e = err as { message?: unknown; stderr?: unknown; stdout?: unknown } | null;
+  return [typeof e?.message === "string" ? e.message : String(err), typeof e?.stderr === "string" ? e.stderr : "", typeof e?.stdout === "string" ? e.stdout : ""].filter(Boolean).join(" ").slice(0, 1200);
+}
+
 /** The two files npm ci needs; copied from the root-owned source into the folder before the install. */
 function copySource(dir: string) {
-  for (const name of ["package.json", "package-lock.json"]) copyFileSync(path.join(PACK_SOURCE, name), path.join(dir, name));
+  try {
+    for (const name of ["package.json", "package-lock.json"]) copyFileSync(path.join(PACK_SOURCE, name), path.join(dir, name));
+  } catch (err) {
+    throw new PackInstallError(classifyInstallError(err, "copy"), detailOf(err));
+  }
 }
 
 /** `npm ci` in the folder: every package's bytes must match the lockfile's integrity hash. */
 async function npmCi(dir: string) {
-  await run("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], { cwd: dir, timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 });
+  try {
+    await run("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], { cwd: dir, timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 });
+  } catch (err) {
+    throw new PackInstallError(classifyInstallError(err, "npm"), detailOf(err));
+  }
 }
 
 /** `claude --version` from the folder's own node_modules (npm may resolve Windows/musl variants: this is linux). */
-const claudeVersion = (dir: string) => exec(claudeBin(dir), ["--version"]);
+const claudeVersion = async (dir: string) => {
+  try {
+    return await exec(claudeBin(dir), ["--version"]);
+  } catch (err) {
+    throw new PackInstallError(classifyInstallError(err, "version"), detailOf(err));
+  }
+};
 
 /**
  * The canary: a real Claude session through the pack's adapter and Claude Code, against the local
@@ -37,7 +57,8 @@ const claudeVersion = (dir: string) => exec(claudeBin(dir), ["--version"]);
 async function canary(dir: string) {
   const r = await runCanary({ agentKind: "claude", adapterBin: adapterBin(dir), baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: claudeBin(dir) } });
   log(`canary: ${r.ok ? "passed" : `failed (${r.detail})`}`);
-  return r.ok;
+  if (!r.ok) throw new PackInstallError("canary", `canary failed: ${r.detail ?? "no detail"}`);
+  return true;
 }
 
 async function main() {
@@ -58,7 +79,11 @@ async function main() {
     if (swept.length) log(`removed ${swept.length} stale pack folder(s)`);
     process.exit(0);
   } catch (err) {
-    log(`the Claude pack couldn't be installed: ${String((err as Error)?.message ?? err)}`);
+    const kind = err instanceof PackInstallError ? err.kind : classifyInstallError(err);
+    const detail = detailOf(err);
+    // BOS-5077: one machine-readable line before the human one, so the launcher can name the cause to the owner.
+    console.log(packFaultLine(kind, detail));
+    log(`the Claude pack couldn't be installed (${kind}): ${String((err as Error)?.message ?? err)}`);
     process.exit(1);
   }
 }
