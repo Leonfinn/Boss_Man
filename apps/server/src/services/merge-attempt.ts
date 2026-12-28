@@ -616,7 +616,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   // BOS-316: what was pushed is exactly the tree a merge job just passed, so main passes its check (P11a). Not for a carried
   // merge (BOS-1762): its tree is the passed one plus main's newer files, which no check here has run on.
-  if (serverChecks && m.status === "merged" && !m.carried) await queue.setMainState(t.projectId, "green", m.commit);
+  if (serverChecks && m.status === "merged" && !m.carried) await queue.setMainState(t.projectId, "green", m.commit, undefined, m.checked?.tree ?? null);
   // Its own after-merge checks keep this ticket open (DR-024 #5), but not the ones riding along.
   // BOS-4612: record and close the primary and every rider before any held ticket is released; the releases run last.
   const { release: releasePrimary, ...mine } = await prepareMerged(t, m.commit, causedByRunId, changed?.files.map((f) => f.path));

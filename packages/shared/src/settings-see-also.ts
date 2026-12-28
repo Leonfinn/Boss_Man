@@ -15,7 +15,7 @@
 
 /** The Settings page ids this module knows, so it (in shared) does not import web code. */
 export type SettingsPageId =
-  | "company" | "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions"
+  | "company" | "delete" | "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions"
   | "updates" | "limits" | "runner" | "email" | "server" | "devices" | "transfer" | "account" | "notifications";
 
 /** One place that holds a subject: a Settings page (optionally one section of it), or another screen by route. */

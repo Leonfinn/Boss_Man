@@ -210,8 +210,29 @@ describe("the merge gate with the project's GitHub CI setting (BOS-4243)", () =>
     await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "review_only" });
     const note = (await c.db.select().from(notifications)).find((n) => n.title.includes('is now "Only before review of CI and image changes"'))!;
     expect(note.body!.includes("still gets a GitHub run before review")).toBe(promised);
+    expect(note.body).toContain('To go back, choose "Every merge"');
     const line = await c.review.branchChecksLine(c.ticket.id, c.company.id);
     expect(line?.startsWith("GitHub CI is not used for this project") ?? false).toBe(!promised);
+  });
+
+  it.each([
+    { from: "off", to: "review_only", home: true, back: "Off", says: "now gets a GitHub run before review" },
+    { from: "review_only", to: "off", home: true, back: "Only before review of CI and image changes", says: "no longer gets a GitHub run before review" },
+    { from: "before_release", to: "review_only", home: true, back: "Before a release only", says: "The usual check for each ticket's risk decides instead" },
+    { from: "off", to: "before_release", home: true, back: "Off", says: "Every merge now runs the project's full check" },
+    { from: "off", to: "review_only", home: false, back: "Off", says: "The usual check for each ticket's risk still decides" },
+  ] as const)("the note for $from to $to (first company: $home) is worded from where the project came from", async ({ from, to, home, back, says }) => {
+    const c = (ctx = await setup(from));
+    if (!home) await c.db.insert(companies).values({ name: "Older Co", createdAt: new Date(Date.now() - 86_400_000) });
+    // Setup's own change from the new project's starting value may have sent a note.
+    await c.db.delete(notifications);
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: to });
+    const [note] =(await c.db.select().from(notifications)).filter((n) => /GitHub CI for Site is now/.test(n.title));
+    expect(note!.body).toContain("did not wait on GitHub before and still don't");
+    expect(note!.body).not.toContain("no longer wait");
+    expect(note!.body).toContain(says);
+    expect(note!.body).toContain(`To go back, choose "${back}" under "GitHub CI"`);
+    if (!home) expect(note!.body).not.toContain("before review");
   });
 
   it("changing the setting through the API saves it, rejects an unknown value, closes the project's GitHub CI cards and tells the owner once", async () => {

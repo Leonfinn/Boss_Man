@@ -90,6 +90,9 @@ export const SETTLE_FREE_TRIES = 8;
 export let INFRA_RETRY_BASE_MS = 30_000;
 /** For tests. */
 export const setInfraRetryBase = (ms: number) => { INFRA_RETRY_BASE_MS = ms; };
+/** A branch that doesn't merge on main: the files, and why the gate couldn't renumber its migration when that was tried (BOS-4982). */
+export type MainClash = { files: string[]; why?: string };
+
 export type InfraCause = "timed_out" | "out_of_memory" | "killed" | "no_answer";
 export const INFRA_CAUSE_TEXT: Record<InfraCause, (ms: number) => string> = {
   timed_out: (ms) => `timed out after ${Math.max(1, Math.round(ms / 60_000))} min`,
@@ -242,7 +245,7 @@ export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "em
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
 /** `adopt` (BOS-1371): a server that took charge picks up a merge whose check job is still live: skip "prepare" and wait on the job for this commit and tree; "finish" still pushes only if that exact tree is what the merge gives now. */
-export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string } };
+export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null } };
 
 /**
  * A merge that can't start because the owner's sign-off card is still open (BOS-471): the ticket waits for

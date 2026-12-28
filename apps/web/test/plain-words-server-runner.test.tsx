@@ -147,6 +147,14 @@ describe("Settings → This server: the two server copies (BOS-3647)", () => {
     render(<ServerPanel />);
     const note = await screen.findByTestId("copy-down-note");
     expect(note.textContent).toMatch(/^One of the two server copies is not running/);
+    expect(note.textContent).toContain("previous version is stopped on purpose and replaced at the next update");
+    expect(note.textContent).toContain("15-minute watch");
+    expect(note.textContent).toContain("no switch back in the app");
+    expect(note.textContent).toContain("To return to an earlier version, see Go back to an earlier version");
+    expect(note.textContent).toContain("in Updating and backups.");
+    expect(note.textContent).not.toContain("install guide you followed");
+    expect(note.querySelector("a")?.getAttribute("href")).toMatch(/\/guides\/updates-and-backups#go-back-to-an-earlier-version$/);
+    expect(note.textContent).not.toContain("nothing to switch back to");
     expect(note.textContent).not.toMatch(/colour|SIGUSR2/i);
   });
 
