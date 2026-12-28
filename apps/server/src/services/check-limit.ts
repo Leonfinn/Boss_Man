@@ -82,29 +82,17 @@ const either = (parts: string[]) => (parts.length <= 1 ? (parts[0] ?? "") : part
 
 /**
  * BOS-1498: the one line Settings shows about a runner's memory: the launcher's own line on what a runner made now
- * is given and why. When the company's runner (or, with no slug, any runner) still has another size, it says so first, because
- * the new size only applies once the runner is recreated. Null when the launcher is off, unreachable or too old to say.
- * BOS-5070: a container with no limit (Docker reports 0) is never shown as 0 GB; Settings uses Soo's full wording.
+ * is given and why. When a runner still has another size, it says so first, because the new size only applies once the
+ * runner is recreated. Null when the launcher is off, unreachable or too old to say.
+ * BOS-5070: a container with no limit (Docker reports 0) is never shown as 0 GB; a current launcher's Settings line uses
+ * Soo's full wording, and an older launcher's per-company line is gone (Soo: "Each company's runner: ..." goes).
  */
-export function memoryLine(lc: LauncherChecks | null, slug?: string, checksHere = true): string | null {
+export function memoryLine(lc: LauncherChecks | null, checksHere = true): string | null {
   if (!lc?.why) return null;
-  if (slug === undefined && lc.budget?.peerIdleBytes !== undefined) return settingsMemoryText(lc);
-  const mine = lc.runners.filter((r) => slug === undefined || r.slug === slug);
-  // BOS-4032: a launcher that shares the host between runners gives each its own size and line; the company's own line leads,
-  // then how the machine is shared out.
-  const own = slug !== undefined ? mine.find((r) => r.why) : undefined;
+  if (lc.budget?.peerIdleBytes !== undefined) return settingsMemoryText(lc);
   const shared = budgetLine(lc);
-  // Infra review: Settings (no slug) on an older launcher that shares the host lists each company's own size, not the one-runner plan.
-  if (slug === undefined && lc.budget && mine.some((r) => r.plannedBytes !== undefined)) {
-    // BOS-4106: a runner held under what its company's settings need says so, with the figure.
-    const less = (r: RunnerRow) => (r.neededBytes !== undefined && r.neededBytes > (r.plannedBytes ?? r.memoryBytes) ? ` (less than the ${gb(r.neededBytes)} it needs)` : "");
-    const has = (r: RunnerRow) =>
-      r.memoryBytes <= 0 ? " (has no memory limit now)" : memoryOff(r, lc) ? ` (has ${gb(r.memoryBytes)} until its next restart)` : "";
-    const each = mine.map((r) => `${r.slug} ${gb(r.plannedBytes ?? r.memoryBytes)}${less(r)}${has(r)}`).join(", ");
-    return `${shared ?? ""} Each company's runner: ${each}.`.trim();
-  }
-  const line = own?.why ? `${own.why}${shared ? ` ${shared}` : ""}` : `${capacityLine(lc, checksHere) ?? lc.why}${shared ? ` ${shared}` : ""}`;
-  const off = mine.filter((r) => r.memoryBytes > 0 && memoryOff(r, lc));
+  const line = `${capacityLine(lc, checksHere) ?? lc.why}${shared ? ` ${shared}` : ""}`;
+  const off = lc.runners.filter((r) => r.memoryBytes > 0 && memoryOff(r, lc));
   if (!off.length) return line;
   const now = [...new Set(off.map((r) => gb(r.memoryBytes)))].join(" or ");
   return `Has ${now} now; from its next restart, ${line}`;
@@ -179,7 +167,7 @@ function settingsMemoryText(lc: LauncherChecks): string {
  * limit or limit as big as the machine, W5/W6 limit under what the settings need, W7 enough memory. Null when there is
  * nothing to show.
  */
-export function wizardMemoryLine(lc: LauncherChecks | null, slug?: string, checksHere = true): string | null {
+export function wizardMemoryLine(lc: LauncherChecks | null, slug?: string): string | null {
   if (!lc) return null;
   const b = lc.budget;
   if (!b || typeof b.hostBytes !== "number") return null; // W0
@@ -249,10 +237,10 @@ export function offWhy(lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budge
  * BOS-4032: one line on how the machine's memory is shared: "Runners: 27 of 33 GB; 6 GB kept for the server and database." and,
  * when the limits add up to more than the machine has, says so. Null from a launcher that doesn't share the host out.
  */
-export function budgetLine(lc: Pick<LauncherChecks, "budget" | "companies"> & { runners?: LauncherChecks["runners"] }): string | null {
+export function budgetLine(lc: Pick<LauncherChecks, "budget">): string | null {
   const b = lc.budget;
-  if (!b) return null;
-  if (b.peerIdleBytes !== undefined) return ceilingLine(b, lc.runners ?? [], lc.companies);
+  // A current launcher's budget (with peerIdleBytes) is worded by memoryLine/settingsMemoryText; the old sum line is gone.
+  if (!b || b.peerIdleBytes !== undefined) return null;
   const others = b.otherLimitedBytes ? `, ${gb(b.otherLimitedBytes)} for other containers` : "";
   const base = `All runners together: ${gb(b.runnersBytes)} of this ${gb(b.hostBytes)} machine${others}; ${gb(b.reserveBytes)} kept for the server and database.`;
   return b.over ? `${base} That is more than the machine has, so it may run out of memory.` : base;
@@ -263,38 +251,6 @@ function fixedOthers(b: LauncherBudget): { bytes: number; names: string; biggest
   const fixed = b.others.filter((o) => !o.runner && o.memoryBytes > 0).sort((x, y) => y.memoryBytes - x.memoryBytes || x.name.localeCompare(y.name));
   const names = fixed.slice(0, 3).map((o) => `${o.name} ${gb(o.memoryBytes)}`).join(", ") + (fixed.length > 3 ? " and others" : "");
   return { bytes: fixed.reduce((t, o) => t + o.memoryBytes, 0), names, biggest: fixed.slice(0, 2).map((o) => o.name).join(" or ") };
-}
-
-/**
- * BOS-4106: the budget line from a launcher whose runner limits are ceilings (it sends peerIdleBytes): how much the other
- * containers are allowed, that one busy runner may grow while the others idle, and, when a runner got less than it needs, what holds it.
- */
-function ceilingLine(b: LauncherBudget, runners: RunnerRow[], companies?: LauncherChecks["companies"]): string {
-  const { bytes, names, biggest } = fixedOthers(b);
-  const held = `${gb(b.reserveBytes)} is kept for the server and database${bytes ? `, and other containers are allowed ${gb(bytes)} (${names})` : ""}.`;
-  const ourRunners = b.runnerCount ?? Math.max(runners.length, Object.keys(companies ?? {}).length);
-  const otherRunners = Math.max(0, ourRunners - 1) + b.others.filter((o) => o.runner).length;
-  const share = otherRunners > 0 ? ` Each runner may use up to its own limit while the other runners are idle (counted at ${gb(b.peerIdleBytes ?? 0)} each).` : "";
-  const base = `Memory on this ${gb(b.hostBytes)} machine: ${held}${share}`;
-  const less = runners.filter((r) => r.neededBytes !== undefined && r.neededBytes > (r.plannedBytes ?? r.memoryBytes)).map((r) => r.slug);
-  const short = b.short ?? [];
-  if (!less.length && !b.over) return base;
-  const who = less.length ? `${less.join(", ")} got less memory than ${less.length === 1 ? "its" : "their"} settings need, so fewer agents or checks fit at once. ` : "";
-  const under = short.length ? `${short.join(", ")} ${short.length === 1 ? "is" : "are"} under the 6 GB a runner with an agent should have. ` : "";
-  // BOS-5070: only advice the owner can follow here.
-  const relevant = [...new Set([...less, ...short])];
-  const canLower = relevant.some((s) => (companies?.[s]?.agents ?? 0) > 1);
-  const canMove = (companies ? Object.keys(companies).length : (b.runnerCount ?? 0)) > 1;
-  const steps = [
-    ...(biggest ? [`give ${biggest} a smaller memory limit`] : []),
-    ...(canLower ? ["lower Agents at once"] : []),
-    ...(canMove ? ["move a company to another machine"] : []),
-    "add memory",
-  ];
-  const stepText = steps.length <= 1 ? (steps[0] ?? "") : steps.length === 2 ? `${steps[0]}, or ${steps[1]}` : `${steps.slice(0, -1).join(", ")}, or ${steps[steps.length - 1]}`;
-  const fix = `To give ${less.length || short.length ? "them" : "the runners"} more: ${stepText}.`;
-  const over = b.over && !short.length ? "A runner's limit is more than one runner can have beside the others, so the machine may run out of memory. " : "";
-  return `${base} ${who}${under}${over}${fix}`;
 }
 
 /**

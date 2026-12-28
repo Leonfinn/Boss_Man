@@ -168,7 +168,7 @@ export function settingsLimitsRoutes(
           // A lower limit always carries a reason (BOS-1152), also while the launcher has not yet been sent the setting.
           reason: limitReason(slots, lc),
           // BOS-1498: what a runner is given and why, in one line.
-          memoryLine: memoryLine(lc, undefined, await checksRunHere(db)),
+          memoryLine: memoryLine(lc, await checksRunHere(db)),
           runnerCount: lc.runners.length,
           // BOS-4032: true when the launcher sizes all runners together against the machine (it reports a budget); the panel then
           // shows each company's size, not one runner's limit, and drops the old "not a share of it" warning.
