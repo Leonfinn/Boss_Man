@@ -207,6 +207,14 @@ else
   fi
 fi
 
+# BOS-5082: the images job tags a local boss-man-runner:current, which hid a launcher asking for that name (a real image install has
+# none). The workflow takes the tag away before the real half: this script can't, test-shell.sh scrubs GITHUB_ACTIONS.
+if awk '/^ *docker rmi boss-man-runner:current/ { gone = 1 } /INSTALL_RELEASE_JSON=.* scripts\/install-images\.test\.sh/ { ran = gone } END { exit !ran }' .github/workflows/ci.yml; then
+  ok "CI takes the local boss-man-runner:current tag away before the real install"
+else
+  bad ".github/workflows/ci.yml runs the real install with a local boss-man-runner:current tag in place, which hides an installer that uses it"
+fi
+
 # BOS-2921: the compose file's UPDATER_SPEC_ENV block is a contract with the updater, which refuses some keys there because it sets
 # them for each colour from the release. BOS-2817 added BOSSMAN_IMAGE_INSTALL to the block; the updater then refused to start, and
 # only the real-install half (a Docker daemon) noticed, so GitHub run 46003749123 was the first to see it. Checked here, with no
@@ -268,11 +276,6 @@ if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
   exit "$fail"
 fi
 docker info >/dev/null 2>&1 || { bad "INSTALL_RELEASE_JSON is set but there is no Docker daemon"; exit 1; }
-# BOS-5082: a real image install has no local boss-man-runner:current. CI's images job tags one for an earlier step, which hid a
-# launcher that asked for that name, so take the tag away (on GitHub only: elsewhere it is somebody's source build).
-if [ "${GITHUB_ACTIONS:-}" = true ] && [ -n "$(docker images -q boss-man-runner:current)" ]; then
-  docker rmi boss-man-runner:current >/dev/null || bad "couldn't remove the local boss-man-runner:current tag, which would hide an installer that uses it"
-fi
 # test-shell.sh scrubs the environment, so GITHUB_REPOSITORY is not set here; the updater's compose needs BOSSMAN_UPDATER_REPO.
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-example/boss-man}" scripts/render-image-env.sh "$INSTALL_RELEASE_JSON" ${INSTALL_REGISTRY:+"$INSTALL_REGISTRY"} > "$T/real.env" || { bad "images.env from release.json"; exit 1; }
 P="bminstall$$"
