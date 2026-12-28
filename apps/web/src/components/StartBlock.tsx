@@ -20,6 +20,8 @@ export type StartBlock = {
   /** The company the block is about, so a hold's button can link to its Settings page. */
   companyId?: string;
   companyName?: string;
+  /** Reads the block again at once (used after Resume succeeds). */
+  reload?: () => void;
 };
 
 const isHold = (v: unknown): v is StartHold => !!v && typeof v === "object" && typeof (v as { code?: unknown }).code === "string" && (v as { code: string }).code in START_HOLD_WORDS;
@@ -49,7 +51,7 @@ export function useStartBlock(companyId: string | undefined): StartBlock | null 
     15_000,
     `start-block-${companyId ?? "none"}`,
   );
-  return read.data ?? null;
+  return read.data ? { ...read.data, reload: read.reload } : null;
 }
 
 /** "an account to run on and a connected runner", at most two named, then "and 1 more". */
@@ -61,25 +63,28 @@ export function missingText(items: StartBlockItem[]): string {
 
 const LEGACY: ReadonlySet<StartHoldCode> = new Set(["account", "funding", "runner"]);
 
-/** The red bar. It has no dismiss button and renders nothing once nothing is missing. */
-export function StartBlockBar({ block, page }: { block: StartBlock | null; /** "dashboard" leaves out the company-paused line, which the Dashboard already shows (Soo's D). */ page?: "dashboard" | "decisions" }) {
+/** The first fresh (non-setup) hold the bar would show, in the server's order: fence or guard, safety check, company paused. */
+export function firstStartHoldBar(block: StartBlock | null, page?: "dashboard" | "decisions"): { hold: StartHold; bar: NonNullable<ReturnType<typeof startHoldBar>> } | null {
   if (!block) return null;
   const companyId = block.companyId ?? "";
-  const act = (block.holds ?? []).filter((h) => isActHold(h));
-  const fresh = act.filter((h) => !LEGACY.has(h.code) && !(page === "dashboard" && h.code === "company_paused"));
-  const bars = fresh.map((h) => ({ hold: h, bar: startHoldBar(h, companyId) })).filter((x): x is { hold: StartHold; bar: NonNullable<ReturnType<typeof startHoldBar>> } => !!x.bar);
+  const first = (block.holds ?? []).find((h) => isActHold(h) && !LEGACY.has(h.code) && !(page === "dashboard" && h.code === "company_paused") && !!startHoldBar(h, companyId));
+  if (!first) return null;
+  return { hold: first, bar: startHoldBar(first, companyId)! };
+}
+
+/** The red bar. It has no dismiss button, shows one reason at a time, and renders nothing once nothing is missing. */
+export function StartBlockBar({ block, page, onDone }: { block: StartBlock | null; /** "dashboard" leaves out the company-paused line, which the Dashboard already shows (Soo's D). */ page?: "dashboard" | "decisions"; onDone?: () => void }) {
+  if (!block) return null;
+  const companyId = block.companyId ?? "";
   const hasLegacy = block.items.length > 0;
-  if (!hasLegacy && bars.length === 0) return null;
   const names = block.blockedNames ?? [];
-  const partial = block.someCanStart === true && names.length > 0;
-  const who = names.length === 1 ? names[0]! : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : "";
-  const heading = partial ? `${who.charAt(0).toUpperCase()}${who.slice(1)} can't start yet.` : "Your agents can't start yet.";
-  // The wizard only sets the CEO's account; another agent's account is changed on the Agents page (BOS-4794 review).
-  // Agents can't connect the runner, so only link there when the account is the one thing missing.
-  const fixAgents = names.length > 0 && block.ceoBlocked === false && block.items.every((i) => i.id === "claude");
-  // Before BOS-5074's extra holds, or when only the old three are missing, keep the one-line bar (BOS-2814).
-  if (bars.length === 0) {
-    if (!hasLegacy) return null;
+  if (hasLegacy) {
+    const partial = block.someCanStart === true && names.length > 0;
+    const who = names.length === 1 ? names[0]! : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : "";
+    const heading = partial ? `${who.charAt(0).toUpperCase()}${who.slice(1)} can't start yet.` : "Your agents can't start yet.";
+    // The wizard only sets the CEO's account; another agent's account is changed on the Agents page (BOS-4794 review).
+    // Agents can't connect the runner, so only link there when the account is the one thing missing.
+    const fixAgents = names.length > 0 && block.ceoBlocked === false && block.items.every((i) => i.id === "claude");
     return (
       <div className="banner start-block" role="alert" data-testid="start-block-bar">
         <span>
@@ -91,24 +96,16 @@ export function StartBlockBar({ block, page }: { block: StartBlock | null; /** "
       </div>
     );
   }
+  const first = firstStartHoldBar(block, page);
+  if (!first) return null;
+  const { hold, bar } = first;
   return (
     <div className="banner start-block" role="alert" data-testid="start-block-bar">
-      <div className="start-hold-list">
-        {hasLegacy && (
-          <span>
-            <strong>{heading}</strong> Missing: {missingText(block.items)}.
-          </span>
-        )}
-        {bars.map(({ hold, bar }) => (
-          <span key={hold.code} className="start-hold-row">
-            <span>
-              <strong>{bar.heading}</strong>
-              {bar.text ?? ""}
-            </span>
-            {bar.button && <StartHoldAction hold={hold} companyId={companyId} className="btn primary" />}
-          </span>
-        ))}
-      </div>
+      <span>
+        <strong>{bar.heading}</strong>
+        {bar.text ?? ""}
+      </span>
+      {bar.button && <StartHoldAction hold={hold} companyId={companyId} className="btn primary" onDone={() => (onDone?.(), block.reload?.())} />}
     </div>
   );
 }

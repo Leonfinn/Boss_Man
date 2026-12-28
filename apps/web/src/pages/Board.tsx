@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, startHoldShort, startHoldTone, startPromise, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, startHoldButton, startHoldShort, startHoldTone, startPromise, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -709,7 +709,7 @@ function FeatureChip({ title, href, open, onCut }: { title: string; href: string
   return href ? <a className="fchip" href={href}>{inner}</a> : <span className="fchip">{inner}</span>;
 }
 
-export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tickets, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; /** The board's tickets, so a reference in the card's first line can open that ticket (BOS-4167). */ tickets?: LinkContext["tickets"]; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tickets, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select, onStartHoldDone }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; /** The board's tickets, so a reference in the card's first line can open that ticket (BOS-4167). */ tickets?: LinkContext["tickets"]; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void; /** BOS-5074: reload the board at once after Resume succeeds. */ onStartHoldDone?: () => void }) {
   const [open, setOpen] = useState(false);
   const [featureCut, setFeatureCut] = useState(false);
   const bodyId = useId();
@@ -856,14 +856,30 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span>Starts by itself when {first} finishes what they are running. Counts toward no limit until then.</span>
         </span>
       )}
-      {/* BOS-5074: why a task given to an agent has not started yet, in the shared words, with its fix button. */}
-      {t.startHold && !(t.startHold.code === "next_up" && t.nextUp) && (
-        <span className={`state-line start-hold${startHoldTone(t.startHold) === "act" ? " act" : ""}`} data-testid="board-start-hold">
-          <span className="ico" aria-hidden="true">{t.startHold.code === "starting" ? "…" : "○"}</span>
-          <span>{startHoldShort(t.startHold)}</span>
-          <StartHoldAction hold={t.startHold} companyId={companyId ?? ""} className="btn small" />
-        </span>
-      )}
+      {/* BOS-5074: why a task given to an agent has not started yet, in the shared words, with its fix button.
+          Leave the line out when the card already says the same thing (Sooty's layout note). */}
+      {t.startHold &&
+        !(
+          (t.startHold.code === "blocked" && t.startHold.variant !== "question" && blockers.length > 0) ||
+          (["quota", "used_up", "share"].includes(t.startHold.code) && t.startHold.variant !== "firm" && !!t.quotaHeldUntil && !t.working?.length) ||
+          (t.startHold.code === "working_hours" && !!t.workingHoursNote && !t.working?.length) ||
+          (t.startHold.code === "next_up" && !!t.nextUp && t.systemState === "ready") ||
+          (t.startHold.code === "no_start" && t.systemState === "blocked" && !!t.blockedUntil && isParkedByDate(t, Date.now()))
+        ) && (
+          <span className={`state-line start-hold${startHoldTone(t.startHold) === "act" ? " act" : ""}`} data-testid="board-start-hold">
+            <span className="start-hold-main">
+              <span className="ico" aria-hidden="true">{t.startHold.code === "starting" ? "…" : "○"}</span>
+              <span>{startHoldShort(t.startHold)}</span>
+            </span>
+            <StartHoldAction
+              hold={t.startHold}
+              companyId={companyId ?? ""}
+              className="btn small"
+              ariaLabel={startHoldButton(t.startHold) ? `${startHoldButton(t.startHold)}, ${ticketRefText}` : undefined}
+              onDone={onStartHoldDone}
+            />
+          </span>
+        )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
       {/* BOS-3880: back to BOS-1157's compact card: the feature name is cut to one line (two when it can't fit one),
           in full once the card is expanded, and on hover. The chip still opens its feature (BOS-3600). */}
@@ -1722,6 +1738,10 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}
+                onStartHoldDone={() => {
+                  board.reload();
+                  onCompaniesChanged?.();
+                }}
                 runState={runState[t.id]}
                 mergeLine={t.reviewStage === "merging" || t.reviewStage === "held" ? mergeLineOf(t.id) : undefined}
               />

@@ -165,7 +165,7 @@ function reviewMarks(reviews: TicketReview[]) {
   return marks;
 }
 
-export function TicketActivity({ ticketId, companyId, assignee, assigneeId = null, agents = [], reviews = null, ticketNumber = null, prefix = null, startHold }: { ticketId: string; companyId?: string; assignee: string | null; assigneeId?: string | null; agents?: Agent[]; reviews?: TicketReview[] | null; ticketNumber?: number | null; prefix?: string | null; /** BOS-5074: the server's shared answer for this task, or null for none; undefined falls back to the older local check. */ startHold?: StartHold | null }) {
+export function TicketActivity({ ticketId, companyId, assignee, assigneeId = null, agents = [], reviews = null, ticketNumber = null, prefix = null, startHold, onReload }: { ticketId: string; companyId?: string; assignee: string | null; assigneeId?: string | null; agents?: Agent[]; reviews?: TicketReview[] | null; ticketNumber?: number | null; prefix?: string | null; /** BOS-5074: the server's shared answer for this task, or null for none; undefined falls back to the older local check. */ startHold?: StartHold | null; /** Reads the ticket again at once after Resume succeeds. */ onReload?: () => void }) {
   // Ticket references in the feed link to their ticket; this ticket is BOS-n (BOS-358).
   const refCtx = { prefix, selfId: ticketId, tickets: ticketNumber ? [{ id: ticketId, number: ticketNumber, prefix }] : [] };
   const [busy, setBusy] = useState(false);
@@ -555,13 +555,18 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
         </button>
       </div>
       {holdNotStarted && (
-        <p className={`banner ${startHoldTone(holdNotStarted) === "act" ? "start-block" : "start-wait"}`} role="status" data-testid="not-started">
+        <p className={`banner ${startHoldTone(holdNotStarted) === "act" ? "start-block" : "start-wait"} start-ticket`} role="status" data-testid="not-started">
           <span>{startHoldFull(holdNotStarted)}</span>
-          <StartHoldAction hold={holdNotStarted} companyId={companyId ?? ""} className={`btn${startHoldTone(holdNotStarted) === "act" ? " primary" : ""}`} />
+          <StartHoldAction
+            hold={holdNotStarted}
+            companyId={companyId ?? ""}
+            className={`btn${startHoldTone(holdNotStarted) === "act" ? " primary" : ""}`}
+            onDone={() => (convo.reload(), runs.reload(), onReload?.())}
+          />
         </p>
       )}
       {oldNotStarted && (
-        <p className="banner start-block" role="status" data-testid="not-started">
+        <p className="banner start-block start-ticket" role="status" data-testid="not-started">
           <span>{oldNotStarted.text}</span>
           <a className="btn primary" href={oldNotStarted.link}>{oldNotStarted.linkText}</a>
         </p>

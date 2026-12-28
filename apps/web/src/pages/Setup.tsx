@@ -760,12 +760,18 @@ function TicketStep({ company }: { company: Company }) {
         <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={form.body} onChange={(text) => setForm({ ...form, body: text })} />
       </div>
       {ceo && (
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", fontSize: 14 }}>
-          <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
-            <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-            {promise?.text ?? `Give it to ${ceo.name}.`}
-          </label>
-          {promise?.link && <a className="linkish" href={promise.link.href}>{promise.link.label}</a>}
+        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+          <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2 }} checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+            <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
+              {promise?.text ?? `Give it to ${ceo.name === "CEO" ? "the CEO" : ceo.name}.`}
+            </label>
+            {promise?.link && (
+              <a className="linkish setup-ticket-choose" href={promise.link.href}>
+                {promise.link.label}
+              </a>
+            )}
+          </div>
         </div>
       )}
       <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>

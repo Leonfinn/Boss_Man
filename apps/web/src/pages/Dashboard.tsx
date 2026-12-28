@@ -1,7 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, dashboardTokensBreakdown, isActHold, ownerTerm, providerLabel } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, dashboardTokensBreakdown, isActHold, ownerTerm, providerLabel, startHoldUsage } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
@@ -18,7 +18,7 @@ import { WorkStands } from "../components/WorkStands";
 import { NeedsYou, RightNow, healthLines, type HealthData } from "../components/DashboardPanels";
 import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSummary, type MergeHealthView } from "../components/MergesStuckBanner";
 import { RunLabelLink } from "./Runs";
-import { StartBlockBar, useStartBlock } from "../components/StartBlock";
+import { StartBlockBar, firstStartHoldBar, useStartBlock } from "../components/StartBlock";
 import { ImportChecklist } from "../components/ImportChecklist";
 import { tokenBreakdown } from "../tokens";
 
@@ -252,8 +252,18 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const startBlock = useStartBlock(company?.id);
   // BOS-5074: the bar and the calm lines read the same holds as the wizard (fence choice, pauses, update hold).
   const actHolds = (startBlock?.holds ?? []).filter((h) => isActHold(h));
-  const startBlocked = !!startBlock && (startBlock.items.length > 0 || actHolds.length > 0);
-  const cantStart = startBlocked && !startBlock.someCanStart;
+  const anyHolds = !!startBlock && (startBlock.items.length > 0 || (startBlock.holds ?? []).length > 0);
+  // all work stopped and a paused company already have their own banner on the Dashboard (Soo's D).
+  const gateHolds = actHolds.filter((h) => h.code !== "company_paused" && h.code !== "all_paused");
+  const startBlocked = !!startBlock && (startBlock.items.length > 0 || gateHolds.length > 0);
+  const cantStart = startBlocked && (startBlock.someCanStart === false || gateHolds.some((h) => !h.agentId));
+  const firstBar = firstStartHoldBar(startBlock, "dashboard");
+  const legacyFixAgents = !!startBlock && (startBlock.blockedNames ?? []).length > 0 && startBlock.ceoBlocked === false && startBlock.items.every((i) => i.id === "claude");
+  const cantStartUsage = startBlock && startBlock.items.length > 0
+    ? { state: "No agent can start yet", text: "The red message at the top of this page says what is missing.", pill: "Can't start yet", href: legacyFixAgents ? "#/agents" : "#/setup", linkText: legacyFixAgents ? "Agents" : "setup" }
+    : firstBar
+      ? startHoldUsage(firstBar.hold, company?.id ?? "") ?? undefined
+      : undefined;
   const hasCode = useHasCode();
   if (!company) return <NoCompany />;
   if (data.error && !away(data.error)) return <LoadError what="the dashboard" message={data.error.message} onRetry={data.reload} />;
@@ -268,7 +278,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
   const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
   const paused = merges.data && !company.paused ? pausedSummary(merges.data) : null;
-  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode, cantStart, startBlocked });
+  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode, cantStart, startBlocked, cantStartUsage, anyHolds });
   return (
     <>
       <header className="page-head">
@@ -278,7 +288,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
         </div>
       </header>
 
-      <StartBlockBar block={startBlock} page="dashboard" />
+      <StartBlockBar block={startBlock} page="dashboard" onDone={onChanged} />
 
       <ImportChecklist companyId={company.id} />
 
@@ -288,7 +298,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
       {s.inProgressCounted != null && <WorkStands counts={{ inProgress: s.inProgressCounted, nextUp: s.nextUp ?? 0, beingChecked: s.beingChecked ?? 0, waitingGoLive: s.waitingGoLive ?? 0, watching: s.watching ?? 0, blocked: s.blocked, parkedUntil: s.parkedUntil ?? 0 }} hrefFor="#/board" working={s.running} />}
 
       <div className="dash-lead">
-        <RightNow lines={lines} paused={company.paused} companyId={company.id} onResume={onChanged ? async () => { await setCompanyPause(company.id, false); onChanged(); } : undefined} />
+        <RightNow lines={lines} paused={company.paused} companyId={company.id} companyName={company.name} onResume={onChanged ? async () => { await setCompanyPause(company.id, false); onChanged(); } : undefined} />
         <NeedsYou decisions={decisions} tally={tally} cantStart={cantStart} />
       </div>
 

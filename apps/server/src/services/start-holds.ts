@@ -14,6 +14,16 @@ import { openBlockers } from "./ticket-links.js";
 
 export type StartHoldDeps = { isConnected: (runnerId: string) => boolean; requireProof: boolean; now: Date };
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Soo's {time}: "at 14:00" today, "on 30 Dec at 14:00" on another day (BOS-5074). */
+export function untilWords(at: Date, now: Date): string {
+  const sameDay = at.getUTCFullYear() === now.getUTCFullYear() && at.getUTCMonth() === now.getUTCMonth() && at.getUTCDate() === now.getUTCDate();
+  const hm = `${String(at.getUTCHours()).padStart(2, "0")}:${String(at.getUTCMinutes()).padStart(2, "0")}`;
+  if (sameDay) return `, at ${hm}`;
+  return `, on ${at.getUTCDate()} ${MONTHS[at.getUTCMonth()]} at ${hm}`;
+}
+
 /** What setup.startBlock returns for a company; the per-task check reads its legacy account/funding facts too. */
 export type CompanyStartBlock = { holds: StartHold[]; noFunding: string[]; ceoId: string | null; ceoNeedsFunding: boolean; ceoName: string | null; companyName: string | null };
 
@@ -193,7 +203,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     }
     // 3. The task's own wake and its stored reason (account holds, slots, quiet/working hours, update, budget, share...).
     const [wake] = await db
-      .select({ status: wakes.status, statusReason: wakes.statusReason })
+      .select({ status: wakes.status, statusReason: wakes.statusReason, notBefore: wakes.notBefore })
       .from(wakes)
       .where(and(inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(wakes.ticketId, t.id)))
       .orderBy(desc(wakes.createdAt))
@@ -221,7 +231,9 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
         if (h && !shareHoldEnds(h)) variant = "firm";
       }
       if (wakeCode === "queue" && /need you/.test(wake.statusReason ?? "")) variant = "ownerQueue";
-      out.set(t.id, hold(wakeCode, { variant }));
+      // Soo's {time}: when the wait has a known end, say when it ends; leave it out when unknown or already past.
+      const until = wake.notBefore && wake.notBefore.getTime() > deps.now.getTime() ? untilWords(wake.notBefore, deps.now) : null;
+      out.set(t.id, hold(wakeCode, { variant, until }));
       continue;
     }
     // A stored reason we do not recognise: say so, with the reason itself, rather than claiming it is starting.

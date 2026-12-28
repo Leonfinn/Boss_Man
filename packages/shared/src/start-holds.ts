@@ -70,6 +70,11 @@ export type StartHold = {
   /** True when only this worker is blocked, not the CEO. */
   workerOnly?: boolean;
   variant?: StartHoldVariant | null;
+  /** BOS-5077: a missing Claude Code install's facts, so its row can use the same shared answer. */
+  kind?: string | null;
+  attempt?: number | null;
+  nextTryAt?: string | null;
+  installing?: boolean | null;
 };
 
 export type StartHoldLink = { companyId: string };
@@ -88,6 +93,8 @@ type Words = {
   action?: "resume_company";
   /** The red bar's own words (it is not about one task, so it never uses the full form). */
   bar?: { heading: string; text?: string; button?: string; action?: "resume_company" };
+  /** The Dashboard Right now usage line when this hold stops every agent (Soo's section I). */
+  usage?: { state: string; text: string; pill: string; linkText?: string | ((h: StartHold) => string); href?: (h: StartHold, c: StartHoldLink) => string };
   variants?: Partial<Record<StartHoldVariant, Partial<Words>>>;
 };
 
@@ -129,7 +136,8 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
     full: "{who} can't start this yet: this machine can't provide the agent fence, the lock that keeps each agent to its own files. Choose whether agents may work without it.",
     button: "Choose",
     href: (h, c) => (h.cardId ? `#/decisions/${h.cardId}` : runnerPage(h, c)),
-    bar: { heading: "Your agents can't start yet.", text: " This machine can't provide the agent fence, the lock that keeps each agent to its own files. Nothing starts until you choose what to do.", button: "Choose" },
+    bar: { heading: "Your agents can't start yet.", text: " The agent fence, the lock that keeps each agent to its own files, isn't working on this machine. Nothing starts until you choose what to do.", button: "Choose" },
+    usage: { state: "No agent can start yet", text: "First, choose how agents may work on this machine.", pill: "Can't start yet", linkText: (h) => (h.cardId ? "Decisions" : "Runner settings") },
     variants: {
       stopped: {
         tone: "act",
@@ -137,7 +145,8 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
         full: "{who} can't start this yet: you chose to keep agents stopped on this machine.",
         button: "Change this",
         href: runnerPage,
-        bar: { heading: "Your agents are stopped, as you chose.", button: "Change this" },
+        bar: { heading: "Your agents are stopped, as you chose.", text: " The agent fence isn't working on this machine.", button: "Change this" },
+        usage: { state: "Agents are stopped, as you chose", text: "You can change this in the runner settings.", pill: "Agents stopped", linkText: "Runner settings" },
       },
     },
   },
@@ -147,7 +156,8 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
     full: "{who} can't start this yet: Boss Man can't keep agents off your home network on this machine. Choose whether agents may work anyway.",
     button: "Choose",
     href: (h, c) => (h.cardId ? `#/decisions/${h.cardId}` : runnerPage(h, c)),
-    bar: { heading: "Your agents can't start yet.", text: " Boss Man can't keep agents off your home network on this machine. Nothing starts until you choose what to do.", button: "Choose" },
+    bar: { heading: "Your agents can't start yet.", text: " The network guard, which keeps agents off your home network, isn't working on this machine. Nothing starts until you choose what to do.", button: "Choose" },
+    usage: { state: "No agent can start yet", text: "First, choose how agents may work on this machine.", pill: "Can't start yet", linkText: (h) => (h.cardId ? "Decisions" : "Runner settings") },
     variants: {
       stopped: {
         tone: "act",
@@ -155,7 +165,8 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
         full: "{who} can't start this yet: you chose to keep agents stopped on this machine.",
         button: "Change this",
         href: runnerPage,
-        bar: { heading: "Your agents are stopped, as you chose.", button: "Change this" },
+        bar: { heading: "Your agents are stopped, as you chose.", text: " The network guard isn't working on this machine.", button: "Change this" },
+        usage: { state: "Agents are stopped, as you chose", text: "You can change this in the runner settings.", pill: "Agents stopped", linkText: "Runner settings" },
       },
     },
   },
@@ -224,6 +235,7 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
         button: "Open the runner page",
         href: runnerPage,
         bar: { heading: "Your agents can't start yet.", text: " Boss Man can't confirm that agents can work safely on this machine.", button: "Open the runner page" },
+        usage: { state: "No agent can start yet", text: "Boss Man can't confirm that agents can work safely on this machine.", pill: "Can't start yet", linkText: "Runner settings" },
       },
     },
   },
@@ -363,7 +375,10 @@ function resolved(hold: Pick<StartHold, "code" | "variant">): Words {
   return v ? { ...base, ...v } : base;
 }
 
-function fill(template: string, hold: Pick<StartHold, "agentName" | "companyName" | "projectName" | "reason" | "until">, who?: string): string {
+type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing">;
+type HoldSourced = Pick<StartHold, "code" | "variant"> & HoldFields;
+
+function fill(template: string, hold: HoldFields, who?: string): string {
   const atStart = template.startsWith("{who}") || template.startsWith("{company}") || template.startsWith("{project}");
   const whoText = who ? (atStart ? who.charAt(0).toUpperCase() + who.slice(1) : who) : holdWho(hold.agentName, atStart);
   const company = hold.companyName?.trim() || "The company";
@@ -376,15 +391,15 @@ function fill(template: string, hold: Pick<StartHold, "agentName" | "companyName
     .replace(/\{until\}/g, hold.until ?? "");
 }
 
-export function startHoldShort(hold: Pick<StartHold, "code" | "variant" | "agentName" | "companyName" | "projectName" | "reason" | "until">): string {
+export function startHoldShort(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields): string {
   return fill(resolved(hold).short, hold);
 }
 
-export function startHoldFull(hold: Pick<StartHold, "code" | "variant" | "agentName" | "companyName" | "projectName" | "reason" | "until">, who?: string): string {
+export function startHoldFull(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, who?: string): string {
   return fill(resolved(hold).full, hold, who);
 }
 
-export function startHoldButton(hold: Pick<StartHold, "code" | "variant" | "agentName" | "agentId" | "ceoBlocked" | "workerOnly" | "companyName" | "projectName" | "reason" | "until">): string | null {
+export function startHoldButton(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields): string | null {
   const b = resolved(hold).button;
   if (!b) return null;
   return typeof b === "function" ? fill(b(hold as StartHold), hold) : fill(b, hold);
@@ -394,7 +409,7 @@ export function startHoldAction(hold: Pick<StartHold, "code" | "variant">): "res
   return resolved(hold).action;
 }
 
-export function startHoldHref(hold: Pick<StartHold, "code" | "variant" | "agentName" | "agentId" | "companyName" | "projectName" | "reason" | "until" | "cardId" | "ceoBlocked" | "workerOnly">, companyId: string): string | null {
+export function startHoldHref(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, companyId: string): string | null {
   const href = resolved(hold).href;
   return href ? href(hold as StartHold, { companyId }) : null;
 }
@@ -407,10 +422,33 @@ export function startHoldTone(hold: Pick<StartHold, "code" | "variant"> | StartH
 export const isActHold = (hold: Pick<StartHold, "code" | "variant"> | StartHoldCode): boolean => startHoldTone(hold) === "act";
 
 /** The red bar's words for one hold, or null when the bar says nothing for it (all work stopped has its own banner). */
-export function startHoldBar(hold: Pick<StartHold, "code" | "variant" | "agentName" | "agentId" | "companyName" | "projectName" | "reason" | "until" | "cardId" | "ceoBlocked" | "workerOnly">, companyId: string): { heading: string; text?: string; button?: string; href?: string; action?: "resume_company" } | null {
+export function startHoldBar(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, companyId: string): { heading: string; text?: string; button?: string; href?: string; action?: "resume_company" } | null {
   const w = resolved(hold);
   if (!w.bar) return null;
   return { heading: fill(w.bar.heading, hold), text: w.bar.text ? fill(w.bar.text, hold) : undefined, button: w.bar.button, href: w.href ? w.href(hold as StartHold, { companyId }) : undefined, action: w.bar.action };
+}
+
+/** The Dashboard Right now usage line for a hold that stops every agent, or null when section I gives none. */
+export function startHoldUsage(hold: StartHold, companyId: string): { state: string; text: string; pill: string; href: string; linkText: string } | null {
+  const w = resolved(hold);
+  const u = w.usage;
+  if (!u) return null;
+  const href = (u.href ?? w.href)?.(hold, { companyId });
+  const linkText = typeof u.linkText === "function" ? u.linkText(hold) : u.linkText;
+  if (!href || !linkText) return null;
+  return { state: fill(u.state, hold), text: fill(u.text, hold), pill: u.pill, href, linkText };
+}
+
+/** Soo's section J: what one company's Resume button says under itself when the request fails. */
+export function resumeFailWords(companyName: string | null | undefined, status: number, code?: string | null): string {
+  const raw = companyName?.trim();
+  const company = raw || "this company";
+  const Company = company.charAt(0).toUpperCase() + company.slice(1);
+  if (status === 0 || status === 502 || status === 503 || status === 504) return `Boss Man didn't answer, so ${company} may still be paused. Wait a few seconds, then press Resume again.`;
+  if (status === 401) return "You have been signed out. Sign in, then press Resume again.";
+  if (status === 409 && code === "in_progress") return `${Company} is being deleted right now, so it can't be resumed.`;
+  if (status === 404) return `${Company} no longer exists. Reload the page.`;
+  return `Something went wrong, so ${company} may still be paused. Wait a few seconds, then press Resume again.`;
 }
 
 export type StartPromiseBlock = { items?: Array<{ id: string }>; holds?: StartHold[]; noFunding?: string[]; ceoBlocked?: boolean; companyId?: string };
@@ -420,8 +458,8 @@ export function startPromise(input: { block: StartPromiseBlock | null; assigneeI
   const { block, assigneeId, assigneeName, companyName, mode } = input;
   const who = assigneeName === "CEO" ? "the CEO" : assigneeName;
   const capWho = who.charAt(0).toUpperCase() + who.slice(1);
-  const say = (they: string, plain: string) => (mode === "wizard" ? `Give it to ${assigneeName}. ${they}` : `${capWho} ${plain}`);
-  if (!block) return mode === "wizard" ? { text: `Give it to ${assigneeName}.` } : null;
+  const say = (they: string, plain: string) => (mode === "wizard" ? `Give it to ${who}. ${they}` : `${capWho} ${plain}`);
+  if (!block) return mode === "wizard" ? { text: `Give it to ${who}.` } : null;
   const holds = (block.holds ?? []).filter((h) => !h.agentId || h.agentId === assigneeId);
   const items = block.items ?? [];
   const legacy = !Array.isArray(block.holds);
@@ -448,5 +486,5 @@ export function startPromise(input: { block: StartPromiseBlock | null; assigneeI
   if (noAccount) return { text: say("They start once an account is connected.", "starts once an account is connected.") };
   if (noRunner) return { text: say("They start once the runner is connected.", "starts once the runner is connected.") };
   if (others.length) return { text: say("They start when they can; the task says what it is waiting for.", "starts when they can; the task says what it is waiting for.") };
-  return { text: mode === "wizard" ? `Give it to ${assigneeName} now. They start within a minute or so, if they are free.` : `${capWho} starts within a minute or so, if they are free.` };
+  return { text: mode === "wizard" ? `Give it to ${who} now. They start within a minute or so, if they are free.` : `${capWho} starts within a minute or so, if they are free.` };
 }

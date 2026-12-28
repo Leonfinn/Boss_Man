@@ -153,7 +153,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants, accountDeps) })));
       const blocked = accounts.filter(({ account }) => !account.ok);
       const runnerMissing = !runner || !deps.isConnected(runner.id);
-      const someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
+      let someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
       const shown = blocked.find(({ agent }) => agent.id === ceo?.id) ?? blocked[0];
       if (shown) items.push({ id: "claude", label: shown.account.label ?? "an account to run on", reason: shown.account.reason ?? "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
@@ -169,6 +169,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (runnerMissing) holds.push({ code: "runner", companyName: c.name });
       const gate = await companyGateHolds(db, companyId, { isConnected: deps.isConnected, requireProof: !!deps.requireRunnerProof, now: deps.now?.() ?? new Date() });
       holds.push(...gate.holds);
+      // BOS-5074: a company-wide hold (fence, guard, safety check, pause, update) stops every agent, so no agent can start.
+      if (gate.holds.some((h) => !h.agentId)) someCanStart = false;
       return {
         items,
         noFunding: blocked.map(({ agent }) => agent.id),
