@@ -73,12 +73,15 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   scratch: "a card dedupe key, not a setting (BOS-4051)",
   "opencode-db-cap": "a card dedupe key, not a setting",
   "opencode-prune-fail": "a card dedupe key, not a setting",
+  "opencode-total-over": "a card dedupe key, not a setting (BOS-4776)",
   "queue-growing": "a stuck-work ledger expectation key, not a setting",
   "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
   "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
   "ci-branch-sweep": "a card dedupe key for the leftover CI branch sweep alert, not a setting (BOS-4308)",
   "runner-events-size-over": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
   "runner-events-size-trimmed": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
+  "chatgpt-signin": "a card dedupe key for the ChatGPT sign-in lapsed alert, not a setting (BOS-4885); the sign-in itself stays on the runner",
+  "company-lesson-replace": "a card dedupe key for replacing a company-wide lesson when the cap is full, not a setting (BOS-3462)",
 };
 
 /**

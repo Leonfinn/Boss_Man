@@ -103,22 +103,22 @@ echo "$cfg" | jq -e '(.services.proxy.ports | length) == 2 and (.services.proxy.
 # runner and guard images must not be in the launcher's environment list (the updater sets them from the release).
 fd="$(echo "$cfg" | jq -r '.services.updater.environment | [.UPDATER_FIRST_SERVER_DIGEST, .UPDATER_FIRST_LAUNCHER_DIGEST, .UPDATER_FIRST_RUNNER_DIGEST, .UPDATER_FIRST_NETGUARD_DIGEST] | unique | join(" ")')"
 [ "$fd" = "$D" ] && ok "the updater's first-start digests are the images.env digests" || bad "first-start digests: $fd"
-echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -Eq '^BOSSMAN_(RUNNER|NETGUARD)_IMAGE=' && bad "UPDATER_LAUNCHER_ENV sets a runner or guard image" || ok "the launcher's runner and guard images come from the release, not the environment list"
-echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_MOUNTS' | grep -q ':/run/release:ro$' && ok "the launcher sees release-current read-only" || bad "launcher release mount"
-echo "$cfg" | jq -r '.services.updater.environment.UPDATER_SELF_MOUNTS' | grep -q 'launcher-key:/run/launcher:ro$' && ok "the next updater keeps the launcher key (read-only)" || bad "self mounts miss the launcher key"
+echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -E '^BOSSMAN_(RUNNER|NETGUARD)_IMAGE=' >/dev/null && bad "UPDATER_LAUNCHER_ENV sets a runner or guard image" || ok "the launcher's runner and guard images come from the release, not the environment list"
+echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_MOUNTS' | grep ':/run/release:ro$' >/dev/null && ok "the launcher sees release-current read-only" || bad "launcher release mount"
+echo "$cfg" | jq -r '.services.updater.environment.UPDATER_SELF_MOUNTS' | grep 'launcher-key:/run/launcher:ro$' >/dev/null && ok "the next updater keeps the launcher key (read-only)" || bad "self mounts miss the launcher key"
 # BOS-2804: the updater and everything it makes are named after the compose project, so two installs on one Docker host never share a
 # container name. The default project keeps the same rule (boss-man-updater), not a bare name.
 echo "$cfg" | jq -e '.services.updater.container_name == "boss-man-updater" and .services.updater.environment.UPDATER_NAME_PROJECT == "boss-man" and .services.updater.environment.UPDATER_SELF_NAME == "boss-man-updater"' >/dev/null && ok "the default project names the updater boss-man-updater and tells the updater its project" || bad "updater name under the default project"
 cfg2="$(COMPOSE_PROJECT_NAME=acme docker compose --env-file "$T/images.env" -f docker-compose.images.yml config --format json)"
 echo "$cfg2" | jq -e '.services.updater.container_name == "acme-updater" and .services.updater.environment.UPDATER_NAME_PROJECT == "acme" and .services.updater.environment.UPDATER_SELF_NAME == "acme-updater"' >/dev/null && ok "another project names the updater acme-updater" || bad "updater name under project acme"
-echo "$cfg2" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -q '^BOSSMAN_RUNNER_NETWORK=acme_default$' && ok "runners join the project's own network by default" || bad "runner network under project acme"
-echo "$cfg2" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -Eq '^BOSSMAN_CLAUDE_PACK_VOLUME=' && bad "UPDATER_LAUNCHER_ENV sets the pack volume (the updater sets it)" || ok "the pack volume is the updater's to set"
+echo "$cfg2" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep '^BOSSMAN_RUNNER_NETWORK=acme_default$' >/dev/null && ok "runners join the project's own network by default" || bad "runner network under project acme"
+echo "$cfg2" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -E '^BOSSMAN_CLAUDE_PACK_VOLUME=' >/dev/null && bad "UPDATER_LAUNCHER_ENV sets the pack volume (the updater sets it)" || ok "the pack volume is the updater's to set"
 # No host tools in the compose file's own steps (comments excluded).
-if grep -v '^[[:space:]]*#' docker-compose.images.yml | grep -Eq '\b(openssl|sudo|chown|stat -c)\b'; then bad "compose file uses host tools"; else ok "no host openssl, chown, stat or sudo"; fi
+if grep -v '^[[:space:]]*#' docker-compose.images.yml | grep -E '\b(openssl|sudo|chown|stat -c)\b' >/dev/null; then bad "compose file uses host tools"; else ok "no host openssl, chown, stat or sudo"; fi
 # BOS-2817: the image install runs its own daily backup (the server's "backup overdue" card needs it), into the backups volume, and writes
 # the settings rows the server reads. The loop is inline: the install has no scripts folder.
 echo "$cfg" | jq -e '.services.backup.volumes | map(.source) | contains(["backups"])' >/dev/null && ok "the backup service writes to the backups volume" || bad "backup service volume"
-echo "$cfg" | jq -r '.services.backup.command[0]' | grep -q 'daily_backup_last' && ok "the backup service records daily_backup_last" || bad "backup service does not record daily_backup_last"
+echo "$cfg" | jq -r '.services.backup.command[0]' | grep 'daily_backup_last' >/dev/null && ok "the backup service records daily_backup_last" || bad "backup service does not record daily_backup_last"
 echo "$cfg" | jq -r '.services.backup.command[0]' | sed 's/\$\$/$/g' | bash -n && ok "the backup loop is valid shell" || bad "backup loop has a shell syntax error"
 # BOS-3794: when the dump fails, the failure row says what to check and that Boss Man tries again in 15 minutes (the same words as
 # scripts/daily-backup.sh). Run the real loop once with a pg_dump that fails, a psql that logs the SQL, and a sleep that ends the
@@ -147,7 +147,7 @@ for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install
   [ -f "$guide" ] || { bad "$guide is missing"; continue; }
   prev=0; order_ok=1
   for c in "${guide_cmds[@]}"; do
-    n="$(grep -nF -- "$c" "$guide" | head -1 | cut -d: -f1)"
+    n="$(grep -nF -m 1 -- "$c" "$guide" | cut -d: -f1)"
     { [ -n "$n" ] && [ "$n" -gt "$prev" ]; } && prev="$n" || { order_ok=0; echo "$guide: step missing or out of order: $c"; }
   done
   [ "$order_ok" = 1 ] && ok "$guide removes this install's containers, runners and guards by the install label, then lists unlabelled ones, then down -v, then the pack volume" || bad "$guide: the removal steps are missing or out of order"
@@ -157,7 +157,7 @@ for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install
   # BOS-2851: the "remove from a host that runs only this install" caveat is gone; another install on the host is untouched.
   if grep -qF 'runs only this install' "$guide" || grep -qF 'runs just this install' "$guide"; then bad "$guide still says to remove only from a host that runs only this install"; else ok "$guide drops the 'runs only this install' caveat"; fi
 done
-echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -q '^BOSSMAN_INSTALL_LABEL=com.bossman.install=' && ok "the launcher gets the install label to stamp on runners, guards and the pack volume" || bad "UPDATER_LAUNCHER_ENV lacks BOSSMAN_INSTALL_LABEL"
+echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep '^BOSSMAN_INSTALL_LABEL=com.bossman.install=' >/dev/null && ok "the launcher gets the install label to stamp on runners, guards and the pack volume" || bad "UPDATER_LAUNCHER_ENV lacks BOSSMAN_INSTALL_LABEL"
 # BOS-2788: docker-compose.images.yml is not a default Compose file name, so every guide step that runs compose with images.env must
 # pass -f docker-compose.images.yml, as this test does. Both guides are read; a step with --env-file images.env and no -f fails.
 # BOS-3067: the website's image-install commands are in the shared blocks (every host page is built from them).
@@ -245,7 +245,7 @@ c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backu
 # the no-Docker half too, so a guide edit that drops or rewords it fails the merge check and not only the real half below. It must be the
 # one command naming db, backup and proxy (never the updater, which a bare "up -d" could start again from an older image).
 log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
-[ "$(printf '%s\n' "$log_cmds" | grep -c .)" = 1 ] && printf '%s\n' "$log_cmds" | grep -qE '^docker compose --env-file images\.env -f docker-compose\.images\.yml up -d db backup proxy$' \
+[ "$(printf '%s\n' "$log_cmds" | grep -c .)" = 1 ] && grep -qE '^docker compose --env-file images\.env -f docker-compose\.images\.yml up -d db backup proxy$' <<<"$log_cmds" \
   && ok "the guide's container log limit section has one command: up -d db backup proxy" \
   || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
 
@@ -434,9 +434,9 @@ names="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.Names
 for want in "${P}-updater" "$NL" "${P}-server-blue"; do case " $names" in *" $want "*) ok "$want exists and carries the install's label" ;; *) bad "$want is missing or has no install label (found: $names)" ;; esac; done
 # The pack volume is made only when a runner's pack installer first mounts it, so it is checked later, after a runner has started
 # (the "each install has its own pack volume" check below), not here.
-echo "$launcher_log" | grep -q 'dropped to uid 1000' && ok "the launcher dropped to uid 1000 with the socket's group" || bad "launcher privileges: $launcher_log"
-echo "$launcher_log" | grep -q '"msg":"data folder"' && ok "the launcher found its data volume on the host" || bad "launcher data folder"
-echo "$launcher_log" | grep -q 'launcher listening' && ok "the launcher is up and can reach Docker" || bad "launcher not listening"
+grep -q 'dropped to uid 1000' <<<"$launcher_log" && ok "the launcher dropped to uid 1000 with the socket's group" || bad "launcher privileges: $launcher_log"
+grep -q '"msg":"data folder"' <<<"$launcher_log" && ok "the launcher found its data volume on the host" || bad "launcher data folder"
+grep -q 'launcher listening' <<<"$launcher_log" && ok "the launcher is up and can reach Docker" || bad "launcher not listening"
 
 # Ask the launcher, from inside its container, to start a runner from the published runner image (it will not get a real token, so it cannot connect; starting is the point).
 tok="bmr_$(printf 'x%.0s' {1..43})"
@@ -446,7 +446,7 @@ fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.re
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out="$(call PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the launcher started a runner from the published image" || bad "runner start: $out"
 # BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
-find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | head -n1; }
+find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | awk 'NR==1'; }
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
@@ -662,7 +662,7 @@ ok "restore drill: the backup service made a fresh daily backup of them"
 drill_run "keys archive" "$T/install" "$P" "$(printf '%s' "$c_keys" | sed "s/boss-man_/${P}_/g")" || exit 1
 [ "$(stat -c %a "$T/install/boss-man-keys.tgz")" = 600 ] && ok "restore drill: the keys archive is readable only by its owner (mode 600)" || bad "restore drill: keys archive mode is $(stat -c %a "$T/install/boss-man-keys.tgz")"
 keys_list="$(tar tzf "$T/install/boss-man-keys.tgz")"
-{ echo "$keys_list" | grep -q 'config/master.key' && echo "$keys_list" | grep -q 'db-secret/db_password'; } && ok "restore drill: the keys archive holds the master key and the database password" || bad "restore drill: keys archive holds: $(echo "$keys_list" | tr '\n' ' ')"
+{ grep -q 'config/master.key' <<<"$keys_list" && grep -q 'db-secret/db_password' <<<"$keys_list"; } && ok "restore drill: the keys archive holds the master key and the database password" || bad "restore drill: keys archive holds: $(echo "$keys_list" | tr '\n' ' ')"
 drill_run "copy backups" "$T/install" "$P" "$c_cp" || exit 1
 bk_file="$(find "$T/install/boss-man-backups" -maxdepth 1 -name 'daily-*.sql.gz' | sort | tail -n1)"
 [ -n "$bk_file" ] && [ "$(gunzip -c "$bk_file" | grep -c restore_drill_marker)" -gt 0 ] && ok "restore drill: the copied backup holds the made-up rows ($(wc -c < "$bk_file") bytes)" || { bad "restore drill: the copied backup is missing or lacks the made-up rows ($bk_file)"; exit 1; }
@@ -704,7 +704,7 @@ ok "restore drill: the new database was ready to take the restore ${db_wait}s af
 load_t0=$SECONDS
 drill_run "restore 4 load the backup" "$T/restore" "$P3" "$c_load" || exit 1
 load_s=$((SECONDS - load_t0))
-[ "$(grep -c 'ERROR' "$T/drill-restore-4-load-the-backup.log")" = 0 ] && ok "restore drill: step 4 printed no error lines" || bad "restore drill: step 4 printed errors: $(grep 'ERROR' "$T/drill-restore-4-load-the-backup.log" | head -n 3 | tr '\n' ' ' | cut -c1-400)"
+[ "$(grep -c 'ERROR' "$T/drill-restore-4-load-the-backup.log")" = 0 ] && ok "restore drill: step 4 printed no error lines" || bad "restore drill: step 4 printed errors: $(grep -m 3 'ERROR' "$T/drill-restore-4-load-the-backup.log" | tr '\n' ' ' | cut -c1-400)"
 tables_after="$(psql_in dc3 "$count_tables" | tr -d '[:space:]')"
 marker_after="$(psql_in dc3 "$marker_sum" | tr -d '[:space:]')"
 { [ "$tables_after" = "$tables_before" ] && [ "$marker_after" = "$marker_before" ]; } && ok "restore drill: after step 4 the restored database has the same $tables_after tables and the same made-up rows" || bad "restore drill: after step 4 tables $tables_after (was $tables_before), made-up rows $marker_after (was $marker_before)"

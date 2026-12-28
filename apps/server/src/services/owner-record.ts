@@ -301,7 +301,8 @@ const ASK_TABLE: AskRow[] = [
     asks: (t) => /\b(?:repo\.probe|failing checks?|checks? (?:is |are )?(?:still )?fail(?:ing|ed)?|this host panel|(?:probe|check)\b[^.?\n]{0,40}\bfail(?:s|ed|ing)?)\b/i.test(t) && isQuestion(t),
     answer: (r) => {
       const h = r.host;
-      if (!h?.reportedAt) return [];
+      // BOS-4655: an image install has no host deployer (hostName is null); container-only readings must never answer host.checks.
+      if (!h?.reportedAt || !h.hostName) return [];
       const probe = h.facts["repo.probe"]?.value.trim();
       const bad = failingChecks(h.facts);
       const value = `${probe ? `repo.probe = ${probe}` : "repo.probe not reported"}; ${bad.length ? `failing: ${bad.map((k) => `${k} = ${h.facts[k]!.value.trim()}`).join(", ")}` : "no failing check"} (host report at ${utc(h.reportedAt)})`;

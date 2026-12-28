@@ -15,11 +15,12 @@
 # table anywhere else fails (packages/shared/test/stage-words-guard.test.ts).
 # BOS-4539 adds commands-gate: the website's publish gate over the real README, install guides and built pages, whose ratchet fails
 # "stale" the day a guide fixes a recorded placeholder (BOS-4209 bounced at the merge check on it). About 3 s.
-# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|test-clock|totals-cards|live-signal|commands-gate|stage-words>
+# BOS-4836 adds pipefail-pipe: no shell test (*.test.sh) with pipefail pipes into grep -q, grep -m or head (SIGPIPE 141 flakes).
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|test-clock|totals-cards|live-signal|commands-gate|pipefail-pipe|stage-words>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts test-clock totals-cards live-signal commands-gate stage-words"
+guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts test-clock totals-cards live-signal commands-gate pipefail-pipe stage-words"
 guard="${1:-}"
 if [ "$guard" = all ]; then
   # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
@@ -49,6 +50,7 @@ case "$guard" in
   live-signal) pkg=@boss-man/web file=test/live-signal-guard.test.ts ;;
   stage-words) pkg=@boss-man/shared file=test/stage-words-guard.test.ts ;;
   commands-gate) pkg=@boss-man/site file=test/commands-gate.test.ts ;;
+  pipefail-pipe) pkg="" file="" ;;
   *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
 rc=0
@@ -56,6 +58,8 @@ if [ "$guard" = test-lines ]; then
   node scripts/check-test-lines.mjs || rc=$?
 elif [ "$guard" = test-clock ]; then
   node scripts/check-test-clock.mjs || rc=$?
+elif [ "$guard" = pipefail-pipe ]; then
+  node scripts/check-pipefail-pipe.mjs || rc=$?
 elif [ -n "$filter" ]; then
   pnpm --filter "$pkg" exec vitest run "$file" -t "$filter" || rc=$?
 else
@@ -130,5 +134,9 @@ case "$guard" in
     echo "guard: a copyable command in README.md, a docs/ install guide or a site guide fails the publish gate (BOS-4138), or a recorded" >&2
     echo "       pending placeholder is stale. A stale entry: delete its line from RECORDED_PLACEHOLDERS in apps/site/scripts/commands.mjs." >&2
     echo "       A placeholder or dead address in a command: write the command so it works exactly as pasted (docs/35-install-from-images.md)." >&2 ;;
+  pipefail-pipe)
+    echo "guard: a shell test (*.test.sh) with pipefail pipes into grep -q, grep -m or head (BOS-4836), which causes random 141 (SIGPIPE) failures." >&2
+    echo "       Use \`grep -q ... <<<\"\$var\"\` for a variable, \`producer | grep ... >/dev/null\` (no -q) for a piped producer, or" >&2
+    echo "       \`grep -m 1 ... \"\$file\"\` / \`find ... -print -quit\` / \`awk 'NR==1'\` for a first match." >&2 ;;
 esac
 exit "$rc"

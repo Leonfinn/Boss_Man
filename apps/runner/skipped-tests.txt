@@ -19,6 +19,11 @@ test/models-probe.test.ts | needs the real Claude adapter binary
 test/opencode.test.ts | needs OPENCODE_BIN pointing at a real OpenCode binary
 test/plan-mode.test.ts | needs the Claude adapter binary
 test/project-config-opencode.test.ts | the real-OpenCode block needs an OpenCode binary; the rest runs everywhere
+test/protected-files.test.ts | the fenced reset needs the Landlock sandbox; the real Claude session needs the Claude adapter binary and CLAUDE_CODE_EXECUTABLE (the canary run on every new runner image covers the same lock)
+test/protected-files-broken.test.ts | needs the Landlock sandbox for the fenced rows; the unfenced rows always run
+test/protected-files-real.test.ts | needs real Claude Code and real Codex (the runner image has both); the same plants are checked without them in protected-files-reset.test.ts
+test/set-aside.test.ts | needs the Landlock sandbox for the fenced rows; the unfenced rows always run
+test/protected-files-reset.test.ts | needs the Landlock sandbox for the fenced rows; the unfenced rows always run
 test/resume-spike.test.ts | opt-in spike, runs only with RUN_SPIKES=1
 test/review-concurrent.test.ts | needs the Landlock sandbox
 test/review-deps.test.ts | needs the Landlock sandbox

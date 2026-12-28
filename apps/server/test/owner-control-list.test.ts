@@ -151,6 +151,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/Notifications.tsx": "Notifications",
   // The "Other places to send alerts" card on the Notifications page (BOS-2199).
   "components/AlertDestinations.tsx": "Notifications",
+  // Signing in with ChatGPT, on an OpenAI subscription's card (BOS-4885).
+  "components/ChatgptAccount.tsx": "Funding",
   "pages/Plan.tsx": "Plan",
   // The Search page (BOS-2378); its first field is the Open tickets only tick box (BOS-2477).
   "pages/Search.tsx": "Search",
@@ -186,6 +188,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/ServerCompany.tsx": "Server and runner",
   "pages/settings/Tools.tsx": "Tools and deploys",
   "pages/settings/Transfer.tsx": "Import and export",
+  "pages/settings/DeleteCompany.tsx": "Delete a company",
   "pages/settings/Account.tsx": "Account",
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
@@ -236,6 +239,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>EmailSetting": "Server and runner",
   "pages/Settings.tsx>ImportCompany": "Import and export",
   "pages/Settings.tsx>ExportCompany": "Import and export",
+  "pages/Settings.tsx>DeleteCompany": "Delete a company",
   "pages/Settings.tsx>Account": "Account",
   "pages/Settings.tsx>NotificationSettings": "Notifications",
   "pages/Settings.tsx>ToolServers": "Tools and deploys",

@@ -80,11 +80,11 @@ export function whoUsedItBreakdown(w: WhoUsedItInput, by: "agents" | "projects")
  * server with no who-used-it figures) the rows are their own total.
  */
 export function byCompanyBreakdown(
-  rows: Array<{ companyId: string; name: string; tokens: { total: number }; costMicros: number }>,
+  rows: Array<{ companyId: string | null; name: string; tokens: { total: number }; costMicros: number }>,
   subscription: boolean,
   who: Pick<WhoUsedItInput, "totalTokens" | "totalMicros" | "bossCalls"> | null | undefined,
 ): Breakdown {
-  const parts: BreakdownPart[] = rows.map((r) => ({ key: r.companyId, label: r.name, value: subscription ? r.tokens.total : r.costMicros }));
+  const parts: BreakdownPart[] = rows.map((r) => ({ key: r.companyId ?? "deleted", label: r.name, value: subscription ? r.tokens.total : r.costMicros }));
   if (subscription) {
     const boss = (who?.bossCalls ?? []).reduce((n, r) => n + r.tokens.total, 0);
     if (boss) parts.push({ key: "bossCalls", label: "Boss Man itself", value: boss });
