@@ -1,4 +1,4 @@
-import { commandRisks, matchesDestructive, PUSHING, type Risk } from "./destructive.js";
+import { commandRisks, hasReadablePush, hasSecretPathOrVar, matchesDestructive, PUSHING, type Risk } from "./destructive.js";
 import { removesReservedTmpEntry } from "./explain.js";
 import { shellWritesProtectedFile } from "./protected-files.js";
 
@@ -34,7 +34,8 @@ export function isUnreadableOnly(command: string | string[], known?: Risk[]): bo
   if (!joined) return false;
   const risks = known ?? commandRisks(command);
   if (risks.length === 0 || !risks.every(isUnreadableRisk)) return false;
-  if (matchesDestructive(joined) || PUSHING_RE.test(joined)) return false;
+  if (matchesDestructive(joined) || PUSHING_RE.test(joined) || hasReadablePush(joined)) return false;
+  if (hasSecretPathOrVar(joined)) return false;
   if (shellWritesProtectedFile(command) || removesReservedTmpEntry(joined)) return false;
   return true;
 }
