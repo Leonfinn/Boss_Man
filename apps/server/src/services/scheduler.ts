@@ -3099,7 +3099,7 @@ export function schedulerService(
           : [],
       );
       // The runner's agy and ChatGPT sign-in states (BOS-3379, BOS-4886) come with it, so wakes read no runner row of their own.
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId, sandbox: runners.sandbox }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -3273,18 +3273,17 @@ export function schedulerService(
             if (runner && !deps.runners.can(runner.id, CHATGPT_PLAN_AUTH_FEATURE)) return fail(CHATGPT_PLAN_OLD_RUNNER, null);
             const mine = runner?.chatgptSourceId === source.id ? runner.chatgpt : null;
             if (mine?.state !== "signed_in") {
-              const fenceOff = passCompanies.get(w.companyId)?.fenceMode === "off";
+              const noPaidKey = "Boss Man won't switch to a paid key by itself.";
+              // A machine that can't fence agents is refused a sign-in, so neither signing in nor turning the fence on helps: this goes first.
+              if (runner?.sandbox?.level === "unavailable") {
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} can't be used on this company's runner, because its computer can't fence agents. Settings → Permissions says what the fence needs. ${noPaidKey}`, null);
+              }
+              const fenceFirst = passCompanies.get(w.companyId)?.fenceMode === "off" ? "Turn the agent fence on in Settings → Permissions, then sign in" : "Sign in";
               if (mine?.state === "sign_in_again") {
                 const why = chatgptWords(mine);
-                const next = fenceOff
-                  ? "Turn the agent fence on in Settings → Permissions, then sign in again under Settings → Funding"
-                  : "Sign in again under Settings → Funding";
-                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner${why ? ` (${why})` : ""}. ${next} (Boss Man won't switch to a paid key by itself).`, null);
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner. ${why ? `${why} ` : ""}${fenceFirst} again under Settings → Funding. ${noPaidKey}`, null);
               }
-              const next = fenceOff
-                ? "Turn the agent fence on in Settings → Permissions, then sign in under Settings → Funding"
-                : "Sign in under Settings → Funding";
-              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner yet. ${next} (Boss Man won't switch to a paid key by itself).`, null);
+              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner yet. ${fenceFirst} under Settings → Funding. ${noPaidKey}`, null);
             }
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so a run on an infinite model never waits for the

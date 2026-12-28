@@ -190,7 +190,7 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
         {s.noInstall ? (
           <>
             <li>
-              Press <strong>{buttonLabel}</strong> below to create your {o.name} account{hasOther ? "" : " and point the CEO at it"}.
+              Press <strong>{buttonLabel}</strong> below to add your {o.name} to Boss Man{hasOther ? "" : " and have it pay for the CEO"}.
             </li>
             <li>
               Open <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>, open your {o.name} account, {s.site}.
@@ -233,7 +233,7 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
         {hasOther
           ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
-          : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}
+          : `This sets your ${o.name} to pay for the CEO. The CEO can start once you have signed in (step 2).`}
       </p>
       {act.view}
     </>

@@ -456,6 +456,41 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     expect(c.starts()[0]).toMatchObject({ agentId: dev, fundingSourceId: c.plan.id, planAuth: "chatgpt" });
   }, 30_000);
 
+  it("criterion 4: on a machine that can't fence agents, the held work never says to sign in or turn the fence on", async () => {
+    const c = (ctx = await setup());
+    const dev = await c.makeAgent("Plan Dev", c.plan.id);
+    await c.db.delete(wakes);
+    const [w] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, reason: "assigned", note: "Work on feature" }).returning();
+    const held = async (state: "signed_out" | "sign_in_again", level: "unavailable" | "full" | null, fenceMode: "off" | "watch") => {
+      await c.setSignin(state);
+      const sandbox = level ? { landlockAbi: level === "full" ? 5 : 0, errno: null, level, missing: [], userns: false, probe: null } : null;
+      await c.db.update(runners).set({ sandbox }).where(eq(runners.id, c.runnerId));
+      await c.db.update(companies).set({ fenceMode, fenceModeChosenAt: new Date() }).where(eq(companies.id, c.company.id));
+      await c.scheduler.tick();
+      expect(c.starts()).toEqual([]);
+      const reason = (await c.db.select().from(wakes).where(eq(wakes.id, w!.id)))[0]!.statusReason!;
+      expect(reason).not.toContain(".)");
+      return reason;
+    };
+
+    for (const state of ["signed_out", "sign_in_again"] as const) {
+      // With the fence chosen off, only the ChatGPT hold stops the work; with it on, the company-wide fence hold speaks first.
+      const chosenOff = await held(state, "unavailable", "off");
+      expect(chosenOff.startsWith(CHATGPT_SIGNIN_NEEDED)).toBe(true);
+      for (const reason of [chosenOff, await held(state, "unavailable", "watch")]) {
+        expect(reason).toContain("can't fence agents");
+        expect(reason).not.toMatch(/sign in|turn the agent fence on/i);
+      }
+      // A fence that works, or a runner that hasn't reported one, keeps the advice that does work there.
+      for (const level of ["full", null] as const) {
+        expect(await held(state, level, "off")).toMatch(/Turn the agent fence on in Settings → Permissions, then sign in/);
+        const on = await held(state, level, "watch");
+        expect(on).toMatch(/\. Sign in (again )?under Settings → Funding\./);
+        expect(on).not.toContain("fence");
+      }
+    }
+  }, 30_000);
+
   it("criterion 4: a usage limit pauses work in plain words and never falls back to the OpenAI API key", async () => {
     const c = (ctx = await setup());
     await c.setSignin("signed_in");

@@ -749,7 +749,10 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     fireEvent.click(await screen.findByText("ChatGPT plan"));
     const chatgptDetail = screen.getByTestId("setup-connect-row-chatgpt-plan").querySelector(".connect-detail")!;
     const chatgptItems = Array.from(chatgptDetail.querySelectorAll("ol li")).map((li) => li.textContent!);
-    expect(chatgptItems[0]).toContain("Pay for the CEO with ChatGPT plan");
+    // Not "create your account" (that reads as opening one with OpenAI), nor "step is done" before the owner has signed in.
+    expect(chatgptItems[0]).toBe("Press Pay for the CEO with ChatGPT plan below to add your ChatGPT plan to Boss Man and have it pay for the CEO.");
+    expect(chatgptDetail.textContent).toContain("This sets your ChatGPT plan to pay for the CEO. The CEO can start once you have signed in (step 2).");
+    expect(chatgptDetail.textContent).not.toContain("step is done");
     expect(chatgptItems[1]).toContain("Settings → Funding");
     expect(chatgptItems[1]).toContain("Continue with ChatGPT");
     expect(chatgptDetail.querySelector('a[href="#/settings/c1/funding"]')).toBeTruthy();
