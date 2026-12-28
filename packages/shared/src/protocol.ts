@@ -814,12 +814,16 @@ export const SCRATCH_TOTAL_CEILING_BYTES = 30 * 1024 ** 3;
  * the answer a minute longer than both.
  */
 export const VERIFY_TIMEOUT_MS = 60 * 60_000;
-export const VERIFY_QUEUE_MAX_MS = 90 * 60_000;
+/** Default stuck-queue limit in scripts/check-slot.sh (CHECK_ALL_STUCK_AFTER): 2 h, longer than a healthy full check's 90-minute limit (BOS-4902). */
+export const CHECK_ALL_STUCK_AFTER_SEC = 2 * 60 * 60;
 /**
  * VERIFY_QUEUE_MAX_MS is a no-progress limit (BOS-370): the runner restarts it every time the check's place in the queue
- * changes, so a long queue that keeps moving never trips it; scripts/check-all.sh gives up sooner (an hour) on its own.
- * The server's wait is only a ceiling for a queue that moves for a very long time.
+ * changes, so a long queue that keeps moving never trips it; scripts/check-all.sh gives up sooner (CHECK_ALL_STUCK_AFTER,
+ * default 2 h) on its own. It must stay strictly below this limit (BOS-4902), so the script prints its exit-75 slot
+ * timeout before the runner kills the job with timedOut=true. The server's wait is only a ceiling for a queue that moves
+ * for a very long time.
  */
+export const VERIFY_QUEUE_MAX_MS = 150 * 60_000;
 export const VERIFY_QUEUE_CEILING_MS = 24 * 60 * 60_000;
 export const VERIFY_ASK_TIMEOUT_MS = VERIFY_QUEUE_CEILING_MS + VERIFY_TIMEOUT_MS + 60_000;
 /** What scripts/check-all.sh prints while it waits for a slot, and when it gets one; the runner starts the run clock (VERIFY_TIMEOUT_MS) at the second, never earlier. */
