@@ -29,7 +29,11 @@ import {
   readbackFor,
   type ProviderUsage,
   windowBounds,
+  agyGroupLabel,
+  agyRealResetDate,
   agyWindowKey,
+  antigravityModelGroup,
+  compareAgyWindowKeys,
   type BudgetWindow,
   type QuotaSample,
   type SyntheticQuota,
@@ -483,7 +487,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const since = new Date(at.getTime() - 7 * 86_400_000);
     const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, since)));
     const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(and(eq(runs.fundingSourceId, source.id), gte(runs.endedAt, since)));
-    const users = [...new Set([...booked, ...ran].map((r) => r.id))];
+    const users = [...new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null))];
     if (!users.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
     const userSet = new Set(users);
     const grants = (knownGrants ?? (await grantsForEnv(envName))).filter((g) => g.envName === envName && !g.deployTargetId && userSet.has(g.companyId));
@@ -497,6 +501,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     if (!deps.reveal) return null;
     const found = await providerSecret(source, now());
     return "secretId" in found ? deps.reveal(found.secretId) : null;
+  }
+
+  /** Every company that ever used this source, skipping kept cost rows whose company has gone (BOS-3869). */
+  async function companiesThatUsed(sourceId: string): Promise<Set<string>> {
+    const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(eq(costEvents.fundingSourceId, sourceId));
+    const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(eq(runs.fundingSourceId, sourceId));
+    return new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null));
   }
 
   /**
@@ -518,19 +529,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     return id ? deps.reveal(id) : null;
   }
 
-  /** Every company whose runs or cost events ever used this source, without the 7-day usage window. */
-  async function companiesThatUsed(sourceId: string): Promise<Set<string>> {
-    const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(eq(costEvents.fundingSourceId, sourceId));
-    const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(eq(runs.fundingSourceId, sourceId));
-    return new Set([...booked, ...ran].map((r) => r.id));
-  }
-
   /**
    * The distinct company-wide secret ids a no-key source's provider key can come from, for a before/after comparison.
    * Synthetic resolves globally across all grants under its env name; Ollama and OpenRouter resolve only from
-   * companies that ever used the source (BOS-4729 review). Comparing these sets detects real key changes even when a
-   * source has no single resolved key, while a same-key second-company, deploy-target or unrelated-company change leaves
-   * the set unchanged (and keeps the source's history and hold).
+   * companies that ever used the source (BOS-4729 review; BOS-3869). Comparing these sets detects real key changes even
+   * when a source has no single resolved key, while a same-key second-company, deploy-target or unrelated-company change
+   * leaves the set unchanged (and keeps the source's history and hold).
    */
   async function resolvedKeyIds(source: FundingRow, grants: ProviderGrant[], users?: Set<string>): Promise<Set<string>> {
     if (source.secretId) return new Set([source.secretId]);
@@ -1144,7 +1148,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       .from(quotaSamples)
       .where(eq(quotaSamples.fundingSourceId, source.id))
       .orderBy(quotaSamples.window, desc(quotaSamples.observedAt));
-    return source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows, now);
+    const current = source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows, now);
+    return source.provider === "google" ? [...current].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : current;
   }
 
   /**
@@ -1359,6 +1364,53 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return changed;
     },
 
+    /**
+     * BOS-3869: a deleted company's secret grants went with it (cascade), and its runs and cost rows too. A no-key
+     * source that read its provider key from those grants must forget the old account's readings and hold whenever
+     * the set of keys it can read changes. The deleted company counts as a user before the delete only for the sources
+     * it really used (recorded before the delete removed its runs and cleared its cost rows' company), and kept cost
+     * rows with no company are ignored. Synthetic resolves from every company's grant, not only its users; two
+     * different keys are ambiguous (no cached reading could have come from either), so an unrelated company's key
+     * counts there only when it was the single key in effect.
+     * BOS-4729: the clear uses the same whole-account cleanup as any key change (recorded account change time and
+     * revision bump), so late run events and refreshes from the old account cannot write it back.
+     */
+    async companyGrantsRemoved(change: {
+      companyId: string;
+      grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId?: string | null }>;
+      usedSourceIds: string[];
+    }) {
+      const removed = change.grants.filter((g) => g.companyId === change.companyId && !g.deployTargetId);
+      const usedSources = new Set(change.usedSourceIds);
+      const envNames = new Set(removed.map((g) => g.envName));
+      const providers = Object.entries(PROVIDER_KEY_ENV)
+        .filter(([, env]) => envNames.has(env))
+        .map(([provider]) => provider) as FundingRow["provider"][];
+      const changed: string[] = [];
+      for (const provider of providers) {
+        const envName = PROVIDER_KEY_ENV[provider]!;
+        const current = await grantsForEnv(envName);
+        const gone: ProviderGrant[] = removed.filter((g) => g.envName === envName).map((g) => ({ secretId: g.secretId, companyId: g.companyId, envName, deployTargetId: null }));
+        const before = [...current, ...gone];
+        const rows = await db.select().from(fundingSources).where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
+        for (const source of rows) {
+          const used = usedSources.has(source.id);
+          const afterUsers = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
+          const beforeUsers = afterUsers ? new Set([...afterUsers, ...(used ? [change.companyId] : [])]) : undefined;
+          const beforeKeys = await resolvedKeyIds(source, before, beforeUsers);
+          const afterKeys = await resolvedKeyIds(source, current, afterUsers);
+          if (sameKeyIds(beforeKeys, afterKeys)) continue;
+          if (source.provider === "synthetic" && !used && beforeKeys.size !== 1) continue;
+          changed.push(source.id);
+          bumpReadings(source.id);
+          const changedAt = now();
+          await db.transaction(async (tx) => clearAccountReadings(source.id, tx, changedAt));
+          bumpReadings(source.id);
+        }
+      }
+      return changed;
+    },
+
     async list() {
       return db.select().from(fundingSources).orderBy(fundingSources.name);
     },
@@ -1381,7 +1433,14 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // The window names the latest report includes, so the owner can switch each one on or off (BOS-227). A limit
       // the account stopped reporting leaves the list; its saved on/off choice stays in quotaDisabledWindows (BOS-1916).
       // Synthetic keeps every name it has fed in, as before.
-      const windowsSeen = source.kind !== "subscription" ? [] : source.provider === "synthetic" ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort() : quota.map((q) => q.window).sort();
+      const windowsSeen =
+        source.kind !== "subscription"
+          ? []
+          : source.provider === "synthetic"
+            ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort()
+            : source.provider === "google"
+              ? quota.map((q) => q.window).sort(compareAgyWindowKeys)
+              : quota.map((q) => q.window).sort();
       const low = await this.opencodeLowSince(id, now, 7, timeZone);
       const shares = await sharesOf(source);
       const week = source.kind === "subscription" ? await weekByCompany(source, now) : { weekly: [], meters: [] };
@@ -1402,6 +1461,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** A provider that reports this cycle's balance (Ollama Cloud, BOS-4260); null for other providers, no key, or no reading. */
         providerAccount: await providerAccount(source),
         daily: await this.daily(id, now, timeZone),
+        /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+        ...(source.provider === "google" ? { byGroup: await this.byGroup(id, now, 7, timeZone) } : {}),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
@@ -1588,6 +1649,30 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         if (b) b.costMicros += m.costMicros;
       }
       return [...byDay.values()];
+    },
+
+    /**
+     * A Google subscription's last 7 days' runs and tokens split by Antigravity allowance group (BOS-4098),
+     * reading the same `usageWindow` and `servedBy` rule as the card's header and daily bars so totals agree.
+     */
+    async byGroup(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start;
+      const rows = await db
+        .select({ model: runs.model, runs: count(), ...runTokensExpr() })
+        .from(runs)
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)))
+        .groupBy(runs.model);
+      const grouped = new Map<string, { group: string; label: string; runs: number; tokens: TokenBreakdown }>();
+      for (const r of rows) {
+        const group = antigravityModelGroup(r.model) ?? "other";
+        const label = agyGroupLabel(group);
+        const cur = grouped.get(group) ?? { group, label, runs: 0, tokens: ZERO_TOKENS() };
+        cur.runs += Number(r.runs ?? 0);
+        addTokens(cur.tokens, tokensFromRow(r));
+        grouped.set(group, cur);
+      }
+      const order = (g: string) => (g === "gemini" ? 0 : g === "partner" ? 1 : 2);
+      return [...grouped.values()].sort((a, b) => order(a.group) - order(b.group) || a.group.localeCompare(b.group));
     },
 
     /**
@@ -1853,7 +1938,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           provider: "google",
           window: agyWindowKey(w),
           utilization: Math.min(Math.max(1 - w.remainingFraction, 0), 1),
-          resetsAt: w.resetsAt ? new Date(w.resetsAt) : null,
+          resetsAt: agyRealResetDate(w.resetsAt),
           status: w.remainingFraction <= 0 ? "rejected" : null,
           overageInUse: false,
         }));

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -27,7 +27,7 @@ import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
-import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
+import { AttachFileButton, ImagePreviews, attachmentErrorMessage, uploadAttachmentFile, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
@@ -705,6 +705,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   }, [linkedId, loaded, decisions.length]);
   const [answered, setAnswered] = useState<Record<string, string>>({});
   const [alwaysScopes, setAlwaysScopes] = useState<Record<string, "agent" | "company">>({});
+  /** BOS-3462: the lesson card's second tick, "Every project in this company"; off means this project (today's default). */
+  const [companyLesson, setCompanyLesson] = useState<Record<string, boolean>>({});
   const [alwaysTtls, setAlwaysTtls] = useState<Record<string, AlwaysTtl>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -741,20 +743,58 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     setOwnWords(({ [id]: _, ...rest }) => rest);
     clearDraft(draftOwn(id));
   };
-  // Pictures and files pasted or picked into an answer in the owner's own words (BOS-759). `answering`
-  // is the card whose box is open, so an upload goes to that card's ticket.
-  const answering = useRef<string | undefined>(undefined);
-  const img = useImageAttach(companies[0]?.id, undefined, { ticketIdOf: () => answering.current });
-  // BOS-2742: the card the attachments belong to. One page-wide attach list serves every card, so a picture added on
-  // one card is dropped (not sent) when the owner starts attaching on another, and only its own card shows or sends it.
-  const [attachFor, setAttachFor] = useState<string | null>(null);
-  const attachTo = (d: Decision) => {
-    answering.current = cardTicketId(d);
-    if (attachFor === d.id) return;
-    img.clear();
-    setAttachFor(d.id);
+  // Pictures and files pasted or picked on a card (BOS-759, BOS-2742, BOS-4967). Kept per card so two
+  // open cards never share one hidden file input or steal each other's uploads, and each upload goes
+  // to the card's own company and ticket.
+  const [cardAttached, setCardAttached] = useState<Record<string, string[]>>({});
+  const [cardAttachBusy, setCardAttachBusy] = useState<Record<string, number>>({});
+  const [cardAttachError, setCardAttachError] = useState<Record<string, string | null>>({});
+  const attachedTo = (id: string) => cardAttached[id] ?? [];
+  const attachingCard = (id: string) => (cardAttachBusy[id] ?? 0) > 0;
+  const uploadForCard = async (d: Decision, files: File[]) => {
+    if (!files.length) return;
+    const forTicket = cardTicketId(d);
+    setCardAttachBusy((b) => ({ ...b, [d.id]: (b[d.id] ?? 0) + 1 }));
+    setCardAttachError((e) => ({ ...e, [d.id]: null }));
+    try {
+      for (const f of files) {
+        const markdown = await uploadAttachmentFile(d.companyId, f, forTicket);
+        setCardAttached((all) => ({ ...all, [d.id]: [...(all[d.id] ?? []), markdown] }));
+      }
+    } catch (err) {
+      setCardAttachError((e) => ({ ...e, [d.id]: attachmentErrorMessage(err) }));
+    } finally {
+      setCardAttachBusy((b) => {
+        const next = Math.max((b[d.id] ?? 1) - 1, 0);
+        if (next === 0) {
+          const { [d.id]: _, ...rest } = b;
+          return rest;
+        }
+        return { ...b, [d.id]: next };
+      });
+    }
   };
-  const attachedTo = (id: string) => (attachFor === id ? img.attached : []);
+  const pasteForCard = (d: Decision, e: ClipboardEvent) => {
+    const files = [...e.clipboardData.files];
+    if (!files.length) return;
+    // A copied screenshot has no text; when there is text too, it still pastes as usual.
+    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+    void uploadForCard(d, files);
+  };
+  const removeForCard = (id: string, markdown: string) => {
+    setCardAttached((all) => {
+      const next = (all[id] ?? []).filter((m) => m !== markdown);
+      if (!next.length) {
+        const { [id]: _, ...rest } = all;
+        return rest;
+      }
+      return { ...all, [id]: next };
+    });
+  };
+  const clearCardAttach = (id: string) => {
+    setCardAttached(({ [id]: _, ...rest }) => rest);
+    setCardAttachError(({ [id]: _, ...rest }) => rest);
+  };
   // A team plan's ticked hires, by position; all of them until the owner unticks one.
   const [picks, setPicks] = useState<Record<string, number[]>>({});
   // A model-change card being edited before approval.
@@ -898,7 +938,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     inFlight.current.add(d.id);
     setBusy(d.id);
     setAttaching(d.id);
-    answering.current = cardTicketId(d);
     try {
       // Attach it to the ticket the card is about, so it sits with the work; else the company, which agents still open.
       const ticketId = d.context?.type === "risk_review" ? d.context.ticketId ?? undefined : d.context?.blockerTicketId ?? undefined;
@@ -907,7 +946,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       await api(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: withAttachments(`${ANSWER_IN_FILE}\n\n${markdown}`, attachedTo(d.id)), custom: true } });
       setAnswered((a) => ({ ...a, [d.id]: ANSWER_IN_FILE }));
       forgetOwn(d.id);
-      img.clear();
+      clearCardAttach(d.id);
       setErrors(({ [d.id]: _, ...rest }) => rest);
       setNotices(({ [d.id]: _, ...rest }) => rest);
       onAnswered();
@@ -972,16 +1011,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       // BOS-2742: a button answer carries this card's pictures in its note, where the server and the agent's wake read them.
       const note = (extra.custom ? notes[d.id] ?? "" : withAttachments(notes[d.id]?.trim() ?? "", attachedTo(d.id))).trim();
       const reasonLink = reasonLinks[d.id]?.trim();
-      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}) } });
-      setAnswered((a) => ({ ...a, [d.id]: option }));
+      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}), ...(d.context?.type === "lesson" && companyLesson[d.id] ? { company: true } : {}) } });
+      setAnswered((a) => ({ ...a, [d.id]: option || "Attachment sent" }));
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
       forgetOwn(d.id);
       forgetAsking(d.id);
-      if (attachFor === d.id) {
-        img.clear();
-        setAttachFor(null);
-      }
+      clearCardAttach(d.id);
       setModelEdits(({ [d.id]: _, ...rest }) => rest);
       if (r?.endedHere) setEndedHere((x) => ({ ...x, [d.id]: true }));
       setErrors(({ [d.id]: _, ...rest }) => rest);
@@ -1738,22 +1774,14 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     rows={noteFor.length ? 4 : 2}
                                     value={notes[d.id] ?? ""}
                                     onChange={(text) => editNote(d.id, text)}
-                                    onPaste={
-                                      attachable
-                                        ? (e) => {
-                                            if (!e.clipboardData.files.length) return;
-                                            attachTo(d);
-                                            img.onPaste(e);
-                                          }
-                                        : undefined
-                                    }
+                                    onPaste={attachable ? (e) => pasteForCard(d, e) : undefined}
                                   />
                                   {attachable && (
                                     <>
-                                      {mine.length > 0 && <ImagePreviews attached={mine} onRemove={img.remove} />}
-                                      {attachFor === d.id && img.error && <p className="error" role="alert">{img.error}</p>}
-                                      <div className="actions" onClickCapture={() => attachTo(d)}>
-                                        {img.button}
+                                      {mine.length > 0 && <ImagePreviews attached={mine} onRemove={(m) => removeForCard(d.id, m)} />}
+                                      {cardAttachError[d.id] && <p className="error" role="alert">{cardAttachError[d.id]}</p>}
+                                      <div className="actions">
+                                        <AttachFileButton busy={attachingCard(d.id)} disabled={!d.companyId} onFiles={(files) => void uploadForCard(d, files)} />
                                       </div>
                                     </>
                                   )}
@@ -1789,6 +1817,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               <>
                                 {questionField}
                                 {noteFor.length > 0 && noteField}
+                                {d.context?.type === "lesson" && (
+                                  <div className="field" data-testid="lesson-scope">
+                                    <label htmlFor={`lesson-scope-${d.id}`}>Where should it apply?</label>
+                                    <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                      <input type="checkbox" id={`lesson-scope-${d.id}`} checked={companyLesson[d.id] ?? false} onChange={(e) => setCompanyLesson((s) => ({ ...s, [d.id]: e.target.checked }))} /> Every project in this company
+                                    </label>
+                                    <p className="muted" style={{ fontSize: 13, margin: 0 }}>{ownerTerm("every-project")?.meaning} {companyLesson[d.id] ? "Tick on: it is kept once for the company." : "Tick off: today's choice, it is kept for this project only."}</p>
+                                  </div>
+                                )}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
                                 <div className={`actions${stacked ? " stacked" : d.kind === "question" ? " wide" : ""}`} role="group" data-shortcut-open aria-labelledby={modelEdits[d.id] ? undefined : `answer-label-${d.id}`} onClickCapture={(e) => {
                                   const target = e.target as HTMLElement | null;
@@ -1867,11 +1904,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 placeholder={d.recommendedOption ?? undefined}
                                 value={ownWords[d.id] ?? ""}
                                 onChange={(text) => editOwn(d.id, text)}
-                                onPaste={(e) => {
-                                  // A pasted picture or file is attached, unless text was copied with it (BOS-759).
-                                  if (e.clipboardData.files.length) attachTo(d);
-                                  img.onPaste(e);
-                                }}
+                                onPaste={(e) => pasteForCard(d, e)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Tab" && !e.shiftKey && d.recommendedOption && !ownWords[d.id]) {
                                     e.preventDefault();
@@ -1880,10 +1913,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 }}
                                 textareaStyle={{ padding: "8px 12px", border: "1px solid var(--line-strong)", borderRadius: 8, font: "inherit" }}
                                 onSendAsFile={(long) => answerAsFile(d, long)}
-                                attaching={attaching === d.id || img.busy}
-                                error={img.error}
+                                attaching={attaching === d.id || attachingCard(d.id)}
+                                error={cardAttachError[d.id] ?? null}
                               >
-                                {attachedTo(d.id).length > 0 && <ImagePreviews attached={attachedTo(d.id)} onRemove={img.remove} />}
+                                {attachedTo(d.id).length > 0 && <ImagePreviews attached={attachedTo(d.id)} onRemove={(m) => removeForCard(d.id, m)} />}
                               </OwnerMessageBox>
                               {d.recommendedOption && !ownWords[d.id] && (
                                 <button type="button" className="use-suggestion" onClick={() => editOwn(d.id, d.recommendedOption!)}>
@@ -1892,11 +1925,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               )}
                             </div>
                             <div className="actions">
-                              <span onClickCapture={() => attachTo(d)}>{img.button}</span>
-                              <button type="submit" className="btn primary" disabled={busy === d.id || img.busy || (!ownWords[d.id]?.trim() && !attachedTo(d.id).length) || tooLongToSend(ownWords[d.id] ?? "", attachedTo(d.id))}>
+                              <AttachFileButton busy={attachingCard(d.id)} disabled={!d.companyId} onFiles={(files) => void uploadForCard(d, files)} />
+                              <button type="submit" className="btn primary" disabled={busy === d.id || attachingCard(d.id) || (!ownWords[d.id]?.trim() && !attachedTo(d.id).length) || tooLongToSend(ownWords[d.id] ?? "", attachedTo(d.id))}>
                                 Send my answer
                               </button>
-                              <button type="button" className="btn" onClick={() => { answering.current = undefined; if (attachFor === d.id) { img.clear(); setAttachFor(null); } forgetOwn(d.id); }}>
+                              <button type="button" className="btn" onClick={() => { clearCardAttach(d.id); forgetOwn(d.id); }}>
                                 Back to the options
                               </button>
                             </div>

@@ -6,11 +6,12 @@
 // reset time out of the refusal itself. This file is the one rule for the hold that fixes it:
 //
 // - a run ending on a weekly, session or usage limit records the reset the provider gave on its funding source
-//   (`usedUpUntil`), or, when it gave none, the next 30-minute probe time;
+//   (`usedUpUntil`), or, when it gave none, the next probe time (30 minutes, then doubling up to 12 hours, BOS-4630);
 // - the scheduler holds every non-chat wake whose accounts (the agent's own, or its ranked Claude list) are all used up,
 //   with the reason "subscription used up: waiting for <account> to reset at HH:MM UTC", whatever the wake's class;
 // - when the reset passes, held wakes start spread over SPREAD_MS, not all at once; with no reset known, one wake per
-//   account is let through every PROBE_MS, and a clean run on the account ends the hold;
+//   account is let through at each probe time (probeGapMs), and a clean run on the account ends the hold; a probe that
+//   gets no answer (never started, or cut off) doesn't lengthen the wait (unclaimProbe, giveBackProbe);
 // - one alert per account and used-up period per company names the account and the reset, and the stall and no-verdict
 //   sweeps put their line on that card, naming the account, instead of blaming the agent.
 //
@@ -34,8 +35,22 @@ import { limitWindowKey } from "./limit-requeue.js";
 export const USED_UP_PREFIX = "subscription used up:";
 /** SQL LIKE pattern for a used-up hold: such wakes are looked at again on every pass, like the quota hold (BOS-449). */
 export const USED_UP_LIKE = `${USED_UP_PREFIX}%`;
-/** With no reset time from the provider, one wake per account tries again this often (never one per agent per minute). */
+/** With no reset time from the provider, the first try comes this long after the period began. */
 export const PROBE_MS = 30 * 60_000;
+/** The longest gap between tries of an account with no reset time (BOS-4630). */
+export const MAX_PROBE_MS = 12 * 3_600_000;
+
+/**
+ * BOS-4630: the gap to the next try of an account with no known reset, at `t` in a period that began at `since`. A fixed
+ * 30 minutes failed about 48 runs a day on a monthly limit (BOS-3702), so the gap doubles after each refused try:
+ * 30 min, 1 h, 2 h, 4 h, 8 h, then every 12 h. With tries on that schedule the elapsed time at a try is always 30 min
+ * short of the next gap, so "elapsed + 30 min" gives the doubling without storing a try count, and a late try (a busy
+ * runner, a long run) only stretches the next gap a little.
+ */
+export function probeGapMs(since: Date | null | undefined, t: Date): number {
+  const elapsed = since ? Math.max(0, t.getTime() - since.getTime()) : 0;
+  return Math.min(MAX_PROBE_MS, elapsed + PROBE_MS);
+}
 /** Held wakes start spread over this long after the reset, each at its own fixed offset. */
 export const SPREAD_MS = 10 * 60_000;
 /** A parsed reset further ahead than this is not believed: the longest provider window is a week. */
@@ -237,7 +252,7 @@ export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } |
   if (!isDefault(src) && src.accountChangedAt && (!input.runStartedAt || input.runStartedAt.getTime() < src.accountChangedAt.getTime())) return null;
   const at = input.at;
   // BOS-3741: a dead process's error ends in its stderr, which the agent's own session may be able to write. A limit
-  // seen there still counts (the 30-minute probe will find out), but no reset time is read from it, and neither is the
+  // seen there still counts (the next probe will find out), but no reset time is read from it, and neither is the
   // account's real reset used for it: a made-up "weekly limit" would otherwise hold the account to the real weekly reset.
   const fromStderr = isAgentProcessExitedError(input.text);
   // A reset further off than the window the refusal names is not believed (a 5-hour limit resets within 5 hours, the
@@ -247,14 +262,15 @@ export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } |
   const believed = stated && (cap === null || stated.getTime() - at.getTime() <= cap) ? stated : null;
   const parsed = believed ?? (fromStderr || !lastRealReset ? null : await lastRealReset(limit.window));
   const samePeriod = !!src.usedUpSince && !!src.usedUpUntil && (src.usedUpUntil > at || !src.usedUpResetKnown);
-  let until = parsed ?? new Date(at.getTime() + PROBE_MS);
+  const since = samePeriod ? src.usedUpSince! : at;
+  let until = parsed ?? new Date(at.getTime() + probeGapMs(since, at));
   let known = !!parsed;
   if (!known && samePeriod && src.usedUpResetKnown && src.usedUpUntil! > at) {
     until = src.usedUpUntil!;
     known = true;
   }
-  const since = samePeriod ? src.usedUpSince! : at;
   await updateHold(tx, key, { usedUpUntil: until, usedUpResetKnown: known, usedUpSince: since, usedUpWindow: limit.window });
+  await refreshCardTimes(tx, key, until);
   return { until, known, since, newPeriod: !samePeriod };
 }
 
@@ -301,11 +317,63 @@ export async function endUsedUpOnReading(tx: Db, fundingSourceId: string, sample
   return true;
 }
 
-/** Takes the probe for a source whose probe time has passed: true for exactly one caller, which moves the next probe on. */
-export async function claimProbe(db: Db, source: HoldTarget, t: Date): Promise<boolean> {
-  const was = source.usedUpUntil;
-  if (!was) return false;
-  return updateHold(db, keyOf(source), { usedUpUntil: new Date(t.getTime() + PROBE_MS) }, (c) => and(eq(c.usedUpUntil, was), eq(c.usedUpResetKnown, false)));
+/** The next try time a probe claimed at `t` writes: also how a run's end tells that the hold still stands as its own claim left it. */
+const claimedUntil = (since: Date | null, t: Date) => new Date(t.getTime() + probeGapMs(since, t));
+
+/** Moves the next try from `was` to `until`, on the hold and on its open cards; false when something else moved the hold first. */
+async function moveNextTry(db: Db, key: HoldKey, was: Date, until: Date): Promise<boolean> {
+  const moved = await updateHold(db, key, { usedUpUntil: until }, (c) => and(eq(c.usedUpUntil, was), eq(c.usedUpResetKnown, false)));
+  if (moved) await refreshCardTimes(db, key, until);
+  return moved;
+}
+
+/**
+ * Takes the probe for a source whose probe time has passed: the new next try time for exactly one caller, null for the
+ * rest. The run it starts must be stored with `startedAt` = `t`: that is how giveBackProbe knows the run was the probe.
+ */
+export async function claimProbe(db: Db, source: HoldTarget, t: Date): Promise<Date | null> {
+  if (!source.usedUpUntil) return null;
+  const until = claimedUntil(source.usedUpSince, t);
+  return (await moveNextTry(db, keyOf(source), source.usedUpUntil, until)) ? until : null;
+}
+
+/** The claimed probe never started a run (runner offline): the try is due again at once, for any company on the account. */
+export async function unclaimProbe(db: Db, source: HoldTarget, claimed: Date): Promise<boolean> {
+  return source.usedUpUntil ? moveNextTry(db, keyOf(source), claimed, source.usedUpUntil) : false;
+}
+
+/**
+ * BOS-4630: a probe that ended with no answer from the provider (lost, interrupted, cancelled, stopped, or an error that
+ * is not a limit) must not cost the grown gap: only a refusal makes the wait longer. The next try comes PROBE_MS from
+ * now at the latest, not at once, so a restart loop can't start run after run. A run that was not the probe, or a hold
+ * that has moved on since, changes nothing.
+ */
+export async function giveBackProbe(tx: Db, key: HoldKey, startedAt: Date, at: Date): Promise<boolean> {
+  const hold = await loadHold(tx, key);
+  if (!hold?.usedUpSince || !hold.usedUpUntil || hold.usedUpResetKnown) return false;
+  if (hold.usedUpUntil.getTime() !== claimedUntil(hold.usedUpSince, startedAt).getTime()) return false;
+  const until = new Date(at.getTime() + PROBE_MS);
+  return until < hold.usedUpUntil ? moveNextTry(tx, key, hold.usedUpUntil, until) : false;
+}
+
+/** The two ways a card names the next try (cardText and heldWords), with the time resetWords gives. */
+const NEXT_TRY_PATTERN = "(tries one run on it|next tries it) at [A-Za-z]+ [0-9]+ [A-Za-z]+ [0-9]{2}:[0-9]{2} UTC";
+
+/**
+ * Puts the new next try time on the account's open cards, in every company, in place: no new alert and no wake, so it
+ * stays one per period. The waiting-review lines (`items`) change too, or noteHeld would add each again at every new
+ * time. One statement, so a line added to the card meanwhile is never lost.
+ */
+async function refreshCardTimes(db: Db, key: HoldKey, until: Date): Promise<void> {
+  const cardKey = "companyId" in key ? `used-up%:${key.companyId}:${DEFAULT_LOGIN_ID}` : `used-up%:${key.fundingSourceId}`;
+  const words = `\\1 at ${resetWords(until)}`;
+  await db
+    .update(decisions)
+    .set({
+      question: sql`regexp_replace(${decisions.question}, ${NEXT_TRY_PATTERN}, ${words}, 'g')`,
+      context: sql`regexp_replace(${decisions.context}::text, ${NEXT_TRY_PATTERN}, ${words}, 'g')::jsonb`,
+    })
+    .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'groupBy' like ${cardKey}`));
 }
 
 type Source = typeof fundingSources.$inferSelect;
@@ -380,8 +448,10 @@ export function accountUsedUp(
       return `${source.name} is used up ${when0}. No agents are waiting: new runs go to an account in the owner's list that has room. Nothing needs doing.`;
     }
     const who = `${waiting} agent${waiting === 1 ? " is" : "s are"} waiting.`;
-    const when = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}), and it gave no reset time, so Boss Man tries one run on it every 30 minutes`;
-    return `${source.name} is used up ${when}. ${who} Their work is held, not failed, and starts by itself after the reset; nothing on the agents needs fixing. To keep work going sooner, move agents to an account with room on the Agents page.`;
+    const when = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}), and it gave no reset time, so Boss Man tries one run on it at ${resetWords(hold.until)} and waits twice as long after each refused try, up to 12 hours`;
+    // With no reset known the next try can be 12 hours off, so an account topped up before then needs a way to be tried now.
+    const sooner = hold.known ? "" : " If the account has room again before then, press Run now on a held ticket in Ready or In progress: that tries it at once.";
+    return `${source.name} is used up ${when}. ${who} Their work is held, not failed, and starts by itself after the reset; nothing on the agents needs fixing. To keep work going sooner, move agents to an account with room on the Agents page.${sooner}`;
   }
 
   async function alreadyTold(companyId: string, sourceId: string, since: Date): Promise<boolean> {
@@ -467,5 +537,5 @@ export function accountUsedUp(
 
 /** The words a held line uses for the account and its reset. */
 export function heldWords(hold: UsedUpHold): string {
-  return hold.known ? `${hold.source.name} is used up until ${resetWords(hold.resetAt)}` : `${hold.source.name} is used up (no reset time given; Boss Man tries it every 30 minutes)`;
+  return hold.known ? `${hold.source.name} is used up until ${resetWords(hold.resetAt)}` : `${hold.source.name} is used up (no reset time given; Boss Man next tries it at ${resetWords(hold.resetAt)})`;
 }

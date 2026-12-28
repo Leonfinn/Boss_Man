@@ -99,10 +99,10 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   const remove = (s: FundingSource) => {
     if (!window.confirm(`Delete the funding source "${s.name}"? Agents using it will have no funding source until you choose one.`)) return;
     void act.run(async () => {
-      const r = await api<{ agentsUnlinked: number }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
+      const r = await api<{ agentsUnlinked: number; chatgptSignOut?: { message: string | null } }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
       sources.reload();
       onChanged?.();
-      return `Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`;
+      return [`Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`, r.chatgptSignOut?.message].filter(Boolean).join(" ");
     });
   };
   const add = (e: FormEvent) => {
@@ -206,7 +206,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
             </p>
             <ul style={{ margin: 0, paddingLeft: 18 }}>
               <li>Subscription + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
-              <li>Subscription + OpenAI: a ChatGPT plan, used by Codex agents.</li>
+              <li>Subscription + OpenAI: a ChatGPT plan. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets. Agents can't use this plan yet.</li>
               <li>Subscription + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
               <li>Subscription + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
               <li>API kinds: a key from that provider (Anthropic, OpenAI).</li>

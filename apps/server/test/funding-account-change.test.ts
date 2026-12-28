@@ -558,4 +558,53 @@ describe("a funding source's account change drops the old account's readings (BO
     expect((await c.req("PUT", `/api/secrets/${one.id}/value`, { value: "sk-syn-one-new" })).statusCode).toBe(200);
     await expectOldAccountCleared(c, source.id);
   });
+
+  it("records the account change when a deleted company's grant was the source's key, and ignores late events from the gone account (BOS-3869 + BOS-4729)", async () => {
+    const c = (ctx = await setup());
+    const a = await company(c, "Trial Co");
+    await company(c, "Main Co");
+    const one = await secret(c, "Synthetic only", "sk-syn-one");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic deleted company", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    await seedOldAccount(c, source.id, new Date(c.clock.at));
+    await c.db.insert(providerQuotaReadings).values({ fundingSourceId: source.id, used: 10, limit: 100 });
+    await c.db.insert(providerQuotaWarnings).values({ fundingSourceId: source.id, period: "p", threshold: 80 });
+
+    expect((await c.req("DELETE", `/api/companies/${a.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+    await expectOldAccountCleared(c, source.id);
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.warnings(c, source.id)).toHaveLength(0);
+
+    const changedAt = (await rowsFor.source(c, source.id))[0]!.accountChangedAt!;
+    const oldStart = new Date(changedAt.getTime() - 60_000);
+    expect(await c.funding.recordQuota(source.id, limitSamples(0.99, new Date(changedAt.getTime() + 3_600_000)), new Date(changedAt.getTime() + 5_000), c.db, oldStart)).toEqual([]);
+    expect(await recordUsedUp(c.db, { fundingSourceId: source.id, text: "error: Claude Max: You've hit your weekly limit", at: new Date(changedAt.getTime() + 6_000), runStartedAt: oldStart })).toBeNull();
+    expect(await endUsedUpOnCleanRun(c.db, { fundingSourceId: source.id, startedAt: oldStart }, new Date(changedAt.getTime() + 7_000))).toBe(false);
+  });
+
+  it("does not let a Synthetic refresh started before a company delete save the gone account's reading", async () => {
+    const c = (ctx = await setup());
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    c.answers["sk-syn-one"] = { used: 96, gate: () => gate };
+    c.answers["sk-syn-two"] = { used: 12.3 };
+    const a = await company(c, "Trial Co");
+    const b = await company(c, "Main Co");
+    const one = await secret(c, "Synthetic one", "sk-syn-one");
+    const two = await secret(c, "Synthetic two", "sk-syn-two");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic slow delete", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+
+    const pending = statusOf(c, source.id);
+    await vi.waitFor(() => expect(c.calls.some((x) => x.authorization === "Bearer sk-syn-one")).toBe(true), { timeout: 15_000 });
+    expect((await c.req("DELETE", `/api/companies/${a.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+    release();
+    await pending;
+    expect(await rowsFor.readings(c, source.id), "the old account's late reading was not stored").toHaveLength(0);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
+
+    expect((await grant(c, two.id, b.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 1230 });
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
+  });
 });
