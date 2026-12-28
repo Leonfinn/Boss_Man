@@ -665,7 +665,13 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   async function endWrap(e: WrapEnd) {
     const w = wrapUpEndWords(e, fmtTime(now()));
     const why = { in: "update live", failed: "update failed", cancelled: "update cancelled", "gave-up": "update gave up", standalone: "nothing was waiting for it" }[e.how];
-    await end(w.title, "note", w.body, undefined, e.how === "cancelled" ? `Wrap-up lifted (${why}): ${w.title}.` : `Wrap-up lifted (${why}): ${w.title}. ${w.body}`);
+    const blocker = e.how === "gave-up" ? e.why?.trim().replace(/\.$/, "") : null;
+    const lift = blocker
+      ? `Wrap-up lifted (${why}): ${blocker}. ${w.title}. ${w.body}`
+      : e.how === "cancelled"
+        ? `Wrap-up lifted (${why}): ${w.title}.`
+        : `Wrap-up lifted (${why}): ${w.title}. ${w.body}`;
+    await end(w.title, "note", w.body, undefined, lift);
   }
 
   /** The one question at a deadline. The key names the deadline, so "Keep waiting" earns a new one at the next. */
@@ -1221,6 +1227,11 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
                 body: `The server update is live${live ? ` (since ${fmtTime(new Date(live))})` : ""}, so the wrap-up you asked for has done its job and agents start work again now. The runner update queued behind its trial starts when the trial ends (${fmtTime(new Date(due.startsAt))}): new checks stay held until then, and Boss Man asks running agents to finish their step at ${fmtTime(new Date(due.tellAt))}. Nothing for you to press.`,
                 link: "#/settings/updates",
               });
+            } else if (chain.runner?.blocker) {
+              // BOS-4751: the server update is live, but the queued runner update it was tied to cannot start (a merged
+              // update-runner.sh fix not live, a failed update's hold, another wait). The owner's wrap-up has done its
+              // job once the server is live, so lift it now and name why the runner step waits; never freeze work for it.
+              return endWrap({ how: "gave-up", step: "runner", didNot: "start", why: chain.runner.blocker });
             }
           }
         }
@@ -1228,7 +1239,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         await noteWrapBanner(h);
         if (h.auto) {
           // BOS-2786: Boss Man's own wrap-up gives up when its runner update is still only queued well after the trial.
-          if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN)) return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end` });
+          if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN))
+            return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end`, why: h.tie?.runner?.blocker ?? null });
           // From its tellAt, every running agent not told yet is asked to finish (once each; runs that passed the hold never).
           if (t.getTime() >= Date.parse(h.auto.tellAt)) await tell(h.ownerPressedAt ? WRAP_UP_ASKED : WRAP_UP_AUTO, h, "wrapTold");
         }

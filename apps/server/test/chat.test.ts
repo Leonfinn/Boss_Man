@@ -263,6 +263,8 @@ describe("owner chat", () => {
     expect((await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Are you there?" })).statusCode).toBe(201);
     await c.scheduler.tick();
     expect(c.sent.find((x): x is Start => x.type === "run.start")).toMatchObject({ agentId: c.ceo.id, boardToolsOnly: true });
+    // BOS-4818: no plan answer wakes a chat, so an unanswered plan in one is refused as before.
+    expect(c.sent.find((x): x is Start => x.type === "run.start")).not.toHaveProperty("planWakes");
     expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().state).toBe("answering");
   });
 

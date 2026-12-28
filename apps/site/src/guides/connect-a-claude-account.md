@@ -7,6 +7,8 @@ order: 3
 lead: Your agents run on a Claude account unless you pick another AI account. That account is what you pay for their work. There are two kinds of Claude account. This page helps you pick one and connect it.
 ---
 
+You don't need a Claude account to start. A Google AI plan, or an API key from OpenAI, OpenRouter, Ollama Cloud or Synthetic, works too: see [which accounts work](/guides/agents-and-models#agent-programs-and-accounts).
+
 ## Which one to choose
 
 | | Claude plan (Pro, Max or Ultra) | API key (pay as you go) |
