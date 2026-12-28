@@ -1567,7 +1567,7 @@ wrt "INFO  tests related to @boss-man/web changes: skipped against merge-queue b
 ! grep -q "build web (before the browser tests)" "$t/out" || fail "docs behind web: must not build web inside heavy phase when no browser tests run: $(cat "$t/out")"
 wrt "PASS  build web" "docs behind web: post-slot build web still runs"
 [ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "docs behind web: web built not exactly once: $(cat "$LOG")"
-[ "$(grep -nF "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+[ "$(grep -nF -m 1 "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "$LOG" | cut -d: -f1)" -lt "$(grep -nF -m 1 "pnpm --filter @boss-man/web build" "$LOG" | cut -d: -f1)" ] \
   || fail "docs behind web: web build should run post-slot after non-browser whole-repo tests: $(cat "$LOG")"
 
 #    3b. Server-only ticket behind web ticket: skips web related tests, runs its own server related tests, and DOES build web before cross-package browser test zz-reads-server.test.ts (once total).
@@ -1580,7 +1580,7 @@ logged "pnpm --filter @boss-man/server exec vitest related --run src/own.ts" "se
 logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/zz-reads-server.test.ts" "server behind web: keeps cross-package browser test"
 wrt "PASS  build web (before the browser tests)" "server behind web: builds web before cross-package browser test"
 [ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "server behind web: web built not exactly once: $(cat "$LOG")"
-[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "test/zz-reads-server.test.ts" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+[ "$(grep -nF -m 1 "pnpm --filter @boss-man/web build" "$LOG" | cut -d: -f1)" -lt "$(grep -nF -m 1 "test/zz-reads-server.test.ts" "$LOG" | cut -d: -f1)" ] \
   || fail "server behind web: web build must precede cross-package browser test: $(cat "$LOG")"
 
 # 4. Stacked ticket changing server, web or shared itself runs ONLY its own related tests and own shared consumers (not tickets ahead).
