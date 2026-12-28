@@ -293,8 +293,8 @@ export type ConnectOption = {
   notAvailable?: string;
   /** The value's expected start, for the plain error under the box; null when Boss Man can't tell. */
   valueStarts: string | null;
-  /** Who makes it on the web (shown with "confirmed on <date>" or "not yet confirmed" as the site changes it). */
-  steps: { site: string; url: string; checked: string; note: string } | null;
+  /** Steps on the provider's own website (BOS-5078): the address to open, one action per line, and how they were checked. */
+  steps: { site: string; url: string; actions: readonly string[]; spendingLimit: boolean; checkedLine: string } | null;
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
@@ -304,6 +304,40 @@ export type ConnectOption = {
 };
 
 const INSTALL = { mac: "curl -fsSL https://claude.ai/install.sh | bash", windows: "irm https://claude.ai/install.ps1 | iex" };
+
+/**
+ * BOS-5078: the values an "Other API provider" account is set up with under Settings → Secrets (Add → Other).
+ * The names are the ones the runner reads (`apps/runner/src/claude-auth.ts`) and the Funding help lists; a test
+ * keeps all three in step.
+ */
+export const OTHER_PROVIDER_INTRO =
+  'These need more than one value, so you set them up in Settings instead of here. 1. Go to Settings → Secrets, choose Add, then Other, and add each value below under exactly this name. 2. Go to Settings → Funding and add a funding source for the provider. 3. Come back to the "What pays for the CEO" step and choose it.';
+export const OTHER_PROVIDER_VALUES = [
+  {
+    provider: "Amazon Bedrock",
+    values: [
+      { name: "CLAUDE_CODE_USE_BEDROCK", value: "1" },
+      { name: "AWS_REGION", value: "your region" },
+      { name: "AWS_BEARER_TOKEN_BEDROCK", value: "your Bedrock API key" },
+    ],
+  },
+  {
+    provider: "Microsoft Foundry",
+    values: [
+      { name: "CLAUDE_CODE_USE_FOUNDRY", value: "1" },
+      { name: "ANTHROPIC_FOUNDRY_RESOURCE", value: "your resource's name" },
+      { name: "ANTHROPIC_FOUNDRY_API_KEY", value: "its key" },
+    ],
+  },
+  {
+    provider: "LLM gateway",
+    values: [
+      { name: "ANTHROPIC_BASE_URL", value: "the gateway's address" },
+      { name: "ANTHROPIC_AUTH_TOKEN", value: "its key" },
+    ],
+    note: " It must serve Claude models.",
+  },
+] as const;
 
 export const CONNECT_OPTIONS: readonly ConnectOption[] = [
   {
@@ -333,7 +367,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "claude",
     model: null,
     valueStarts: "sk-ant-api",
-    steps: { site: "platform.claude.com: Billing (buy credit), then Spend limits (set a monthly cap), then API keys → Create key", url: "https://platform.claude.com/settings/keys", checked: "27 November 2026", note: "Anthropic's help pages; not yet walked through in a signed-in Console." },
+    steps: {
+      site: "platform.claude.com",
+      url: "https://platform.claude.com/settings/keys",
+      actions: ["Go to Billing and buy some credit.", "Go to Spend limits and set the most you want to spend in a month.", "Go to API keys and press Create key."],
+      spendingLimit: false,
+      checkedLine: "Checked against Anthropic's help pages on 27 November 2026, but not in a signed-in account. The page may look different.",
+    },
     command: null,
     signIn: null,
     guide: "connect-a-claude-account",
@@ -373,7 +413,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "codex",
     model: null,
     valueStarts: "sk-",
-    steps: { site: "platform.openai.com: Billing (add credit and a monthly limit), then API keys → Create new secret key", url: "https://platform.openai.com/api-keys", checked: "not yet confirmed", note: "OpenAI changes this console often; check the page before following it." },
+    steps: {
+      site: "platform.openai.com",
+      url: "https://platform.openai.com/api-keys",
+      actions: ["Go to Billing.", "Go to API keys and press Create new secret key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so OpenAI's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -413,7 +459,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "opencode",
     model: "ollama-cloud/kimi-k3.1-pro",
     valueStarts: null,
-    steps: { site: "ollama.com: Settings → Keys → Create key", url: "https://ollama.com/settings/keys", checked: "not yet confirmed", note: "Ollama's own pages; not yet walked through in a signed-in account." },
+    steps: {
+      site: "ollama.com",
+      url: "https://ollama.com/settings/keys",
+      actions: ["Go to Settings → Keys and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so Ollama's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -429,7 +481,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "opencode",
     model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
     valueStarts: null,
-    steps: { site: "synthetic.new: API keys → Create key", url: "https://synthetic.new/", checked: "not yet confirmed", note: "Synthetic's own pages; not yet walked through in a signed-in account." },
+    steps: {
+      site: "synthetic.new",
+      url: "https://synthetic.new/",
+      actions: ["Go to API keys and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so Synthetic's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -447,7 +505,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "opencode",
     model: "openrouter/anthropic/claude-sonnet-4",
     valueStarts: null,
-    steps: { site: "openrouter.ai: Credits (buy credit and set a limit), then Keys → Create key", url: "https://openrouter.ai/keys", checked: "not yet confirmed", note: "OpenRouter's own pages; not yet walked through in a signed-in account." },
+    steps: {
+      site: "openrouter.ai",
+      url: "https://openrouter.ai/keys",
+      actions: ["Go to Credits.", "Go to Keys and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so OpenRouter's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -471,10 +535,10 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     signIn: {
       tool: "Antigravity (Google's agy)",
       installUrl: "https://antigravity.google/",
-      site: "Settings → Funding → Add funding source → Google subscription, then Sign in: open Google's link on any device, sign in with a personal Google Account and paste the code back",
+      site: "Go to Settings → Funding, find Google on the list and press Sign in to Google",
       url: "https://antigravity.google/",
       checked: "not yet confirmed",
-      note: "Boss Man installs Google's agy tool on the runner itself; the sign-in stays in agy's own file there and is never sent to the server.",
+      note: "You don't need to install anything. Your sign-in is kept on the runner and is never sent to the Boss Man server. Not yet confirmed in a real Google account.",
     },
     guide: "agents-and-models",
   },

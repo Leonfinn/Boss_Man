@@ -32,7 +32,8 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
   it("points the CEO at the new account when it has none", async () => {
     const msg = await runConnect(ollama as never, company(null), "key", { sourceId: "new" }, {});
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
-    expect(msg).toContain("pays for the CEO");
+    expect(msg).toContain("Your CEO will run on App Co Ollama");
+    expect(msg).toContain("nothing more to do here");
   });
 
   it("saves a new secret with no end date, since the wizard has no expiry tickbox (BOS-4012)", async () => {
@@ -58,7 +59,7 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
     };
     const msg = await runConnect(ollama as never, onOllama, "key", { sourceId: "new" }, {});
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
-    expect(msg).toContain("pays for the CEO");
+    expect(msg).toContain("Your CEO will run on");
     // A stored mismatch is repaired instead: the program and model are sent with the account.
     const wrongProgram = company("new");
     await runConnect(ollama as never, wrongProgram, "key", { sourceId: "new" }, {});

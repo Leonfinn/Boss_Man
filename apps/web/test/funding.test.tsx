@@ -67,13 +67,58 @@ describe("editing and deleting a funding source", () => {
     const confirm = vi.fn(() => false);
     vi.stubGlobal("confirm", confirm);
     fireEvent.click(await screen.findByLabelText("Delete Router"));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('"Router"'));
+    expect(confirm).toHaveBeenCalledWith("Delete Router? No agents run on it.");
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
 
     confirm.mockReturnValue(true);
     fireEvent.click(screen.getByLabelText("Delete Router"));
     expect((await screen.findByRole("alert")).textContent).toBe("It has spend. Edit it instead.");
     expect(fetchMock).toHaveBeenCalledWith("/api/funding-sources/f1", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("says how many agents stop when the source is deleted, in the singular and plural (BOS-5078)", async () => {
+    const agents = [
+      { id: "a1", companyId: "c1", name: "CEO", role: "ceo", fundingSourceId: "f1", paused: false, starred: false, duty: null },
+      { id: "a2", companyId: "c1", name: "Dev", role: null, fundingSourceId: "f1", paused: false, starred: false, duty: null },
+    ] as Company["agents"];
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("confirm", confirm);
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
+      init?.method === "DELETE" ? new Response(JSON.stringify({ agentsUnlinked: 2 }), { status: 200 }) : new Response(JSON.stringify([source]), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents }} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByLabelText("Delete Router"));
+    expect(confirm).toHaveBeenCalledWith("Delete Router? 2 agents run on it. They can't start again until you choose another account for them.");
+    expect(await screen.findByText("Deleted. 2 agents need another account: choose one on the Agents page.")).toBeTruthy();
+  });
+
+  it("uses the singular for one agent and the plain words for none (BOS-5078), and uses the plain kind names", async () => {
+    const one = [{ id: "a1", companyId: "c1", name: "CEO", role: "ceo", fundingSourceId: "f1", paused: false, starred: false, duty: null }] as Company["agents"];
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("confirm", confirm);
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
+      init?.method === "DELETE" ? new Response(JSON.stringify({ agentsUnlinked: 1 }), { status: 200 }) : new Response(JSON.stringify([source]), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: one }} onChanged={() => {}} />);
+    expect(await screen.findByText(/Choose which of your accounts the CEO runs on/)).toBeTruthy();
+    const kind = screen.getByLabelText("Kind") as HTMLSelectElement;
+    expect([...kind.options].map((o) => o.textContent)).toEqual(["Monthly plan", "API key with a monthly credit", "API key, pay for what you use", "Extra usage credits"]);
+    fireEvent.click(screen.getByLabelText("Delete Router"));
+    expect(confirm).toHaveBeenCalledWith("Delete Router? 1 agent runs on it. It can't start again until you choose another account for it.");
+    expect(await screen.findByText("Deleted. 1 agent needs another account: choose one on the Agents page.")).toBeTruthy();
+    cleanup();
+  });
+
+  it("says no agents were using a deleted source (BOS-5078)", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === "DELETE" ? new Response(JSON.stringify({ agentsUnlinked: 0 }), { status: 200 }) : new Response(JSON.stringify([source]), { status: 200 }),
+    ));
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] }} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByLabelText("Delete Router"));
+    expect(await screen.findByText("Deleted. No agents were using it.")).toBeTruthy();
   });
 });
 

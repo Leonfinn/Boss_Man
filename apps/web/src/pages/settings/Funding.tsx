@@ -96,12 +96,25 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
     });
   };
   const remove = (s: FundingSource) => {
-    if (!window.confirm(`Delete the funding source "${s.name}"? Agents using it will have no funding source until you choose one.`)) return;
+    const n = company.agents.filter((a) => a.fundingSourceId === s.id).length;
+    const question =
+      n === 0
+        ? `Delete ${s.name}? No agents run on it.`
+        : n === 1
+          ? `Delete ${s.name}? 1 agent runs on it. It can't start again until you choose another account for it.`
+          : `Delete ${s.name}? ${n} agents run on it. They can't start again until you choose another account for them.`;
+    if (!window.confirm(question)) return;
     void act.run(async () => {
       const r = await api<{ agentsUnlinked: number; chatgptSignOut?: { message: string | null } }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
       sources.reload();
       onChanged?.();
-      return [`Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`, r.chatgptSignOut?.message].filter(Boolean).join(" ");
+      const deleted =
+        r.agentsUnlinked === 0
+          ? "Deleted. No agents were using it."
+          : r.agentsUnlinked === 1
+            ? "Deleted. 1 agent needs another account: choose one on the Agents page."
+            : `Deleted. ${r.agentsUnlinked} agents need another account: choose one on the Agents page.`;
+      return [deleted, r.chatgptSignOut?.message].filter(Boolean).join(" ");
     });
   };
   const add = (e: FormEvent) => {
@@ -130,7 +143,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   return (
     <Section id="funding-h" title="Funding sources">
       <p className="muted" style={{ fontSize: 14 }}>
-        The subscriptions and API accounts agents run on, so their cost and quota are tracked. Choose each agent's model and funding source on the <a href="#/agents">Agents</a> page.
+        Choose which of your accounts the CEO runs on. The CEO's work counts towards that account's bill or allowance. You can choose a different account for any other agent later, on the Agents page.
       </p>
       {sources.data && sources.data.length > 0 && (
         <ul style={{ margin: 0, paddingLeft: 18 }}>
@@ -163,10 +176,10 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
               setForm({ ...form, kind, provider, secretId: provider === form.provider ? form.secretId : "" });
             }}
           >
-            <option value="subscription">Subscription (setup-token)</option>
-            <option value="api_credit">API credit, monthly grant</option>
-            <option value="api_payg">API, pay as you go</option>
-            <option value="usage_credits">Usage credits</option>
+            <option value="subscription">Monthly plan</option>
+            <option value="api_credit">API key with a monthly credit</option>
+            <option value="api_payg">API key, pay for what you use</option>
+            <option value="usage_credits">Extra usage credits</option>
           </select>
         </div>
         <div className="field">
