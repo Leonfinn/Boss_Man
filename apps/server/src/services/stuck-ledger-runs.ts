@@ -227,6 +227,36 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
         did: "woke the assignee again",
       });
     },
+    // BOS-4702: after Boss Man's own retry wake, that wake waiting behind the assignee's live run on another ticket is
+    // not a stall yet: it starts when that run ends (BOS-4483 was an alert five minutes after such a wake was queued).
+    // Once the wake is lost, or the assignee has no live run (idle), this returns null and the fault goes to the CEO.
+    async knownCause(db, row, { now }) {
+      const ref = row.subjectRef as RunRef;
+      if (!ref.acted || !ref.ticketId || !ref.agentId) return null;
+      const acted = new Date(ref.acted);
+      const [wake] = await db
+        .select({ id: wakes.id })
+        .from(wakes)
+        .where(and(eq(wakes.ticketId, ref.ticketId), eq(wakes.agentId, ref.agentId), eq(wakes.reason, "missed work"), inArray(wakes.status, ["queued", "deferred"]), eq(wakes.statusReason, HELD_AGENT), gte(wakes.createdAt, acted)))
+        .orderBy(desc(wakes.createdAt))
+        .limit(1);
+      if (!wake) return null;
+      const live = await db
+        .select({ startedAt: runs.startedAt, limit: companies.maxRunMinutes })
+        .from(runs)
+        .innerJoin(companies, eq(companies.id, runs.companyId))
+        .where(
+          and(
+            eq(runs.agentId, ref.agentId),
+            isNull(runs.endedAt),
+            sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`,
+            sql`(${runs.ticketId} is null or ${runs.ticketId} <> ${ref.ticketId})`,
+          ),
+        );
+      const ends = live.map((r) => (r.limit ? r.startedAt.getTime() + r.limit * 60_000 : now.getTime() + BUSY_RECHECK_MS)).filter((e) => e > now.getTime());
+      if (!ends.length) return null;
+      return { cause: "its retry wake is queued behind the assignee's live run on another ticket", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) };
+    },
     fixer: async () => null,
     blocksOwner: async () => false,
     faultKey: (row) => `run-ended-nothing-next:${row.subject}`,

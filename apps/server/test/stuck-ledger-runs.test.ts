@@ -186,6 +186,56 @@ describe("run-ended-nothing-next (criterion 5)", () => {
     expect(cards.map((c) => c.question)).toHaveLength(1);
     expect(cards[0]!.question).toContain('"Nothing booked"');
   });
+
+  async function retryWakeHeldByBusyRun() {
+    const t = await ctx.ticket("Waiting behind a run", "in_progress");
+    const other = await ctx.ticket("Other work", "in_progress");
+    await ctx.endedRun(t.id, "done");
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const [w] = await ctx.wakesFor(t.id, "missed work");
+    expect(w).toBeTruthy();
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: other.id, startedAt: clock });
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: HELD_AGENT }).where(eq(wakes.id, w!.id));
+    return { t, other, wake: w! };
+  }
+
+  it("BOS-4702: a retry wake queued behind the assignee's live run on another ticket waits instead of alerting the CEO", async () => {
+    await retryWakeHeldByBusyRun();
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("BOS-4702: the fault still goes to the CEO when that retry wake is lost", async () => {
+    const { wake } = await retryWakeHeldByBusyRun();
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "the ticket was already finished, so there was nothing to do" }).where(eq(wakes.id, wake.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4702: the fault still goes to the CEO when the agent is idle", async () => {
+    const t = await ctx.ticket("Idle agent", "in_progress");
+    await ctx.endedRun(t.id, "done");
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const [w] = await ctx.wakesFor(t.id, "missed work");
+    expect(w).toBeTruthy();
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: HELD_AGENT }).where(eq(wakes.id, w!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+  });
 });
 
 describe("slot-free-work-startable (criterion 2)", () => {
