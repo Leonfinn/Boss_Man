@@ -616,14 +616,23 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
     const tok = await chatgpt.accessToken();
     const secret = tok.ok ? tok.token : "";
     const resetsAt = Math.floor(Date.now() / 1000) + 7200;
-    let mode: "usage_limit" | "insufficient_quota" | "rate_limit" | "forbidden_403" | "auth_401" | "ordinary_prose" = "usage_limit";
+    const resetsAtLater = Math.floor(Date.now() / 1000) + 3 * 86400;
+    let mode: "usage_limit" | "usage_limit_later_day" | "insufficient_quota" | "rate_limit" | "forbidden_403" | "auth_401" | "ordinary_prose" = "usage_limit";
     const server = createServer((req, res) => {
       if (req.method === "POST" && req.url === "/v1/responses") {
         req.resume();
         req.on("end", () => {
-          if (mode === "usage_limit") {
+          if (mode === "usage_limit" || mode === "usage_limit_later_day") {
             res.writeHead(429, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached", resets_at: resetsAt } }));
+            res.end(
+              JSON.stringify({
+                error: {
+                  type: "usage_limit_reached",
+                  message: "The usage limit has been reached",
+                  resets_at: mode === "usage_limit_later_day" ? resetsAtLater : resetsAt,
+                },
+              }),
+            );
           } else if (mode === "insufficient_quota") {
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_q" } })}\n\n`);
@@ -670,7 +679,7 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
         fence: { level, agentsRoot },
         chatgpt,
         chatgptPlanBaseUrl: `http://127.0.0.1:${port}/v1`,
-        baseEnv: { PATH: process.env.PATH, NO_PROXY: "127.0.0.1,localhost" },
+        baseEnv: { PATH: process.env.PATH, NO_PROXY: "127.0.0.1,localhost", TZ: "UTC" },
         resolveEnv: async () => ({ NO_PROXY: "127.0.0.1,localhost" }),
         emit: (e) => events.push(e),
       });
@@ -679,11 +688,17 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
       return end;
     };
 
-    // 1. 429 usage_limit_reached (with resets_at): real Codex throws "Internal error" + agent_message; runner reports plain usage limit with reset time.
+    // 1. 429 usage_limit_reached (short reset): real Codex formats time-only when same day or dated ordinal when crossing midnight.
     const usageEnd = await runCase("usage_limit");
     expect(usageEnd.stopReason).toBeNull();
     expect(usageEnd.error).toMatch(new RegExp(`^${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}`));
-    expect(usageEnd.error).toMatch(/try again at \d{1,2}:\d{2}\s*(?:am|pm)/i);
+    expect(usageEnd.error).toMatch(/try again at (?:[A-Z][a-z]{2}\s+\d{1,2}(?:st|nd|rd|th),\s+\d{4}\s+)?\d{1,2}:\d{2}\s*(?:am|pm)/i);
+
+    // 1b. 429 usage_limit_reached (3 days ahead): real Codex always emits the dated ordinal form ("Dec 31st, 2026 8:19 PM").
+    const usageLaterEnd = await runCase("usage_limit_later_day");
+    expect(usageLaterEnd.stopReason).toBeNull();
+    expect(usageLaterEnd.error).toMatch(new RegExp(`^${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}`));
+    expect(usageLaterEnd.error).toMatch(/try again at [A-Z][a-z]{2}\s+\d{1,2}(?:st|nd|rd|th),\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:am|pm)/i);
 
     // 2. SSE response.failed insufficient_quota: real Codex throws "Internal error" + "Quota exceeded..."; runner reports plain usage limit.
     const quotaEnd = await runCase("insufficient_quota");

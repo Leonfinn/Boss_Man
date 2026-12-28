@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
@@ -1225,8 +1225,8 @@ export async function buildApp(opts: AppOptions) {
         .then(async () => {
           // The same run error again and again means the agent is going round in circles (R50).
           if (!event.error || event.interrupted) return;
-          // BOS-3379 / BOS-4886: agy/ChatGPT sign-in holds and 1-hour ChatGPT token renewal/wait are not the agent going round in circles.
-          if (event.error.includes(AGY_SIGNIN_NEEDED) || event.error.startsWith(AGY_RUN_STOPPED) || event.error.includes(CHATGPT_SIGNIN_NEEDED) || event.error.includes(CHATGPT_RENEWAL_WAIT) || event.error.includes(CHATGPT_TOKEN_EXPIRED_STOP)) return;
+          // BOS-3379 / BOS-4886: agy/ChatGPT sign-in holds, 1-hour ChatGPT token renewal/wait, and 429 rate-limit retries are not the agent going round in circles.
+          if (event.error.includes(AGY_SIGNIN_NEEDED) || event.error.startsWith(AGY_RUN_STOPPED) || event.error.includes(CHATGPT_SIGNIN_NEEDED) || event.error.includes(CHATGPT_RENEWAL_WAIT) || event.error.includes(CHATGPT_TOKEN_EXPIRED_STOP) || event.error.includes(CHATGPT_PLAN_RATE_LIMIT_PREFIX)) return;
           const [run] = await db.select().from(runsTable).where(eq(runsTable.id, event.runId));
           if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: event.error, what: "An agent run" });
           // A run the account refused for a usage limit goes back in the queue, held to the real reset, once per window (BOS-1438).

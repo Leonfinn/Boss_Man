@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
-import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import { chatgptWords } from "./chatgpt-signin.js";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
@@ -64,7 +64,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, FAIR_TURN_REVIEWS_IN_A_ROW, FAIR_TURN_WAIT_MS, fairTurnDue, isOwnWorkWake, OWN_WORK_FAIR_TURN, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { loadWakeModelRunState, loadWakeModelSources, readWakeModelSettings, wakeModelApplies, wakeModelChoiceFor, type WakeModelChoice, type WakeModelPass } from "./wake-models.js";
 import { isNoBranchHeadError, START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
-import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
+import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, DEFAULT_CEO_BATCH_MINUTES, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 import { recordUndeliveredMessage, undeliveredPromptLines, UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { FEEDBACK_NOTE_REASON, mergeFeedbackNoteWakeText } from "./feedback-wake.js";
@@ -539,6 +539,9 @@ export function schedulerService(
 
   /** BOS-4886: is this funding source an OpenAI subscription (ChatGPT plan)? */
   const isChatgptPlan = (s: { kind: string; provider: string } | null | undefined) => s?.kind === "subscription" && s?.provider === "openai";
+  /** BOS-4886: wake statusReason values that mark a wake held because the ChatGPT plan cannot pay for engagement or portal work. */
+  const CHATGPT_PLAN_FORBIDDEN_REASONS = [CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL] as const;
+  const isChatgptPlanForbiddenReason = (reason: string | null | undefined) => reason === CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT || reason === CHATGPT_PLAN_FORBIDDEN_PORTAL;
   /** BOS-4886: a feedback wake (or CEO batch) carrying any portal-origin note (feedback-wake.ts keeps "(via portal)"). */
   const isPortalFeedbackWake = (w: { reason: string; note: string | null; batchItems?: Array<{ reason: string; note: string }> | null }) =>
     (w.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(w.note ?? "")) ||
@@ -605,6 +608,74 @@ export function schedulerService(
       .where(eq(wakes.runId, w.resumeRunId))
       .limit(1);
     return prevWake ? chatgptPlanForbidForWake(prevWake, [], depth + 1) : direct;
+  }
+  /**
+   * BOS-4886: if a CEO batch mixes own-company notes with forbidden engagement or portal items, keep only the allowed
+   * items on the runnable batch and move the forbidden items into a separate deferred batch so own-company work never stalls.
+   */
+  async function splitForbiddenCeoBatch(w: typeof wakes.$inferSelect): Promise<{ split: false; reason: string } | { split: true }> {
+    const items = w.batchItems ?? [];
+    if (!items.length) return { split: false, reason: CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT };
+    const allowed: BatchItem[] = [];
+    const forbiddenByReason = new Map<string, BatchItem[]>();
+    for (const item of items) {
+      const check = await chatgptPlanForbidForWake({
+        companyId: w.companyId,
+        ticketId: item.ticketId,
+        reason: item.reason,
+        note: item.note,
+        batchItems: null,
+        resumeRunId: null,
+      });
+      if (check.forbidden) forbiddenByReason.set(check.reason, [...(forbiddenByReason.get(check.reason) ?? []), item]);
+      else allowed.push(item);
+    }
+    if (!forbiddenByReason.size) return { split: true };
+    if (!allowed.length) return { split: false, reason: [...forbiddenByReason.keys()][0]! };
+    const minutes = (await ceoBatchMinutes(db)) || DEFAULT_CEO_BATCH_MINUTES;
+    const allowedNote = renderBatch(allowed, minutes);
+    await db.transaction(async (tx) => {
+      await tx.update(wakes).set({ batchItems: allowed, note: allowedNote }).where(eq(wakes.id, w.id));
+      for (const [reason, group] of forbiddenByReason) {
+        const [existing] = await tx
+          .select()
+          .from(wakes)
+          .where(and(eq(wakes.agentId, w.agentId), eq(wakes.reason, CEO_BATCH_REASON), eq(wakes.status, "deferred"), eq(wakes.statusReason, reason), isNull(wakes.runId)))
+          .orderBy(asc(wakes.createdAt))
+          .limit(1)
+          .for("update");
+        if (existing) {
+          const merged = [...(existing.batchItems ?? []), ...group];
+          await tx
+            .update(wakes)
+            .set({ batchItems: merged, note: renderBatch(merged, minutes), priority: Math.max(existing.priority, w.priority) })
+            .where(eq(wakes.id, existing.id));
+        } else {
+          await tx.insert(wakes).values({
+            companyId: w.companyId,
+            agentId: w.agentId,
+            ticketId: null,
+            reason: CEO_BATCH_REASON,
+            note: renderBatch(group, minutes),
+            batchItems: group,
+            priority: w.priority,
+            causationDepth: w.causationDepth,
+            causedByRunId: w.causedByRunId,
+            causedByAgentId: w.causedByAgentId,
+            deployId: w.deployId,
+            resumeRunId: null,
+            waitKind: null,
+            waitOutside: null,
+            status: "deferred",
+            statusReason: reason,
+            notBefore: null,
+          });
+        }
+      }
+    });
+    w.batchItems = allowed;
+    w.note = allowedNote;
+    return { split: true };
   }
   /** BOS-4886: can a ChatGPT plan run start on the company's runner (signed in for this account, and runner supports planAuth)? */
   async function companyChatgptReady(companyId: string, sourceId: string): Promise<boolean> {
@@ -2099,6 +2170,17 @@ export function schedulerService(
       if (ticket && !ceoBatchable({ ...facts, urgentTicket: urgent || passesForTicket(ticket) })) return undefined;
       const minutes = await ceoBatchMinutes(db);
       if (minutes <= 0) return undefined;
+      // BOS-4886: when the CEO runs on the ChatGPT plan, keep engagement/portal notes out of the CEO's own-company batch
+      // so one client or portal item never freezes the company's own notes.
+      let ceoOnChatgptPlan = false;
+      if (agent.fundingSourceId) {
+        const [ceoSrc] = await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+        ceoOnChatgptPlan = isChatgptPlan(ceoSrc);
+        if (ceoOnChatgptPlan) {
+          const itemForbid = await chatgptPlanForbidForWake({ companyId: base.companyId, ticketId: base.ticketId, reason: input.reason, note: base.note, batchItems: null, resumeRunId: base.resumeRunId });
+          if (itemForbid.forbidden) return undefined;
+        }
+      }
       const [from] = base.causedByAgentId && base.causedByAgentId !== agent.id ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, base.causedByAgentId)) : [];
       const t = now();
       const item: BatchItem = { reason: input.reason, ticketId: base.ticketId, ticketRef: ticket ? ticketRef(ticket.prefix, ticket.number) : null, ticketTitle: ticket?.title ?? null, fromAgent: from?.name ?? null, note: base.note, at: t.toISOString() };
@@ -2106,13 +2188,30 @@ export function schedulerService(
       // (SELECT ... FOR UPDATE): two notes arriving at the same moment queue behind each other and each reads the
       // other's note, instead of both writing back a list that lacks the other's (BOS-3703 infra review).
       const joined = await db.transaction(async (tx) => {
-        const [open] = await tx
+        const candidates = await tx
           .select()
           .from(wakes)
-          .where(and(eq(wakes.agentId, agent.id), eq(wakes.reason, CEO_BATCH_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+          .where(
+            and(
+              eq(wakes.agentId, agent.id),
+              eq(wakes.reason, CEO_BATCH_REASON),
+              inArray(wakes.status, ["queued", "deferred"]),
+              isNull(wakes.runId),
+              or(isNull(wakes.statusReason), notInArray(wakes.statusReason, [...CHATGPT_PLAN_FORBIDDEN_REASONS])),
+            ),
+          )
           .orderBy(asc(wakes.createdAt))
-          .limit(1)
           .for("update");
+        let open = candidates[0];
+        if (ceoOnChatgptPlan && candidates.length) {
+          open = undefined;
+          for (const candidate of candidates) {
+            if (!(await chatgptPlanForbidForWake(candidate)).forbidden) {
+              open = candidate;
+              break;
+            }
+          }
+        }
         if (!open) return undefined;
         const items = [...(open.batchItems ?? []), item];
         const [row] = await tx
@@ -2402,15 +2501,35 @@ export function schedulerService(
       // BOS-4355: a "watch trigger" wake and an "after merge" wake for the same ticket on the same go-live update are
       // the same wake: the second joins the one already waiting instead of starting a second run.
       const pairedReason = input.reason === AFTER_MERGE_REASON ? WATCH_TRIGGER_REASON : input.reason === WATCH_TRIGGER_REASON ? AFTER_MERGE_REASON : null;
-      const [waiting] = await db
+      const waitingCandidates = await db
         .select()
         .from(wakes)
         .where(and(eq(wakes.agentId, agentId), pairedReason ? inArray(wakes.reason, [input.reason, pairedReason]) : eq(wakes.reason, input.reason), ticketId ? eq(wakes.ticketId, ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), closed ? (closed.at ? gt(wakes.createdAt, closed.at) : sql`false`) : undefined))
-        .orderBy(asc(wakes.createdAt))
-        .limit(1);
+        .orderBy(asc(wakes.createdAt));
+      // BOS-4886: never merge an own-company note (e.g. non-portal feedback or requester engagement) into a wake held
+      // or forbidden for the ChatGPT plan (e.g. portal feedback or provider engagement), or vice versa.
+      const [ag] = waitingCandidates.length ? await db.select().from(agents).where(eq(agents.id, agentId)) : [];
+      let waiting = waitingCandidates[0];
+      if (waitingCandidates.length) {
+        const [src] = ag?.fundingSourceId ? await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, ag.fundingSourceId)) : [];
+        if (isChatgptPlan(src) || waitingCandidates.some((c) => isChatgptPlanForbiddenReason(c.statusReason))) {
+          const companyId = ag?.companyId ?? waitingCandidates[0]!.companyId;
+          const incomingForbid = await chatgptPlanForbidForWake({ companyId, ticketId, reason: input.reason, note, batchItems: null, resumeRunId: input.resumeRunId ?? null });
+          waiting = undefined;
+          for (const candidate of waitingCandidates) {
+            const candidateForbid = await chatgptPlanForbidForWake(candidate);
+            const samePolarity =
+              candidateForbid.forbidden === incomingForbid.forbidden &&
+              (!incomingForbid.forbidden || (candidateForbid.forbidden && candidateForbid.kind === incomingForbid.kind));
+            if (samePolarity) {
+              waiting = candidate;
+              break;
+            }
+          }
+        }
+      }
       // A note that joins a wake already waiting never reaches wake(), so the reply lane is offered here too.
       if (waiting) {
-        const [ag] = await db.select().from(agents).where(eq(agents.id, agentId));
         const swapped = ag ? await this.replyLane(ag, input) : undefined;
         if (swapped) return swapped;
       }
@@ -2963,7 +3082,7 @@ export function schedulerService(
         passCompanyIds.length
           ? (
               await db
-                .select({ id: companies.id, name: companies.name, prefix: companies.ticketPrefix, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
+                .select({ id: companies.id, name: companies.name, prefix: companies.ticketPrefix, fenceMode: companies.fenceMode, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
                 .from(companies)
                 .where(inArray(companies.id, passCompanyIds))
             ).map((c) => [c.id, c])
@@ -3085,7 +3204,16 @@ export function schedulerService(
         // BOS-4886: work for another company's engagement or a portal visitor is never paid from the owner's ChatGPT plan.
         if (source && storedSourceServes && isChatgptPlan(source)) {
           const forbid = await chatgptPlanForbidForWake(w);
-          if (forbid.forbidden) return fail(forbid.reason, null);
+          if (forbid.forbidden) {
+            if (!isStep && w.reason === CEO_BATCH_REASON && w.batchItems?.length) {
+              const split = await splitForbiddenCeoBatch(w);
+              if (!split.split) return fail(split.reason, null);
+              const recheck = await chatgptPlanForbidForWake(w);
+              if (recheck.forbidden) return fail(recheck.reason, null);
+            } else {
+              return fail(forbid.reason, null);
+            }
+          }
         }
 
         // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
@@ -3135,11 +3263,18 @@ export function schedulerService(
             if (runner && !deps.runners.can(runner.id, CHATGPT_PLAN_AUTH_FEATURE)) return fail(CHATGPT_PLAN_OLD_RUNNER, null);
             const mine = runner?.chatgptSourceId === source.id ? runner.chatgpt : null;
             if (mine?.state !== "signed_in") {
+              const fenceOff = passCompanies.get(w.companyId)?.fenceMode === "off";
               if (mine?.state === "sign_in_again") {
                 const why = chatgptWords(mine);
-                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner${why ? ` (${why})` : ""}. Sign in again under Settings → Funding (Boss Man won't switch to a paid key by itself).`, null);
+                const next = fenceOff
+                  ? "Turn the agent fence on in Settings → Permissions, then sign in again under Settings → Funding"
+                  : "Sign in again under Settings → Funding";
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner${why ? ` (${why})` : ""}. ${next} (Boss Man won't switch to a paid key by itself).`, null);
               }
-              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner yet. Sign in under Settings → Funding (Boss Man won't switch to a paid key by itself).`, null);
+              const next = fenceOff
+                ? "Turn the agent fence on in Settings → Permissions, then sign in under Settings → Funding"
+                : "Sign in under Settings → Funding";
+              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner yet. ${next} (Boss Man won't switch to a paid key by itself).`, null);
             }
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so a run on an infinite model never waits for the

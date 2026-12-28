@@ -157,7 +157,7 @@ function zonedTime(y: number, mo: number, d: number, h: number, mi: number, time
  * The reset time a limit refusal states, or null when it states none we can trust. Read forms, from the agent tools'
  * own wording: "limit reached|1733500000" (epoch seconds), "resets in 3h 20m" / "try again in 45 minutes", and
  * "resets Dec 6, 2pm (Europe/London)" / "resets 3pm" / "resets Oct 9 at 10:30am" / "resets 14:00 (UTC)" /
- * "Try again at 7:09 PM" / "Try again on Dec 30, 7:09 PM" (Codex usage_limit_reached). A time with
+ * "Try again at 7:09 PM" / "Try again at Dec 29th, 2026 8:19 PM" (Codex usage_limit_reached). A time with
  * no zone is read as UTC (the runner's clock). The result must lie after `at` and within 8 days of it.
  */
 export function parseLimitReset(text: string, at: Date): Date | null {
@@ -167,7 +167,7 @@ export function parseLimitReset(text: string, at: Date): Date | null {
   if (epoch) return sane(Number(epoch[1]) * 1000);
   const rel = text.match(/(?:resets?|try again)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)\b)?\s*(?:(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
   if (rel && (rel[1] || rel[2])) return sane(now + Number(rel[1] ?? 0) * 3_600_000 + Number(rel[2] ?? 0) * 60_000);
-  const abs = text.match(/(?:resets?|try again)\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+on\s+([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?)?(?:\s*\(([^)]+)\))?/i);
+  const abs = text.match(/(?:resets?|try again)\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+on\s+([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?)?(?:\s*\(([^)]+)\))?/i);
   if (!abs) return null;
   const [, mon1, day1, year1, hourText, minText, ampm, mon2, day2, year2, zoneText] = abs;
   const mon = mon1 ?? mon2;
