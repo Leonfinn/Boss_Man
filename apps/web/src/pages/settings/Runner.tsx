@@ -270,17 +270,22 @@ export function ClaudeInstallLine({
   companyId?: string;
   onRetried?: () => void;
 }) {
+  if (installing) {
+    return (
+      <div className="error" role="alert" data-testid="runner-pack-fault">
+        <span>Claude Code isn't installed on this runner yet. Boss Man is installing it now. This can take up to 15 minutes. Claude agents wait until then. Agents on other programs carry on.</span>
+      </div>
+    );
+  }
   const why = packReasonSentence(kind, reason);
   let how: string;
-  if (installing && !gaveUp) {
-    how = "Boss Man is installing Claude Code now. This can take up to 15 minutes.";
-  } else if (gaveUp) {
+  if (gaveUp) {
     const tried = typeof attempt === "number" && attempt >= 2 ? `Boss Man tried ${attempt} times and has stopped. ` : "";
     const update = kind === "installer" ? " If that fails too, look for a Boss Man update in Settings → Server and runner → Updates." : "";
     how = `${tried}Press Try again.${update}`;
   } else {
     const next = nextTryWords(nextTryAt);
-    how = next ? `Boss Man tries again ${next}.` : "Boss Man is trying again.";
+    how = next ? `Boss Man tries again ${next}.` : "Press Try again.";
   }
   return (
     <div className="error" role="alert" data-testid="runner-pack-fault">

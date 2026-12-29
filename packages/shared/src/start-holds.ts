@@ -50,7 +50,7 @@ export type StartHoldCode = (typeof START_HOLD_CODES)[number];
 export type StartHoldTone = "act" | "wait" | "starting";
 
 /** Variants Soo's words give for the same hold code. */
-export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset" | "gaveUp" | "installing";
+export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset" | "gaveUp" | "installing" | "waiting";
 
 export type StartHold = {
   code: StartHoldCode;
@@ -146,6 +146,13 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
         full: "Boss Man is installing Claude Code, the program {who} runs on. This can take up to 15 minutes. This starts by itself afterwards.",
         button: undefined,
         action: undefined,
+      },
+      waiting: {
+        tone: "wait",
+        short: "Waiting for Claude Code",
+        full: "{who} can't start this yet: Claude Code, the program {who} runs on, isn't ready. {reason} This starts by itself once it is ready. If nothing changes in a few minutes, press Try again.",
+        button: "Try again",
+        action: "retry_pack",
       },
       gaveUp: {
         tone: "act",
@@ -418,9 +425,21 @@ export function holdWho(agentName: string | null | undefined, sentenceStart = fa
   return sentenceStart ? name.charAt(0).toUpperCase() + name.slice(1) : name;
 }
 
-function resolved(hold: Pick<StartHold, "code" | "variant">): Words {
+type ResolvedInput = Pick<StartHold, "code" | "variant"> & Partial<Pick<StartHold, "installing" | "nextTryAt">>;
+
+/** A running install wins over an old gave-up record; no recorded next try means the waiting words (not "in less than a minute"). */
+function effectiveVariant(hold: ResolvedInput): StartHoldVariant | null | undefined {
+  if (hold.code !== "claude_code") return hold.variant;
+  if (hold.installing === true) return "installing";
+  if (hold.variant) return hold.variant;
+  if (!hold.nextTryAt) return "waiting";
+  return null;
+}
+
+function resolved(hold: ResolvedInput): Words {
   const base = START_HOLD_WORDS[hold.code];
-  const v = hold.variant ? base.variants?.[hold.variant] : undefined;
+  const variant = effectiveVariant(hold);
+  const v = variant ? base.variants?.[variant] : undefined;
   return v ? { ...base, ...v } : base;
 }
 
@@ -448,11 +467,12 @@ export function claudePackFaultSentence(kind: string | null | undefined, reason?
   return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
 }
 
-/** Soo's {next}: "in 5 minutes", "in 1 minute" or "in less than a minute". */
-export function nextTryWords(nextTryAt: string | null | undefined, nowMs = Date.now()): string {
-  if (!nextTryAt) return "in less than a minute";
+/** Soo's {next}: "in 5 minutes", "in 1 minute" or "in less than a minute"; null when no next try is recorded. */
+export function nextTryWords(nextTryAt: string | null | undefined, nowMs = Date.now()): string | null {
+  if (!nextTryAt) return null;
   const ms = Date.parse(nextTryAt) - nowMs;
-  if (Number.isNaN(ms) || ms < 60_000) return "in less than a minute";
+  if (Number.isNaN(ms)) return null;
+  if (ms < 60_000) return "in less than a minute";
   const minutes = Math.round(ms / 60_000);
   return minutes <= 1 ? "in 1 minute" : `in ${minutes} minutes`;
 }
@@ -482,7 +502,7 @@ function fill(template: string, hold: HoldFields & { code?: StartHoldCode; varia
     .replace(/\{project\}/g, project)
     .replace(/\{reason\}/g, reason)
     .replace(/\{until\}/g, hold.until ?? "")
-    .replace(/\{next\}/g, nextTryWords(hold.nextTryAt, nowMs))
+    .replace(/\{next\}/g, nextTryWords(hold.nextTryAt, nowMs) ?? "")
     .replace(/\{triedSentence\}/g, triedSentence)
     .replace(/\{installerHint\}/g, installerHint);
   return lead + filled.replace(/[ \t]{2,}/g, " ").trim() + trail;
@@ -586,6 +606,10 @@ export function startPromise(input: { block: StartPromiseBlock | null; assigneeI
   if (noAccount) return { text: say("They start once an account is connected.", "starts once an account is connected.") };
   if (noRunner) return { text: say("They start once the runner is connected.", "starts once the runner is connected.") };
   if (claude) {
+    if (claude.installing === true) return { text: say("They start once Claude Code is installed. Boss Man is still trying.", "starts once Claude Code is installed. Boss Man is still trying.") };
+    if (claude.variant === "waiting" || (!claude.variant && !claude.nextTryAt)) {
+      return { text: say("They start once Claude Code is ready. If nothing changes in a few minutes, press Try again.", "starts once Claude Code is ready. If nothing changes in a few minutes, press Try again."), hold: claude };
+    }
     if (claude.variant !== "gaveUp") return { text: say("They start once Claude Code is installed. Boss Man is still trying.", "starts once Claude Code is installed. Boss Man is still trying.") };
     const why = claudePackFaultSentence(claude.kind, claude.reason);
     const tail = why ? ` ${why}` : "";

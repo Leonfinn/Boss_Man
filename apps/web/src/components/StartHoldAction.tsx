@@ -6,7 +6,7 @@ import { api, ApiError } from "../api";
 
 type RetryAnswer = { ok: true; installing?: true } | { ok: false; reason: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
 
-export function StartHoldAction({ hold, companyId, className = "btn primary", ariaLabel, onDone }: { hold: StartHold; companyId: string; className?: string; ariaLabel?: string; onDone?: () => void }) {
+export function StartHoldAction({ hold, companyId, className = "btn primary", ariaLabel, briefNote = false, onDone }: { hold: StartHold; companyId: string; className?: string; ariaLabel?: string; briefNote?: boolean; onDone?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -61,11 +61,12 @@ export function StartHoldAction({ hold, companyId, className = "btn primary", ar
                   return;
                 }
                 const why = claudePackFaultSentence(r.kind, r.reason);
-                const tail = r.gaveUp ? "" : ` Boss Man tries again ${nextTryWords(r.nextTryAt)}.`;
-                setNote(`That didn't work.${why ? ` ${why}` : ""}${tail}`);
+                const next = r.gaveUp ? null : nextTryWords(r.nextTryAt);
+                const tail = next ? ` Boss Man tries again ${next}.` : "";
+                setNote(briefNote ? "That didn't work." : `That didn't work.${why ? ` ${why}` : ""}${tail}`);
                 onDone?.();
               })
-              .catch((err: unknown) => setError((err as Error).message || "That didn't work."))
+              .catch(() => setError("Boss Man couldn't start the install. Wait a minute, then try again."))
               .finally(() => setBusy(false));
           }}
         >

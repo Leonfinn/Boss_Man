@@ -563,6 +563,7 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
             hold={holdNotStarted}
             companyId={companyId ?? ""}
             className={`btn${startHoldTone(holdNotStarted) === "act" ? " primary" : ""}`}
+            briefNote
             onDone={() => (convo.reload(), runs.reload(), onReload?.())}
           />
         </p>

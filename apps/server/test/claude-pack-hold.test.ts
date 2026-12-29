@@ -165,6 +165,20 @@ describe("BOS-5077: Claude Code missing on a connected runner", () => {
     const b3 = await block();
     expect(b3.holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id)).toMatchObject({ variant: "gaveUp", kind: "installer", attempt: 1 });
 
+    // A running install wins over the old gave-up record, up to the moment it ends (Soo's fix 1).
+    c.setPackInstalling(true);
+    c.advance(4_000);
+    expect((await block()).holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id)).toMatchObject({ variant: "installing", installing: true });
+    c.setPackInstalling(false);
+
+    // No next try recorded: not gave up and not installing, so the waiting words (no promise of a retry) (Soo's fix 2).
+    c.setPackFault({ reason: "the installer ran out of memory", kind: "memory", since: new Date().toISOString(), attempt: 1 });
+    c.advance(4_000);
+    expect((await block()).holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id)).toMatchObject({ variant: "waiting", kind: "memory" });
+    c.setPackFault(null);
+    c.advance(4_000);
+    expect((await block()).holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id)).toMatchObject({ variant: "waiting", installing: false });
+
     // Once the runner reports a ready pack the hold clears by itself.
     await c.setPack(c.readyPack);
     c.advance(4_000);

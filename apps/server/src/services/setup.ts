@@ -193,7 +193,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
             nextTryAt: fault?.nextTryAt ?? null,
             installing,
             otherPrograms,
-            variant: gaveUp ? "gaveUp" : installing ? "installing" : null,
+            variant: installing ? "installing" : gaveUp ? "gaveUp" : fault?.nextTryAt ? null : "waiting",
           });
         }
         if (claudeAgents.length && active.every((a) => a.agentKind === "claude")) someCanStart = false;

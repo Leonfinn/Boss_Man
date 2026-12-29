@@ -62,12 +62,30 @@ describe("the Claude Code install line on Settings → Server and runner (BOS-37
     expect(gone).not.toContain("Boss Man tried"); // attempt 1: the count is left out
   });
 
-  it("says Boss Man is installing it now while an install runs", async () => {
+  it("says Boss Man is installing it now while an install runs, even over an old gave-up record, with no button", async () => {
     stubFetchByUrl(answer({ packFault: { reason: "the install stopped with an error", kind: "error", attempt: 1, nextTryAt: soon, since: "2026-12-06T07:00:00.000Z" }, packInstalling: true }));
     render(<Runner company={company} />);
     const line = (await screen.findByTestId("runner-pack-fault")).textContent ?? "";
-    expect(line).toContain("Boss Man is installing Claude Code now. This can take up to 15 minutes.");
-    expect(line).not.toContain("tries again");
+    expect(line).toBe("Claude Code isn't installed on this runner yet. Boss Man is installing it now. This can take up to 15 minutes. Claude agents wait until then. Agents on other programs carry on.");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    cleanup();
+    vi.unstubAllGlobals();
+    stubFetchByUrl(answer({ packFault: { reason: "the installer couldn't start", kind: "installer", attempt: 1, gaveUp: true, since: "2026-12-06T07:00:00.000Z" }, packInstalling: true }));
+    render(<Runner company={company} />);
+    expect((await screen.findByTestId("runner-pack-fault")).textContent).toBe(
+      "Claude Code isn't installed on this runner yet. Boss Man is installing it now. This can take up to 15 minutes. Claude agents wait until then. Agents on other programs carry on.",
+    );
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("promises no retry time when none is recorded, and offers Try again instead", async () => {
+    stubFetchByUrl(answer({ packFault: { reason: "the installer ran out of memory", kind: "memory", attempt: 1, since: "2026-12-06T07:00:00.000Z" } }));
+    render(<Runner company={company} />);
+    const line = (await screen.findByTestId("runner-pack-fault")).textContent ?? "";
+    expect(line).toContain("The install ran out of memory.");
+    expect(line).toContain("Press Try again.");
+    expect(line).not.toContain("less than a minute");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 
   it("shows no line when the launcher reports no failure (the install worked, or an older launcher)", async () => {
