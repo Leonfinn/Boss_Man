@@ -44,17 +44,18 @@ export type WorkKindInfo = {
 };
 
 /**
- * Labels are the designer's (design/bos-3539-work-outside-tickets-funding-section-and-settings-page, section 4). `ticketLabel`
+ * Labels are the designer's (design/bos-3539-work-outside-tickets-funding-section-and-settings-page, section 4), as reworded by
+ * the Writer (engineering/copy/bos-3536-words-for-fundings-work-outside-tickets-section, section 6). `ticketLabel`
  * is the label in the second group ("Checks and chasers on tickets"), where the same kind is named by what started the run.
  */
 export const WORK_KINDS: Record<WorkKind, WorkKindInfo> = {
   chat: { label: "Chat with you", note: "Your messages to an agent, and an agent you woke by hand.", checkOnTicket: false, bossOwn: false },
-  colleagues: { label: "Messages between agents with no ticket", note: "One agent calling another over, or the CEO's reply.", checkOnTicket: false, bossOwn: false },
+  colleagues: { label: "Messages between agents", note: "One agent calling another over, or the CEO's reply.", checkOnTicket: false, bossOwn: false },
   manager_cards: { label: "Cards and your answers", note: "The CEO reads cards, your answers and notes before they reach you or the agent.", checkOnTicket: false, bossOwn: false },
   workflow_report: { label: "Workflow report", note: "The written review of how the team worked.", checkOnTicket: false, bossOwn: false },
   wiki_upkeep: { label: "Wiki upkeep", note: "Filing and tidying the documents finished tickets wrote.", checkOnTicket: false, bossOwn: false },
-  idle: { label: "Idle-team alerts", ticketLabel: "Idle and missed-work wakes", note: "An agent is woken because agents sit idle, nothing can start or work was missed.", checkOnTicket: true, bossOwn: false },
-  stuck_watch: { label: "Stuck-work watch", ticketLabel: "Stuck-work and deadline wakes", note: "The Scrum Master's sweeps, stuck-work alerts and chasers.", checkOnTicket: true, bossOwn: false },
+  idle: { label: "Idle-team alerts", ticketLabel: "Idle agents and missed work", note: "An agent is woken because agents sit idle, nothing can start or work was missed.", checkOnTicket: true, bossOwn: false },
+  stuck_watch: { label: "Stuck-work watch", ticketLabel: "Stuck work and missed deadlines", note: "The Scrum Master's sweeps, stuck-work alerts and chasers.", checkOnTicket: true, bossOwn: false },
   booked_checks: { label: "Re-checks and watches", ticketLabel: "Re-checks an agent booked, and watches on a ticket", note: "A re-check an agent booked for a set time, or a watch on a ticket firing.", checkOnTicket: true, bossOwn: false },
   old_cards: { label: "Old cards re-read", ticketLabel: "Old cards re-read", note: "An agent checks a card is still right after something it depends on changed.", checkOnTicket: true, bossOwn: false },
   merge_line: { label: "Merge queue alerts", ticketLabel: "Merge queue alerts", note: "The CEO is told the merge queue or a check slot has stalled.", checkOnTicket: true, bossOwn: false },
@@ -64,7 +65,7 @@ export const WORK_KINDS: Record<WorkKind, WorkKindInfo> = {
   feedback: { label: "Feedback from users", note: "New notes from the feedback portal or the GitHub watch.", checkOnTicket: false, bossOwn: false },
   engagements: { label: "Requests from other companies", note: "A request from another company on this server.", checkOnTicket: false, bossOwn: false },
   restart: { label: "Picked up again after a restart", note: "A run that was cut off and started again.", checkOnTicket: false, bossOwn: false },
-  ticket_work: { label: "Ticket work", note: "Reviews, assignments, check results and releases: work that normally sits on a ticket.", checkOnTicket: false, bossOwn: false },
+  ticket_work: { label: "Reviews, releases and regular jobs", note: "Reviews, assignments, check results, releases and regular jobs that ran without a ticket.", checkOnTicket: false, bossOwn: false },
   meaning_search: { label: "Search by meaning", note: "Search by meaning across the wiki, tickets and your past answers.", checkOnTicket: false, bossOwn: true },
   second_opinion: { label: "Second opinion on permission cards", note: "A second model's view on a permission card.", checkOnTicket: false, bossOwn: true },
 };

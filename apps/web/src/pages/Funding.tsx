@@ -1801,6 +1801,8 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
   const empty = !!w && w.outsideTickets.total.runs === 0 && w.outsideTickets.total.costMicros === 0 && w.checksOnTickets.kinds.length === 0;
   const outside = w && view(w.outsideTickets, sel);
   const base = w ? (sel ? (w.allSpend.bySource[sel] ?? 0) : w.allSpend.costMicros) : 0;
+  // With one source picked, every share is of that source's spend, so the words say so.
+  const shareHead = sel ? "Share of this source's spend" : "Share of all spend";
   return (
     <section aria-labelledby="work-kinds-h" className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="work-kinds">
       <h2 id="work-kinds-h" style={{ fontSize: 18, fontWeight: 600 }}>
@@ -1812,17 +1814,17 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
         <Loader label="Loading work outside tickets" />
       ) : empty ? (
         <>
-          <p style={{ margin: 0, fontWeight: 600 }}>Nothing spent on work outside tickets yet.</p>
+          <p style={{ margin: 0, fontWeight: 600 }}>No work outside tickets in these 14 days.</p>
           <p className="muted" style={{ fontSize: 14, margin: 0 }}>
             Chat with you, alerts, wiki upkeep and reports show here, by kind, once they have run.
           </p>
         </>
       ) : (
         <>
-          <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-            What Boss Man spent on work that belongs to no ticket: chat with you, alerts, upkeep and reports. {usd(outside!.money.total)}
-            {base > 0 ? `, ${shareText(outside!.money.total, base)} of all spend` : ""} in these 14 days. Figures are list prices: on a subscription they are allowance used,
-            not cash.
+          <p className="muted" style={{ fontSize: 14, margin: 0 }} data-testid="work-kinds-intro">
+            {sel ? "For the funding source picked below, " : ""}Boss Man spent {costText(outside!.money.total)} on work that belongs to no ticket, such as chat with you, alerts, wiki
+            upkeep and reports.{base > 0 ? ` That is ${shareText(outside!.money.total, base)} of ${sel ? "its" : "all"} spend in these 14 days.` : ""} Costs are estimates at list
+            prices, not a bill: on a subscription they show allowance used, not money paid.
           </p>
           {w.sources.length > 1 ? (
             <label className="field-stack" style={{ maxWidth: 360 }}>
@@ -1841,16 +1843,16 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
               Funding source: {w.sources[0]?.name ?? "Not recorded"}.
             </p>
           )}
-          <KindTable id="work-kinds-outside" v={outside!} base={base} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
-          {zeroLine(outside!, view(w.checksOnTickets, sel))}
+          <KindTable id="work-kinds-outside" v={outside!} base={base} shareHead={shareHead} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
+          {zeroLine(outside!, view(w.checksOnTickets, sel), !!sel)}
           {w.checksOnTickets.kinds.length > 0 && (
             <>
               <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>
               <p className="muted" style={{ fontSize: 14, margin: 0 }}>
                 These runs belong to a ticket, so they are not in the total above. A check looks again at work or a card. A chaser is a run Boss Man starts because work on a ticket has
-                stopped or is late. They can&apos;t be turned down here yet.
+                stopped or is late.
               </p>
-              <KindTable id="work-kinds-checks" v={view(w.checksOnTickets, sel)} base={base} firstHead="Started by" totalLabel="Checks and chasers on tickets" showNotItemised={false} />
+              <KindTable id="work-kinds-checks" v={view(w.checksOnTickets, sel)} base={base} shareHead={shareHead}firstHead="Started by" totalLabel="Checks and chasers on tickets" showNotItemised={false} />
             </>
           )}
         </>
@@ -1859,11 +1861,17 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
   );
 }
 
-/** "4.0%" (one decimal under 10%), the line's share of all the company's spend in the window. */
+/** "4.0%" (one decimal under 10%), the line's share of the spend in the window. A real share is never shown as zero. */
 const shareText = (micros: number, base: number) => {
+  if (micros === 0) return "0%";
   const p = (micros / base) * 100;
-  return `${p >= 10 ? Math.round(p) : p.toFixed(1)}%`;
+  if (p >= 10) return `${Math.round(p)}%`;
+  const text = p.toFixed(1);
+  return text === "0.0" ? "under 0.1%" : `${text}%`;
 };
+
+/** A cost, never "$0.00" for something that did cost a little. */
+const costText = (micros: number) => (micros > 0 && usd(micros) === usd(0) ? "under $0.01" : usd(micros));
 
 type KindView = {
   rows: Array<{ kind: string; label: string; bossOwn: boolean; runs: number; costMicros: number }>;
@@ -1907,18 +1915,18 @@ function isWorkKindSpend(x: unknown): x is WorkKindSpend {
  * figure is in the table just below, and naming it here would read as "it cost nothing". Ticket work and restarts are never
  * outside-ticket kinds worth naming; requests between companies only show once they happen.
  */
-function zeroLine(outside: KindView, checks: KindView) {
+function zeroLine(outside: KindView, checks: KindView, oneSource: boolean) {
   const names = WORK_KIND_ORDER.filter(
     (k) => k !== "ticket_work" && k !== "restart" && k !== "engagements" && ![...outside.rows, ...checks.rows].some((r) => r.kind === k),
   ).map((k) => WORK_KINDS[k].label);
   return names.length ? (
     <p className="muted" style={{ fontSize: 13, margin: 0 }} data-testid="work-kinds-zero">
-      Nothing spent outside tickets in these 14 days: {names.join("; ")}.
+      Nothing spent {oneSource ? "from this funding source " : ""}outside tickets in these 14 days: {names.join("; ")}.
     </p>
   ) : null;
 }
 
-function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id: string; v: KindView; base: number; firstHead: string; totalLabel: string; showNotItemised: boolean }) {
+function KindTable({ id, v, base, shareHead, firstHead, totalLabel, showNotItemised }: { id: string; v: KindView; base: number; shareHead: string; firstHead: string; totalLabel: string; showNotItemised: boolean }) {
   // The side padding is the table's own; a stacked table drops it on a phone, which put the figures against the border.
   const num = { textAlign: "right" as const, whiteSpace: "nowrap" as const, paddingLeft: 16, paddingRight: 16 };
   const max = Math.max(1, ...v.rows.map((r) => r.costMicros));
@@ -1929,9 +1937,9 @@ function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id
         {runs}
       </td>
       <td className="mono" style={num} data-label="Cost">
-        {usd(micros)}
+        {costText(micros)}
       </td>
-      <td className="mono" style={num} data-label="Share of all spend">
+      <td className="mono" style={num} data-label={shareHead}>
         {share(micros)}
       </td>
     </>
@@ -1949,7 +1957,7 @@ function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id
               Cost
             </th>
             <th scope="col" style={num}>
-              Share of all spend
+              {shareHead}
             </th>
           </tr>
         </thead>
@@ -1963,7 +1971,7 @@ function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id
                     {" "}
                     <span className="pill">Boss Man itself</span>
                     <div className="muted" style={{ fontSize: 12, fontWeight: 400 }}>
-                      Not an agent run: Boss Man&apos;s own model calls, counted in calls
+                      Model calls Boss Man makes itself. They are not agent runs, so the runs total leaves them out.
                     </div>
                   </>
                 )}
@@ -1992,12 +2000,13 @@ function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id
       </table>
       {showNotItemised && v.money.mostlyNotItemised && v.money.overlap === 0 && (
         <p className="muted" style={{ margin: "4px 0", fontSize: 13 }}>
-          Most of this is not itemised: {usd(v.money.remainder)} of {usd(v.money.total)} is not broken down above.
+          {costText(v.money.remainder)} of the {costText(v.money.total)} is not itemised: Boss Man has no kind of work on record for it.
         </p>
       )}
       {v.money.overlap > 0 && (
         <p className="muted" style={{ margin: "4px 0", fontSize: 13, color: "var(--amber-ink)" }}>
-          The kinds above come to {usd(v.money.overlap)} more than the total: they were read a moment apart.
+          The kinds above add up to {costText(v.money.overlap)} more than the total, so some work may be counted twice. Reload the page. If this line stays, treat the figure for
+          each kind as a rough guide.
         </p>
       )}
     </div>

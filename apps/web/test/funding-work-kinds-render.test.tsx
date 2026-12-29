@@ -86,12 +86,70 @@ describe("Funding: the funding-source picker (BOS-3536)", () => {
     expect(line()).not.toContain("Old cards re-read");
   });
 
+  // The Writer's reading (BOS-5173): with one source picked the page said "of all spend" and "nothing spent on chat", when
+  // chat had cost $261.02 on another source.
+  it("says the figures are the picked source's own, and all spend otherwise", async () => {
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
+    const { render, fireEvent } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    const select = await r.findByLabelText("Funding source");
+    const intro = () => (r.getByTestId("work-kinds-intro").textContent ?? "").replace(/\s+/g, " ").trim();
+    const shareHeads = () => r.getAllByRole("columnheader").map((h) => h.textContent).filter((t) => t?.startsWith("Share"));
+    const tail = "on work that belongs to no ticket, such as chat with you, alerts, wiki upkeep and reports.";
+    const prices = "Costs are estimates at list prices, not a bill: on a subscription they show allowance used, not money paid.";
+    expect(intro()).toBe(`Boss Man spent $700.49 ${tail} That is 45% of all spend in these 14 days. ${prices}`);
+    expect(shareHeads()).toEqual(["Share of all spend", "Share of all spend"]);
+    fireEvent.change(select, { target: { value: "synthetic" } });
+    expect(intro()).toBe(`For the funding source picked below, Boss Man spent $5.95 ${tail} That is 2.0% of its spend in these 14 days. ${prices}`);
+    expect(shareHeads()).toEqual(["Share of this source's spend", "Share of this source's spend"]);
+    expect(r.getByTestId("work-kinds-zero").textContent).toMatch(/^Nothing spent from this funding source outside tickets in these 14 days: Chat with you; /);
+  });
+
+  const show = async (rows: WorkSpendRow[], totals: WorkSpendRow[], spend: number) => {
+    stubFetchByUrl({
+      "/api/companies/c1/work-kinds?*": workKindSpend({ from: data.from, to: data.to, rows, totals: { outsideTickets: totals }, allSpend: [{ source: "max", costMicros: spend }], sourceNames: { max: "Claude Max" } }),
+    });
+    const { render } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    await r.findByText("Funding source: Claude Max.");
+    const text = (id: string) => (r.getByTestId(id).textContent ?? "").replace(/\s+/g, " ").trim();
+    const cells = (id: string) => [...r.getByTestId(id).querySelectorAll("td")].map((td) => td.textContent);
+    return { text, cells };
+  };
+
+  it("never shows a small cost or share as zero, and a true zero as 0%", async () => {
+    const tiny = [run("owner_chat", "max", 1, 4_000)];
+    const { text, cells } = await show(tiny, tiny, 100_000_000);
+    expect(cells("work-kinds-outside-kind-chat")).toEqual(["1", "under $0.01", "under 0.1%"]);
+    expect(cells("work-kinds-outside-not-itemised")).toEqual(["0", "$0.00", "0%"]);
+    expect(text("work-kinds-intro")).toContain("Boss Man spent under $0.01 on work");
+    expect(text("work-kinds-intro")).toContain("That is under 0.1% of all spend in these 14 days.");
+  });
+
+  it("leaves the share sentence out when there is no spend to take a share of", async () => {
+    const free = [run("owner_chat", "max", 2, 0)];
+    const { text, cells } = await show(free, free, 0);
+    expect(cells("work-kinds-outside-kind-chat")).toEqual(["2", "$0.00", "–"]);
+    expect(text("work-kinds-intro")).toMatch(/^Boss Man spent \$0\.00 on work .* and reports\. Costs are estimates/);
+  });
+
+  it("says how much is not itemised, and when the kinds add up to more than the total", async () => {
+    const some = [run("owner_chat", "max", 7, 7_000_000), run(null, "max", 3, 3_000_000)];
+    const part = await show(some, some, 10_000_000);
+    expect(part.text("work-kinds-outside")).toContain("$3.00 of the $10.00 is not itemised: Boss Man has no kind of work on record for it.");
+    (await import("@testing-library/react")).cleanup();
+    const over = await show([run("owner_chat", "max", 7, 7_000_000)], [run(null, "max", 7, 5_800_000)], 10_000_000);
+    expect(over.text("work-kinds-outside")).toContain(
+      "The kinds above add up to $1.20 more than the total, so some work may be counted twice. Reload the page. If this line stays, treat the figure for each kind as a rough guide.",
+    );
+  });
+
   it("shows the day-1 words and no table when nothing was spent", async () => {
     const none = workKindSpend({ from: data.from, to: data.to, rows: [], totals: { outsideTickets: [] }, sourceNames: {} });
     stubFetchByUrl({ "/api/companies/c1/work-kinds?*": none });
     const { render } = await import("@testing-library/react");
     const r = render(<WorkOutsideTickets company={company} />);
-    await r.findByText("Nothing spent on work outside tickets yet.");
+    await r.findByText("No work outside tickets in these 14 days.");
     expect(r.queryByRole("table")).toBeNull();
   });
 
@@ -213,7 +271,7 @@ describe.skipIf(!browser)("Funding: work outside tickets, by kind (BOS-3536)", (
         // Most expensive first, then Not itemised, then the total.
         expect(o.rows.map((r) => r.head)).toEqual([
           "Chat with you",
-          "Messages between agents with no ticket",
+          "Messages between agents",
           "Idle-team alerts",
           "Wiki upkeep",
           "Workflow report",
