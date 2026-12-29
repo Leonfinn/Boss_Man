@@ -827,4 +827,43 @@ describe("the first-start time", () => {
     expect((await c.row(blockedNoLine.id)).firstStartedAt).toBeNull();
     expect((await c.row(done.id)).firstStartedAt).toBeNull();
   });
+
+  it("the backfill also covers tickets that went straight to review, left progress/review or were overlap-held, ignores pre-done starts and note text", async () => {
+    const c = (ctx = await setup());
+    const t1 = new Date(Date.now() - 80 * 86_400_000);
+    const t2 = new Date(Date.now() - 60 * 86_400_000);
+    const t3 = new Date(Date.now() - 40 * 86_400_000);
+    const t4 = new Date(Date.now() - 20 * 86_400_000);
+    const straightToReview = await c.ticket("blocked");
+    const createdInProgress = await c.ticket("blocked");
+    const overlapHeld = await c.ticket("blocked");
+    const reopenedUnstarted = await c.ticket("ready");
+    const reopenedRestarted = await c.ticket("blocked");
+    const noteOnly = await c.ticket("blocked");
+    await c.db.insert(activity).values([
+      { companyId: c.company.id, ticketId: straightToReview.id, kind: "state", summary: "ready -> review: straight to review", at: t1 },
+      { companyId: c.company.id, ticketId: straightToReview.id, kind: "state", summary: "review -> blocked: held before review", at: t2 },
+      { companyId: c.company.id, ticketId: createdInProgress.id, kind: "state", summary: "in_progress -> blocked: waiting on a sub-task", at: t2 },
+      { companyId: c.company.id, ticketId: overlapHeld.id, kind: "overlap_hold", summary: "Held before review", at: t1 },
+      { companyId: c.company.id, ticketId: reopenedUnstarted.id, kind: "state", summary: "ready -> in_progress", at: t1 },
+      { companyId: c.company.id, ticketId: reopenedUnstarted.id, kind: "state", summary: "in_progress -> done: cancelled", at: t2 },
+      { companyId: c.company.id, ticketId: reopenedUnstarted.id, kind: "state", summary: "done -> ready: reopened", at: t3 },
+      { companyId: c.company.id, ticketId: reopenedRestarted.id, kind: "state", summary: "ready -> in_progress", at: t1 },
+      { companyId: c.company.id, ticketId: reopenedRestarted.id, kind: "state", summary: "in_progress -> done: cancelled", at: t2 },
+      { companyId: c.company.id, ticketId: reopenedRestarted.id, kind: "state", summary: "done -> ready: reopened", at: t3 },
+      { companyId: c.company.id, ticketId: reopenedRestarted.id, kind: "state", summary: "ready -> review: restarted", at: t4 },
+      { companyId: c.company.id, ticketId: noteOnly.id, kind: "state", summary: "backlog -> blocked: note mentions ready -> in_progress", at: t1 },
+    ]);
+    const drizzle = join(dirname(fileURLToPath(import.meta.url)), "..", "drizzle");
+    const sqlText = readFileSync(join(drizzle, readdirSync(drizzle).find((f) => f.endsWith("_work_in_hand.sql"))!), "utf8");
+    const backfill = sqlText.slice(sqlText.lastIndexOf("UPDATE \"tickets\" t SET"));
+    await c.db.execute(sql.raw("UPDATE tickets SET first_started_at = NULL"));
+    await c.db.execute(sql.raw(backfill));
+    expect((await c.row(straightToReview.id)).firstStartedAt).toEqual(t1);
+    expect((await c.row(createdInProgress.id)).firstStartedAt).toEqual(t2);
+    expect((await c.row(overlapHeld.id)).firstStartedAt).toEqual(t1);
+    expect((await c.row(reopenedUnstarted.id)).firstStartedAt).toBeNull();
+    expect((await c.row(reopenedRestarted.id)).firstStartedAt).toEqual(t4);
+    expect((await c.row(noteOnly.id)).firstStartedAt).toBeNull();
+  });
 });

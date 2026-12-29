@@ -55,7 +55,18 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;--> statement-breakpoint
 CREATE TRIGGER "tickets_first_start" BEFORE INSERT OR UPDATE ON "tickets" FOR EACH ROW EXECUTE FUNCTION "tickets_first_start"();--> statement-breakpoint
--- Old data: the first move into In progress from the history, one pass over it; a ticket now in progress or review with no such line starts when it last changed state.
+-- Old data: the first start since any last finish, from the history (a move into or out of In progress or Review, or an overlap hold), one pass over it; a ticket now in progress or review with no such line starts when it last changed state.
 UPDATE "tickets" t SET "first_started_at" = COALESCE(s.first_at, CASE WHEN t.system_state IN ('in_progress', 'review') THEN t.state_changed_at END)
-FROM "tickets" t2 LEFT JOIN (SELECT ticket_id, min("at") AS first_at FROM "activity" WHERE kind = 'state' AND summary LIKE '% -> in_progress%' GROUP BY ticket_id) s ON s.ticket_id = t2.id
+FROM "tickets" t2 LEFT JOIN (
+	SELECT ticket_id, min("at") AS first_at
+	FROM (
+		SELECT ticket_id, "at",
+			(kind = 'state' AND (summary ~ '^[a-z_]+ -> (in_progress|review)($|[: (])' OR summary ~ '^(in_progress|review) -> ')) OR kind = 'overlap_hold' AS is_start,
+			max("at") FILTER (WHERE kind = 'state' AND summary ~ '^[a-z_]+ -> done($|[: (])') OVER (PARTITION BY ticket_id) AS done_at
+		FROM "activity"
+		WHERE ticket_id IS NOT NULL AND kind IN ('state', 'overlap_hold')
+	) x
+	WHERE x.is_start AND (x.done_at IS NULL OR x."at" > x.done_at)
+	GROUP BY ticket_id
+) s ON s.ticket_id = t2.id
 WHERE t.id = t2.id AND t.system_state <> 'done' AND t.merged_at IS NULL AND t.first_started_at IS NULL AND (s.first_at IS NOT NULL OR t.system_state IN ('in_progress', 'review'));
