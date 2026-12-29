@@ -200,7 +200,7 @@ Run the first command again: it should print nothing.
 
 ## Memory limits
 
-Every container Boss Man starts has a memory limit and a kill priority, so one runaway container (a headless browser, say) can't use up the whole host's memory. They are set in `.env`. All of these are optional; the defaults are below. A host with memory limits turned off, such as 64-bit Raspberry Pi OS, ignores every container memory limit; the kill priority, CPU and process settings do not depend on them. The per-agent memory stop then has no runner limit to size itself by, so it acts only at 12 GB unless you set `BOSSMAN_AGENT_MEMORY`: see [64-bit Raspberry Pi OS](35-install-from-images.md#64-bit-raspberry-pi-os).
+Every container Boss Man starts has a memory limit and a kill priority, so one runaway container (a headless browser, say) can't use up the whole host's memory. They are set in `.env`. All of these are optional; the defaults are below. On a host with memory limits turned off, such as 64-bit Raspberry Pi OS, none of the container memory limits work. The kill priority, CPU and process settings do not depend on them. Boss Man's own stop for a single agent that uses too much memory then acts only at 12 GB, which a machine with less memory never reaches. To make it act sooner, set `BOSSMAN_AGENT_MEMORY` to a lower figure, such as `3g` (not tried on such a host). See [64-bit Raspberry Pi OS](35-install-from-images.md#64-bit-raspberry-pi-os).
 
 | Setting in `.env` | What it limits | Default |
 | --- | --- | --- |
