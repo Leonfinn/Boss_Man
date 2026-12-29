@@ -5,6 +5,7 @@
 // so this renders the real card text at the owner's two devices plus a phone width, in a headless
 // browser with the real styles.css, and reads the page:
 //  - the report card's page opens by its stored, folder-qualified address;
+//  - an old report card's plain "(page <slug>)" opens the same page in one click (BOS-4494);
 //  - an agent's [[slug]] page and its #/wiki/... link both open the page;
 //  - a ticket number inside a page address is never a ticket link, while a standalone one still is;
 //  - every link stays visible and nothing runs off the card, at every width.
@@ -67,6 +68,9 @@ const refs: Decision["refs"] = {
 
 // What the server writes for a done ticket's report card: each page's title is the link to its stored page address.
 const report = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: [Where the 253 GB on the data disk goes](#/wiki/${COMPANY}/${SLUG}), [Cock-ups answer, 3 Dec 2026](#/wiki/${COMPANY}/${ARCH}).`;
+// What cards raised before BOS-4167 carry: the page title and its plain "(page <slug>)" address. The title's
+// "bos-3455" number is not a ticket, and the standalone BOS-3455 reference must still link its ticket (BOS-4494).
+const legacy = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: "Where the 253 GB on the data disk goes" (page ${SLUG}).`;
 // An agent's card, naming pages both ways, plus a standalone ticket reference that must still link.
 const agent = `Please read [[${SLUG}]] and the plan at #/wiki/${COMPANY}/${ARCH} before you answer. The work is BOS-3455.`;
 
@@ -77,7 +81,7 @@ const card = (id: string, question: string) => (
     </h2>
   </article>
 );
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<>{card("report", report)}{card("agent", agent)}</>)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<>{card("report", report)}{card("legacy", legacy)}{card("agent", agent)}</>)}</main></body></html>`;
 
 /** What the owner sees in each card, read from the rendered page. */
 const read = () =>
@@ -98,7 +102,7 @@ const read = () =>
 const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
   { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
-  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
 describe.skipIf(!browser)("wiki page links on decision cards in a real browser (BOS-4167)", () => {
@@ -108,9 +112,9 @@ describe.skipIf(!browser)("wiki page links on decision cards in a real browser (
       try {
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
-        expect(got).toHaveLength(2);
-        const [rep, ag] = got;
-        if (!rep || !ag) throw new Error("expected two cards");
+        expect(got).toHaveLength(3);
+        const [rep, old, ag] = got;
+        if (!rep || !old || !ag) throw new Error("expected three cards");
 
         // 1. The report card: both pages open by their title, at their stored, folder-qualified addresses.
         expect(rep.links.map((l) => l.href)).toContain(`#/wiki/${COMPANY}/${SLUG}`);
@@ -123,7 +127,13 @@ describe.skipIf(!browser)("wiki page links on decision cards in a real browser (
         expect(rep.links.map((l) => l.href)).not.toContain("#/wiki/engineering/t3455");
         expect(rep.text).not.toMatch(/\[\[|\]\]|\(\#\/wiki\//);
 
-        // 2. An agent's card: [[slug]] and the written-out #/wiki/... address both open the page.
+        // 2. An old report card's plain "(page <slug>)" opens the page in one click; the slug's number is not a ticket.
+        expect(old.links.find((l) => l.text === `(page ${SLUG})`)?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
+        expect(old.links.filter((l) => l.href.startsWith("#/tickets/")).map((l) => l.href)).toEqual([`#/tickets/t3455`]);
+        expect(old.text).toContain("(page " + SLUG + ")");
+        expect(old.text).not.toMatch(/\[\[|\]\]|\(\#\/wiki\//);
+
+        // 3. An agent's card: [[slug]] and the written-out #/wiki/... address both open the page.
         expect(ag.links.map((l) => l.href)).toContain(`#/wiki/${COMPANY}/${SLUG}`);
         expect(ag.links.map((l) => l.href)).toContain(`#/wiki/${COMPANY}/${ARCH}`);
         expect(ag.links.filter((l) => l.href.startsWith("#/tickets/")).map((l) => l.href)).toEqual([`#/tickets/t3455`]);
