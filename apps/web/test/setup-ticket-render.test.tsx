@@ -77,7 +77,8 @@ async function openSetup(width: number, height: number, opts: OpenOpts = {}) {
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) }).catch(() => undefined);
   });
   await page.goto(`${server!.resolvedUrls.local[0]}#/setup`, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  if (opts.failProjects || opts.pendingProjects) await page.getByRole("button", { name: "Skip for now" }).waitFor({ timeout: 30_000 });
+  if (opts.failProjects) await page.getByText("Boss Man couldn't load your projects. It tries again by itself in about a minute.").waitFor({ timeout: 30_000 });
+  else if (opts.pendingProjects) await page.getByRole("button", { name: "Skip for now" }).waitFor({ timeout: 30_000 });
   else if (opts.projects?.length === 0 || (opts.projects?.length === 1 && opts.projects[0] === archived)) await page.getByRole("button", { name: "Go to that step" }).waitFor({ timeout: 30_000 });
   else await page.waitForSelector("#setup-ticket-title", { timeout: 30_000 });
   return { page, posts };
