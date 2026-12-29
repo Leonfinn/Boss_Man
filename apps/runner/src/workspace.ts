@@ -351,6 +351,9 @@ export function gitAuthorEnv(by?: string) {
   return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: "bossman@localhost", GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: "bossman@localhost" };
 }
 
+/** How one check is run: its output and stop hooks, and the environment and fence it runs in (no `wrap` where the runner can't fence). */
+type CheckJobRun = { onOutput?: (tail: string) => void; onStart?: (kill: () => void) => void; fence: { env: Record<string, string>; wrap?: (bin: string, args: string[]) => { bin: string; args: string[] } } };
+
 export class Workspaces {
   /** What new instances start with for fenceCloneGit; the test suites that run every operation fenced turn it on. */
   static fenceCloneGitByDefault = false;
@@ -361,9 +364,9 @@ export class Workspaces {
     private readonly baseEnv: NodeJS.ProcessEnv = process.env,
     /** check-all.sh's shared queue folder (checkQueueEnv), so the merge check takes turns with agents' checks. */
     private readonly coordDir?: string,
-    /** The pnpm store a check's install uses (BOS-568), so its packages aren't copied into the root disk's HOME; the gate gets its own, outside the fence's grant. */
+    /** The gate's own pnpm store (BOS-568), outside the fence's grant. No check installs from it since BOS-4700; only its disk use is counted. */
     private readonly pnpmStore?: string,
-    /** Fence for server-queued check jobs (BOS-316, security F1): a job runs a commit nobody has reviewed yet. */
+    /** Fence for every check: server-queued jobs (BOS-316, security F1), which run a commit nobody has reviewed yet, and pull-request landings (BOS-4700). */
     private readonly jobFence?: { level: FenceLevel; pnpmStore?: string },
   ) {}
 
@@ -427,13 +430,6 @@ export class Workspaces {
 
   /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
-
-  /**
-   * Where a fenced merge check lives (BOS-323), set at start-up when the runner can fence: its own
-   * home, shared by every fenced check (caches, harness state), and the pnpm store it installs from.
-   * Null: a check asked to run fenced runs as before, and says so.
-   */
-  checkFence: { home: string; pnpmStore?: string; tmpRoot?: string } | null = null;
 
   /**
    * BOS-4885: takes the owner's saved ChatGPT login off this runner's disk (chatgpt-signin.ts). Called before a check or an
@@ -1169,7 +1165,7 @@ export class Workspaces {
   }
 
   /**
-   * A ticket's copy for its check or diff. One released or cleaned up since (the branch is
+   * A ticket's copy for its diff. One released or cleaned up since (the branch is
    * kept) is put back from the branch, with any work saved at release; with no branch either,
    * there is nothing to check.
    */
@@ -2076,11 +2072,30 @@ export class Workspaces {
   }
 
   /**
-   * Runs the ticket's check (e.g. "pnpm test") in its worktree (R47). Output is kept to the
-   * last 8 KB. It runs without the company's secrets: a check shouldn't need them.
+   * Runs the check (e.g. "pnpm test") of a merge that lands through a pull request (R47), on the branch commit about to be
+   * merged: `commit` (the approved head), else the ticket's branch head. It runs as a queued check job does, in a fresh clone
+   * and fenced where the runner can fence, never in the ticket's own copy: the agent writes that one, and code planted in a
+   * git-ignored folder there (node_modules) would run in the check without showing in any diff (BOS-4700). Output is kept to
+   * the last 8 KB. It runs without the company's secrets: a check shouldn't need them.
    */
-  async verify(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, command: string, timeoutMs = VERIFY_TIMEOUT_MS, queueMaxMs = VERIFY_QUEUE_MAX_MS, fence = false, scanList?: string): Promise<VerifyResult> {
-    return this.runCheck(await this.reopen(spec), command, timeoutMs, queueMaxMs, undefined, fence ? spec.projectId : null, { projectId: spec.projectId, list: scanList });
+  async verify(
+    spec: Pick<WorkspaceSpec, "projectId" | "ticketId">,
+    command: string,
+    opts: { commit?: string; scanList?: string; timeoutMs?: number; queueMaxMs?: number } = {},
+  ): Promise<VerifyResult> {
+    const commit = await this.withRepoLock(spec.projectId, async () => {
+      const repo = this.repoDir(spec.projectId);
+      const dir = this.ticketDir(spec.ticketId);
+      if (existsSync(path.join(dir, ".git")) && isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
+      if (opts.commit) return opts.commit;
+      const none = "That ticket has no workspace or branch on this runner.";
+      if (!existsSync(path.join(repo, "HEAD"))) throw new Error(none);
+      return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
+        throw new Error(none);
+      });
+    });
+    const { ok, exitCode, timedOut, output, ms } = await this.runCommitCheck({ projectId: spec.projectId, jobId: randomUUID(), commit }, command, opts.timeoutMs ?? VERIFY_TIMEOUT_MS, { scanList: opts.scanList, queueMaxMs: opts.queueMaxMs });
+    return { ok, exitCode, timedOut, output, ms, fenced: !!this.jobFence && this.jobFence.level !== "unavailable", commit };
   }
 
   /**
@@ -2120,30 +2135,27 @@ export class Workspaces {
     dir: string,
     command: string,
     timeoutMs: number,
-    queueMaxMs = VERIFY_QUEUE_MAX_MS,
-    job?: { onOutput?: (tail: string) => void; onStart?: (kill: () => void) => void; fence?: { env: Record<string, string>; wrap?: (bin: string, args: string[]) => { bin: string; args: string[] } } },
-    fenceProject: string | null = null,
-    scan?: { projectId: string; list?: string },
+    queueMaxMs: number,
+    job: CheckJobRun,
+    scan: { projectId: string; list?: string },
   ): Promise<VerifyResult> {
-    if (scan) {
-      const started = Date.now();
-      const blocked = await this.scanBeforeCheck(dir, scan.projectId, scan.list);
-      if (blocked) return { ok: false, exitCode: 1, timedOut: false, output: `${blocked}\ncheck stopped: the secrets and private-details scan found something, so the branch's own checks did not run.`, ms: Date.now() - started };
-    }
-    const check = () => this.spawnCheck(dir, command, timeoutMs, queueMaxMs, job, fenceProject);
-    const fenced = job ? !!job.fence?.wrap : fenceProject !== null && this.checkFence !== null;
-    return fenced ? check() : this.outsideFence(check);
+    const started = Date.now();
+    const blocked = await this.scanBeforeCheck(dir, scan.projectId, scan.list);
+    if (blocked) return { ok: false, exitCode: 1, timedOut: false, output: `${blocked}\ncheck stopped: the secrets and private-details scan found something, so the branch's own checks did not run.`, ms: Date.now() - started };
+    const check = () => this.spawnCheck(dir, command, timeoutMs, queueMaxMs, job);
+    return job.fence.wrap ? check() : this.outsideFence(check);
   }
 
   /**
    * Runs a server-queued check job (DR-003, BOS-316): a detached clone of exactly this commit, a process group the runner
    * owns, no lock files (the server holds the slots). Nothing here depends on an agent session. `cancel` is for the server only.
+   * The check of a pull-request landing (verify, BOS-4700) runs here too, so no check runs in a copy an agent can write.
    */
   async runCommitCheck(
     spec: { projectId: string; jobId: string; commit: string },
     command: string,
     timeoutMs: number,
-    hooks: { onOutput?: (tail: string) => void; onStart?: (cancel: () => void) => void; scanList?: string; limitsEnv?: Record<string, string> } = {},
+    hooks: { onOutput?: (tail: string) => void; onStart?: (cancel: () => void) => void; scanList?: string; limitsEnv?: Record<string, string>; queueMaxMs?: number } = {},
   ): Promise<VerifyResult> {
     if (!/^[0-9a-f-]{36}$/i.test(spec.jobId)) throw new Error("the job id isn't a UUID");
     const repo = this.repoDir(spec.projectId);
@@ -2168,7 +2180,7 @@ export class Workspaces {
         // job's environment is a whitelist built from the fence env, so they go there.
         const fence = this.jobFenceFor(repo, dir, home);
         Object.assign(fence.env, hooks.limitsEnv ?? {});
-        return await this.runCheck(dir, command, timeoutMs, VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, null, { projectId: spec.projectId, list: hooks.scanList });
+        return await this.runCheck(dir, command, timeoutMs, hooks.queueMaxMs ?? VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, { projectId: spec.projectId, list: hooks.scanList });
       } finally {
         await this.clear(dir);
       }
@@ -2405,54 +2417,37 @@ export class Workspaces {
   }
 
   /**
-   * One check command in a folder: its own process group, output kept to the last 8 KB. A server-queued job (BOS-316) brings
-   * its own fence and takes no lock; a merge check asked to run fenced (BOS-323) gets one from fenceCheck.
+   * One check command in a check job's folder: its own process group, output kept to the last 8 KB, in the job's fence (BOS-316).
    */
-  private spawnCheck(
-    dir: string,
-    command: string,
-    timeoutMs: number,
-    queueMaxMs = VERIFY_QUEUE_MAX_MS,
-    job?: { onOutput?: (tail: string) => void; onStart?: (kill: () => void) => void; fence?: { env: Record<string, string>; wrap?: (bin: string, args: string[]) => { bin: string; args: string[] } } },
-    fenceProject: string | null = null,
-  ): Promise<VerifyResult> {
-    const fence = fenceProject !== null;
+  private spawnCheck(dir: string, command: string, timeoutMs: number, queueMaxMs: number, job: CheckJobRun): Promise<VerifyResult> {
     const started = Date.now();
-    let tmp: string | null = null;
     return new Promise<VerifyResult>((resolve) => {
       // BOSSMAN_MERGE_CHECK: scripts/check-all.sh lets the merge check take the shared lock ahead of agents' hand-run checks.
       // A server-queued job (DR-003) takes no lock at all: the server holds the slots (BOSSMAN_CHECK_NO_LOCK).
-      // The shared pnpm store (BOS-568): without it pnpm starts a new one in HOME for every install, on the root disk.
-      // A merge check gets this.pnpmStore (its own gate store); a fenced job gets job.fence.env (the shared store);
-      // a job on a runner that can't fence falls back to the shared job store, never this.pnpmStore (the gate's), so it
-      // doesn't start a store in HOME either (BOS-568 review).
-      const storeVars = job ? (job.fence ? job.fence.env : this.jobFence?.pnpmStore ? storeEnv(this.jobFence.pnpmStore, this.baseEnv) : {}) : this.pnpmStore ? storeEnv(this.pnpmStore, this.baseEnv) : {};
+      // job.fence.env names the shared pnpm store (BOS-568), on a runner that can't fence too: without it pnpm starts a new
+      // one in HOME for every install, on the root disk. Never this.pnpmStore (the gate's).
       // BOS-805: a job also takes a runner slot from the same coord dir (the server's slot orders jobs, the runner's slots are the
       // machine's real limit, shared with hand-run checks and the vitest guard). Only the lock, the slot count (proof) and the
       // runner's slot script are passed on: the job keeps its own result store ("off" in its fence env).
       const queueEnv = this.coordDir ? checkQueueEnv(this.coordDir, this.baseEnv.BOSSMAN_CHECK_SLOT) : null;
-      const jobTakesSlot = !!job && !!queueEnv?.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"));
+      const jobTakesSlot = !!queueEnv?.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"));
       const jobQueueEnv = jobTakesSlot && queueEnv ? { CHECK_ALL_LOCK: queueEnv.CHECK_ALL_LOCK, CHECK_ALL_PAIR_PROOF: queueEnv.CHECK_ALL_PAIR_PROOF, BOSSMAN_CHECK_SLOT: queueEnv.BOSSMAN_CHECK_SLOT } : { BOSSMAN_CHECK_NO_LOCK: "1" };
-      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...(job ? jobQueueEnv : queueEnv ?? {}), ...storeVars } as NodeJS.ProcessEnv;
+      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...jobQueueEnv, ...job.fence.env } as NodeJS.ProcessEnv;
       // BOS-614: a tree that takes part in the check line (it has scripts/check-all.sh) waits for its slot through the runner's
       // own check-slot.sh, not through the branch's copy of the queue rules: a branch based on older main brought older rules,
       // and old and new waiters jammed with both slots free. Inside, the branch's script gets a private lock and goes straight on.
       // The slot is then held for the whole command (light steps too); that costs a minute, a jammed line cost hours.
       // A job does the same (BOS-805) unless it has no slot script or coord dir: then it runs with BOSSMAN_CHECK_NO_LOCK as before.
-      const inner = (job ? jobTakesSlot : env.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"))) ?'bash "$BOSSMAN_CHECK_SLOT" sh -c "$0"' : 'sh -c "$0"';
+      const inner = jobTakesSlot ? 'bash "$BOSSMAN_CHECK_SLOT" sh -c "$0"' : 'sh -c "$0"';
       // Own process group, so a timeout can take down pnpm, tsc, vitest and their workers, not just the shell.
       // The check starts with default HUP/INT/TERM handling: a server started with those ignored would pass that on, and a shell can't undo it
       // (so check-all's own signal trap and its tests never fire). env --default-signal needs GNU coreutils; without it the command runs as before.
       // Inside the fence this wrapper runs as the fenced command, so both paths get it.
       const sigScript = `if env --default-signal=HUP,INT,TERM true 2>/dev/null; then exec env --default-signal=HUP,INT,TERM ${inner}; fi; exec ${inner}`;
-      let launch = job?.fence?.wrap ? job.fence.wrap("sh", ["-c", sigScript, command]) : { bin: "sh", args: ["-c", sigScript, command] };
-      // A merge check asked to run fenced (BOS-323); a job already brings its own fence. fenceCheck swaps the gate's store for
-      // the shared one: the fenced check may write its store, and the unfenced gate must never install from one it could write.
-      if (fence && !job && this.checkFence) ({ env, launch, tmp } = this.fenceCheck(fenceProject, dir, env, launch));
-      const fenced = fence ? { fenced: tmp !== null } : {};
+      let launch = job.fence.wrap ? job.fence.wrap("sh", ["-c", sigScript, command]) : { bin: "sh", args: ["-c", sigScript, command] };
       // BOS-3867: a server-queued job runs in its own lane of CPUs (check workers), so it and every process it starts can
       // use no more than that lane, and BOSSMAN_CHECK_THREADS (what vitest, tsc and the web build size themselves to) is the lane's width.
-      const lane = job && this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
+      const lane = this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
       if (lane) {
         env = { ...env, BOSSMAN_CHECK_THREADS: String(lane.threads) };
         launch = withCpuLane(launch, lane.cpus);
@@ -2472,7 +2467,7 @@ export class Workspaces {
           // group already gone
         }
       };
-      job?.onStart?.(() => {
+      job.onStart?.(() => {
         timedOut = true;
         killGroup("SIGTERM");
         hardKill = setTimeout(() => finish(null), VERIFY_KILL_GRACE_MS);
@@ -2501,18 +2496,16 @@ export class Workspaces {
       const stageTracker = createStageTracker(started);
       const stepWatch = createStepWatch();
       const onData = (chunk: string) => {
-        const stepFinished = job ? stepWatch.feed(chunk) : false;
-        if (job) {
-          keepLog(chunk);
-          stageTracker.feed(chunk, Date.now());
-        }
+        const stepFinished = stepWatch.feed(chunk);
+        keepLog(chunk);
+        stageTracker.feed(chunk, Date.now());
         tail = (tail + chunk).slice(-8192);
-        job?.onOutput?.(tail);
+        job.onOutput?.(tail);
         if (!slotTaken && tail.includes(CHECK_STARTED_MARKER)) {
           slotTaken = true;
           slotTakenAt = Date.now();
           arm(timeoutMs);
-        } else if (job && (slotTaken || !queued) && stepFinished) {
+        } else if ((slotTaken || !queued) && stepFinished) {
           // BOS-2877 / BOS-4461: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
           const left = stepLimitMs({ now: Date.now(), slotTakenAt, limitMs: timeoutMs });
           arm(Math.max(left, 1));
@@ -2539,12 +2532,9 @@ export class Workspaces {
         clearTimeout(hardKill);
         killGroup("SIGKILL"); // strays left behind by a check that has already exited
         // Only a log that is going to be kept is cut and redacted (a pass is not stored); a stop by the server adds its own line after.
-        const fullLog = job && !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
-        const tracked = job ? stageTracker.result() : null;
-        const result: VerifyResult = { ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(tracked ? { stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) } : {}) };
-        // The branch's scripts wrote in the check's temp folder, so it goes like a checkout does; clear never rejects without `must`.
-        if (tmp) void this.clear(tmp).then(() => resolve(result));
-        else resolve(result);
+        const fullLog = !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
+        const tracked = stageTracker.result();
+        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...(fullLog !== undefined ? { fullLog } : {}), stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) });
       };
       let timer: NodeJS.Timeout;
       const arm = (ms: number) => {
@@ -2562,46 +2552,6 @@ export class Workspaces {
       });
       child.on("close", (code) => finish(code));
     });
-  }
-
-  /**
-   * The merge check inside the fence (BOS-323), with what an agent's session gets for the same copy:
-   * read-write on the ticket's copy, a fresh home and temp folder for this check, the pnpm
-   * store and check-all's queue; read-only on the system, the runner's install, the global npm tools,
-   * the browsers, check-all's results and the shared repo (the copy is a clone, so a commit writes only its own .git).
-   * Nothing of the daemon's: not its HOME, its token or other tickets' copies.
-   */
-  private fenceCheck(projectId: string, dir: string, env: NodeJS.ProcessEnv, launch: { bin: string; args: string[] }) {
-    const { home, pnpmStore } = this.checkFence!;
-    // tmpRoot is short on a real runner (BOS-1087): a socket under TMPDIR must fit in 107 bytes. "c" + 6 characters here.
-    const tmpRoot = this.checkFence!.tmpRoot ?? path.join(home, "tmp");
-    mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
-    const tmp = mkdtempSync(path.join(tmpRoot, this.checkFence!.tmpRoot ? "c" : "check-"));
-    // A fresh HOME per check, gone with the temp folder: one ticket's check scripts can't plant dotfiles
-    // (.gitconfig, .npmrc) that a later ticket's check would run with write access to its copy (Jane's finding).
-    const checkHome = path.join(tmp, "home");
-    mkdirSync(checkHome);
-    const out: NodeJS.ProcessEnv = { ...env, HOME: checkHome, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp };
-    const readWrite: string[] = [];
-    const readOnly = [this.baseEnv.NPM_CONFIG_PREFIX, ...this.browserToolDirs()].filter((p): p is string => !!p);
-    if (pnpmStore) {
-      mkdirSync(pnpmStore, { recursive: true });
-      // pnpm keeps the store's location in HOME's config; without this it starts a new store in the copy.
-      Object.assign(out, storeEnv(pnpmStore, this.baseEnv));
-      readWrite.push(pnpmStore);
-    } else delete out.npm_config_store_dir; // never the gate's own store (BOS-568): the fence doesn't grant it
-    if (this.baseEnv.NPM_CONFIG_PREFIX) out.NPM_CONFIG_PREFIX = this.baseEnv.NPM_CONFIG_PREFIX;
-    if (this.baseEnv.PLAYWRIGHT_BROWSERS_PATH) out.PLAYWRIGHT_BROWSERS_PATH = this.baseEnv.PLAYWRIGHT_BROWSERS_PATH;
-    if (this.coordDir) {
-      const grant = checkQueueGrant(this.coordDir);
-      readWrite.push(grant.readWrite);
-      readOnly.push(grant.readOnly);
-    }
-    // The check's copy is thrown away at the end: auto-gc there is wasted work.
-    addGitConfig(out, "gc.auto", "0");
-    readWrite.push(...webkitMediaGrant()); // WebKit's media temp folder (BOS-3846)
-    const rules = fenceProfile({ cwd: dir, home: checkHome, tmp, repo: repoGrant(this.repoDir(projectId)), readOnly, readWrite });
-    return { env: out, launch: fencedCommand(rules, launch.bin, launch.args), tmp };
   }
 
   /**
@@ -3430,7 +3380,7 @@ export class Workspaces {
     // that meets it, so the parts always add up to the real disk use.
     const seen = new Set<string>();
     let storeBytes = 0;
-    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore, this.checkFence?.pnpmStore].filter((s): s is string => !!s))) {
+    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore].filter((s): s is string => !!s))) {
       if (existsSync(store)) storeBytes += await diskUsage(store, seen);
     }
     const tickets: DiskReport["tickets"] = [];

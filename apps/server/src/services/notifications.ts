@@ -480,6 +480,31 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     notify,
 
     /**
+     * BOS-3850: an open decision card's recommended answer changed (worked out fresh by the deploy rule). Update its
+     * notification row to match the card. No phone push is sent: a self-deploy card is never phone-approvable, so a
+     * second push would only repeat the same question text, and it could land inside quiet hours.
+     */
+    async refreshDecisionCard(decisionId: string): Promise<boolean> {
+      const [found] = await db
+        .select({ d: decisions, company: companies.name })
+        .from(decisions)
+        .innerJoin(companies, eq(companies.id, decisions.companyId))
+        .where(eq(decisions.id, decisionId));
+      if (!found || found.d.status !== "open" || found.d.tier !== "owner") return false;
+      const s = await getSettings();
+      const t = now();
+      const fields = ownerCardFields(found.d, found.company, t, s);
+      const [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
+      if (!row) return false;
+      const [updated] = await db
+        .update(notifications)
+        .set({ title: fields.title, body: found.d.question, link: fields.link, requested: fields.requested, level: fields.level, demotedBy: fields.demotedBy })
+        .where(eq(notifications.id, row.id))
+        .returning();
+      return !!updated;
+    },
+
+    /**
      * BOS-3724: a reminder about a card that is still open is the card's own row coming back, not a second item: the row
      * counts the reminder ("Reminded 2 times"), is unread again, surfaces at the top of the feed and reaches the phone and
      * browser the way the old flag did. False when the card has no row or is no longer the owner's open card, and the
