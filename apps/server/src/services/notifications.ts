@@ -481,8 +481,8 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
 
     /**
      * BOS-3850: an open decision card's recommended answer changed (worked out fresh by the deploy rule). Update its
-     * notification row, and if the card had already been pushed to the phone, push the new answer once with its new
-     * Why line and Approve button. An answer that did not change never calls this, so it sends no phone message.
+     * notification row to match the card. No phone push is sent: a self-deploy card is never phone-approvable, so a
+     * second push would only repeat the same question text, and it could land inside quiet hours.
      */
     async refreshDecisionCard(decisionId: string): Promise<boolean> {
       const [found] = await db
@@ -501,14 +501,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .set({ title: fields.title, body: found.d.question, link: fields.link, requested: fields.requested, level: fields.level, demotedBy: fields.demotedBy })
         .where(eq(notifications.id, row.id))
         .returning();
-      if (!updated) return false;
-      if (row.pushedAt && s.ntfy) {
-        const input = cardInput(found.d, found.company);
-        const urgent = input.level === "page" || !!input.urgentReason;
-        const pushReason = row.pushReason ?? (urgent ? input.urgentReason ?? "A page: Boss Man marked it urgent" : "You chose to send all decisions to your phone");
-        await deliverPush(s, updated, { urgent, level: fields.level, pushReason });
-      }
-      return true;
+      return !!updated;
     },
 
     /**

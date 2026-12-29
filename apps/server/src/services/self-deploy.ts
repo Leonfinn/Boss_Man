@@ -1237,8 +1237,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return (await runnerBlockerDetail(a, opts))?.why ?? null;
   }
 
-  /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). */
-  async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false, pair: { phone?: boolean; afterPhone?: string } = {}) {
+  /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). `freshKey` gives a new key when a remembered Leave it for now gives way, so the answered card's old key cannot drop the new card. */
+  async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false, pair: { phone?: boolean; afterPhone?: string } = {}, freshKey?: string) {
     // BOS-3461: the card goes to the company the owner chose; the tickets it names are Boss Man's own (the repo company).
     const companyId = await cardCompany();
     const repo = await repoCompany();
@@ -1466,7 +1466,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         // BOS-2554: after a hold the commit is often the one whose (answered) card still holds the plain key, so that
         // key would silently drop the offer. Each hold and outcome gets a key of its own: the card appears once, and an
         // owner's "Not now" on it still sticks.
-        dedupeKey: `self-deploy:${target}:${commit}${again ? `:${randomBytes(3).toString("hex")}` : stamp ? `:hold-${stamp}` : ""}`,
+        dedupeKey: `self-deploy:${target}:${commit}${again ? `:${randomBytes(3).toString("hex")}` : freshKey ? `:${freshKey}` : stamp ? `:hold-${stamp}` : ""}`,
         context: ctx,
       })
       .onConflictDoNothing()
@@ -3098,6 +3098,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // BOS-3850: the deploy rule decides whether a new card is worth raising at all. While it says Leave it for now
       // (or the range changes nothing that deploys), no card is raised; Settings -> Updates says what is waiting.
       const ruleRepo = await repoCompany();
+      let freshKey: string | undefined;
       if (ruleRepo) {
         const gate = await deployRangeRule({ companyId: ruleRepo, commit: a.tip, fromCommit: from, a });
         if (gate.nothingToDeploy) {
@@ -3114,17 +3115,22 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
           deps.log?.(`self-deploy: no card for ${short(a.tip)}: the owner chose Leave it for now`);
           return woken;
         }
-        if (remembered) await putSetting(DEPLOY_LEAVE_KEY, null);
+        if (remembered) {
+          await putSetting(DEPLOY_LEAVE_KEY, null);
+          // Stamped with the moment the owner pressed Leave: two passes with the same memory use one key, and a later
+          // Leave press stamps a new one, so the answered card's old dedupe key can never drop the fresh card.
+          freshKey = `leave-${remembered.at}`;
+        }
       }
       if (a.infraPaths.length > 0 && a.phoneTip && a.phoneTip !== a.tip && a.phoneTip !== a.deployed && at > 0) {
         const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], rootPaths: a.phoneRootPaths ?? (a.phonePaths ?? []).filter((p) => (a.rootPaths ?? []).includes(p)), infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
         const handOffer: Available = { ...a, commits: a.commits.slice(0, at) };
         const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
-        if (!phoneHeld) await raise("server", a.phoneTip, from, phoneOffer, false, false, { phone: true });
-        await raise("server", a.tip, from, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip });
+        if (!phoneHeld) await raise("server", a.phoneTip, from, phoneOffer, false, false, { phone: true }, freshKey);
+        await raise("server", a.tip, from, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip }, freshKey);
         return woken;
       }
-      await raise("server", a.tip, from, a);
+      await raise("server", a.tip, from, a, false, false, {}, freshKey);
       return woken;
     },
 
@@ -3306,7 +3312,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const pendingTip = a?.tip && live && a.tip.toLowerCase() !== live.toLowerCase() && !serverBusy ? a.tip : null;
       const need = await (pendingTip && companyId ? runnerUpdateNeed(db, companyId, { liveFallback: live, until: pendingTip }) : runnerNeed(a)).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       // BOS-3850: Settings -> Updates shows what is waiting, the rule's Why line and when Boss Man will ask again.
-      const ruleBuild = pendingTip && companyId ? await deployRangeRule({ companyId, commit: pendingTip, fromCommit: live ?? "", a }).catch(() => null) : null;
+      // An open card's recommendation carries the 4-5 hysteresis, so Settings says the same answer as the card.
+      const openCard = pendingTip ? (await openFor("server")).find((d) => (d.context as SelfDeployContext).commit.toLowerCase() === pendingTip.toLowerCase()) : undefined;
+      const wasDeploying = !!openCard && openCard.recommendedOption !== LEAVE_FOR_NOW && openCard.recommendedOption !== NOT_NOW;
+      const ruleBuild = pendingTip && companyId ? await deployRangeRule({ companyId, commit: pendingTip, fromCommit: live ?? "", a, wasDeploying }).catch(() => null) : null;
       const deployRule = ruleBuild ? { row: ruleBuild.rule.row, action: ruleBuild.rule.action, button: ruleBuild.rule.button, why: ruleBuild.rule.why, asksAgain: ruleBuild.rule.action === "leave" ? ruleBuild.rule.asksAgain ?? null : null, changeCount: ruleBuild.facts.changeCount } : null;
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";
@@ -3456,13 +3465,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const a = await available();
       const range = await rangeForCommit(a, ctx.commit);
       const now = new Date();
-      const built = range ? await deployRangeRule({ companyId: repo, commit: ctx.commit, fromCommit: ctx.fromCommit, a: range, now, variant: ctx.infra ? "by-hand" : "deploy" }).catch(() => null) : null;
-      if (built) {
-        const [row] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, decisionId));
-        if (row) {
-          const cur = row.context as SelfDeployContext;
-          await db.update(decisions).set({ recommendedOption: built.rule.button, recommendedWhy: built.rule.why, context: { ...cur, ruleFacts: built.facts } }).where(eq(decisions.id, decisionId));
-        }
+      const [row] = await db.select({ context: decisions.context, recommendedOption: decisions.recommendedOption }).from(decisions).where(eq(decisions.id, decisionId));
+      // BOS-3850: the card's own answer carries the 4-5 hysteresis, so a press at 4 or 5 does not rewrite its advice.
+      const wasDeploying = !!row && row.recommendedOption !== LEAVE_FOR_NOW && row.recommendedOption !== NOT_NOW;
+      const built = range ? await deployRangeRule({ companyId: repo, commit: ctx.commit, fromCommit: ctx.fromCommit, a: range, now, wasDeploying, variant: ctx.infra ? "by-hand" : "deploy" }).catch(() => null) : null;
+      if (built && row) {
+        const cur = row.context as SelfDeployContext;
+        await db.update(decisions).set({ recommendedOption: built.rule.button, recommendedWhy: built.rule.why, context: { ...cur, ruleFacts: built.facts } }).where(eq(decisions.id, decisionId));
       }
       if (answer === LEAVE_FOR_NOW || answer === NOT_NOW) {
         const line = await mergeLineFacts(repo);

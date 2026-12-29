@@ -5292,9 +5292,33 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     await svc.press(card.context as Parameters<typeof svc.press>[0], card.id, "Leave it for now");
     const memory = async () => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_leave_for_now")))[0]?.value;
     expect(await memory()).toMatchObject({ mergeLineCount: 6 });
-    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", dedupeKey: null, answeredAt: new Date() }).where(eq(decisions.id, card.id));
+    // Answer as the real route does: the answered card keeps its dedupeKey.
+    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", answeredAt: new Date() }).where(eq(decisions.id, card.id));
 
-    // Five further merges land on main while 4 are still waiting: still Leave, so no card and the memory stays.
+    // The line drops to 4 with the SAME tip: still Leave, so no card and the memory stays.
+    line = 4;
+    await svc.syncPass(await svc.status(), await svc.available());
+    expect(await c.open()).toHaveLength(0);
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+
+    // The line drops to 3 with the SAME tip: the pass asks again with a fresh key, and the memory clears.
+    line = 3;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [again] = await c.open();
+    expect(again).toBeTruthy();
+    expect((again!.context as { commit?: string }).commit).toBe(B);
+    expect(again!.recommendedOption).toBe("Deploy");
+    expect(again!.dedupeKey).not.toBe(card.dedupeKey);
+    expect(await memory()).toBeUndefined();
+
+    // A card that says Deploy goes back to Leave it for now at 6; after the owner presses Leave, five further merges
+    // while 4 are still waiting raise no new card and keep the memory.
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [flipped] = await c.open();
+    expect(flipped!.recommendedOption).toBe("Leave it for now");
+    await svc.press(flipped!.context as Parameters<typeof svc.press>[0], flipped!.id, "Leave it for now");
+    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", answeredAt: new Date() }).where(eq(decisions.id, flipped!.id));
     line = 4;
     let lastSha = C;
     for (let i = 1; i <= 5; i++) {
@@ -5311,15 +5335,66 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
       expect(await c.open()).toHaveLength(0);
       expect(await memory()).toMatchObject({ mergeLineCount: 6 });
     }
+  });
 
-    // The line drops to 3: the next (forced) pass asks again, and the memory clears.
-    line = 3;
+  it("at 4 and 5 in the merge queue an open Deploy card keeps Deploy in Settings and at the press", async () => {
+    let line = 3;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    await c.available();
+    await svc.sync();
+    expect((await c.open())[0]!.recommendedOption).toBe("Deploy");
+    for (const n of [4, 5]) {
+      line = n;
+      await svc.syncPass(await svc.status(), await svc.available());
+      const [card] = await c.open();
+      expect(card!.recommendedOption).toBe("Deploy");
+      expect(card!.recommendedWhy).toBe(`${n} tickets are in the merge queue, few enough to update now.`);
+      expect((await svc.overview()).deployRule).toMatchObject({
+        row: 7,
+        action: "deploy",
+        button: "Deploy",
+        why: `${n} tickets are in the merge queue, few enough to update now.`,
+        asksAgain: null,
+      });
+      await svc.press(card!.context as Parameters<typeof svc.press>[0], card!.id, "Deploy");
+      const [after] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
+      expect(after!.recommendedOption).toBe("Deploy");
+      expect(after!.recommendedWhy).toBe(`${n} tickets are in the merge queue, few enough to update now.`);
+    }
+  });
+
+  it("after Leave it for now, the 8-hour ceiling raises a fresh card for the same commit", async () => {
+    let line = 3;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const mergedAt = new Date();
+    const [t] = await c.db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "A slow wait", number: 3861, mergeCommit: B, mergedAt, stateChangedAt: mergedAt })
+      .returning();
+    await c.available({ commits: [{ sha: B, subject: `Merge "A slow wait" (${t!.id})` }], paths: ["apps/server/src/x.ts"] });
+    await svc.sync();
+    expect((await c.open())[0]!.recommendedOption).toBe("Deploy");
+
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [leaveCard] = await c.open();
+    expect(leaveCard!.recommendedOption).toBe("Leave it for now");
+    await svc.press(leaveCard!.context as Parameters<typeof svc.press>[0], leaveCard!.id, "Leave it for now");
+    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", answeredAt: new Date() }).where(eq(decisions.id, leaveCard!.id));
+
+    // Nine hours pass on the same tip: the ceiling now says Deploy, so a fresh card is raised despite the old key.
+    await c.db.update(tickets).set({ mergedAt: new Date(Date.now() - 9 * 3_600_000) }).where(eq(tickets.id, t!.id));
     await svc.syncPass(await svc.status(), await svc.available());
     const [again] = await c.open();
     expect(again).toBeTruthy();
-    expect((again!.context as { commit?: string }).commit).toBe(lastSha);
+    expect((again!.context as { commit?: string }).commit).toBe(B);
     expect(again!.recommendedOption).toBe("Deploy");
-    expect(await memory()).toBeUndefined();
+    expect(again!.recommendedWhy).toContain("waited since");
   });
 
   it("the same open card changes from Leave it for now at 9 in the line to Deploy at 2, and notifies only when the answer changes", async () => {
