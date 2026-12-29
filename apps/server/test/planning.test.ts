@@ -223,6 +223,44 @@ describe("plan", () => {
     expect((await c.req("GET", `/api/companies/${c.company.id}/open-tickets`)).json()).toHaveLength(4);
   });
 
+  it("BOS-4167: a decision node on the Dependencies screen shows a page link's words, not raw Markdown", async () => {
+    const c = await setup();
+    const waiting = await c.ticket("Waits on a page-naming card");
+    const [d] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        question: "Read [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where) and answer.",
+        options: ["Yes"],
+        recommendedOption: "Yes",
+        context: { type: "question" },
+      })
+      .returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerDecisionId: d!.id });
+    const plan = (await c.req("GET", `/api/companies/${c.company.id}/plan`)).json();
+    const node = plan.nodes.find((n: { id: string }) => n.id === d!.id);
+    expect(node.title).toBe("Read Where the 253 GB goes and answer.");
+    expect(node.title).not.toContain("](#/wiki/");
+  });
+
+  it("BOS-4167: the ticket page's open-card refs resolve a standalone ticket number, not one inside a wiki page address", async () => {
+    const c = await setup();
+    const done = await c.ticket("Where the 253 GB goes");
+    const other = await c.ticket("Another ticket");
+    const waiting = await c.ticket("Waits on the report card");
+    const number = async (id: string) => (await c.db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, id)))[0]!.number;
+    const doneRef = `APP-${await number(done.id)}`;
+    const otherNumber = await number(other.id);
+    const [d] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Read the report at #/wiki/${c.company.id}/engineering/app-${otherNumber}-where and see ${doneRef}.`, options: ["Yes"], recommendedOption: "Yes", context: { type: "question" } })
+      .returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerDecisionId: d!.id });
+    const card = (await c.req("GET", `/api/tickets/${waiting.id}/links`)).json().waitsOn.find((w: { kind: string }) => w.kind === "decision");
+    expect(card.refs).toEqual({ [doneRef]: { ticketId: done.id, ref: doneRef, title: "Where the 253 GB goes" } });
+  });
+
   // BOS-3636: the ticket page's "waits on" line names the blocker by the lane its card is in. An approved blocker held
   // behind another ticket's merge reads as "approved, waiting to merge" (reviewStage "held"), not its stored state "review".
   it("names a held blocker's lane on the ticket page's waits-on line (BOS-3636)", async () => {

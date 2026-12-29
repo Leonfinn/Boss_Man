@@ -56,7 +56,7 @@ export const OWNER_CONTROLS = {
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [
-    "Create the company", "Add the project", "Check the token against …", "Add the task to …", "Continue", "Dismiss", "Saving",
+    "Create the company", "Add the project", "Check the token against …", "Add this task", "Next without adding it", "Go to that step", "Skip for now", "Adding", "Continue", "Dismiss", "Saving",
     "Back", "Next", "Skip this step", "Leave setup for now", "Skip setup for now", "Fix this",
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
@@ -221,7 +221,7 @@ export const OWNER_CONTROLS = {
   // Settings itself: the tabs along the top (each tab is a screen of its own below, BOS-442).
   Settings: [
     // "Server and runner" is the name of the last group, not a page (BOS-1492); its pages are Updates … Devices and privacy.
-    "Purpose and toggles",
+    "Purpose and toggles", "Delete a company",
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Server and runner",
@@ -241,7 +241,7 @@ export const OWNER_CONTROLS = {
     // The server-wide hold (BOS-836); Resume is on the banner every screen shows while it is on.
     "Stop all work",
     // The safety cards under the runner (BOS-938).
-    "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence",
+    "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence", "Stop agents",
     // Ask every running agent to stop cleanly before an update (BOS-929).
     "Ask agents to wrap up", "Cancel wrap-up", "Stop this run",
     // Updates (BOS-647): a fresh copy of the version that runs, through the host deployer.
@@ -285,10 +285,14 @@ export const OWNER_CONTROLS = {
   // The Scrum Master's watchdog: its limits, its record-only rehearsal and its safety cap.
   Watchdog: ["Switch off", "Switch back on", "Switch on", "Run the test", "Download CSV"],
   "Import and export": ["Check name", "Import as a new company", "Open …"],
+  // BOS-3869: pick another company, type its name, delete it; Try again finishes a delete that stopped halfway; Keep this company backs out.
+  "Delete a company": ["Delete", "Deleting", "Try again", "Keep this company"],
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
   Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending",
+    // An OpenAI subscription's card signs in with ChatGPT (BOS-4885).
+    "Continue with ChatGPT", "Use a different account", "Finish sign-in", "Disconnect",
     // DR-099 (BOS-4677): the shares between companies on a subscription's card.
     "Set shares", "Change shares", "Save shares", "Remove all shares"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
@@ -499,6 +503,7 @@ export const OWNER_FIELDS = {
     // The import preview's opt-in for a tool server that reaches the stack or the private network (BOS-335 follow-up).
     "I understand this gives the runner a direct path to Boss Man's own services or your private network, and I want it anyway",
   ],
+  "Delete a company": ["Company to delete", "Type the company's name to confirm"],
   Funding: [
     // "I have top-up credit" is the same setting on a Synthetic plan's card (BOS-934).
     // BOS-4144 (design BOS-4131 4.2): the "Can trigger the hold:" prefix on each checkbox goes, since its legend says it.
@@ -510,6 +515,8 @@ export const OWNER_FIELDS = {
     "Cap per month (USD)", "At the limit",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
+    // Signing in with ChatGPT (BOS-4885): the pasted address, and the tick box asked for before it.
+    "Address of the page that didn't load", "Agents may use my ChatGPT plan when I'm not here",
     // The shares between companies on a subscription's card (BOS-4677): the two choices for an unused share.
     "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
@@ -529,7 +536,7 @@ export const OWNER_TABS = {
   Settings: [
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
-    "Purpose and toggles",
+    "Purpose and toggles", "Delete a company",
   ],
   Board: ["Kanban", "Budget", "Config"],
 } as const;
@@ -559,6 +566,7 @@ export const OWNER_SECTIONS = {
   "Devices and privacy": ["Your devices", "Private details to block"],
   "Purpose and toggles": ["Purpose", "Toggles", "Recommended setup", "Applied from this list"],
   "Import and export": ["Import a company"],
+  "Delete a company": ["Delete a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
   // BOS-3680: the Projects page (a menu entry, not a tab), its Edit settings row form, a project's Kanban columns

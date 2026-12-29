@@ -1,3 +1,4 @@
+import { CHATGPT_PLAN_ENV_NAME } from "./chatgpt-signin.js";
 import { SECRET_KINDS, type SecretKind } from "./secrets.js";
 
 /** Who a funding source pays: the provider labels cost and quota, and picks which API lists models for API-key sources. */
@@ -32,6 +33,30 @@ export const PROVIDER_LABELS: Record<FundingProvider, string> = {
   google: "Google",
 };
 export const providerLabel = (value: string) => PROVIDER_LABELS[value as FundingProvider] ?? value;
+
+/** Plain words for a funding source's kind (BOS-3590): how the account charges, never a raw enum value like "api_payg". */
+export function fundingKindLabel(kind: string): string {
+  switch (kind) {
+    case "subscription":
+      return "Fixed monthly plan";
+    case "api_payg":
+      return "Pay as you go";
+    case "api_credit":
+      return "Monthly credit (pay as you go)";
+    case "usage_credits":
+      return "Usage credits (pay as you go)";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
+
+/** How the chosen account charges, in plain words for the form and the agent's row (BOS-3590). */
+export const fundingChargeText = (kind: string | null | undefined): string | null =>
+  !kind ? null : kind === "subscription" ? "Fixed monthly plan (nothing extra per run)." : "Pay as you go (each run is charged to this account).";
+
+/** The same beside the account's name on an agent's row: "Claude Max · fixed monthly plan (nothing extra per run)". */
+export const fundingChargeBeside = (kind: string | null | undefined): string | null =>
+  !kind ? null : kind === "subscription" ? "fixed monthly plan (nothing extra per run)" : "pay as you go (each run is charged to this account)";
 
 /**
  * The daily readback (BOS-3545, generalising BOS-3392): what outside figure Boss Man compares each provider's use with once a
@@ -93,7 +118,7 @@ export const harnessProviders = (harness: string): readonly string[] => HARNESS_
 /** The env variables each program reads as its model login (BOS-4794), matching the runner's command-env lists. */
 export const HARNESS_LOGINS: Record<string, readonly string[]> = {
   claude: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"],
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY", CHATGPT_PLAN_ENV_NAME],
   opencode: ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"],
   antigravity: [],
 };
@@ -135,12 +160,19 @@ export function harnessProviderProblem(harness: string, provider: string, kind?:
 }
 
 /**
- * Google's Antigravity allowance is per model group (BOS-3386: `agy usage` reports a 5-hour and a weekly
- * window for "Gemini Models" and one pair for the other models agy offers, Claude and GPT). An agent's
- * model is in the Gemini group when its id says gemini; anything else agy serves is in the partner group.
+ * Google's Antigravity allowance is per model group (BOS-3386, BOS-4098: `agy usage` reports a 5-hour and a
+ * weekly window for "Gemini Models", one pair for "Claude and GPT models", and potentially future groups).
+ * Maps known models to their group (`gemini` or `partner`); returns null for any unknown or unset model so
+ * the scheduler fails safe and holds it against every group's limits rather than running unheld.
  */
 export type AntigravityGroup = "gemini" | "partner";
-export const antigravityModelGroup = (model: string | null | undefined): AntigravityGroup => (!model || /gemini/i.test(model) ? "gemini" : "partner");
+export function antigravityModelGroup(model: string | null | undefined): AntigravityGroup | null {
+  if (!model?.trim()) return null;
+  const id = model.trim().toLowerCase();
+  if (/gemini/.test(id)) return "gemini";
+  if (/(?:^|[\s/_-])(?:claude|gpt)/.test(id)) return "partner";
+  return null;
+}
 export const ANTIGRAVITY_GROUP_LABELS: Record<AntigravityGroup, string> = { gemini: "Gemini models", partner: "Claude and GPT models" };
 /**
  * A Google subscription never runs past its allowance (BOS-3379 plan: Google's paid AI credits stay off), so its card
@@ -267,7 +299,7 @@ export type ConnectOption = {
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
-  signIn: { tool: string; installUrl: string; site: string; url: string; checked: string; note: string } | null;
+  signIn: { tool: string; installUrl: string; noInstall?: boolean; needsFence?: boolean; site: string; url: string; checked: string | null; note: string } | null;
   /** Where the website explains it. */
   guide: string;
 };
@@ -287,7 +319,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     model: null,
     valueStarts: "sk-ant-oat01-",
     steps: null,
-    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
+    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "28 December 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
     signIn: null,
     guide: "connect-a-claude-account",
   },
@@ -311,23 +343,24 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     id: "chatgpt-plan",
     name: "ChatGPT plan",
     cost: "Fixed monthly",
-    needs: "command",
+    needs: "browser",
     kind: "subscription",
     provider: "openai",
     secret: null,
     harness: "codex",
     model: null,
-    notAvailable: "Signing in to Codex on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
     signIn: {
-      tool: "Codex",
-      installUrl: "https://github.com/openai/codex",
-      site: "OpenAI's Codex page: install Codex, then run codex login and sign in with the ChatGPT account your plan is on",
-      url: "https://chatgpt.com/codex",
-      checked: "not yet confirmed",
-      note: "Codex's install and login are set up on the computer the runner runs on; nothing is pasted into this page.",
+      tool: "ChatGPT",
+      installUrl: "https://chatgpt.com/",
+      noInstall: true,
+      needsFence: true,
+      site: "tick \"Agents may use my ChatGPT plan when I'm not here\", press Continue with ChatGPT, approve in your browser, and paste back the address of the page that didn't load",
+      url: "https://chatgpt.com/",
+      checked: null,
+      note: "Boss Man keeps and renews your sign-in only on the runner; nothing is pasted into Secrets.",
     },
     guide: "agents-and-models",
   },

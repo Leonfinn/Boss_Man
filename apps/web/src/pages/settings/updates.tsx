@@ -106,10 +106,12 @@ export type SelfDeployView = {
   runnerImage?: { running: string | null; needed: string | null };
   /** BOS-1648: the server's one answer to "is a runner update needed?", with its words; null when there is no runner. */
   runnerUpdate?: { state: "needed" | "not_needed" | "unknown"; words: string; tickets: string[] } | null;
+  /** BOS-3850: what the deploy rule says about the waiting range (its row, button, Why line, and asks-again line when Leave it for now). */
+  deployRule?: { row: number; action: "deploy" | "leave"; button: string; why: string; asksAgain?: string | null; changeCount: number } | null;
   /** A rate-limit refusal counted from its own time (BOS-953): the panel counts down to `until`, then says you can deploy now. */
   deployWait?: { until: string; target?: string } | null;
   /** BOS-1086: the owner's queued runner update and what it waits for (null when none is queued). */
-  runnerQueue?: { pressedAt: string; startsAt: string | null; why: string } | null;
+  runnerQueue?: { pressedAt: string; startsAt: string | null; why: string; /** BOS-4751: the lasting blocker, if any, even while a trial runs. */ blocked?: string | null } | null;
   /** A server deploy approved while a runner update was queued or under way: it goes by itself once the runner update is with the host. */
   heldDeploy?: { id: string; commit: string; since: string } | null;
   /** Why a queued runner update was cancelled (a rolled-back server update), until the next press. */
@@ -311,6 +313,8 @@ export type UpdateStatus = {
   raw?: string;
   /** Alert, not status, for a failure. */
   alert?: boolean;
+  /** BOS-3850: the waiting line, Why line and asks-again line when the deploy rule says Leave it for now. */
+  deployWaiting?: { say: string; why: string; asksAgain: string } | null;
 };
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -527,6 +531,9 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     // paragraph above says why. It stays pressable below, in the hold's own "answer that card first" spirit, never blue.
     const readyHold = holdFor(view, "server_deploy");
     const waitOnHold = !!readyHold && holdWaits(readyHold);
+    const dr = view.deployRule;
+    // BOS-3850: after a failed update (row 1) the panel already explains the hold, so this block is left out.
+    const deployWaiting = dr && dr.action === "leave" && dr.row !== 1 ? { say: "Boss Man recommends leaving it for now.", why: `Why: ${dr.why}`, asksAgain: dr.asksAgain ?? "" } : null;
     return {
       tone: "blue",
       tag: "Update ready",
@@ -537,6 +544,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       next: when_ || null,
       primary: waitOnHold ? null : { id: "review-deploy", label: "Review and deploy", blue: true, disabled: rateLimited, hint: when_ || undefined },
       normal: waitOnHold ? [{ id: "review-deploy-normal", label: "Review and deploy anyway" }, ...queueNormal] : queueNormal,
+      ...(deployWaiting ? { deployWaiting } : {}),
     };
   }
 

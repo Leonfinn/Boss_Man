@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, costEvents, decisions, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
+import { agentChanges, agents, costEvents, decisions, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { answerFromRecord, type AskRecord } from "../src/services/owner-record.js";
 import type { AgentSetup } from "../src/services/agent-setup.js";
@@ -112,17 +112,59 @@ describe("agent_setup: every agent reads a colleague's setup and latest runs", (
     expect((await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy", runs: 11 } })).isError).toBe(true);
   });
 
-  it("names the company's own agents only", async () => {
+  it("names the company's own agents only, and no other company's thinking level", async () => {
     const other = ((await ctx.req("/api/companies", { name: "Other Co" })).json() as { company: { id: string } }).company.id;
     const outsider = (await ctx.req(`/api/companies/${other}/agents`, { name: "Outsider" })).json() as { id: string };
+    await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, outsider.id));
     const c = await ctx.mcp(ctx.dev.id);
     const r = await c.callTool({ name: "agent_setup", arguments: { agent: "Outsider" } });
     expect(r.isError).toBe(true);
     expect(textOf(r)).toMatch(/No live agent called Outsider/);
-    expect(JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))).map((a: { name: string }) => a.name)).not.toContain("Outsider");
+    const mine = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
+    expect(mine.map((a) => a.name)).not.toContain("Outsider");
+    expect(JSON.stringify(mine)).not.toContain("Outsider");
     // And the other company's agent doesn't see Freddy.
     const theirs = await ctx.mcp(outsider.id, other);
     expect((await theirs.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } })).isError).toBe(true);
+    const theirsAll = JSON.parse(textOf(await theirs.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
+    expect(theirsAll.find((a) => a.name === "Outsider")).toMatchObject({ thinking: "max" });
+    expect(theirsAll.map((a) => a.name)).not.toEqual(expect.arrayContaining(["Freddy - Reviewer", "Developer"]));
+    expect(JSON.stringify(theirsAll)).not.toContain("Freddy");
+  });
+
+  it("shows the thinking level, default when none is set, and for one agent when it was last changed and by whom (BOS-4871)", async () => {
+    const c = await ctx.mcp(ctx.dev.id);
+    const before = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
+    expect(before).toMatchObject({ thinking: "default", thinkingChanged: "no change recorded" });
+
+    const t0 = new Date(Date.now() - 3 * 86_400_000);
+    const t1 = new Date(t0.getTime() + 86_400_000 + 3_600_000 + 1_800_000);
+    const t2 = new Date(t1.getTime() + 86_400_000 - 2_400_000);
+    await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, ctx.freddy.id));
+    await ctx.db.insert(agentChanges).values([
+      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: null, after: "high", createdAt: t0 },
+      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: ctx.dev.id, field: "thinking", before: "high", after: "max", createdAt: t1 },
+    ]);
+    const after = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
+    expect(after).toMatchObject({ thinking: "max", thinkingChanged: { at: t1.toISOString(), by: "Developer" } });
+
+    // An owner's change is named as the owner.
+    await ctx.db.insert(agentChanges).values({ companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: "max", after: "max", createdAt: t2 });
+    const owner = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
+    expect(owner).toMatchObject({ thinkingChanged: { at: t2.toISOString(), by: "owner" } });
+
+    // Listing everyone carries the level but not the history.
+    const all = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
+    expect(all.find((a) => a.name === "Freddy - Reviewer")).toMatchObject({ thinking: "max", thinkingChanged: null });
+    expect(all.find((a) => a.name === "Developer")).toMatchObject({ thinking: "default", thinkingChanged: null });
+  });
+
+  it("states in the tool text that the level is the set level and a model that doesn't offer it uses the model's default (BOS-4871)", async () => {
+    const c = await ctx.mcp(ctx.dev.id);
+    const tools = (await c.listTools()).tools;
+    const setup = tools.find((t) => t.name === "agent_setup")!;
+    expect(setup.description).toMatch(/this is the level that is set/i);
+    expect(setup.description).toMatch(/If a model doesn't offer it, the run uses the model's default/i);
   });
 });
 
@@ -154,6 +196,39 @@ describe("the record check knows what an agent runs on and which account paid fo
     expect(textOf(r)).toContain("ollama-cloud/glm-5.4");
   });
 
+  it("refuses a card asking what thinking level Freddy is set to, with the level as the record line (BOS-4871)", async () => {
+    await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, ctx.freddy.id));
+    const r = await raise("What thinking level is Freddy set to?");
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toMatch(/Boss Man already knows/);
+    expect(textOf(r)).toContain("thinking max");
+    expect(await openCards()).toHaveLength(0);
+  });
+
+  it("ordinary uses of the word thinking are not mistaken for a question about the setting", async () => {
+    const extra = await Promise.all(
+      [1, 2].map((i) =>
+        ctx.db
+          .insert(tickets)
+          .values({ companyId: ctx.companyId, projectId: ctx.ticket.projectId, title: `Other question ${i}`, systemState: "in_progress", assigneeAgentId: ctx.dev.id })
+          .returning()
+          .then((rows) => rows[0]!),
+      ),
+    );
+    const ticketIds = [ctx.ticket.id, ...extra.map((t) => t.id)];
+    const questions = [
+      "Freddy has been thinking about this for two days. Can you give an answer on the licence?",
+      "Freddy is thinking of leaving the old API in place. Is that OK with you?",
+      "Are you still thinking about whether Freddy may have the Stripe account?",
+    ];
+    const c = await ctx.mcp(ctx.dev.id);
+    for (const [i, q] of questions.entries()) {
+      const r = await c.callTool({ name: "raise_decision", arguments: { question: q, options: ["Yes", "No"], recommended: "Yes", triedFirst: TRIED, blocksTicketId: ticketIds[i]! } });
+      expect(r.isError, `${q} -> ${textOf(r)}`).not.toBe(true);
+    }
+    expect(await openCards()).toHaveLength(3);
+  });
+
   it("a card asking the owner to choose a model for Freddy still reaches them", async () => {
     const r = await raise("Which model should Freddy move to: Mistral Large or GLM 5.4?", ["Mistral Large", "GLM 5.4"]);
     expect(r.isError).not.toBe(true);
@@ -170,6 +245,7 @@ describe("the record check knows what an agent runs on and which account paid fo
 describe("the ask rows (pure)", () => {
   const freddy: AgentSetup = {
     name: "Freddy - Reviewer", role: "worker", harness: "opencode", harnessLabel: "OpenCode", provider: "ollama", providerLabel: "Ollama", model: "ollama-cloud/glm-5.4",
+    thinking: "default", thinkingChanged: null,
     paidFrom: { name: "Ollama account", kind: "subscription" },
     runs: [{ startedAt: "2026-12-06T23:16:00.000Z", endedAt: "2026-12-06T23:26:00.000Z", outcome: "end_turn", model: "ollama-cloud/glm-5.4", bookedTo: "OpenRouter", inputTokens: 118_432, outputTokens: 6_017, cachedReadTokens: 0, cachedWriteTokens: 0 }],
   };
