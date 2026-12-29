@@ -12,7 +12,7 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agentChanges, agentSkills, agents, companies, decisions, retros, skillProposals, skills, ticketReviews, tickets, wakes, wikiPages, workflowChanges } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
-import { LESSON_ADD, LESSON_DROP, briefSlug, companyLessons } from "../src/services/project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_MAX, briefSlug, companyLessons } from "../src/services/project-brief.js";
 import { SKILL_ADD, SKILL_REJECT } from "../src/services/decisions.js";
 import { retroService } from "../src/services/retro.js";
 
@@ -706,6 +706,17 @@ describe("proposing a change", () => {
     const { id, ch } = await decisionOf(c, "lesson");
     expect((await answer(c, id, LESSON_DROP)).statusCode).toBe(200);
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]!.status).toBe("skipped");
+  });
+
+  it("a proposed lesson over the limit is refused with the limit and the length sent (BOS-4651)", async () => {
+    const { c, p } = await ready();
+    const long = "L".repeat(LESSON_MAX + 7);
+    const r = await p({ lever: "lesson", target: "notes", change: { lesson: long }, metric: "meanRework", scope: { role: "engineer" } });
+    expect(isError(r)).toBe(true);
+    expect(textOf(r)).toContain(`up to ${LESSON_MAX} characters`);
+    expect(textOf(r)).toContain(`you sent ${LESSON_MAX + 7} characters`);
+    expect(await c.db.select().from(workflowChanges).where(eq(workflowChanges.lever, "lesson"))).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).toHaveLength(0);
   });
 
   it("a lesson with a live card still holds the project's slot, but one whose card is gone does not", async () => {

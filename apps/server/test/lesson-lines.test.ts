@@ -2,7 +2,7 @@
 // normalizeLesson folds a lesson to one bounded line, lessonsSection finds the section's text,
 // addLesson appends a bullet, and removeLessonLine drops the first matching one.
 import { describe, expect, it } from "vitest";
-import { LESSON_MAX, addLesson, lessonsFrom, lessonsSection, normalizeLesson, removeLessonLine } from "../src/services/wiki.js";
+import { LESSON_MAX, addLesson, lessonTooLongMessage, lessonsFrom, lessonsSection, normalizeLesson, removeLessonLine, replaceLessonLine } from "../src/services/wiki.js";
 
 describe("normalizeLesson", () => {
   it("folds newlines, tabs and runs of spaces to one space and trims both ends", () => {
@@ -18,6 +18,21 @@ describe("normalizeLesson", () => {
 
   it("gives an empty string for spaces only", () => {
     expect(normalizeLesson("   \n\t  ")).toBe("");
+  });
+});
+
+describe("lessonTooLongMessage", () => {
+  it("allows exactly the limit and refuses one over it, naming both the limit and the length sent", () => {
+    expect(lessonTooLongMessage("L".repeat(LESSON_MAX))).toBeNull();
+    const msg = lessonTooLongMessage("L".repeat(LESSON_MAX + 1));
+    expect(msg).toContain(`up to ${LESSON_MAX} characters`);
+    expect(msg).toContain(`you sent ${LESSON_MAX + 1} characters`);
+  });
+
+  it("counts the folded one-line length and folds whitespace without cutting", () => {
+    expect(lessonTooLongMessage("  short \n line  ")).toBeNull();
+    const long = "word ".repeat(60);
+    expect(lessonTooLongMessage(long)).toContain(`you sent ${long.replace(/\s+/g, " ").trim().length} characters`);
   });
 });
 
@@ -64,6 +79,26 @@ describe("addLesson", () => {
     body = addLesson(body, "First");
     body = addLesson(body, "Second");
     expect(lessonsFrom(body)).toEqual(["First", "Second"]);
+  });
+});
+
+describe("replaceLessonLine", () => {
+  it("replaces only the matching lesson bullet and leaves every other line and section exactly as it was", () => {
+    const body = "Describes commit abc1234 on main.\n\n## Gotchas\n\nBeware.\n\n## Lessons\n\n- First\n- Old wording\n- Third\n\n## Deploy\n\nFriday.\n";
+    const out = replaceLessonLine(body, "Old wording", "New wording");
+    expect(lessonsFrom(out)).toEqual(["First", "New wording", "Third"]);
+    expect(out).toBe(body.replace("- Old wording", "- New wording"));
+  });
+
+  it("replaces only the first match, and leaves the body alone when there is no match", () => {
+    const body = "## Lessons\n\n- Same\n- Same\n- Other\n";
+    expect(lessonsFrom(replaceLessonLine(body, "Same", "Changed"))).toEqual(["Changed", "Same", "Other"]);
+    expect(replaceLessonLine(body, "Missing", "Changed")).toBe(body);
+  });
+
+  it("leaves a bullet outside the Lessons section untouched", () => {
+    const body = "## Gotchas\n\n- Same\n\n## Lessons\n\n- Other\n";
+    expect(replaceLessonLine(body, "Same", "Changed")).toBe(body);
   });
 });
 

@@ -371,7 +371,7 @@ export function registerDecisionTools(
           .union([z.literal(OWNER_STEPS_OK), z.array(z.object({ step: z.string().min(1).max(500), why: z.string().min(1).max(1000) })).max(30)])
           .optional()
           .describe(`With submit: your verdict on the ticket's owner setup steps. Required on a code or infra approval of a ticket that has them. "${OWNER_STEPS_OK}", or a list of {step, why} for each step that is wrong, not needed, missing or unclear. Any listed step means the verdict must be changes_requested.`),
-        lesson: z.string().max(1000).optional(),
+        lesson: z.string().max(10_000).optional(),
         kind: z.enum(["code", ...REVIEW_KINDS]).optional(),
         order: z.array(z.enum(["code", ...REVIEW_KINDS])).max(4).optional(),
         reason: z.string().max(2000).optional(),

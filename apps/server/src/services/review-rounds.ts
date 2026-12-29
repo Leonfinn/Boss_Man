@@ -15,7 +15,7 @@ import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonTooLongMessage, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
@@ -219,9 +219,11 @@ export async function submit(
   if (input.reviewerAgentId && t.assigneeAgentId === input.reviewerAgentId) throw new ReviewError(403, "You can't review a ticket assigned to you.");
   if (t.systemState === "done") throw new ReviewError(409, "That ticket is already done.");
   if (input.lesson?.trim() && input.verdict !== "changes_requested") throw new ReviewError(422, "A lesson goes with changes requested, not with an approval.");
-  if ((input.lesson?.trim().length ?? 0) > LESSON_MAX) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
-  const lesson = normalizeLesson(input.lesson ?? "");
-  if (input.lesson?.trim() && !lesson) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
+  const rawLesson = input.lesson ?? "";
+  const tooLong = lessonTooLongMessage(rawLesson);
+  if (tooLong) throw new ReviewError(422, tooLong);
+  const lesson = normalizeLesson(rawLesson);
+  if (rawLesson.trim() && !lesson) throw new ReviewError(422, `A lesson is one line, up to ${LESSON_MAX} characters.`);
   const rows = input.reviewerAgentId ? await latestRows(db, ticketId) : [];
   if (input.verdict === "changes_requested" && !input.comments?.length && !input.summary?.trim()) throw new ReviewError(422, "Say what needs changing: add comments or a summary.");
   // BOS-2074: a reviewer who says an owner step is wrong can't approve; a code or infra approval of a ticket with owner setup steps must give a verdict on them.

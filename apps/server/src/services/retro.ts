@@ -36,7 +36,7 @@ import type { Db } from "../db/client.js";
 import { activity, agentSkills, agents, companies, costEvents, decisions, projects, retros, reviewRequests, runs, settings, skillProposals, skills as skillsTable, ticketReviews, tickets, watchdogFlags, wikiPages, wikiRevisions, workflowChanges } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkPolicy, legacyMarks } from "./review-policy.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, companyLessonsRow, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonFromList, removeLessonLine } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, companyLessonsRow, lessonTooLongMessage, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonFromList, removeLessonLine } from "./project-brief.js";
 import { serialiseWrite } from "./wiki.js";
 import { hashFiles, skillChangeEntry, skillSide } from "./skill-files.js";
 import { skillMarkdown, skillName, type skillsService } from "./skills.js";
@@ -608,9 +608,11 @@ export function retroService(
         };
       }
       if (lever === "lesson") {
-        const c = parse(z.object({ lesson: Str(LESSON_MAX * 2) }).strict());
+        const c = parse(z.object({ lesson: Str(10_000) }).strict());
+        const tooLong = lessonTooLongMessage(c.lesson);
+        if (tooLong) bad(tooLong);
         const lesson = normalizeLesson(c.lesson);
-        if (!lesson || lesson.length > LESSON_MAX) bad(`A lesson is one line, up to ${LESSON_MAX} characters.`);
+        if (!lesson) bad(`A lesson is one line, up to ${LESSON_MAX} characters.`);
         const [p] = await db.select().from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), sql`lower(${projects.name}) = lower(${target})`));
         if (!p) return bad(`No project called ${target}.`);
         const page = await lessonsPageRow(db, companyId, p.id);

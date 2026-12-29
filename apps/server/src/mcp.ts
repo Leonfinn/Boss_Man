@@ -65,6 +65,7 @@ import { isSupportAgent } from "./services/feedback-wake.js";
 import { acceptanceCriteriaSchema, afterMergeLint, criteriaForCard, criterionOverlap, criteriaText, criterionText, failedAfterMerge, isAfterMerge, missingVerdicts, optionVerdictsRefusal, pageClauseRefusal, readCriteria, runnerBlindRefusal, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { TicketChatError, type ticketChatService } from "./services/ticket-chat.js";
 import { findSection, HISTORY_PAGE_MAX, missingPageNote, splitSections, WikiError, type wikiService } from "./services/wiki.js";
+import { editLesson } from "./services/project-brief.js";
 import { conversationLines } from "./services/ticket-chat.js";
 import type { skillsService } from "./services/skills.js";
 import { reviewTicketWriteRefusal, type skillProposalsService } from "./services/skill-proposals.js";
@@ -1752,9 +1753,9 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
     "wiki",
     {
       description:
-        "The company wiki: Markdown pages in nested folders, shared by the owner and agents. list (optional q to search), read (slug; a page over 8000 characters comes back as an outline, then read one part with section=\"Heading\" or \"Parent > Heading\", or the text in parts with offset), write (title, body, folder such as \"Research/Competitors\" to file it, optional slug to update a page — a different folder moves it — and optional ticketId when it's a ticket's output), append (slug, entry, optional heading and position), history (slug: every version of a page, newest first, with its size and who saved it; pass offset to page further back when a page has a long history) and restore (slug and version id: put an old version back as a new version), and attach (link a repo file — path and branch or commit as ref — or a web url to a ticket as its output). write always sets the whole page: it takes no section or offset (those are for read). A write to an existing page that would remove more than about a quarter of its text, or any of its headings, is refused unless you pass replace: true; only the CEO or the owner may replace a page another agent created. A page of 40,000 characters or more can only be shortened by passing both replace: true and confirmReplace set to the page's slug; never do that to a log. For a running log (a release log, a cock-ups log, a status page) never re-send the whole body to write: add one entry with append, which inserts it under a heading (newest first by default after the heading's intro text, or position \"oldest\" at the end of that heading's own text, or bottom at the end of the whole section) or at the top or the end of the page, and never shortens the page (one entry is a line or two, at most 20,000 characters). An append needs a real heading: \"intro\" (the text above the first heading) is refused, and an entry whose code fence (```) never closes is refused so it can't swallow the page after it. If a page was wiped, history shows the full version and restore puts it back; the CEO and the page's last writer may restore. Put documents you produce (research, specs, reports, how-tos) in the wiki with the ticket's id, so the owner can read them from the ticket. A page shows pictures inline: attach each one to the ticket with attach_image (which gives the Markdown), or reuse one already on a ticket (tickets read lists its image ids), and put ![caption](/api/ticket-images/ID) in the page. Never commit images to the repo. Link pages with [[slug]] or [[slug#Section heading]]; reads show a page's links and what links to it.",
+        "The company wiki: Markdown pages in nested folders, shared by the owner and agents. list (optional q to search), read (slug; a page over 8000 characters comes back as an outline, then read one part with section=\"Heading\" or \"Parent > Heading\", or the text in parts with offset), write (title, body, folder such as \"Research/Competitors\" to file it, optional slug to update a page — a different folder moves it — and optional ticketId when it's a ticket's output), append (slug, entry, optional heading and position), history (slug: every version of a page, newest first, with its size and who saved it; pass offset to page further back when a page has a long history) and restore (slug and version id: put an old version back as a new version), edit_lesson (CEO only: correct the wording of one saved lesson without touching the other lines — give project (a project's name or id) for a project brief's Lessons section, or company: true for a company-wide lesson, plus from (the exact wording now saved) and to (the corrected wording); a project brief keeps the change in its page history), and attach (link a repo file — path and branch or commit as ref — or a web url to a ticket as its output). write always sets the whole page: it takes no section or offset (those are for read). A write to an existing page that would remove more than about a quarter of its text, or any of its headings, is refused unless you pass replace: true; only the CEO or the owner may replace a page another agent created. A page of 40,000 characters or more can only be shortened by passing both replace: true and confirmReplace set to the page's slug; never do that to a log. For a running log (a release log, a cock-ups log, a status page) never re-send the whole body to write: add one entry with append, which inserts it under a heading (newest first by default after the heading's intro text, or position \"oldest\" at the end of that heading's own text, or bottom at the end of the whole section) or at the top or the end of the page, and never shortens the page (one entry is a line or two, at most 20,000 characters). An append needs a real heading: \"intro\" (the text above the first heading) is refused, and an entry whose code fence (```) never closes is refused so it can't swallow the page after it. If a page was wiped, history shows the full version and restore puts it back; the CEO and the page's last writer may restore. Put documents you produce (research, specs, reports, how-tos) in the wiki with the ticket's id, so the owner can read them from the ticket. A page shows pictures inline: attach each one to the ticket with attach_image (which gives the Markdown), or reuse one already on a ticket (tickets read lists its image ids), and put ![caption](/api/ticket-images/ID) in the page. Never commit images to the repo. Link pages with [[slug]] or [[slug#Section heading]]; reads show a page's links and what links to it.",
       inputSchema: {
-        action: z.enum(["list", "read", "write", "append", "history", "restore", "attach"]),
+        action: z.enum(["list", "read", "write", "append", "history", "restore", "edit_lesson", "attach"]),
         q: z.string().max(200).optional(),
         slug: z.string().max(500).optional(),
         folder: z.string().max(400).optional(),
@@ -1773,6 +1774,10 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         revisionId: z.string().uuid().optional(),
         heading: z.string().max(300).optional(),
         limit: z.number().int().min(1).max(HISTORY_PAGE_MAX).optional(),
+        project: z.string().max(200).optional(),
+        company: z.boolean().optional(),
+        from: z.string().max(10_000).optional(),
+        to: z.string().max(10_000).optional(),
       },
     },
     async (input) => {
@@ -1861,6 +1866,19 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
             const r = await wiki.restore(scope.companyId, { slug: input.slug, revisionId: input.revisionId, agentId: scope.agentId, runId: scope.runId, isCeo: me?.role === "ceo" });
             const link = `#/wiki/${scope.companyId}/${r.page.slug}`;
             return text(`Restored ${link} to that version (${r.size.toLocaleString("en-GB")} characters), kept as a new version so it can be undone. Pass link "${link}" to notify_owner when you tell the owner about it.`);
+          }
+          case "edit_lesson": {
+            const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+            if (me?.role !== "ceo") return fail("Only your company's CEO can correct a saved lesson.");
+            if (input.from === undefined || input.to === undefined) return fail("Give the saved lesson as from and the corrected wording as to.");
+            if (input.company && input.project) return fail("Give either project or company: true, not both.");
+            if (!input.company && !input.project) return fail("Give project (a project's name or id) or company: true.");
+            const project = input.company ? null : await findProject(db, scope, input.project);
+            if (!input.company && !project) return fail(`No active project called ${input.project}.`);
+            const r = await editLesson(db, { companyId: scope.companyId, company: !!input.company, projectId: project?.id, from: input.from, to: input.to, isCeo: true, agentId: scope.agentId, runId: scope.runId });
+            if (input.company) return text(`Corrected the company-wide lesson; "${r.from}" is now "${r.to}".`);
+            const link = `#/wiki/${scope.companyId}/${r.slug}`;
+            return text(`Corrected the lesson in ${r.title} (${r.slug}); the previous wording is in the page history. "${r.from}" is now "${r.to}". Link: ${link}`);
           }
           case "attach": {
             if (!input.ticketId) return fail("Give the ticketId it belongs to.");

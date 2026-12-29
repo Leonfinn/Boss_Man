@@ -118,10 +118,10 @@ import {
   LESSON_DONT_ADD,
   LESSON_EDIT,
   LESSON_DROP,
-  LESSON_MAX,
   companyLessons,
   lessonsFrom,
   lessonsPageRow,
+  lessonTooLongMessage,
   normalizeLesson,
   writeCompanyLesson,
   writeLesson,
@@ -1764,6 +1764,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (problem) throw new AnswerError(problem);
     }
     if (ctx.type === "lesson" && answer === LESSON_EDIT && !extra.note?.trim()) throw new AnswerError("Write the corrected lesson in the note box.");
+    if (ctx.type === "lesson") {
+      const tooLong = lessonTooLongMessage(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
+      if (tooLong) throw new AnswerError(tooLong);
+    }
     if (ctx.type === "lesson_replace" && !extra.custom && answer !== LESSON_DONT_ADD && !replacedLesson(answer)) throw new AnswerError(`Answer must be one of the listed lessons, or "${LESSON_DONT_ADD}".`);
     if (ctx.type === "lesson_replace" && !extra.custom) {
       const dropped = replacedLesson(answer);
@@ -1804,8 +1808,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Adds the approved lesson to the project's brief (or the company's, when the owner ticked it), unless the cap needs a line first (R-review-lessons). */
   async function answerLessons(d: typeof decisions.$inferSelect, ctx: Extract<DecisionContext, { type: "lesson" }>, answer: string, extra: AnswerExtra) {
     if (answer === LESSON_DROP) return lessonOutcome(d, ctx.projectName, `not added: "${ctx.lesson}".`, extra.note, ctx.company);
-    const text = normalizeLesson(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
-    if (text.length > LESSON_MAX) throw new AnswerError(`A lesson is one line, up to ${LESSON_MAX} characters.`);
+    const typed = answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson;
+    const tooLong = lessonTooLongMessage(typed);
+    if (tooLong) throw new AnswerError(tooLong);
+    const text = normalizeLesson(typed);
     // An edit with no usable note adds nothing: nothing reaches the brief without words behind it.
     if (!text) return lessonOutcome(d, ctx.projectName, `not added: the edited wording was empty ("${ctx.lesson}").`, undefined, ctx.company);
     const { shared, own } = await lessonLines(d, ctx);

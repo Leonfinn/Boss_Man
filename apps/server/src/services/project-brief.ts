@@ -3,10 +3,10 @@
 import { and, eq, isNull, ne, inArray, sql } from "drizzle-orm";
 import { parseRepoUrl } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, projects, settings, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
+import { agents, projects, runs, settings, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
 import type { gitHostService } from "./git-hosts.js";
 import type { workService } from "./work.js";
-import { COMPANY_LESSONS_SLUG, LESSONS_CAP, LESSONS_HEADING, addLesson, addLessonToList, liveWikiPage, lessonsFrom, removeLessonFromList, removeLessonLine, serialiseWrite, splitSections, withStarterLessons } from "./wiki.js";
+import { COMPANY_LESSONS_SLUG, LESSONS_CAP, LESSONS_HEADING, WikiError, addLesson, addLessonToList, lessonTooLongMessage, liveWikiPage, lessonsFrom, normalizeLesson, removeLessonFromList, removeLessonLine, replaceLessonLine, serialiseWrite, splitSections, withStarterLessons } from "./wiki.js";
 
 // The lessons helpers and their decision answers live in wiki.ts beside the section parsing
 // (the brief-write guard needs them there); re-exported so callers find them at the brief.
@@ -28,7 +28,9 @@ export {
   addLessonToList,
   removeLessonFromList,
   removeLessonLine,
+  replaceLessonLine,
   normalizeLesson,
+  lessonTooLongMessage,
   companyLessonsWriteProblem,
 } from "./wiki.js";
 
@@ -132,6 +134,58 @@ export async function writeCompanyLesson(db: Db, companyId: string, lesson: stri
         .where(eq(wikiPages.id, row.id));
     }
   });
+}
+
+/**
+ * Corrects the wording of one saved lesson in a project brief's Lessons section or in the company's
+ * company-wide lessons (BOS-4651), leaving every other line as it was. CEO only: this is the one
+ * path that changes the owner-approved section besides answering a lesson card. A project brief's
+ * change is kept as a new page version.
+ */
+export async function editLesson(
+  db: Db,
+  input: { companyId: string; company?: boolean; projectId?: string; from: string; to: string; isCeo: boolean; agentId?: string | null; runId?: string | null },
+) {
+  if (!input.isCeo) throw new WikiError(403, "Only your company's CEO can correct a saved lesson.");
+  if (!!input.company === !!input.projectId) throw new WikiError(400, "Say whether to correct a company-wide lesson or a project brief's lesson.");
+  const from = input.from.trim();
+  if (!from) throw new WikiError(400, "Give the wording of the lesson to correct, exactly as it is saved.");
+  const tooLong = lessonTooLongMessage(input.to);
+  if (tooLong) throw new WikiError(400, tooLong);
+  const to = normalizeLesson(input.to);
+  if (!to) throw new WikiError(400, "Give the corrected wording of the lesson.");
+  if (to === from) throw new WikiError(400, "That is the same as the wording already saved; nothing was changed.");
+  if (input.company) {
+    await serialiseWrite(async () => {
+      const row = await companyLessonsRow(db, input.companyId);
+      if (!row) throw new WikiError(404, "This company has no saved company-wide lessons.");
+      const i = row.companyLessons.indexOf(from);
+      if (i === -1) throw new WikiError(404, "That lesson isn't among the company's saved company-wide lessons. Read them and pass the wording now saved as from.");
+      const after = [...row.companyLessons];
+      after[i] = to;
+      await db.update(wikiPages).set({ companyLessons: after, updatedAt: new Date() }).where(eq(wikiPages.id, row.id));
+    });
+    return { slug: COMPANY_LESSONS_SLUG, title: "Company-wide lessons", from, to, revisionId: null };
+  }
+  let result: { slug: string; title: string; from: string; to: string; revisionId: string } | undefined;
+  await serialiseWrite(async () => {
+    const page = await lessonsPageRow(db, input.companyId, input.projectId!);
+    if (!page || page.deletedAt) throw new WikiError(404, "That project has no brief page with a Lessons section.");
+    if (!lessonsFrom(page.body).includes(from)) throw new WikiError(404, "That lesson isn't in this project brief's saved lessons. Read the Lessons section and pass the wording now saved as from.");
+    const body = replaceLessonLine(page.body, from, to);
+    if (body === page.body) throw new WikiError(404, "That lesson isn't in this project brief's saved lessons. Read the Lessons section and pass the wording now saved as from.");
+    await db.transaction(async (tx) => {
+      await tx.update(wikiPages).set({ body, updatedAt: new Date(), updatedByAgentId: input.agentId ?? null }).where(eq(wikiPages.id, page.id));
+      let ticketId: string | null = null;
+      if (input.runId) {
+        const [run] = await tx.select({ ticketId: runs.ticketId }).from(runs).where(and(eq(runs.id, input.runId), eq(runs.companyId, input.companyId)));
+        ticketId = run?.ticketId ?? null;
+      }
+      const [rev] = await tx.insert(wikiRevisions).values({ pageId: page.id, title: page.title, body, agentId: input.agentId ?? null, runId: input.runId ?? null, ticketId }).returning({ id: wikiRevisions.id });
+      result = { slug: page.slug, title: page.title, from, to, revisionId: rev!.id };
+    });
+  });
+  return result!;
 }
 
 /**

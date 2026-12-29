@@ -7,7 +7,7 @@ import { STARTER_LESSONS } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, wakes, wikiRevisions, wikiPages } from "../src/db/schema.js";
-import { briefCommitLine, briefSlug, LESSON_DONT_ADD, lessonsFrom } from "../src/services/project-brief.js";
+import { briefCommitLine, briefSlug, LESSON_DONT_ADD, LESSON_MAX, lessonsFrom } from "../src/services/project-brief.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -77,9 +77,11 @@ describe("lessons learned from sent-back reviews", () => {
     let r = await c.sendBack("One line.\nSecond line.");
     expect(r.statusCode).toBe(200);
     expect((await sendBackDecision())!.question).toContain(`"One line. Second line."`);
-    // Too long is refused outright (the owner route's schema stops it before the review service).
+    // Too long is refused, naming the limit and the length sent.
     r = await c.sendBack("x".repeat(241));
-    expect(r.statusCode).toBe(400);
+    expect(r.statusCode).toBe(422);
+    expect(r.json().message).toContain(`up to ${LESSON_MAX} characters`);
+    expect(r.json().message).toContain("you sent 241 characters");
     // ...and it can't ride on an approval.
     await c.req("PATCH", `/api/tickets/${c.ticket.id}`, { state: "review" });
     r = await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved", lesson: "x" });
@@ -118,6 +120,47 @@ describe("lessons learned from sent-back reviews", () => {
     expect(await c.brief()).toBeUndefined();
     await c.answer(d!.id, "Edit", "Read the config from the environment.");
     expect(lessonsFrom((await c.brief())!.body)).toEqual([...STARTER_LESSONS, "Read the config from the environment."]);
+  });
+
+  it("an Edit over the limit is refused, names the limit and the length sent, and leaves the card open (BOS-4651)", async () => {
+    const c = (ctx = await setup());
+    await c.sendBack("Read the config from a file.");
+    const d = await sendBackDecision();
+    const over = "L".repeat(LESSON_MAX + 1);
+    const refused = await c.answer(d!.id, "Edit", over);
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().message).toContain(`up to ${LESSON_MAX} characters`);
+    expect(refused.json().message).toContain(`you sent ${LESSON_MAX + 1} characters`);
+    // Nothing was saved and the same card is still open, ready to be answered again.
+    expect(await c.brief()).toBeUndefined();
+    expect((await c.open()).find((x) => x.id === d!.id)).toBeDefined();
+    expect((await c.answered()).some((x) => x.id === d!.id)).toBe(false);
+    // The same card answered again with shorter wording works.
+    const ok = await c.answer(d!.id, "Edit", "Read the config from the environment.");
+    expect(ok.statusCode).toBe(200);
+    expect(lessonsFrom((await c.brief())!.body)).toEqual([...STARTER_LESSONS, "Read the config from the environment."]);
+  });
+
+  it("an Edit at exactly the limit is saved whole, including when the section is full (BOS-4651)", async () => {
+    const c = (ctx = await setup());
+    const lines = Array.from({ length: 20 }, (_, i) => `- Lesson ${i + 1}`).join("\n");
+    await c.writeBrief(`${briefCommitLine("abc1234", "main")}\n\n## Lessons\n\n${lines}\n`);
+    await c.sendBack("Candidate lesson");
+    const d = await sendBackDecision();
+    const exact = "Correct wording ".repeat(20).slice(0, LESSON_MAX - 1) + ".";
+    expect(exact).toHaveLength(LESSON_MAX);
+    const answered = await c.answer(d!.id, "Edit", exact);
+    expect(answered.statusCode).toBe(200);
+    // Full: the follow-up card carries the exact wording, whole.
+    const [replace] = (await c.open()).filter((x) => (x.context as { type: string }).type === "lesson_replace");
+    expect(replace).toBeDefined();
+    expect((replace!.context as { lesson: string }).lesson).toBe(exact);
+    expect(replace!.question).toContain(exact);
+    expect((await c.answer(replace!.id, "Replace #1")).statusCode).toBe(200);
+    const saved = lessonsFrom((await c.brief())!.body);
+    expect(saved).toHaveLength(20);
+    expect(saved).toContain(exact);
+    expect(saved).not.toContain("Lesson 1");
   });
 
   it("an already-present lesson is not written twice", async () => {

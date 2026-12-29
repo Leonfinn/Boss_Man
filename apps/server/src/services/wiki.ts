@@ -443,13 +443,18 @@ export const lessonLine = (lesson: string) => `- ${lesson}`;
 
 export const LESSON_MAX = 240;
 
-/** One-line, bounded text for the decision and the brief. */
+const foldLesson = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/** Why a typed lesson is refused for length, naming the limit and the length sent; null when it fits (BOS-4651). */
+export function lessonTooLongMessage(text: string): string | null {
+  const length = foldLesson(text).length;
+  if (length <= LESSON_MAX) return null;
+  return `A lesson is one line, up to ${LESSON_MAX} characters; you sent ${length} characters. Nothing was saved.`;
+}
+
+/** One-line, bounded text for the decision and the brief. Callers taking typed text check lessonTooLongMessage first. */
 export function normalizeLesson(text: string) {
-  return text
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, LESSON_MAX)
-    .trim();
+  return foldLesson(text).slice(0, LESSON_MAX).trim();
 }
 
 const findLessons = (body: string) => splitSections(body).find((x) => x.level === 2 && x.heading.toLowerCase() === LESSONS_HEADING.toLowerCase());
@@ -516,6 +521,23 @@ export function addLessonToList(list: string[], lesson: string) {
 export function removeLessonFromList(list: string[], lesson: string) {
   const i = list.indexOf(lesson);
   return i === -1 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
+}
+
+/** A body with the first matching lesson bullet in its Lessons section corrected, leaving every other line as it was (BOS-4651). */
+export function replaceLessonLine(body: string, from: string, to: string) {
+  const sec = findLessons(body);
+  if (!sec) return body;
+  let replaced = false;
+  const section = body
+    .slice(sec.start, sec.ownEnd)
+    .split("\n")
+    .map((line) => {
+      if (replaced || line.trim() !== lessonLine(from)) return line;
+      replaced = true;
+      return lessonLine(to);
+    })
+    .join("\n");
+  return replaced ? `${body.slice(0, sec.start)}${section}${body.slice(sec.ownEnd)}` : body;
 }
 
 /** A lesson's remove, when the owner swaps a full section's line for a new one: first match only. */
