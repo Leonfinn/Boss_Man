@@ -406,6 +406,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/owner-result.ts": NEVER_DROPPED + " (a result for the owner is a waiting reason: the CEO posting an unanswered result is never dropped)",
     "services/hold-wording.ts": NEVER_DROPPED + " (stale hold wording is a waiting reason)",
     "services/plan-refs.ts": NEVER_DROPPED + " (the CEO is told a plan names a card that just closed, using the waiting reason \"decision answered\")",
+    "services/fence-default.ts": NEVER_DROPPED + " (deps.notify is the owner's notification about a safety choice kept or recovered, not a wake)",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {

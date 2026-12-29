@@ -116,7 +116,7 @@ import { accountUsedUp } from "./services/account-used-up.js";
 import { runErrorRetry } from "./services/run-error-retry.js";
 import { record } from "./services/activity.js";
 import { branchOverlapView } from "./services/branch-overlaps.js";
-import { chooseFence, chooseGuard, closeFenceCard, closeFenceUnavailableCard, featureStates } from "./services/fence-default.js";
+import { chooseFence, chooseGuard, computeFenceModePatch, featureStates, SafetyChoiceError, updateCompanyWithFenceMode } from "./services/fence-default.js";
 import { workService, WorkError } from "./services/work.js";
 import { workingHoursNotes } from "./services/working-hours-note.js";
 import { refreshBriefs } from "./services/project-brief.js";
@@ -419,7 +419,7 @@ export async function buildApp(opts: AppOptions) {
   });
   const privateDetails = privateDetailsService(db, master);
   const funding = fundingService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, now: opts.now });
-  const runners = runnersService(db, funding);
+  const runners = runnersService(db, funding, { notify: (n) => notes.notify(n) });
   const notesSvc = notesService(db);
   const agentsSvc = agentsService(db, {
     now: opts.now,
@@ -2511,6 +2511,7 @@ export async function buildApp(opts: AppOptions) {
         purposeToggles: z.object(Object.fromEntries(PURPOSE_TOGGLES.map((k) => [k, z.union([z.boolean(), z.array(z.string().max(80)).max(20)]).optional()]))).strict(), nudgesPerHour: z.number().int().min(1).max(1000), adviceTimeoutMinutes: z.number().int().min(5).max(1440), maxRunMinutes: z.number().int().min(1).max(10_080).nullable(), permissionJudge: z.enum(PERMISSION_JUDGE_MODES), autoTempCleanup: z.boolean(), fenceMode: z.enum(FENCE_MODES), diskCapGb: z.number().positive().max(100_000).nullable(), holdStartsMergesWaiting: z.number().int().min(1).max(1000).nullable(), holdStartsQuickChecksQueued: z.number().int().min(1).max(1000).nullable(), holdStartsOwnerWaiting: z.number().int().min(1).max(1000).nullable(), ticketPrefix: z.string().trim().toUpperCase().regex(TICKET_PREFIX, "1 to 10 letters or digits") }).partial().parse(req.body);
       const { diskCapGb, purpose, purposeToggles, ...rest } = b;
       const [before] = await db.select({ name: companies.name, paused: companies.paused, fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
+      if (!before) return reply.code(404).send({ error: "not_found" });
       const renaming = b.name !== undefined && before !== undefined && b.name !== before.name;
       // BOS-3256: a picked purpose fills the whole toggle list from the preset; sending toggles alone changes only those
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
@@ -2523,16 +2524,18 @@ export async function buildApp(opts: AppOptions) {
           : {};
       // Enforce changes what an agent can do without asking (BOS-325): not selectable until BOS-323 has closed the git gap.
       if (b.fenceMode === "enforce" && !FENCE_ENFORCE_AVAILABLE) return reply.code(400).send({ error: "fence_enforce_locked", message: "Enforce isn't available yet: it waits for the fix that stops a fenced agent running programs outside the fence." });
-      if (b.fenceMode && b.fenceMode !== "off") {
-        const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
-        if (b.fenceMode === "enforce" && r?.sandbox?.level !== "full" && r?.sandbox?.level !== "partial") return reply.code(400).send({ error: "fence_unavailable", message: "This company's runner can't fence agents, so enforce can't be switched on." });
-        // Watch on a host that reported it can't fence would be saved and then do nothing (BOS-555 G2):
-        // refuse it, as enforce is. A runner that hasn't reported yet is let through; a saved mode is never changed here.
-        if (b.fenceMode === "watch" && r?.sandbox?.level === "unavailable")
-          return reply.code(400).send({ error: "fence_unavailable", message: "The agent fence isn't working on this machine, so Watch would do nothing. Choose what to do in Settings → Server and runner → Runner." });
-      }
-      // A fence mode sent from Settings is the owner's choice (BOS-940): Boss Man never changes it, and its card goes.
+      // A fence mode sent from Settings is the owner's choice (BOS-940, BOS-5083): pre-validate before cancelPending so a
+      // refused request never cancels a pending delete, then apply atomically under lock below.
       const chosenAt = b.fenceMode ? new Date() : null;
+      if (b.fenceMode) {
+        const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
+        try {
+          computeFenceModePatch(r?.sandbox ?? null, b.fenceMode, chosenAt!);
+        } catch (err) {
+          if (err instanceof SafetyChoiceError) return reply.code(err.status).send({ error: err.code, message: err.message });
+          throw err;
+        }
+      }
       // The act level is built but locked off until its safety gate is recorded (BOS-339). The stored setting could only
       // be "act" from a future unlock, so refusing it here is the first of the two locks (the other reads any stored act as advise).
       if (b.permissionJudge === "act") {
@@ -2564,8 +2567,18 @@ export async function buildApp(opts: AppOptions) {
           throw err;
         }
       }
-      const patch = { ...rest, ...purposePatch, ...(restoreUnpaused ? { paused: false } : {}), ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}), ...(chosenAt ? { fenceModeChosenAt: chosenAt, fenceOffFingerprint: null } : {}) };
-      const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
+      const basePatch = { ...rest, ...purposePatch, ...(restoreUnpaused ? { paused: false } : {}), ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}) };
+      let c: typeof companies.$inferSelect | undefined;
+      if (chosenAt && b.fenceMode) {
+        try {
+          c = (await updateCompanyWithFenceMode(db, id, basePatch, b.fenceMode, chosenAt)) ?? undefined;
+        } catch (err) {
+          if (err instanceof SafetyChoiceError) return reply.code(err.status).send({ error: err.code, message: err.message });
+          throw err;
+        }
+      } else {
+        [c] = await db.update(companies).set(basePatch).where(eq(companies.id, id)).returning();
+      }
       if (!c) return reply.code(404).send({ error: "not_found" });
       // A delete that had reached the launcher purge may have removed the runner: start it again so the renamed company works.
       if (runnerMayBeRemoved && launch.enabled) {
@@ -2589,9 +2602,6 @@ export async function buildApp(opts: AppOptions) {
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
-      if (chosenAt) await closeFenceCard(db, id, chosenAt);
-      // Choosing Off is one of the held card's two ways out (BOS-373).
-      if (chosenAt && b.fenceMode === "off") await closeFenceUnavailableCard(db, id, chosenAt, "The owner chose Off in Settings.");
       // The disk cap is the owner's own setting (BOS-274): keep a record of who changed it and to what.
       if (diskCapGb !== undefined) {
         const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
@@ -2781,19 +2791,21 @@ export async function buildApp(opts: AppOptions) {
       return { registered: true, runnerId: r.id, connected: runners.isConnected(r.id), connection, lastSeenAt: r.lastSeenAt, imageVersion: r.imageVersion, diskUsedBytes: r.diskUsedBytes, diskCheckedAt: r.diskCheckedAt, addons: r.addons, sandbox: r.sandbox, sandboxCheckedAt: r.sandboxCheckedAt, safety, launcher, report, memoryLine: memory };
     });
 
-    // Settings → Server and runner: the two buttons on a safety-feature card (DR-049 point 1). "run" is "Run agents without ...";
-    // false is "Keep agents stopped". The choice is kept with this runner's platform.
+    // Settings → Server and runner: the two buttons on a safety-feature card (DR-049 point 1, BOS-5083). "run" is "Run agents without ...";
+    // false is "Keep agents stopped". The choice is pinned to this runner's machine under lock.
     owner.post("/api/companies/:id/safety-choice", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const b = z.object({ feature: z.enum(["guard", "fence"]), run: z.boolean() }).parse(req.body);
-      const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
+      const [r] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
       if (!r) return reply.code(404).send({ error: "no_runner", message: "No runner is connected, so this can't be saved yet. Try again once the runner is back." });
-      // Without a report the choice would have no platform, and so would hold on every machine.
-      if (b.run && !r.sandbox) return reply.code(409).send({ error: "not_checked", message: "Your choice wasn't saved, because Boss Man hasn't checked this machine yet. The check usually finishes within a minute of the runner connecting. Then try again." });
       const at = new Date();
-      if (b.feature === "guard") await chooseGuard(db, id, b.run, at);
-      else await chooseFence(db, id, b.run, at);
-      return { ok: true };
+      try {
+        const res = b.feature === "guard" ? await chooseGuard(db, id, b.run, at) : await chooseFence(db, id, b.run, at);
+        return { ok: true, alreadyWorking: res.alreadyWorking };
+      } catch (err) {
+        if (err instanceof SafetyChoiceError) return reply.code(err.status).send({ error: err.code, message: err.message });
+        throw err;
+      }
     });
 
     // The runner's container through the launcher (R55): start or reconnect (a new token), restart, stop.
