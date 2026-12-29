@@ -255,8 +255,10 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const anyHolds = !!startBlock && (startBlock.items.length > 0 || (startBlock.holds ?? []).length > 0);
   // all work stopped and a paused company already have their own banner on the Dashboard (Soo's D).
   const gateHolds = actHolds.filter((h) => h.code !== "company_paused" && h.code !== "all_paused");
+  // A paused agent is a per-agent hold (no company-wide bar), so it never counts as "no agent can start" without one.
+  const companyWideHolds = gateHolds.filter((h) => !h.agentId);
   const startBlocked = !!startBlock && (startBlock.items.length > 0 || gateHolds.length > 0);
-  const cantStart = startBlocked && (startBlock.someCanStart === false || gateHolds.some((h) => !h.agentId));
+  const cantStart = !!startBlock && startBlock.someCanStart === false && (startBlock.items.length > 0 || companyWideHolds.length > 0);
   const firstBar = firstStartHoldBar(startBlock, "dashboard");
   const legacyFixAgents = !!startBlock && (startBlock.blockedNames ?? []).length > 0 && startBlock.ceoBlocked === false && startBlock.items.every((i) => i.id === "claude");
   const cantStartUsage = startBlock && startBlock.items.length > 0

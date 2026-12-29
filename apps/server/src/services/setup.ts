@@ -168,6 +168,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (ceo && !ceo.fundingSourceId) holds.push({ code: "funding", agentId: ceo.id, agentName: displayName(ceo), ceoBlocked: true, companyName: c.name });
       if (runnerMissing) holds.push({ code: "runner", companyName: c.name });
       const gate = await companyGateHolds(db, companyId, { isConnected: deps.isConnected, requireProof: !!deps.requireRunnerProof, now: deps.now?.() ?? new Date() });
+      // BOS-5074 review: a paused agent is a reason the wizard and Board's new-task form must not promise a start.
+      for (const a of team.filter((x) => x.paused)) holds.push({ code: "agent_paused", agentId: a.id, agentName: displayName(a), companyName: c.name });
       holds.push(...gate.holds);
       // BOS-5074: a company-wide hold (fence, guard, safety check, pause, update) stops every agent, so no agent can start.
       if (gate.holds.some((h) => !h.agentId)) someCanStart = false;

@@ -269,7 +269,7 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
       {shown.length === 0 && open === 0 && cantStart ? (
         <p className="dash-calm">
           <span className="dash-sym" aria-hidden="true">‖</span>
-          <span>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</span>
+          <span>No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.</span>
         </p>
       ) : shown.length === 0 && open === 0 ? (
         <p className="dash-calm">

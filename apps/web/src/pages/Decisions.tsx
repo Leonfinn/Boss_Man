@@ -1158,7 +1158,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         startBlock && ((startBlock.items.length > 0 && !startBlock.someCanStart) || (startBlock.holds ?? []).some((h) => isActHold(h) && !h.agentId)) ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
-            <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>
+            <p>No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.</p>
           </section>
         ) : agentsWorking > 0 ? (
           <State img={art.busy} alt="Agents at work, nothing needs you" title="Nothing needs you yet">

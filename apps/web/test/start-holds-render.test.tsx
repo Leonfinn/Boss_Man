@@ -26,6 +26,14 @@ const project = { id: "p1", companyId: "c1", name: "Site", repoUrl: null, defaul
 
 const fenceHold: StartHold = { code: "fence", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site", cardId: "d1" };
 const fenceGate: StartHold = { code: "fence", companyName: "App Co", cardId: "d1" };
+const fenceDecision = {
+  id: "d1", companyId: "c1", kind: "question",
+  question: "App Co's agent work is held: its fence setting is on, but its runner can't fence agents. Either fix the host or run agents without the fence.",
+  options: ["Keep agents stopped", "Run agents without the fence"], recommendedOption: "Keep agents stopped",
+  tier: "owner", createdAt: new Date().toISOString(), companyName: "App Co", agentName: null, blocks: [],
+  score: 1, parts: { blocking: 1, urgency: 0, age: 0, liveRun: 0 }, reasons: [], ageReason: "", dueDate: null,
+  context: { type: "fence_unavailable" },
+};
 const guardHold: StartHold = { code: "guard", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site", cardId: "d2" };
 const guardGate: StartHold = { code: "guard", companyName: "App Co", cardId: "d2" };
 const stoppedHold: StartHold = { code: "fence", variant: "stopped", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" };
@@ -114,6 +122,13 @@ const dashboardApi = (block: ReturnType<typeof startBlock>) => ({
     recentTickets: [],
   },
   "/api/companies/c1/import-checklist": { steps: [] },
+});
+
+// The Decisions page with the fence choice card that the bar's Choose button opens (tally 1, not 0 over a waiting card).
+const decisionsApi = (block: ReturnType<typeof startBlock>) => ({
+  ...dashboardApi(block),
+  "/api/decisions": [fenceDecision],
+  "/api/decisions/tally": { open: 1, waiting: 0 },
 });
 
 type Kind = "wizard" | "board" | "ticket" | "dashboard" | "decisions";
@@ -409,7 +424,7 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
         expect(r.bar).toContain("The agent fence, the lock that keeps each agent to its own files, isn't working on this machine. Nothing starts until you choose what to do.");
         expect(r.links).toEqual([{ text: "Choose", href: "#/decisions/d1" }]);
         expect(r.page).not.toContain("Nothing needs you.");
-        expect(r.page).toContain("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.");
+        expect(r.page).toContain("No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.");
         if (!phone) {
           expect(r.usage).toContain("No agent can start yet");
           expect(r.usage).toContain("First, choose how agents may work on this machine.");
@@ -437,7 +452,7 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
       } finally {
         await both.close();
       }
-      const dec = await open("decisions", dashboardApi(fenceBlock), width);
+      const dec = await open("decisions", decisionsApi(fenceBlock), width);
       try {
         const r = await dec.evaluate(() => {
           const bar = document.querySelector('[data-testid="start-block-bar"]') as HTMLElement;
@@ -448,8 +463,9 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
         expect(r.links).toEqual([{ text: "Choose", href: "#/decisions/d1" }]);
         expect(r.page).not.toContain("Nothing needs you.");
         expect(r.page).not.toContain("NaN");
-        expect(r.page).toContain(`${figureText("decisions.needYou", 0)} in App Co`);
-        expect(r.page).toContain("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.");
+        expect(r.page).toContain(`${figureText("decisions.needYou", 1)} in App Co`);
+        expect(r.page).toContain("App Co's agent work is held");
+        expect(r.page).toContain("Keep agents stopped");
         expect(r.overflow).toBeLessThanOrEqual(1);
         await shot(dec, "decisions-fence", width);
       } finally {

@@ -179,7 +179,7 @@ describe("the Dashboard agrees with a new hold (Sooty's layout note)", () => {
     expect((await screen.findByTestId("start-block-bar")).textContent).toContain("Choose");
     expect(await screen.findByText("No agent can start yet")).toBeTruthy();
     expect(screen.queryByText("Nothing needs you.")).toBeNull();
-    expect(screen.getByText("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.")).toBeTruthy();
+    expect(screen.getByText("No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.")).toBeTruthy();
     expect(screen.queryByText("Every agent can start when it has work.")).toBeNull();
     const usageLink = screen.getByText("No agent can start yet").closest("a");
     expect(usageLink?.getAttribute("href")).toBe("#/decisions/d1");

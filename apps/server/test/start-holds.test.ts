@@ -4,15 +4,16 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import type { RunnerCommand, SandboxReport } from "@boss-man/shared";
+import { startPromise, type RunnerCommand, type SandboxReport, type StartHold } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { wakes } from "../src/db/schema.js";
-import { FENCE_HELD, GUARD_HELD } from "../src/services/fence-default.js";
+import { decisions, wakes } from "../src/db/schema.js";
+import { FENCE_HELD, FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED, fenceDefaultSweep, GUARD_HELD, GUARD_KEEP_STOPPED, guardHoldSweep } from "../src/services/fence-default.js";
 import { untilWords } from "../src/services/start-holds.js";
+import { HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "../src/services/wake-reasons.js";
 
 const PLATFORM = { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" };
-const report = (o: { level?: SandboxReport["level"]; guard?: "on" | "absent" } = {}): SandboxReport => ({
+const report = (o: { level?: SandboxReport["level"]; guard?: "on" | "absent"; platform?: typeof PLATFORM } = {}): SandboxReport => ({
   landlockAbi: 6,
   errno: null,
   level: o.level ?? "full",
@@ -20,7 +21,7 @@ const report = (o: { level?: SandboxReport["level"]; guard?: "on" | "absent" } =
   userns: false,
   probe: true,
   guard: { state: o.guard ?? "on", reason: o.guard === "absent" ? "connected to the gateway" : "refused at once", errno: null, ms: 3 },
-  platform: PLATFORM,
+  platform: o.platform ?? PLATFORM,
 });
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -47,10 +48,14 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => c.type === "run.start", ["fence"]);
   const send = (r: SandboxReport, at = new Date()) => built.runners.recordSandbox(reg.runnerId, r, at);
   const ticket = async (title = "First task") => (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: ceo.id })).json() as { id: string };
-  const block = async () => (await req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: unknown[]; holds: Array<{ code: string; variant?: string | null; cardId?: string | null }>; companyName: string; someCanStart: boolean };
+  const block = async () => (await req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }>; holds: StartHold[]; companyName: string; someCanStart: boolean };
   const board = async (id: string) => ((await req("GET", `/api/projects/${project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; startHold?: { code: string; reason?: string | null; variant?: string | null; until?: string | null } }> }> }).columns.flatMap((c) => c.tickets).find((t) => t.id === id)?.startHold ?? null;
   const detail = async (id: string) => (await req("GET", `/api/tickets/${id}`)).json() as { startHold?: { code: string; reason?: string | null; variant?: string | null; until?: string | null } | null };
-  return { ...built, db, close, req, company, ceo, project, send, ticket, block, board, detail };
+  const cards = async (type: "fence_unavailable" | "guard_unavailable") =>
+    (await db.select().from(decisions).where(eq(decisions.companyId, company.id))).filter((d) => (d.context as { type?: string } | null)?.type === type);
+  // test-lines-ok: Settings choices and episode cards are written from separate real-time calls, so the later choice must have a later timestamp
+  const pause = () => new Promise((r) => setTimeout(r, 5));
+  return { ...built, db, close, req, company, ceo, project, send, ticket, block, board, detail, cards, pause };
 }
 
 describe("the shared start check (BOS-5074)", () => {
@@ -153,5 +158,165 @@ describe("the shared start check (BOS-5074)", () => {
       .set({ statusReason: "subscription used up: waiting for Claude Max to reset at Mon 28 Dec 23:30 UTC", notBefore: new Date("2026-12-28T23:30:00Z") })
       .where(eq(wakes.ticketId, t.id));
     expect(await c.board(t.id)).toMatchObject({ code: "used_up", variant: null, until: ", at 23:30 UTC" });
+  });
+
+  it("sends a paused assignee so the wizard and new-task form do not promise a start", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    expect((await c.req("PATCH", `/api/agents/${c.ceo.id}`, { paused: true })).statusCode).toBe(200);
+    const b = await c.block();
+    expect(b.holds).toContainEqual(expect.objectContaining({ code: "agent_paused", agentId: c.ceo.id, agentName: "the CEO" }));
+    const promise = startPromise({ block: b, assigneeId: c.ceo.id, assigneeName: "CEO", companyName: "App Co", companyId: c.company.id, mode: "wizard" });
+    expect(promise?.text).toBe("Give it to the CEO. They start once you press Start next to their name on the Agents page.");
+    const t = await c.ticket();
+    expect((await c.board(t.id))?.code).toBe("agent_paused");
+    expect((await c.detail(t.id)).startHold?.code).toBe("agent_paused");
+  });
+
+  it("ignores a colleague's wake on the task when reading the assignee's start", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    const t = await c.ticket();
+    const colleague = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Colleague" })).json() as { id: string };
+    const until = new Date("2026-12-29T07:00:00Z");
+    await c.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: until }).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
+    // A later wake for a colleague on the same task must not hide the assignee's own quiet-hours wait.
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: colleague.id, ticketId: t.id, reason: "message", status: "queued", statusReason: null, priority: 2, createdAt: new Date("2030-01-01T00:00:00Z") });
+    expect(await c.board(t.id)).toMatchObject({ code: "quiet_hours", until: ", on 29 Dec at 07:00 UTC" });
+    // With no wake of its own, the answer is "nothing is set to start it", not the colleague's "Starting soon".
+    await c.db.delete(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
+    expect((await c.board(t.id))?.code).toBe("no_start");
+  });
+
+  it("maps the scheduler's ordinary wait reasons to shared holds instead of raw internal text", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    const t = await c.ticket();
+    for (const reason of [HELD_CHECK_RESULT, HELD_ASSIGNED_TICKET]) {
+      await c.db.update(wakes).set({ status: "queued", statusReason: reason }).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
+      const hold = await c.board(t.id);
+      expect(hold).toMatchObject({ code: "slots_agent" });
+      expect(hold?.reason ?? null).toBeNull();
+    }
+    await c.db.update(wakes).set({ status: "queued", statusReason: "runner offline" }).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
+    expect((await c.board(t.id))?.code).toBe("runner");
+  });
+
+  it("shows fence 'kept stopped' only when the current episode's choice says so, not from an old choice or saved Watch", async () => {
+    const c = (ctx = await setup());
+    // Card answered Keep agents stopped in the current episode: stopped.
+    await c.send(report({ level: "unavailable" }));
+    await fenceDefaultSweep(c.db, new Date());
+    const [firstCard] = await c.cards("fence_unavailable");
+    expect((await c.req("POST", `/api/decisions/${firstCard!.id}/answer`, { answer: FENCE_KEEP_STOPPED })).statusCode).toBe(200);
+    expect((await c.block()).holds.find((h) => h.code === "fence")).toMatchObject({ variant: "stopped" });
+    // Fence works, then fails again: a new episode asks again instead of repeating the old choice.
+    await c.pause();
+    await c.send(report({ level: "full" }));
+    await fenceDefaultSweep(c.db, new Date());
+    await c.pause();
+    await c.send(report({ level: "unavailable" }));
+    await fenceDefaultSweep(c.db, new Date());
+    const open = (await c.cards("fence_unavailable")).find((d) => d.status === "open")!;
+    const choice = (await c.block()).holds.find((h) => h.code === "fence");
+    expect(choice).toMatchObject({ cardId: open.id });
+    expect(choice?.variant ?? null).toBeNull();
+  });
+
+  it("does not treat a saved Watch mode as 'kept stopped'", async () => {
+    const c = (ctx = await setup());
+    await c.send(report({ level: "full" }));
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "watch" })).statusCode).toBe(200);
+    await c.pause();
+    await c.send(report({ level: "unavailable" }));
+    await fenceDefaultSweep(c.db, new Date());
+    const open = (await c.cards("fence_unavailable")).find((d) => d.status === "open")!;
+    const hold = (await c.block()).holds.find((h) => h.code === "fence");
+    expect(hold).toMatchObject({ cardId: open.id });
+    expect(hold?.variant ?? null).toBeNull();
+  });
+
+  it("uses the latest Settings fence choice in the current episode and ignores an older 'keep stopped'", async () => {
+    const c = (ctx = await setup());
+    await c.send(report({ level: "unavailable" }));
+    await fenceDefaultSweep(c.db, new Date());
+    await c.pause();
+    expect((await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature: "fence", run: false })).statusCode).toBe(200);
+    expect((await c.block()).holds.find((h) => h.code === "fence")).toMatchObject({ variant: "stopped" });
+    // Fence works and fails again later: the old Settings "keep stopped" is not this episode's choice.
+    await c.pause();
+    await c.send(report({ level: "full" }));
+    await fenceDefaultSweep(c.db, new Date());
+    await c.pause();
+    await c.send(report({ level: "unavailable" }));
+    await fenceDefaultSweep(c.db, new Date());
+    const open = (await c.cards("fence_unavailable")).find((d) => d.status === "open")!;
+    const choice = (await c.block()).holds.find((h) => h.code === "fence");
+    expect(choice).toMatchObject({ cardId: open.id });
+    expect(choice?.variant ?? null).toBeNull();
+    // A real "keep stopped" chosen in this episode shows as stopped again.
+    await c.pause();
+    await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature: "fence", run: false });
+    expect((await c.block()).holds.find((h) => h.code === "fence")).toMatchObject({ variant: "stopped" });
+    // A later "Run agents without the fence", then a host update: the old "keep stopped" does not come back.
+    await c.pause();
+    await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature: "fence", run: true });
+    await c.pause();
+    await c.send(report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } }));
+    await fenceDefaultSweep(c.db, new Date());
+    const next = (await c.cards("fence_unavailable")).find((d) => d.status === "open")!;
+    const after = (await c.block()).holds.find((h) => h.code === "fence");
+    expect(after).toMatchObject({ cardId: next.id });
+    expect(after?.variant ?? null).toBeNull();
+  });
+
+  it("answering Run without the fence lets the episode key go so a host update asks again", async () => {
+    const c = (ctx = await setup());
+    await c.send(report({ level: "unavailable" }));
+    await fenceDefaultSweep(c.db, new Date());
+    const [card] = await c.cards("fence_unavailable");
+    expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: FENCE_RUN_UNFENCED })).statusCode).toBe(200);
+    const [answered] = await c.cards("fence_unavailable");
+    expect(answered).toMatchObject({ status: "answered", dedupeKey: null });
+    await c.pause();
+    await c.send(report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } }));
+    await fenceDefaultSweep(c.db, new Date());
+    const next = (await c.cards("fence_unavailable")).find((d) => d.status === "open")!;
+    const hold = (await c.block()).holds.find((h) => h.code === "fence");
+    expect(hold).toMatchObject({ cardId: next.id });
+    expect(hold?.variant ?? null).toBeNull();
+  });
+
+  it("does the same for the network guard: current 'keep stopped' shows, old choice or host update asks again", async () => {
+    const c = (ctx = await setup());
+    await c.send(report({ guard: "absent" }));
+    await guardHoldSweep(c.db, new Date());
+    await c.pause();
+    expect((await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature: "guard", run: false })).statusCode).toBe(200);
+    expect((await c.block()).holds.find((h) => h.code === "guard")).toMatchObject({ variant: "stopped" });
+    // Guard proven, then absent on a new kernel: old keep-stopped does not apply.
+    await c.pause();
+    await c.send(report({ guard: "on" }));
+    await guardHoldSweep(c.db, new Date());
+    await c.pause();
+    await c.send(report({ guard: "absent", platform: { ...PLATFORM, kernel: "6.8.0-new" } }));
+    await guardHoldSweep(c.db, new Date());
+    const open = (await c.cards("guard_unavailable")).find((d) => d.status === "open")!;
+    const choice = (await c.block()).holds.find((h) => h.code === "guard");
+    expect(choice).toMatchObject({ cardId: open.id });
+    expect(choice?.variant ?? null).toBeNull();
+    // Chose Run without the guard on that kernel, then another kernel change: asked again, not "kept stopped".
+    await c.pause();
+    expect((await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature: "guard", run: true })).statusCode).toBe(200);
+    await c.pause();
+    await c.send(report({ guard: "absent", platform: { ...PLATFORM, kernel: "6.9.0-newer" } }));
+    await guardHoldSweep(c.db, new Date());
+    const next = (await c.cards("guard_unavailable")).find((d) => d.status === "open")!;
+    const after = (await c.block()).holds.find((h) => h.code === "guard");
+    expect(after).toMatchObject({ cardId: next.id });
+    expect(after?.variant ?? null).toBeNull();
+    // A card answered Keep agents stopped in this episode shows stopped.
+    expect((await c.req("POST", `/api/decisions/${next.id}/answer`, { answer: GUARD_KEEP_STOPPED })).statusCode).toBe(200);
+    expect((await c.block()).holds.find((h) => h.code === "guard")).toMatchObject({ variant: "stopped" });
   });
 });
