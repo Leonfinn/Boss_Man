@@ -203,7 +203,7 @@ export async function recordMilestoneDateChange(
 ): Promise<void> {
   if (input.oldDate === input.newDate) return;
   const [prior] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, input.milestoneId), eq(milestoneHistory.kind, "date_set"))).limit(1);
-  const kind = !prior && input.newDate !== null ? "date_set" : "date_change";
+  const kind = !prior && input.oldDate === null && input.newDate !== null ? "date_set" : "date_change";
   const estimated = input.estimated ?? false;
   await db.insert(milestoneHistory).values({
     milestoneId: input.milestoneId,
