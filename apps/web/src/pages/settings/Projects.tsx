@@ -184,7 +184,7 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
           onChange={(e) => setForm({ ...form, githubWritesPerHour: e.target.value })}
         />
         <small className="muted">
-          Hourly cap per token across CI branch pushes, branch deletes, re-runs and cancels. The lowest cap set on any of your company's projects applies to all of them. If none is set, it is 40 (well below GitHub's 500/hour limit). Extra writes wait in a queue until the next slot rather than failing.
+          The most CI writes Boss Man sends to GitHub in an hour with one token: branch pushes, branch deletes, re-runs and cancels. The lowest number set on any of your company's projects applies to all of them. If none is set, it is 40 (GitHub's own limit is 500). Extra writes wait their turn rather than failing.
         </small>
       </div>
       <p className="muted" style={{ gridColumn: "1 / -1", fontSize: 13, margin: 0 }}>

@@ -496,7 +496,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       // BOS-4423: the push was cancelled while it waited for GitHub write budget (a newer run replaced it, or its job was released).
       // Nothing was pushed and no slot spent. Like a superseded run, it keeps no result and wakes no one: the newer run reports.
       if (pushCtl.cancelled) {
-        await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: the push for commit ${short(head)} was cancelled while it waited for GitHub budget (${pushCtl.why ?? "it was replaced"}). Nothing was pushed to GitHub. Nothing to do.` }).catch(() => undefined);
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: the push for commit ${short(head)} was cancelled while it waited its turn, because ${pushCtl.why ?? "it was no longer needed"}. Nothing was sent to GitHub, and there is nothing to do.` }).catch(() => undefined);
         deps.log?.(`GitHub CI pre-check: push for ticket ${short(t.id)} (${short(head)}) cancelled while waiting for GitHub budget (${pushCtl.why ?? "replaced"})`);
         return "superseded";
       }
@@ -555,7 +555,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     const before = prev?.done ?? Promise.resolve();
     // BOS-4423: a run for a newer head replaces the older one's push if that is still waiting for GitHub write budget: it is
     // dropped from the limiter's queue at once (no push, no slot spent) instead of pushing a commit nobody wants any more.
-    if (prev && prev.head !== head) abortQueuedPush(prev.push, `a newer run for commit ${short(head)} replaced it`);
+    if (prev && prev.head !== head) abortQueuedPush(prev.push, `a newer commit, ${short(head)}, replaced it`);
     const push: PushControl = { ac: new AbortController() };
     const done: Promise<void> = before
       .then(async () => {
@@ -587,7 +587,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     if (fixes?.length) {
       // BOS-4423: the newer commit replaces an older one's queued push here too, though no run starts for it yet.
       const prev = running.get(t.id);
-      if (prev && prev.head !== head) abortQueuedPush(prev.push, `a newer commit ${short(head)} replaced it`);
+      if (prev && prev.head !== head) abortQueuedPush(prev.push, `a newer commit, ${short(head)}, replaced it`);
       await defer(t, head, agentId, needsMain, "fix", fixHoldText(fixes));
       return "deferred";
     }
@@ -735,7 +735,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         .orderBy(desc(checkResults.at))
         .limit(500);
       // BOS-4423: cancel every queued push of the project, whatever its head: the rows below look at the newest one per ticket.
-      for (const live of running.values()) if (live.projectId === projectId) abortQueuedPush(live.push, "GitHub CI before review was released for this ticket");
+      for (const live of running.values()) if (live.projectId === projectId) abortQueuedPush(live.push, "the project's GitHub CI setting was changed");
       const released: string[] = [];
       const seen = new Set<string>();
       for (const r of rows) {
@@ -906,7 +906,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         // BOS-4423: no run is wanted any more. A cancelled run settles nothing itself, so the hold is settled here.
         const live = running.get(t.id);
         if (live) {
-          abortQueuedPush(live.push, "GitHub CI before review was marked not applicable");
+          abortQueuedPush(live.push, "the ticket's agent marked GitHub's CI as not needed for this change");
           await Promise.resolve(deps.settleHold?.(t.id)).catch(() => undefined);
         }
         return "GitHub's CI jobs are marked not applicable with your reason; the ticket is no longer held for them.";

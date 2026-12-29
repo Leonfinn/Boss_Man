@@ -657,14 +657,14 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
   };
   /** The waiting push left the queue: nothing was sent, no slot spent, no result kept and nobody woken. */
   const dropped = async (r: Awaited<ReturnType<typeof rig>>, why: string) => {
-    await r.said(`cancelled while it waited for GitHub budget (${why}`);
+    await r.said(`cancelled while it waited its turn, because ${why}`);
     await r.queued(0);
     expect(r.limiter.stats24h().total).toBe(1);
     expect(r.sent).toEqual([]);
     expect(await r.results()).toEqual([]);
     expect(r.s.wakes).toEqual([]);
   };
-  const RELEASED = "GitHub CI before review was released for this ticket";
+  const RELEASED = "the project's GitHub CI setting was changed";
 
   it("says on the ticket that it is waiting for GitHub budget, with the next slot; releasing the ticket drops it without pushing", async () => {
     const r = await rig();
@@ -703,7 +703,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     await r.queued(1);
     await r.preflight.start(r.t, r.s.agent, diff([wf], "headcommit2"), "comments only");
     expect(r.settleHold).toHaveBeenCalledWith(r.s.ticket);
-    await dropped(r, "GitHub CI before review was marked not applicable");
+    await dropped(r, "the ticket's agent marked GitHub's CI as not needed for this change");
     expect(await r.service(r.newLimiter()).recover()).toMatchObject({ launched: 0 });
   });
 
@@ -715,7 +715,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     await r.s.db.insert(checkJobs).values({ companyId: r.s.co, projectId: r.t.projectId, ticketId: r.s.ticket, kind: "pre_review", scope: "quick", commit: "headcommit2", tree: "tree-headcommit2", state: "passed" });
     open = ["BOS-4230"];
     await r.preflight.start(r.t, r.s.agent, diff([wf], "headcommit2"));
-    await dropped(r, "a newer commit headcomm");
+    await dropped(r, "a newer commit, headcomm");
     expect(await r.service(r.newLimiter()).recover()).toMatchObject({ launched: 0 });
   });
 
@@ -779,7 +779,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     await r.s.db.insert(checkJobs).values({ companyId: r.s.co, projectId: r.t.projectId, ticketId: r.s.ticket, kind: "pre_review", scope: "quick", commit: "headcommit2", tree: "tree-headcommit2", state: "passed" });
     const newer = diff([wf], "headcommit2");
     await r.preflight.start(r.t, r.s.agent, newer);
-    await r.said(/push for commit headcom\w* was cancelled while it waited for GitHub budget \(a newer run for commit headcomm\w* replaced it\)/);
+    await r.said(/push for commit headcom\w* was cancelled while it waited its turn, because a newer commit, headcomm\w*, replaced it\. Nothing was sent to GitHub, and there is nothing to do\./);
     // Only the newer run's push is left in the queue (the older one left it when it was aborted), and nothing was sent.
     await r.queued(1);
     expect(r.limiter.stats24h().total).toBe(1);
