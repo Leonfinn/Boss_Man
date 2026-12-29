@@ -108,4 +108,4 @@ If you run the phone notifications or public portal add-on, stop it first: run t
 
 If the first or second command prints a name, remove that container with `docker rm -f -v` followed by the name. Then repeat steps 3 to 5, which also remove leftover volumes and networks. If Docker says a volume or network is still in use, `docker ps -a` lists every container, so you can find the one using it. Stop it if it is an add-on; remove it only if it belongs to this install.
 
-These steps are not yet confirmed on a real machine (29 December 2026).
+Confirmed on an x86 Linux machine with Docker on 29 December 2026 (0.1.0-beta.8 with a company runner and network guard, and 0.1.0-beta.7 whose backup container had no install label). Not yet confirmed on arm64, other host types, or with add-ons running.
