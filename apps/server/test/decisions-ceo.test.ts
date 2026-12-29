@@ -103,6 +103,35 @@ describe("the CEO sees the whole Decisions queue (BOS-149)", () => {
     expect(list).toContain('<untrusted source="decision card why">\nWhy: The risk is low and the tests pass.\n</untrusted>');
   });
 
+  it("says a card may be out of date in the CEO's list and read and in a plan approver's list, marked untrusted (BOS-5038)", async () => {
+    const c = (ctx = await setup());
+    const reason = 'APP-1 "Fix the footer" is now in review.';
+    const line = `May be out of date: <untrusted source="decision card facts">\n${reason}\n</untrusted>`;
+    const base = { companyId: c.company.id, kind: "question" as const, options: ["Yes", "No"], recommendedOption: "Yes", tier: "ceo" as const };
+    const [changed, same, closed, plan] = await c.db
+      .insert(decisions)
+      .values([
+        { ...base, question: "Should the footer be blue?", staleReason: reason, staleAt: new Date() },
+        { ...base, question: "Should the header be blue?" },
+        { ...base, question: "Should the menu be blue?", status: "answered" as const, answer: "Yes", staleReason: reason, staleAt: new Date() },
+        { ...base, kind: "approval" as const, forAgentId: c.worker.id, question: "Approve the plan?", staleReason: reason, staleAt: new Date(), context: { type: "permission", plan: true } },
+      ])
+      .returning();
+    const ceo = await c.mcp(c.ceo.id);
+    const list = textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list" } }));
+    const part = (id: string) => list.split("\n\n").find((p) => p.startsWith(id))!;
+    expect(part(changed!.id)).toContain(line);
+    expect(part(same!.id)).not.toContain("out of date");
+    const read = async (id: string) => textOf(await ceo.callTool({ name: "decisions", arguments: { action: "read", id } }));
+    expect(await read(changed!.id)).toContain(line);
+    expect(await read(same!.id)).not.toContain("out of date");
+    // An answered card is history: it can't be out of date any more.
+    expect(await read(closed!.id)).not.toContain("out of date");
+    const approver = textOf(await (await c.mcp(c.worker.id)).callTool({ name: "decisions", arguments: { action: "list" } }));
+    expect(approver).toContain(plan!.id);
+    expect(approver).toContain(line);
+  });
+
   it("shows a hand-apply update card's steps (BOS-2208: they live in handSteps, not steps)", async () => {
     const c = (ctx = await setup());
     const [card] = await c.db

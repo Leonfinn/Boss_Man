@@ -959,7 +959,7 @@ export function SetupChecklist({ companyId, go, folded = false }: { companyId: s
   );
 }
 
-export function Setup({ companies, go, onChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void }) {
+export function Setup({ companies, go, onChanged, onSetupChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void; /** BOS-4987: the sidebar's setup count reloads when a step is saved. */ onSetupChanged?: () => void }) {
   const progress = usePoll((signal) => api<Progress>("/api/setup-progress", { signal }), 0x7fffffff, "setup-progress-page");
   const [step, setStep] = useState<number | null>(null);
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -999,7 +999,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const CODE_ONLY = ["git", "checks"];
   const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
-  const refresh = () => (list.reload(), onChanged());
+  const refresh = () => (list.reload(), onChanged(), onSetupChanged?.());
   const save = (patch: Partial<Progress>) => void api("/api/setup-progress", { method: "PUT", body: patch }).catch(() => {});
   const move = (to: number) => {
     setStep(to);
@@ -1051,6 +1051,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
               setCompanyId(id);
               save({ companyId: id, step: 0 });
               onChanged();
+              onSetupChanged?.();
               list.reload();
             }}
           />

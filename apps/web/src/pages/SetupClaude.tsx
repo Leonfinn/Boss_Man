@@ -1,7 +1,7 @@
 // Set-up wizard steps (BOS-2815): "Connect" is one equal list of every way to pay for an agent, each with its
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
@@ -428,8 +428,15 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
   const status = usePoll((signal) => api<RunnerState>(`/api/companies/${company.id}/runner`, { signal }), 5_000, `setup-runner-${company.id}`);
   const act = useAction();
   const s = status.data;
+  const connected = !!s?.registered && !!s.connected;
+  // BOS-4987 review: the runner can connect without a save, so tell the wizard (and the sidebar's setup count) once it does.
+  const toldConnected = useRef(false);
+  useEffect(() => {
+    if (!connected || toldConnected.current) return;
+    toldConnected.current = true;
+    onChanged();
+  }, [connected, onChanged]);
   if (!s) return <p className="muted">Checking the runner…</p>;
-  const connected = s.registered && s.connected;
   const problems = connected ? [] : runnerProblems(s.launcher);
   const start = () =>
     void act.run(async () => {
@@ -470,7 +477,7 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
       {/* BOS-1498: what the runner is given and why ("11 GB: 6 agents at once and 1 check, on a 16 GB machine."). */}
       {s.memoryLine && (
         <p className="muted" style={{ margin: 0, fontSize: 14 }} data-testid="setup-runner-memory">
-          Memory: {s.memoryLine}
+          {s.memoryLine}
         </p>
       )}
       {!connected &&
