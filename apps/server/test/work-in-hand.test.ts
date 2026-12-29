@@ -72,7 +72,7 @@ async function setup() {
   return { ...built, db, close, req, cookie, company, ceo, project, worker, other, manager: manager!, mcp, clients, reply, ticket, parked, row, start, limits, count, four, sent };
 }
 
-const HELD = /^Waiting: Engineer has 4 tickets in hand \(limit 4\): (\S+-\d+, ){3}\S+-\d+; this starts when one is merged, done or cancelled\.$/;
+const HELD = /^Waiting: Engineer has 4 tickets in hand \(limit 4\): (\S+-\d+, ){3}\S+-\d+; this starts when enough of them are merged, done or cancelled\.$/;
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Criterion 1: a start is refused at the limit, whatever column the held work sits in; the ticket stays in Ready with the reason.
@@ -138,7 +138,7 @@ describe("a start is refused when the agent's work in hand is at the limit", () 
     await c.scheduler.tick();
     // The run is told why, and is not sent to work it cannot reach from this ticket's folder.
     const told = JSON.stringify(c.sent);
-    expect(told).toContain("so it stays in Ready and starts by itself when one is merged, done or cancelled. (Not started.)");
+    expect(told).toContain("so it stays in Ready and starts by itself when there is room. (Not started.)");
     expect(told).not.toContain("landing work already in hand");
     await c.sweeps.run();
     await c.scheduler.tick();
@@ -167,7 +167,7 @@ describe("a start is refused when the agent's work in hand is at the limit", () 
     await c.limits({ agent: 50, company: 5, kept: 2 });
     for (let i = 0; i < 3; i++) await c.parked("blocked", { assigneeAgentId: i % 2 ? c.other.id : c.worker.id });
     const r = await c.start((await c.ticket("ready")).id);
-    expect(r.held).toMatch(/^Waiting: the company has 3 tickets in hand \(limit 3; the last 2 places are kept/);
+    expect(r.held).toBe("Waiting: the company has 3 tickets in hand (limit 5, with the last 2 places kept for work the owner or the CEO marks urgent and for tickets that started work is waiting on); this starts when enough of them are merged, done or cancelled.");
     expect(r.ticket.systemState).toBe("ready");
   });
 });
@@ -187,7 +187,7 @@ describe("the kept places", () => {
     expect(r.urgentOver).toBe(true);
     const next = await c.ticket("ready");
     await c.req("PATCH", `/api/tickets/${next.id}`, { urgent: true });
-    expect((await c.start(next.id)).held).toMatch(/has 5 tickets in hand \(limit 5, a kept place is one more than the usual 4\)/);
+    expect((await c.start(next.id)).held).toMatch(/^Waiting: Engineer has 5 tickets in hand \(limit 4, plus one kept place, which is taken\): (\S+-\d+, ){4}\S+-\d+; this starts when the kept place is free again, or when enough of them are merged, done or cancelled\.$/);
   });
 
   it("an urgent mark and a live-fix mark from the CEO's tools take a kept place", async () => {
@@ -313,12 +313,12 @@ describe("the kept places", () => {
       await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true });
       return t;
     };
-    expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 7 tickets in hand \(limit 3; the last 2 places are kept/);
+    expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 7 tickets in hand \(limit 5, with the last 2 places kept/);
     for (const t of [await marked(), await marked()]) {
       expect((await c.start(t.id)).held).toBeNull();
       expect((await c.row(t.id)).keptPlace).toBe(true);
     }
-    expect((await c.start((await marked()).id)).held).toMatch(/the company has 9 tickets in hand \(limit 3; all 2 kept places are in use\)/);
+    expect((await c.start((await marked()).id)).held).toMatch(/the company has 9 tickets in hand \(limit 5, and all 2 kept places are taken\); this starts when a kept place is free again, or when enough of them are merged, done or cancelled\./);
   });
 
   it("with 60 in hand against 40, one kept start of each kind goes through, the fourth is refused and an ordinary start waits", async () => {
@@ -332,17 +332,17 @@ describe("the kept places", () => {
     const root = await c.ticket("ready");
     await c.db.insert(ticketDependencies).values({ blockedTicketId: parked[0]!.id, blockerTicketId: root.id, until: "done" });
     const mainRed = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, mainFailing: true, state: "ready" });
-    expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 60 tickets in hand \(limit 37; the last 3 places are kept/);
+    expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 60 tickets in hand \(limit 40, with the last 3 places kept/);
     for (const t of [owners, ceos, root]) {
       expect((await c.start(t.id)).held).toBeNull();
       expect((await c.row(t.id)).keptPlace).toBe(true);
       await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
     }
-    expect((await c.start(mainRed.id)).held).toMatch(/the company has 63 tickets in hand \(limit 37; all 3 kept places are in use\)/);
+    expect((await c.start(mainRed.id)).held).toMatch(/the company has 63 tickets in hand \(limit 40, and all 3 kept places are taken\)/);
     // Clearing a mark after the start does not give its place back.
     await c.req("PATCH", `/api/tickets/${owners.id}`, { urgent: false });
     expect(await c.row(owners.id)).toMatchObject({ keptMarkBy: null, keptPlace: true });
-    expect((await c.start(mainRed.id)).held).toMatch(/all 3 kept places are in use/);
+    expect((await c.start(mainRed.id)).held).toMatch(/all 3 kept places are taken/);
     // A merge frees a kept place, and the fourth goes through.
     await c.db.update(tickets).set({ mergedAt: new Date() }).where(eq(tickets.id, owners.id));
     expect((await c.start(mainRed.id)).held).toBeNull();
@@ -416,7 +416,7 @@ describe("the kept places", () => {
       // The agent is now at 5: a second root is the sixth.
       const second = await c.ticket("ready");
       await waits(c, second, blocked!);
-      expect((await c.start(second.id)).held).toMatch(/has 5 tickets in hand \(limit 5/);
+      expect((await c.start(second.id)).held).toMatch(/has 5 tickets in hand \(limit 4, plus one kept place/);
     });
 
     it("is the root through a chain: started work waits on a ticket that waits on it", async () => {
@@ -486,7 +486,7 @@ describe("the kept places", () => {
       return t;
     };
     const plain = await c.ticket("ready");
-    expect((await c.start(plain.id)).held).toMatch(/the company has 3 tickets in hand \(limit 3; the last 2 places are kept/);
+    expect((await c.start(plain.id)).held).toMatch(/the company has 3 tickets in hand \(limit 5, with the last 2 places kept/);
     const k1 = await marked();
     expect((await c.start(k1.id)).held).toBeNull(); // 4th, a kept place
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, k1.id));
@@ -495,7 +495,7 @@ describe("the kept places", () => {
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, k2.id));
     const k3 = await marked();
     const r = await c.start(k3.id);
-    expect(r.held).toMatch(/the company has 5 tickets in hand \(limit 3; all 2 kept places are in use\)/);
+    expect(r.held).toMatch(/the company has 5 tickets in hand \(limit 5, and all 2 kept places are taken\)/);
     expect(r.ticket.systemState).toBe("ready");
   });
 
@@ -641,7 +641,11 @@ describe("the limits are the owner's", () => {
 
   it("refuses a limit that does not fit: kept above the company, a per-agent limit below the in-progress limit, no limit at all", async () => {
     const c = (ctx = await setup());
-    for (const bad of [{ agent: 4, company: 10, kept: 11 }, { agent: 1, company: 40, kept: 3 }, { agent: null, company: 40, kept: 3 }, { agent: 4, company: 40 }, { agent: 4, company: 40, kept: 3, extra: 1 }]) {
+    const full = await c.req("PUT", "/api/work-in-hand-limits", { agent: 4, company: 3, kept: 3 });
+    expect([full.statusCode, full.json().message]).toEqual([400, "The company's limit must be more than its 3 kept places, or no ordinary ticket could start."]);
+    const one = await c.req("PUT", "/api/work-in-hand-limits", { agent: 4, company: 1, kept: 1 });
+    expect([one.statusCode, one.json().message]).toEqual([400, "The company's limit must be more than its one kept place, or no ordinary ticket could start."]);
+    for (const bad of [{ agent: 4, company: 10, kept: 11 },{ agent: 1, company: 40, kept: 3 }, { agent: null, company: 40, kept: 3 }, { agent: 4, company: 40 }, { agent: 4, company: 40, kept: 3, extra: 1 }]) {
       expect((await c.req("PUT", "/api/work-in-hand-limits", bad)).statusCode, JSON.stringify(bad)).toBe(400);
     }
     expect(await c.db.select().from(settings).where(eq(settings.key, "work_in_hand_limits"))).toHaveLength(0);

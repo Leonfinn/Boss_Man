@@ -96,6 +96,18 @@ describe("Work in hand and in progress section", () => {
     expect(save.disabled).toBe(false);
   });
 
+  it("says why Save is off when the company's limit is not more than its kept places", async () => {
+    stubFetchByUrl(routes([]));
+    render(<WipLimits company={company} onChanged={() => {}} />);
+    const total = (await screen.findByLabelText("Work in hand, whole company")) as HTMLInputElement;
+    const save = screen.getAllByRole("button", { name: /^Save/ })[0] as HTMLButtonElement;
+    fireEvent.change(total, { target: { value: "3" } });
+    expect(save.disabled).toBe(true);
+    expect(screen.getAllByRole("alert").map((a) => a.textContent)).toContain("The company's limit must be more than its 3 kept places, or no ordinary ticket could start.");
+    fireEvent.change(total, { target: { value: "40" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("saves the work-in-hand limits to their own endpoint with the kept places unchanged, and there is no way to leave them empty", async () => {
     const calls: Call[] = [];
     stubFetchByUrl(routes(calls));

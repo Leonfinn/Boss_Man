@@ -389,7 +389,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       // BOS-1489: Ready tickets a long check queue or owner's list is holding back, for "What's holding work up".
       const queueHeld = (await heldReadyTickets(db, companyId)).filter((h) => h.scope === "queue");
       const startHold = queueHeld.length
-        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the check queue is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
+        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the check queue or your list of items to answer is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
         : null;
       return { nodes, edges: links, columns: layout.columns, startHold };
     },

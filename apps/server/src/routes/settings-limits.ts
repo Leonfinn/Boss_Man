@@ -166,7 +166,7 @@ export function settingsLimitsRoutes(
       .object({ agent: z.number().int().min(1).max(50), company: z.number().int().min(1).max(1000), kept: z.number().int().min(0).max(100) })
       .strict()
       .parse(req.body);
-    if (value.kept > value.company) throw Object.assign(new Error("The kept places can't be more than the company's limit."), { statusCode: 400 });
+    if (value.kept > 0 && value.company <= value.kept) throw Object.assign(new Error(`The company's limit must be more than its ${value.kept === 1 ? "one kept place" : `${value.kept} kept places`}, or no ordinary ticket could start.`), { statusCode: 400 });
     const inProgress = (await readWipLimits(db)).agent;
     if (inProgress != null && value.agent < inProgress) throw Object.assign(new Error(`The limit per agent can't be below the ${inProgress} tickets an agent may have in progress.`), { statusCode: 400 });
     const before = await readInHandLimits(db);

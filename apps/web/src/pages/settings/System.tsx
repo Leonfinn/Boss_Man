@@ -1400,13 +1400,13 @@ function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onC
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hold-checks">Hold new starts while this many quick checks are queued (leave empty for off)</label>
         <input id="hold-checks" type="number" min={1} max={1000} placeholder="Off" value={v.checks} onChange={(e) => setEdit({ ...v, checks: e.target.value })} style={{ width: 100 }} />
-        <p className="muted" style={{ fontSize: 14 }}>Off by default. The same hold, for quick checks waiting in the check queue. If both limits are set, either one holds new starts.</p>
+        <p className="muted" style={{ fontSize: 14 }}>Off by default. While at least this many quick checks are waiting in the check queue, a Ready ticket is not started: it shows "Held: 12 quick checks queued (limit 10)" and starts by itself when the queue is shorter. If this limit and the one below are both set, either one holds new starts. Work already started, tickets that need no code, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.</p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hold-owner">Hold new starts when this many need you (leave empty for off)</label>
         <input id="hold-owner" type="number" min={1} max={1000} placeholder="Off" value={v.owner} onChange={(e) => setEdit({ ...v, owner: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          Off by default. Counts what Needs you counts on the Dashboard: reviews, sign-offs and other cards waiting for your answer. While at least this many need you, a Ready ticket is not started: it shows "Held: 6 need you (limit 5)" and starts by itself when fewer need you. Work already started, urgent and live-fix tickets, and the CEO's own tickets carry on.
+          Off by default. Counts what Needs you counts on the Dashboard: reviews, sign-offs and other cards waiting for your answer. While at least this many need you, a Ready ticket is not started: it shows "Held: 6 need you (limit 5)" and starts by itself when fewer need you. Work already started, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.
         </p>
       </div>
     </>
@@ -1441,7 +1441,8 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   const okHand = (n: number | null, max: number) => n !== null && Number.isInteger(n) && n >= 1 && n <= max;
   // The server refuses this pair; say so before Save writes the first half of the form.
   const handBelowProgress = a !== null && ha !== null && ha < a;
-  const valid = !handBelowProgress && okHand(ha, 50) && okHand(hc, 1000) && hc! >= h.kept && (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(q) && okHold(o)));
+  const companyWithinKept = hc !== null && h.kept > 0 && hc <= h.kept;
+  const valid = !handBelowProgress && okHand(ha, 50) && okHand(hc, 1000) && !companyWithinKept && (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(q) && okHold(o)));
   const dirty = !!edit && (v.handAgent !== base.handAgent || v.handCompany !== base.handCompany || v.agent !== base.agent || v.company !== base.company || (!!company && (v.checks !== base.checks || v.owner !== base.owner)));
   return (
     <Section id="wip-limits-h" title="Work in hand and in progress">
@@ -1449,7 +1450,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
         <label htmlFor="hand-agent">Work in hand per agent</label>
         <input id="hand-agent" type="number" min={1} max={50} value={v.handAgent} onChange={(e) => setEdit({ ...v, handAgent: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          A ticket is work in hand from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At this many, a new ticket for that agent waits in Ready with the reason on it, and starts by itself when one of theirs is merged, done or cancelled. Parking a ticket in Blocked or Review does not free a place. Default {h.defaults.agent}. Work already started is never held, and an agent already over the limit is not interrupted.
+          A ticket is work in hand from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At this many, a new ticket for that agent waits in Ready with the reason on it, and starts by itself when enough of theirs are merged, done or cancelled. Parking a ticket in Blocked or Review does not free a place. Default {h.defaults.agent}. Work already started is never held, and an agent already over the limit is not interrupted.
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1476,6 +1477,11 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
         {handBelowProgress ? (
           <p role="alert" style={{ fontSize: 14 }}>
             Work in hand per agent ({ha}) can't be below the tickets in progress per agent ({a}). Change one of them to save.
+          </p>
+        ) : null}
+        {companyWithinKept ? (
+          <p role="alert" style={{ fontSize: 14 }}>
+            The company's limit must be more than its {h.kept === 1 ? "one kept place" : `${h.kept} kept places`}, or no ordinary ticket could start.
           </p>
         ) : null}
         <SaveButton

@@ -284,7 +284,7 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
   hand_agent: {
     tone: "wait",
     short: "Waiting for {who}",
-    full: "{who} already has as many unfinished tasks as you allow. This starts when one of them is merged, done or cancelled.",
+    full: "{who} already has as many started but unfinished tasks as you allow. This starts by itself when enough of them are merged, done or cancelled.",
   },
   slots_company: {
     tone: "wait",
@@ -309,7 +309,7 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
   hand_company: {
     tone: "wait",
     short: "Waiting for a free place",
-    full: "{company} already has as many unfinished tasks as you allow, apart from any places kept for urgent work. This starts when one of them is merged, done or cancelled.",
+    full: "{company} already has as many started but unfinished tasks as you allow, apart from any places kept for urgent work. This starts by itself when enough of them are merged, done or cancelled.",
   },
   queue: {
     tone: "wait",
