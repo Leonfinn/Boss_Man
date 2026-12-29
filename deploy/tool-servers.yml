@@ -18,6 +18,11 @@
 #                               `docker compose build netguard` makes. An install from images has no such image: set it to
 #                               BOSSMAN_REGISTRY from images.env, then /boss-man-netguard@, then BOSSMAN_NETGUARD_DIGEST
 #                               (the guard image your install already pulled; not yet confirmed on a real host)
+#   CRAWL4AI_API_TOKEN          optional, crawl4ai only (leave unset for other tool servers). Put the value in your .env
+#                               file, never here. Seen on crawl4ai 0.9.7 (later versions may differ): without it, crawl4ai
+#                               listens on loopback only, so other containers (Boss Man's runner included) get "connection
+#                               refused". On crawl4ai 0.9.7, also set BOSSMAN_TOOLSERVER_COMMAND='bash entrypoint.sh'.
+#                               See docs/27-netguard.md for how to enter the same token in Settings.
 # Already running by hand? `docker update --memory 2g --memory-swap 2g --pids-limit 512 <container>`
 # applies a limit without recreating it (it does not survive a recreate: put it in compose).
 #
@@ -93,6 +98,10 @@ services:
     profiles: ["tool-servers"]
     # Same network as the guard: it has no network, ports or networks of its own. Publish a port on the guard if you need one.
     network_mode: "service:tool-server-example-guard"
+    # Optional, crawl4ai only: passed through from .env when set, and omitted when unset so other tool servers start unchanged.
+    # Never put a real or sample token value in this file.
+    environment:
+      - CRAWL4AI_API_TOKEN
     volumes:
       - tool-server-example-ready:/run/netguard-ready:ro
     # The wait, then your command. Read the value already there first: only one written after this start counts.

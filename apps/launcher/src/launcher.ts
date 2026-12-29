@@ -351,7 +351,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (!existsSync(path.join(netguardDir(cfg, slug), "allow"))) writeAllow(slug, []);
     // The Claude pack (DR-050): install it into the shared named volume before the runner starts. It never
     // blocks the runner: a failure means Claude is absent on this runner, and OpenCode and Codex keep working.
-    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
+    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image);
     if (!pack.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
     // BOS-3777: remembered for the runner list (the server reads it for Settings → Server and runner); gone once an install works.
     try {
@@ -515,7 +515,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why, ...(s.neededBytes !== undefined ? { neededBytes: s.neededBytes } : {}) } : {}) });
       }
       // Infra review: `over` also from what the runners were really made with, so runners still on an old, larger limit count.
-      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
+      // BOS-5070: whether this Docker can apply a memory limit at all (some kernels have memory limits turned off).
+      const info = await docker.hostInfo().catch(() => null);
+      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}), memoryLimitSupported: typeof info?.memoryLimit === "boolean" ? info.memoryLimit : null };
     },
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */

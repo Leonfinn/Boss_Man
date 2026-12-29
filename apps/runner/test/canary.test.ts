@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { CANARY_HOOK_COMM, CANARY_STDIO_TOOL, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, standingFilesReviewed, startCanaryModel } from "../src/canary.js";
+import { CANARY_HOOK_COMM, CANARY_STDIO_TOOL, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, setUpClaudeCanaryHooks, standingFilesReviewed, startCanaryModel } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { realProc } from "../src/program-check.js";
 import { SessionManager } from "../src/session-manager.js";
@@ -16,7 +16,7 @@ const level = levelFor(probeLandlock().abi).level;
 // BOS-4439: every kind also reaches the stand-in tool server with its login and hides it from commands; Codex and OpenCode
 // hide their model login from commands as well, and still reach the model (modelReached).
 const BASE = { sessionStarted: true, modelReached: true, permissionAsked: true, toolRan: true, answered: true, endedCleanly: true, toolServerReached: true, toolLoginHidden: true };
-const PLAIN = { claude: BASE, codex: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true }, opencode: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true } };
+const PLAIN = { claude: { ...BASE, modelLoginHidden: true, hookLoginHidden: true }, codex: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true }, opencode: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true } };
 const FENCED = { claude: { ...PLAIN.claude, fenced: true, fenceHeld: true }, codex: { ...PLAIN.codex, fenced: true, fenceHeld: true }, opencode: { ...PLAIN.opencode, fenced: true, fenceHeld: true } };
 const hasOpencode = spawnSync("sh", ["-c", "command -v opencode"]).status === 0;
 /** The real Claude adapter and Claude Code now live in the Claude pack (DR-050), not the runner's node_modules:
@@ -34,7 +34,13 @@ function readableCodexProgram(): string {
 
 describe("image canary (R52)", () => {
   it.skipIf(!hasClaude)("runs a Claude session with a tool call against the stand-in model", async () => {
-    const result = await runCanary({ baseEnv: { PATH: process.env.PATH } });
+    const result = await runCanary({ baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE }, adapterBin: claudeAdapterBin() ?? undefined });
+    expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
+    expect(result.checks).toEqual(PLAIN.claude);
+  }, 150_000);
+
+  it.skipIf(!hasClaude)("runs a Claude session on a subscription token (CLAUDE_CODE_OAUTH_TOKEN) unchanged (BOS-4627)", async () => {
+    const result = await runCanary({ claudeLogin: "subscription", baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE }, adapterBin: claudeAdapterBin() ?? undefined });
     expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.claude);
   }, 150_000);
@@ -132,11 +138,17 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     expect(knownLoginHelper("opencode", "12(git):OPENCODE_CONFIG_CONTENT")).toBe("BOS-4633");
     expect(knownLoginHelper("opencode", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4633");
     expect(knownLoginHelper("opencode", "12(cat, under bash):ANTHROPIC_API_KEY")).toBeNull(); // OpenCode's commands hold none (BOS-4439)
-    expect(knownLoginHelper("claude", "12(cat, under bash):ANTHROPIC_API_KEY")).toBe("BOS-4627");
-    expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`)).toBe("BOS-4627");
-    expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4634");
+    // BOS-4627 closed Claude's API-key leaks across commands, hooks, local tool servers, and git: seeing ANTHROPIC_API_KEY in any of them now fails the canary.
+    expect(knownLoginHelper("claude", "12(cat, under bash):ANTHROPIC_API_KEY")).toBeNull();
+    expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`)).toBeNull();
+    expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}):ANTHROPIC_API_KEY`)).toBeNull();
+    expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBeNull();
+    expect(knownLoginHelper("claude", "12(git):ANTHROPIC_API_KEY")).toBeNull();
+    expect(processChecks("claude", procs(2, ["12(bash):ANTHROPIC_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("claude", procs(2, [`12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("claude", procs(2, [`12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("claude", procs(2, ["12(git):ANTHROPIC_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
     expect(knownLoginHelper("claude", "12(git):CLAUDE_CODE_OAUTH_TOKEN")).toBe("BOS-4634");
-    expect(knownLoginHelper("claude", "12(git):ANTHROPIC_API_KEY")).toBe("BOS-4634");
     expect(knownLoginHelper("claude", "12(claude-helper):ANTHROPIC_API_KEY")).toBeNull();
   });
 
@@ -153,7 +165,7 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     ["Claude's own git, but another login", "12(git):ANTHROPIC_AUTH_TOKEN"],
   ])("fails on a Claude login outside its exception: %s", (_what, entry) => {
     expect(knownLoginHelper("claude", entry)).toBeNull();
-    expect(processChecks("claude", procs(2, ["11(bash):ANTHROPIC_API_KEY", entry]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("claude", procs(2, ["11(git):CLAUDE_CODE_OAUTH_TOKEN", entry]), nodes(1)).noProcessShowsLogin).toBe(false);
   });
 
   it("passes a subscription token in Claude's own git only", () => {
@@ -311,6 +323,42 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     }
   });
 
+  it("Claude canary hooks install both command-line and separate-args PreToolUse probes with deterministic seenFile release (names only, BOS-4627)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-hooks-"));
+    try {
+      const cmdOut = path.join(dir, "out", "hook-cmd.txt");
+      const argsOut = path.join(dir, "out", "hook-args.txt");
+      const seenFile = path.join(dir, "out", "hook-seen.txt");
+      setUpClaudeCanaryHooks(dir, { cmdOut, argsOut, seenFile, maxWaitMs: 5000, enableAllProjectMcpServers: false });
+      const settings = JSON.parse(readFileSync(path.join(dir, ".claude", "settings.json"), "utf8")) as {
+        hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string; args?: string[] }> }> };
+      };
+      const hooks = settings.hooks.PreToolUse[0]!.hooks;
+      expect(hooks).toHaveLength(2);
+      expect(hooks[0]!.args).toBeUndefined();
+      expect(hooks[1]!.args).toBeInstanceOf(Array);
+      // Execute command-line hook asynchronously: it writes cmdOut and stays alive until seenFile is written, then exits cleanly.
+      const clean = { PATH: process.env.PATH };
+      const child = spawn("/bin/sh", ["-c", hooks[0]!.command], { env: clean });
+      const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+      for (const deadline = Date.now() + 5_000; !existsSync(cmdOut) && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 10));
+      expect(existsSync(cmdOut)).toBe(true);
+      writeFileSync(seenFile, "ok\n");
+      expect(await exited).toBe(0);
+      expect(spawnSync(hooks[1]!.command, hooks[1]!.args!, { env: clean }).status).toBe(0);
+      expect(readFileSync(cmdOut, "utf8").trim()).toBe("none");
+      expect(readFileSync(argsOut, "utf8").trim()).toBe("none");
+      const leaked = { PATH: process.env.PATH, ANTHROPIC_API_KEY: "dummy-never-printed", AWS_BEARER_TOKEN_BEDROCK: "dummy-never-printed-2" };
+      expect(spawnSync("/bin/sh", ["-c", hooks[0]!.command], { env: leaked }).status).toBe(0);
+      expect(spawnSync(hooks[1]!.command, hooks[1]!.args!, { env: leaked }).status).toBe(0);
+      expect(readFileSync(cmdOut, "utf8").trim()).toBe("ANTHROPIC_API_KEY AWS_BEARER_TOKEN_BEDROCK");
+      expect(readFileSync(argsOut, "utf8").trim()).toBe("ANTHROPIC_API_KEY AWS_BEARER_TOKEN_BEDROCK");
+      expect(readFileSync(cmdOut, "utf8")).not.toContain("dummy-never-printed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // BOS-4417 + BOS-4449: resetProtectedFiles removes $CODEX_HOME/config.toml at run start, so Codex's canary local
   // tool server is attached via extraMcpServers; and Claude's managed policy disables project hooks so canary-hook
   // never runs while .mcp.json's canary-tool still does.
@@ -391,7 +439,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 const fencedKinds: Array<"claude" | "codex" | "opencode"> = (["claude", "codex", ...(hasOpencode ? (["opencode"] as const) : [])] as const).filter((k) => k !== "claude" || hasClaude);
 describe.skipIf(level === "unavailable")("image canary inside the agent fence (BOS-321)", () => {
   it.each(fencedKinds)("%s works fenced, and its command can't write outside its folder", async (agentKind) => {
-    const result = await runCanary({ agentKind, fence: level, baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX } });
+    const result = await runCanary({
+      agentKind,
+      fence: level,
+      ...(agentKind === "claude" && claudeAdapterBin() ? { adapterBin: claudeAdapterBin()! } : {}),
+      baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX },
+    });
     expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(FENCED[agentKind]);
   }, 150_000);
