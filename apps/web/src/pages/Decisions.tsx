@@ -156,8 +156,8 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
     if (always?.what) return `Always allow ${alwaysWho} to ${always.what}.`;
   }
   if (type === "self_deploy") {
-    if (option === DEPLOY) return `Switches Boss Man to the new version, then runs its 15-minute trial.${d.options.includes(DEPLOY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
-    if (option === DEPLOY_AND_RUNNERS) return "Switches Boss Man to the new version. Once its 15-minute trial is over, Boss Man updates the runners for you.";
+    if (option === DEPLOY) return `Updates Boss Man, then runs its 15-minute trial.${d.options.includes(DEPLOY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
+    if (option === DEPLOY_AND_RUNNERS) return "Updates Boss Man. Once its 15-minute trial is over, Boss Man updates the runners for you.";
     if (option === APPROVE_HAND_APPLY) return `Gives you the commands to run yourself. Nothing changes until you run them.${d.options.includes(APPROVE_HAND_APPLY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
     if (option === APPROVE_HAND_APPLY_AND_RUNNERS) return "Gives you the commands to run yourself. Once the update is live, Boss Man updates the runners for you.";
     if (option === LEAVE_FOR_NOW) {

@@ -65,11 +65,11 @@ describe("BOS-3850 deploy-rule words on cards and Settings", () => {
   });
 
   it("gives every deploy-rule option its plain effect line, with the runners note when that button is there", () => {
-    expect(effectOf(card(), DEPLOY)).toBe("Switches Boss Man to the new version, then runs its 15-minute trial.");
+    expect(effectOf(card(), DEPLOY)).toBe("Updates Boss Man, then runs its 15-minute trial.");
     expect(effectOf(card({ options: [DEPLOY_AND_RUNNERS, DEPLOY, LEAVE_FOR_NOW] }), DEPLOY)).toBe(
-      "Switches Boss Man to the new version, then runs its 15-minute trial. The runners stay on the old version until you update them.",
+      "Updates Boss Man, then runs its 15-minute trial. The runners stay on the old version until you update them.",
     );
-    expect(effectOf(card(), DEPLOY_AND_RUNNERS)).toBe("Switches Boss Man to the new version. Once its 15-minute trial is over, Boss Man updates the runners for you.");
+    expect(effectOf(card(), DEPLOY_AND_RUNNERS)).toBe("Updates Boss Man. Once its 15-minute trial is over, Boss Man updates the runners for you.");
     expect(effectOf(card(), APPROVE_HAND_APPLY)).toBe("Gives you the commands to run yourself. Nothing changes until you run them.");
     expect(effectOf(card({ options: [APPROVE_HAND_APPLY_AND_RUNNERS, APPROVE_HAND_APPLY, LEAVE_FOR_NOW] }), APPROVE_HAND_APPLY)).toBe(
       "Gives you the commands to run yourself. Nothing changes until you run them. The runners stay on the old version until you update them.",
