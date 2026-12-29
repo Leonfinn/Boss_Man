@@ -1,7 +1,9 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, UncommittedFiles } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, StartHold, UncommittedFiles } from "@boss-man/shared";
+
+export type { StartHold };
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -185,7 +187,7 @@ export type AdvisedDecision = {
   withdrawn?: { by: string; note: string; /** The closed-card notice a card Boss Man closed by itself left (BOS-740). */ notice?: string; /** A plan card a newer plan replaced (BOS-1219): the newer card, its author (null if unknown) and when. */ newer?: { id: string; author: string | null; at: string } };
 };
 /** BOS-3075: `question` is the card's first line, written to the team; `ownerLine`, when the alert has one, is written to the owner. */
-export type TeamAlert = { id: string; companyId: string; question: string; ownerLine?: string | null; holder: string; /** BOS-3447: actsNext's plan line while the holder's plan stands ("The CEO plans to act by 14:30 UTC."); absent from an older server. */ plan?: string | null; since: string };
+export type TeamAlert = { id: string; companyId: string; question: string; ownerLine?: string | null; holder: string; /** BOS-3447: actsNext's plan line while the holder's plan stands ("The CEO plans to act by 14:30 UTC."); absent from an older server. */ plan?: string | null; since: string; /** BOS-5038: see Decision.staleReason. */ staleReason?: string | null };
 /** A card Boss Man closed by itself in the last couple of hours (BOS-739): the notice, and the steps it showed. */
 export type ClosedNotice = {
   /** "closed": Boss Man closed it by its own check (its ticket finished, a plan approved elsewhere; BOS-1691). */
@@ -254,6 +256,8 @@ export type Decision = {
   /** The rank reason that is only the card's age; the card shows the age itself and hides this one (BOS-869). */
   ageReason: string;
   dueDate: string | null;
+  /** BOS-5038: what has changed about the card's tickets since it was written, in plain words; null when nothing has, absent from an older server. */
+  staleReason?: string | null;
   /** (BOS-551) For a card that needs your hands: its place in the do-this-next order, 1-based. */
   step?: number | null;
   /** (BOS-551) Shown in the "Waiting, nothing to do yet" group: why there is nothing to do on this card now. */
@@ -304,6 +308,8 @@ export type Ticket = {
   busyOnNumber?: number | null;
   /** BOS-1910: the watchdog's verdict, set once it has handed the ticket to the Scrum Master; never for Being checked, Merged watching or Next up. */
   looksStuck?: { rule: string; idleMs: number; since: string; /** BOS-2737: actionClaim's "who acts on it" line; absent from an older server. */ claim?: string } | null;
+  /** BOS-5074: why a task given to an agent has not started yet (the shared answer), or null when that does not apply. */
+  startHold?: StartHold | null;
   /** BOS-1908: in Ready, the agent's one "Next up": starts by itself when the agent finishes what it is running. */
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */

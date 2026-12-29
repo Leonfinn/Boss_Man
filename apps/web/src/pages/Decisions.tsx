@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, stateWords, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isActHold, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, stateWords, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -940,7 +940,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const answeredWaiting = answeredHere.filter((d) => !!d.waiting).length;
   // Until the first tally arrives, the cards themselves stand in, so the heading is never blank.
   // With a project chosen the server's tally (all projects) no longer fits, so the count comes from the visible cards.
-  const counted = projectFilter ?{ open: queueCards.length, waiting: waitingCards.length } : tally ?? tallyPoll.data ?? { open: queueCards.length, waiting: waitingCards.length };
+  // A malformed tally figure falls back to the cards too, never a NaN on screen.
+  const fallbackCounts = { open: queueCards.length, waiting: waitingCards.length };
+  const rawTally = projectFilter ? null : tally ?? tallyPoll.data;
+  const tallyNumber = (value: unknown, fallback: number) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
+  const counted = { open: tallyNumber(rawTally?.open, fallbackCounts.open), waiting: tallyNumber(rawTally?.waiting, fallbackCounts.waiting) };
   const counts = {
     open: Math.max(counted.open - answeredQueue, 0),
     waiting: Math.max(counted.waiting - answeredWaiting, 0),
@@ -1119,7 +1123,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter(teamAlertNeedsOwner).map((a) => (
               <li key={a.id} data-testid="with-team-row-owner">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}{a.staleReason ? ` · May be out of date: ${a.staleReason}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1133,7 +1137,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}{a.staleReason ? ` · May be out of date: ${a.staleReason}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1151,10 +1155,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
       {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
-        startBlock && startBlock.items.length > 0 && !startBlock.someCanStart ? (
+        startBlock && ((startBlock.items.length > 0 && !startBlock.someCanStart) || (startBlock.holds ?? []).some((h) => isActHold(h) && !h.agentId)) ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
-            <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>
+            <p>No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.</p>
           </section>
         ) : agentsWorking > 0 ? (
           <State img={art.busy} alt="Agents at work, nothing needs you" title="Nothing needs you yet">
@@ -1245,6 +1249,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         Do before: {d.doBefore.join("; ")}
                       </p>
                     ) : null}
+                    {/* BOS-5038: its ticket has moved on since the card was written, so say so before the question is read. */}
+                    {d.staleReason && !done && (
+                      <p data-testid="card-stale" className="card-stale" style={{ margin: "8px 0", padding: "8px 12px", borderRadius: 8, background: "var(--amber-soft)", color: "var(--amber-ink)", fontSize: 14, overflowWrap: "anywhere" }}>
+                        <strong>May be out of date:</strong> {d.staleReason}
+                      </p>
+                    )}
                     {/* A Boss Man update carrying the fix for a live problem (BOS-639) leads with it, above everything else on the card. */}
                     {d.context?.type === "self_deploy" && d.context.urgent && (
                       <p className="urgent-deploy" style={{ margin: "8px 0", padding: "8px 12px", borderRadius: 8, background: "var(--red-soft)", color: "var(--red-ink)", fontWeight: 700, fontSize: 16, overflowWrap: "anywhere" }}>
@@ -1995,6 +2005,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     <TicketRefs about={d.about} />
                     <strong>{plainText(d.question.split("\n")[0] ?? "")}</strong>
                     {d.waiting ? <div className="muted" style={{ fontSize: 13 }}>{d.waiting}</div> : null}
+                    {d.staleReason ? <div data-testid="waiting-stale" className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }}>May be out of date: {d.staleReason}</div> : null}
                   </li>
                 ))}
               </ul>

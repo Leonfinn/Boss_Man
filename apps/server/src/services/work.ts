@@ -44,6 +44,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
+import { markSystemTicket } from "./system-tickets.js";
 
 export { WorkError };
 
@@ -102,6 +103,8 @@ type TicketPatch = {
   projectId?: string;
   /** The agent that created it, so a repeated call after a resume returns the same task. */
   createdByAgentId?: string | null;
+  /** BOS-4987: Boss Man opened it by itself (brief upkeep, a scanner, CI), not the owner or an agent. Create only. */
+  createdBySystem?: boolean;
   /** Start in plan mode until a plan is approved (R40). */
   planFirst?: boolean;
   /** Acceptance criteria: 1 to 10 non-empty ones; empty means none. A plain string is checked before merge, `{ text, after: "merge" }` after it. */
@@ -727,6 +730,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           createdByAgentId: input.createdByAgentId ?? null,
         })
         .returning();
+      if (input.createdBySystem) await markSystemTicket(db, p.companyId, t!.id);
       if (t!.fixesLive && t!.systemState !== "done") {
         // work.createTicket is called by owner routes (or managers via admin tools); mark trusted for queue priority.
         await setLiveFixTrusted(db, t!.id, input.createdByAgentId ? "manager" : "owner", now());
