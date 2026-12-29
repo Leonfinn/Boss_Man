@@ -9,12 +9,12 @@ import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { classifyPackFailure, clearPackFault, ensurePack, ensurePackResult, PACK_FAULT_FILE, PACK_MAX_AUTO_RETRIES, packContainerName, packNextRetry, readPackFault, writePackFault, packInstallerSpec, packVolume } from "../src/claude-pack.js";
 import { demuxDockerLogs } from "../src/docker.js";
 import { launcher } from "../src/launcher.js";
-import { containerSpec, netguardSpec, type LauncherConfig } from "../src/spec.js";
+import { companyDir, containerSpec, netguardSpec, type LauncherConfig } from "../src/spec.js";
 
 const TOKEN = `bmr_${"t".repeat(43)}`;
 const config = (): LauncherConfig => ({ dataRoot: mkdtempSync(path.join(tmpdir(), "bm-cpack-")), network: "boss-man_default", serverUrl: "ws://server:3100/api/runner/connect", memoryBytes: 4 * 1024 ** 3, pidsLimit: 4096 });
 
-type Spec = { Cmd?: string[]; Labels: Record<string, string>; HostConfig: { Binds?: string[]; Mounts?: Array<{ Type: string; Source: string; Target: string }>; NetworkMode: string } };
+type Spec = { Image?: string; Cmd?: string[]; Labels: Record<string, string>; HostConfig: { Binds?: string[]; Mounts?: Array<{ Type: string; Source: string; Target: string }>; NetworkMode: string } };
 
 /** A stand-in Docker that records calls and reports the installer exiting with `exitCode`. */
 function fakeDocker(exitCode = 0) {
@@ -33,7 +33,7 @@ function fakeDocker(exitCode = 0) {
       calls.push(`inspect ${name}`);
       const c = containers.get(name);
       if (!c) return null;
-      return { Id: c.id, Name: `/${name}`, Config: { Labels: c.labels }, State: { Status: c.state, ...(c.health ? { Health: { Status: c.health } } : {}) } } as ContainerInfo;
+      return { Id: c.id, Name: `/${name}`, Config: { Image: (c.spec as { Image?: string }).Image, Labels: c.labels }, State: { Status: c.state, ...(c.health ? { Health: { Status: c.health } } : {}) } } as ContainerInfo;
     },
     async hostInfo() {
       return { dockerVersion: "27.0.1", osType: "linux" };
@@ -144,7 +144,7 @@ describe("BOS-5082: the installer runs from the image the runner starts from", (
     await launcher(cfg, fake.docker).put("app-co", TOKEN);
     expect(made).toEqual([image]);
     expect(containerSpec(cfg, "app-co").Image).toBe(image);
-    expect(readPackFault(path.join(cfg.dataRoot, "app-co"))).toBeNull();
+    expect(readPackFault(companyDir(cfg, "app-co"))).toBeNull();
   });
 
   it("a runner put back on the previous image gets its pack from that image", async () => {

@@ -35,7 +35,7 @@ function fakeDocker() {
     async inspect(name) {
       calls.push(`inspect ${name}`);
       const c = containers.get(name);
-      return c ? ({ Id: c.id, Name: `/${name}`, Config: { Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
+      return c ? ({ Id: c.id, Name: `/${name}`, Config: { Image: (c.spec as { Image?: string }).Image, Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
     },
     async createVolume() {},
     async unusedVolumes() {
@@ -597,6 +597,34 @@ describe("the runner launcher (R55)", () => {
     fake.docker.create = create;
     expect(await api.retryPack("app-co")).toEqual({ ok: true });
     expect(fault()).toBeNull();
+  });
+
+  it("BOS-5077: a retry installs from the image the running runner uses (the previous one after a rollback)", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const packImages: string[] = [];
+    const create = fake.docker.create;
+    fake.docker.create = async (name, spec) => {
+      if (name.includes("claude-pack")) packImages.push((spec as { Image: string }).Image);
+      return create(name, spec);
+    };
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    await api.rollback("app-co");
+    const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+    expect(packImages).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
+    expect(fault()).toMatchObject({ attempt: 1 });
+    // Try again and the automatic retry both install from the previous image the runner is on.
+    fake.fail.pack = false;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(packImages.at(-1)).toBe("boss-man-runner:previous");
+    fake.fail.pack = true;
+    await api.retryPack("app-co");
+    const due = Date.parse(fault()!.nextTryAt!);
+    fake.fail.pack = false;
+    expect(await api.retryPackInstalls(due + 1)).toBe(true);
+    expect(packImages.at(-1)).toBe("boss-man-runner:previous");
   });
 
   it("BOS-3777: a fault file that is unreadable or isn't ours is no line", async () => {

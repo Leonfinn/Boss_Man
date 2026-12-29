@@ -124,6 +124,16 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     return c;
   }
 
+  /**
+   * BOS-5077: the image the slug's runner was made from (a rollback leaves it on the previous image), so a retry
+   * installs the pack that runner needs. Unset when the runner isn't there yet: the current image is used then.
+   */
+  async function runnerImageFor(slug: string): Promise<string | undefined> {
+    const c = await ours(slug).catch(() => null);
+    const image = c?.Config.Image;
+    return typeof image === "string" && image ? image : undefined;
+  }
+
   /** The slug's network guard, if there is one; a container of that name that isn't ours is refused. */
   async function guardOf(slug: string) {
     const g = await docker.inspect(netguardName(slug, cfg.stack));
@@ -665,7 +675,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       packRetrying = true;
       try {
         const result = await locked(slug, async () => {
-          const r = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code install retry (attempt ${state.attempt + 1}): ${msg}`, slug })));
+          const image = await runnerImageFor(slug);
+          const r = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code install retry (attempt ${state.attempt + 1}): ${msg}`, slug })), image);
           if (!r.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install (retry failed: ${r.reason})`, slug }));
           return r;
         });
@@ -680,7 +691,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     retryPack: (slug: string) =>
       locked(slug, async () => {
         if (!existsSync(tokenFile(cfg, slug)) && !(await ours(slug))) throw new LauncherError(404, "There's no runner for that company.");
-        const result = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
+        const image = await runnerImageFor(slug);
+        const result = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image);
         recordPackOutcome(slug, result, { reset: true });
         if (result.ok) return { ok: true as const };
         const state = readPackRetryState(cfg.dataRoot);
