@@ -371,6 +371,38 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(open.find((c) => c.question.includes("An agent run has hit the same failure 3 times"))).toBeDefined();
   });
 
+  it("a refused Claude token keeps its own card when four git refusals came first (BOS-5088)", async () => {
+    const source = await workingFunding();
+    const refused = "Claude Max: invalid api key: authentication failed";
+    const git = "fatal: Authentication failed for 'https://github.com/example/repo.git'";
+    const fail = async (text: string) => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    for (let i = 0; i < 4; i++) await fail(git);
+    let open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("An agent run has hit the same failure 3 times");
+    for (let i = 0; i < 10; i++) await fail(refused);
+    open = await openCards("account_limit");
+    expect(open).toHaveLength(2);
+    expect(open.find((c) => c.question === REFUSED_CLAUDE("The CEO"))).toBeDefined();
+    expect(open.find((c) => c.question.includes("An agent run has hit the same failure 3 times"))).toBeDefined();
+  });
+
+  it("git refusals do not replace an open usage-limit card's words or closing rule (BOS-5088)", async () => {
+    const source = await workingFunding();
+    const limit = "Claude Max: weekly limit reached";
+    const git = "fatal: Authentication failed for 'https://github.com/example/repo.git'";
+    const fail = async (text: string) => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    for (let i = 0; i < 3; i++) await fail(limit);
+    for (let i = 0; i < 3; i++) await fail(git);
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(2);
+    const usage = open.find((c) => c.question.includes("weekly limit reached"));
+    const gitCard = open.find((c) => c.question.includes("An agent run has hit the same failure 3 times"));
+    expect(usage).toBeDefined();
+    expect(gitCard).toBeDefined();
+    expect((usage!.context as { clearWhen?: unknown }).clearWhen).toEqual([{ kind: "limitReset", fundingSourceId: source.id }]);
+  });
+
   it("a failed check saying 401 and a refused Claude token keep separate owner cards when the check comes first (BOS-5088)", async () => {
     const [secret] = await ctx.db.insert(secrets).values({ name: "Claude login", kind: "claude_oauth_token", ciphertext: "x", wrappedKey: "x", hint: "…abcd" }).returning({ id: secrets.id });
     await ctx.db.insert(secretGrants).values({ secretId: secret!.id, companyId: ctx.companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
