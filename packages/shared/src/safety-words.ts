@@ -22,6 +22,8 @@ export const SAFETY_WORDS = {
     stoppedNext: "If you update this machine's system, restart the runner so it checks the fence again. Tasks can start once the fence works.",
     couldThen: (company: string) => `An agent could then ${keyAndLogin(company)}`,
     could: (company: string) => `An agent could ${keyAndLogin(company)}`,
+    // "If", because a card's text is saved when raised and the other protection can change after.
+    cardOther: "If the network guard, which keeps agents off your home network, isn't working either, tasks start only if you choose to run without both.",
   },
   guard: {
     name: "network guard",
@@ -33,6 +35,7 @@ export const SAFETY_WORDS = {
     stoppedNext: "Boss Man keeps checking the guard by itself. Tasks can start once it works.",
     couldThen: (_company: string) => `An agent could then ${otherDevices}`,
     could: (_company: string) => `An agent could ${otherDevices}`,
+    cardOther: "If the agent fence, the lock that keeps each agent to its own files, isn't working either, tasks start only if you choose to run without both.",
   },
 };
 
@@ -61,14 +64,25 @@ export function safetyPanel(feature: SafetyFeature, o: { company: string; states
   const neither = otherState.proven ? [] : [{ lead: `The ${other.name} isn't working either. Tasks start only if you choose to run without both.` }];
   const run = { label: w.runLabel, run: true };
 
-  if (state.runWithout) {
-    const stillStopped = stopsAgents(otherState);
+  if (state.runWithout && stopsAgents(otherState)) {
     return {
-      heading: stillStopped ? `You chose to run without the ${w.name}` : `Agents run without the ${w.name}, as you chose`,
+      heading: `You chose to run without the ${w.name}`,
+      paragraphs: [
+        { lead: `Agents are still stopped, because the ${other.name} isn't working.`, text: `Choose what to do about it in the ${other.name}'s panel on this page.` },
+        { text: `${w.notWorking}. Once agents start, ${w.could(o.company).replace(/^An /, "an ")}` },
+        { lead: "If you keep agents stopped:", text: `no tasks start until the ${w.short} works or you change this.` },
+        { text: SAFETY_ASK_AGAIN },
+        ...reason,
+      ],
+      buttons: [{ label: SAFETY_KEEP_STOPPED, run: false }],
+    };
+  }
+  if (state.runWithout) {
+    return {
+      heading: `Agents run without the ${w.name}, as you chose`,
       paragraphs: [
         { text: `${w.notWorking}. ${w.could(o.company)}` },
-        { lead: "To stop:", text: `no new tasks start until the ${w.short} works or you change this. Tasks already running carry on until they finish.` },
-        ...(stillStopped ? [{ lead: `Agents are still stopped, because the ${other.name} isn't working.` }] : []),
+        { lead: "If you stop agents:", text: `no new tasks start until the ${w.short} works or you change this. Tasks already running carry on until they finish.` },
         { text: SAFETY_ASK_AGAIN },
         ...reason,
       ],
@@ -116,6 +130,7 @@ export function safetyCardQuestion(feature: SafetyFeature, o: { company: string;
     `${o.company}'s tasks wait until you choose. ${w.lock} You can still chat with the CEO. Choose what to do:`,
     `${SAFETY_KEEP_STOPPED}: no tasks start. ${w.keepNext}`,
     `${w.runLabel}: tasks can start. ${w.couldThen(o.company)}${feature === "fence" && o.chatgpt ? ` ${SAFETY_CHATGPT}` : ""}`,
+    w.cardOther,
     `You can change this at any time in Settings → Server and runner → Runner. ${SAFETY_ASK_AGAIN}`,
     safetyCheckSaid(o.reason),
   ]

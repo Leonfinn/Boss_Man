@@ -50,7 +50,7 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 
 - "This host fences agents fully": every protection is on.
 - "This host fences agents partly", with what is not covered.
-- "This host can't fence agents": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
+- "The agent fence isn't working on this machine": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
 The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
 

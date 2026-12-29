@@ -296,6 +296,7 @@ describe("no agent run goes unfenced unless the owner chose Off (BOS-373)", () =
     expect(card!.question).toContain(SAFETY_WORDS.fence.couldThen("App Co"));
     expect(card!.question).toContain("You can still chat with the CEO.");
     expect(card!.question).toContain("Settings → Server and runner → Runner");
+    expect(card!.question).toContain(SAFETY_WORDS.fence.cardOther);
     expect(card!.question).not.toMatch(/kernel|Landlock/);
     // Not signed in to ChatGPT, so the card says nothing about it (BOS-4885).
     expect(card!.question).not.toContain(SAFETY_CHATGPT);

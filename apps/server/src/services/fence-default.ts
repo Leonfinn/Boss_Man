@@ -12,7 +12,7 @@
 //    goes by itself once the runner can fence again or the owner chooses Off in Settings. (Until BOS-373 an
 //    unchosen Watch was set to Off here, which let agents run unfenced with nobody choosing it.)
 // The sweep runs with the others (about once a minute), so it covers a boot as well as each runner report.
-import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, notLike, or, sql } from "drizzle-orm";
 import { FENCE_OFF_CONSEQUENCE, hasChatgptLogin, platformFingerprint, SAFETY_KEEP_STOPPED, SAFETY_WORDS, safetyCardQuestion, type SandboxReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, notifications, runners } from "../db/schema.js";
@@ -28,6 +28,10 @@ export const FENCE_KEEP_STOPPED = SAFETY_KEEP_STOPPED;
 export const fenceCardKey = (companyId: string) => `fence-default:${companyId}`;
 /** One card per episode of a runner that can't fence: the key is let go once the episode ends, so a later one asks again. */
 export const fenceUnavailableKey = (companyId: string) => `fence-unavailable:${companyId}`;
+
+/** A card left open from before BOS-5076 is one long paragraph, which its layout would show as a heading. */
+const rewordOpenCard = (db: Db, key: string, question: string) =>
+  db.update(decisions).set({ question }).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"), notLike(decisions.question, "Agents can't start:%")));
 
 /** A wake's waiting status while the fence holds its company's agent work (BOS-373). Not a wake reason. */
 export const FENCE_HELD = "held: this runner can't fence agents, and the owner hasn't chosen to run them without the fence";
@@ -106,6 +110,7 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
       .onConflictDoNothing()
       .returning({ id: decisions.id });
     heldCards += rows.length;
+    if (!rows.length) await rewordOpenCard(db, fenceUnavailableKey(c.id), safetyCardQuestion("fence", { company: c.name, chatgpt: hasChatgptLogin(c.chatgpt) }));
   }
   // The episode is over once the runner can fence again or the owner chose Off: an open card goes, and the key is let go.
   const over = await db
@@ -311,6 +316,7 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       raised += r.length;
+      if (!r.length) await rewordOpenCard(db, guardUnavailableKey(c.id), safetyCardQuestion("guard", { company: c.name, reason: c.sandbox?.guard?.reason }));
     } else if (state === "on" || chosen) {
       released += await closeGuardCard(db, c.id, now, "The network guard is proven on, or the owner chose to run without it.");
     }

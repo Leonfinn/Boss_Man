@@ -71,7 +71,7 @@ describe("the safety panels", () => {
     render(<Runner company={company} />);
     const fence = await panel("fence");
     expect(fence.getByText("Agents run without the fence, as you chose")).toBeTruthy();
-    expect(text("fence")).toContain("To stop: no new tasks start until the fence works or you change this. Tasks already running carry on until they finish.");
+    expect(text("fence")).toContain("If you stop agents: no new tasks start until the fence works or you change this. Tasks already running carry on until they finish.");
     expect(text("fence")).not.toContain("ChatGPT");
     expect(buttons("fence")).toEqual(["Stop agents"]);
     fireEvent.click(fence.getByText("Stop agents"));
@@ -107,6 +107,8 @@ describe("the safety panels", () => {
     const guard = await panel("guard");
     expect(guard.getByText("You chose to run without the network guard")).toBeTruthy();
     expect(text("guard")).toContain("Agents are still stopped, because the fence isn't working.");
+    expect(text("guard")).toContain("Once agents start, an agent could reach other devices on your network");
+    expect(buttons("guard")).toEqual(["Keep agents stopped"]);
     fireEvent.click(screen.getByText("Run agents without the fence", { selector: "button" }));
     expect(await screen.findByText("Saved. Tasks can start.")).toBeTruthy();
   });

@@ -378,6 +378,16 @@ describe("the shared start check (BOS-5074)", () => {
       expect(await hold(c)).toMatchObject({ variant: "stopped" });
     });
 
+    it(`BOS-5076: a ${feature} card left open with the old one-paragraph text gets the new words`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      const [card] = await open(c);
+      await c.db.update(decisions).set({ question: "Boss Man Co's agent work is held: an old card in one paragraph." }).where(eq(decisions.id, card!.id));
+      await sweep(c.db, new Date());
+      expect(await open(c)).toEqual([expect.objectContaining({ id: card!.id, question: card!.question })]);
+    });
+
     it(`BOS-5076: a Settings choice to keep agents stopped answers the open ${feature} card`, async () => {
       const c = (ctx = await setup());
       await c.send(report(broken));
