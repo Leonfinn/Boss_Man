@@ -151,7 +151,9 @@ Update Boss Man from its own screen, **Settings → Server and runner → Update
 
 **Do not press Stop or Delete on Boss Man's app card.** Boss Man's server and launcher are not part of the card, so they would keep running without their database. To remove Boss Man, use "Remove Boss Man completely" above.
 
-**Start**, **Redeploy** and **Edit** make the app's containers again, and your data and keys stay. The restart they do was tried after an update, with the TrueNAS file and app name on plain Docker (x86 Debian 12, 29 December 2026), not yet on a real TrueNAS machine. If one of them fails and the app's log says the updater's name is `already in use`, open **System → Shell**, run `docker rm -f ix-boss-man-updater` (type `sudo -i` first if Docker answers "permission denied"), then press **Start**. This removes only that helper, no data.
+**Start**, **Redeploy** and **Edit** stop the app's containers and make them again. Boss Man is away for a short while, and your data and keys stay. Do not press them while an update or its 15-minute watch is running. The commands behind these buttons were tried after an update, with the TrueNAS file and app name on plain Docker (x86 Debian 12, 29 December 2026). They are not yet confirmed on a real TrueNAS machine.
+
+**If one of them fails** and the app's log says the name `/ix-boss-man-updater` is `already in use`, open **System → Shell** and run `docker rm -f ix-boss-man-updater` (type `sudo -i` first if Docker answers "permission denied"). This removes only the updater, the helper that installs new versions, and no data. Then press **Start**. Not yet confirmed on a real TrueNAS machine.
 
 Boss Man's data lives in Docker's own storage on your apps pool, so copy the keys and the daily database backups off the machine (see above). It is not yet confirmed how TrueNAS's own app backups treat that storage.
 

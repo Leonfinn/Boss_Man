@@ -33,7 +33,7 @@ From: [Install Boss Man](/guides/install-boss-man).
 
 Run `ss -tlnp | grep -E ':3100\b'`. If it prints nothing, the port is free. If it prints a line, pick a free port, such as 3200, and use it in your browser from then on.
 
-- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. Confirmed on an x86 Debian 12 host (Docker 29.10.2), 29 December 2026, on a test install that had updated itself.
+- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If it says the updater's name is already in use, see "The start command says the updater's name is already in use" further down this page. Confirmed on an x86 Debian 12 host (Docker 29.10.2), 29 December 2026, on a test install that had already taken an update and had the fix for that fault.
 - **Build-from-source install:** change `BOSSMAN_HOST_PORT` in `$B/src/.env` to the free port and run `docker compose up -d`.
 
 From: [Install Boss Man](/guides/install-boss-man).
@@ -267,9 +267,15 @@ From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
 ### The start command says the updater's name is already in use.
 
-On an image install, the start command stops with `Conflict. The container name "/boss-man-updater" is already in use`. The updater has updated itself, on a release with a fault that 0.1.0-beta.7 and older releases have. Run `docker rm -f boss-man-updater`, then the start command again. If the message shows another name, use that one. This removes only that helper, no data.
+On an image install, the start command stops with a message that contains `The container name "/boss-man-updater" is already in use`. Your data is not affected. It happens when the updater, the helper that installs new versions, has updated itself: 0.1.0-beta.7 and older releases have this fault.
 
-The new updater comes from your `images.env`, so it can be older than the Boss Man you run. It moves itself back to your version once it can reach GitHub. If you added a file called `update-fix.yml`, keep `-f update-fix.yml` in the command. If pressing **Install** then stops, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
+1. Check that no update is running: **Settings → Server and runner → Updates** shows no steps and no 15-minute watch.
+2. Run `docker rm -f boss-man-updater`. On an older install the message may say `/updater` instead: then run `docker rm -f updater`. This removes only that helper, no data. If the message names any other container, do not remove it.
+3. Run the start command again: `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If you added a file called `update-fix.yml`, run `docker compose --env-file images.env -f docker-compose.images.yml -f update-fix.yml up -d` instead.
+
+**Success:** the command finishes without that message, and Boss Man opens in your browser as before.
+
+The start command makes the updater named in your `images.env`, which can be older than the Boss Man you run. It moves itself forward to your version within a few minutes, once it can reach GitHub. On these releases the message can come back after that: do the same steps again. If **Install** stops later, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
 
 From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
