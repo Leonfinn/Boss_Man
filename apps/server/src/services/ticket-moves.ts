@@ -87,6 +87,39 @@ export type MoveResult = { ticket: TicketRow; before: TicketRow; changed: boolea
  * changed, the done steps, the review round and the feature sync.
  */
 export async function moveTicket(db: Db, ticketId: string, to: SystemState | null, opts: MoveOpts = {}): Promise<MoveResult> {
+  const [ref] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+  const write = () => writeMove(db, ticketId, to, opts);
+  // From the limit checks to the write, one move of a company at a time: two starts must not both take the last place.
+  const { t, updated, target, changed, held, urgentOver, at } = await (ref ? inTurn(ref.companyId, write) : write());
+  if (changed) {
+    const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
+    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (kept place: started over the usual work limit)" : ""}`, detail: opts.detail ?? null, at });
+    // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
+    // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
+    if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);
+    if (target === "done") {
+      await clearCeoCheckWatch(db, t.id).catch(() => undefined);
+      await clearLiveFixTrusted(db, t.id).catch(() => undefined);
+      await opts.hooks?.onDone?.(updated);
+    }
+    if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
+  }
+  // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
+  if (opts.hooks?.onFeature) for (const fid of new Set([t.featureId, updated.featureId])) if (fid) await opts.hooks.onFeature(fid);
+  return { ticket: updated, before: t, changed, held, urgentOver };
+}
+
+// lost on restart, harmless because a restart ends every waiting move too; only one server writes (a standby refuses writes).
+const turns = new Map<string, Promise<unknown>>();
+
+function inTurn<T>(companyId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = turns.get(companyId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  turns.set(companyId, run.catch(() => undefined));
+  return run;
+}
+
+async function writeMove(db: Db, ticketId: string, to: SystemState | null, opts: MoveOpts) {
   const at = opts.now ?? new Date();
   const [t] = await db.select().from(tickets).where(opts.companyId ? and(eq(tickets.id, ticketId), eq(tickets.companyId, opts.companyId)) : eq(tickets.id, ticketId));
   if (!t) throw new WorkError(404, opts.companyId ? "No ticket with that ID in your company." : "No such ticket.");
@@ -190,21 +223,5 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     if (opts.expectedVersion !== undefined) throw new WorkError(409, await staleVersionMessage(db, t.companyId, ticketId, opts.expectedVersion));
     throw new WorkError(409, "The ticket changed while it was being moved. Read it again, then decide.");
   }
-
-  if (changed) {
-    const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
-    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (kept place: started over the usual work limit)" : ""}`, detail: opts.detail ?? null, at });
-    // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
-    // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
-    if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);
-    if (target === "done") {
-      await clearCeoCheckWatch(db, t.id).catch(() => undefined);
-      await clearLiveFixTrusted(db, t.id).catch(() => undefined);
-      await opts.hooks?.onDone?.(updated);
-    }
-    if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
-  }
-  // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
-  if (opts.hooks?.onFeature) for (const fid of new Set([t.featureId, updated.featureId])) if (fid) await opts.hooks.onFeature(fid);
-  return { ticket: updated, before: t, changed, held, urgentOver };
+  return { t, updated, target, changed, held, urgentOver, at };
 }

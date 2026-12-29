@@ -499,6 +499,35 @@ describe("the kept places", () => {
     expect(r.ticket.systemState).toBe("ready");
   });
 
+  it("an agent going past its own limit uses one of the company's kept places, even while the company has room", async () => {
+    const c = (ctx = await setup());
+    await c.limits({ agent: 4, company: 40, kept: 1 });
+    await c.four();
+    for (let i = 0; i < 4; i++) await c.parked("blocked", { assigneeAgentId: c.other.id });
+    const marked = async (assigneeAgentId: string) => {
+      const t = await c.ticket("ready", { assigneeAgentId });
+      await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true });
+      return t;
+    };
+    expect((await c.start((await marked(c.worker.id)).id)).held).toBeNull();
+    const second = await marked(c.other.id);
+    expect((await c.start(second.id)).held).toMatch(/^Waiting: Colleague has 4 tickets in hand \(limit 4, and the one kept place is taken\): (\S+-\d+, ){3}\S+-\d+; this starts when the kept place is free again, or when enough of them are merged, done or cancelled\.$/);
+    // With no kept places there is none to take, and none to name.
+    await c.limits({ agent: 4, company: 40, kept: 0 });
+    expect((await c.start(second.id)).held).toMatch(/^Waiting: Colleague has 4 tickets in hand \(limit 4\): (\S+-\d+, ){3}\S+-\d+; this starts when enough of them are merged/);
+  });
+
+  it("two starts at the same moment do not both take the last place", async () => {
+    const c = (ctx = await setup());
+    await c.limits({ agent: 4, company: 5, kept: 1 });
+    for (let i = 0; i < 3; i++) await c.parked("blocked");
+    const a = await c.ticket("ready");
+    const b = await c.ticket("ready", { assigneeAgentId: c.other.id });
+    const results = await Promise.all([c.start(a.id), c.start(b.id)]);
+    expect(results.filter((r) => r.held)).toHaveLength(1);
+    expect(await c.count()).toBe(4);
+  });
+
   it("the ticket Boss Man opens because main is failing takes a kept place; its other urgent tickets do not", async () => {
     const c = (ctx = await setup());
     await c.four();

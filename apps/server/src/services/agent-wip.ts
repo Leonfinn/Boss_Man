@@ -485,18 +485,24 @@ export async function inHandHold(db: Db, t: typeof tickets.$inferSelect, reads =
   const companyFull = all >= hand.company - hand.kept;
   if (!agentFull && !companyFull) return none;
   const kept = await reads.keptStart(t);
-  if (agentFull && !(kept && (await reads.keptInUse(own)) < KEPT_AGENT_EXTRA)) {
-    const limit = kept && mine > hand.agent ? hand.agent + KEPT_AGENT_EXTRA : hand.agent;
-    const why = kept ? ", plus one kept place, which is taken" : "";
+  // Every kept start uses one of the company's kept places, whether it is the agent's limit or the company's that it passes.
+  const companyKept = !!kept && (await reads.keptInUse(company)) < hand.kept;
+  const agentKept = !!kept && !!own && (await reads.keptInUse(own)) < KEPT_AGENT_EXTRA;
+  const one = hand.kept === 1;
+  const allTaken = `${one ? "the one kept place is" : `all ${hand.kept} kept places are`} taken`;
+  // A full company names itself when it is the company's kept places that are gone.
+  if (agentFull && (!agentKept || (!companyKept && !companyFull))) {
+    const why = !kept || !hand.kept ? "" : agentKept ? `, and ${allTaken}` : ", plus one kept place, which is taken";
+    const limit = why && mine > hand.agent ? hand.agent + KEPT_AGENT_EXTRA : hand.agent;
+    const place = !why ? null : agentKept && !one ? "a" : "the";
     const name = await reads.name(own.agentId);
     const refs = await reads.refs(own);
-    return { hold: { scope: "in_hand", inHandFull: "agent", limit, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent}${why}): ${refs.join(", ")}; ${inHandStarts(mine, kept ? "the" : null)}` }, keptPlace: false };
+    return { hold: { scope: "in_hand", inHandFull: "agent", limit, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent}${why}): ${refs.join(", ")}; ${inHandStarts(mine, place)}` }, keptPlace: false };
   }
-  if (companyFull && !(kept && (await reads.keptInUse(company)) < hand.kept)) {
+  if (companyFull && !companyKept) {
     const limit = hand.company - hand.kept;
-    const one = hand.kept === 1;
     const why = !hand.kept ? "" : kept
-      ? `, and ${one ? "the one kept place is" : `all ${hand.kept} kept places are`} taken`
+      ? `, and ${allTaken}`
       : `, with the last ${one ? "place" : `${hand.kept} places`} kept for work the owner or the CEO marks urgent and for tickets that started work is waiting on`;
     const place = kept && hand.kept ? (one ? "the" : "a") : null;
     return { hold: { scope: "in_hand", inHandFull: "company", limit, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company}${why}); ${inHandStarts(all, place)}` }, keptPlace: false };
