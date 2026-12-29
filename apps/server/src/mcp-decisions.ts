@@ -8,6 +8,7 @@ import { recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine
 import type { Db } from "./db/client.js";
 import { agents, decisions as decisionsTable, tickets, tickets as ticketsTable } from "./db/schema.js";
 import { record } from "./services/activity.js";
+import { keptMarkColumns } from "./services/kept-mark.js";
 import { AnswerError, OPENING_WHY_MAX, adviceOf, checkAsk, FIXES_LIVE_MAX, fixesLiveProblem, isSystemCard } from "./services/decisions.js";
 import { EDGE_CASE_REVIEW_LINE, TEST_SHAPES_REVIEW_LINE } from "./services/hand-offs.js";
 import { LINT_OVERRIDE_HELP, lintOverrideSchema } from "./services/lint-override.js";
@@ -518,7 +519,7 @@ export function registerDecisionTools(
         if (input.fixesLive?.trim()) {
           const bad = fixesLiveProblem(input.fixesLive);
           if (bad) return fail(bad);
-          await db.update(tickets).set({ fixesLive: input.fixesLive.trim() }).where(eq(tickets.id, rt.id));
+          await db.update(tickets).set({ fixesLive: input.fixesLive.trim(), ...(await keptMarkColumns(db, { agentId: scope.agentId }, new Date())) }).where(eq(tickets.id, rt.id));
           if (!rt.mergeCommit && rt.systemState !== "done") {
             await setLiveFixTrusted(db, rt.id, "reviewer");
             if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });

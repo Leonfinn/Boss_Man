@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets as ticketsTable } from "../src/db/schema.js";
+import { agents, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, settings, tickets as ticketsTable } from "../src/db/schema.js";
+import { moveTicket } from "../src/services/ticket-moves.js";
 import { cardKey, githubWatchService, looksLikeSecurityReport } from "../src/services/github-watch.js";
 import { clearOwnerTodo } from "../src/services/decisions.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
@@ -615,6 +616,25 @@ describe("security alerts (BOS-1929)", () => {
     rows = await allTickets(c.company.id);
     expect(rows).toHaveLength(2);
     expect(rows.some((r) => r.title.includes("fresh-lib"))).toBe(true);
+  });
+
+  it("a leaked secret's ticket takes a kept place past the work-in-hand limit, and waits while none is free (BOS-4466)", async () => {
+    const c = await setup();
+    const [sec] = await t!.db.insert(agents).values({ companyId: c.company.id, name: "Jane - Security Reviewer", role: "worker", agentKind: "claude", template: "security-reviewer" } as never).returning();
+    await t!.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 1, company: 2, kept: 1 } });
+    const ticket = async (assigneeAgentId: string, urgent = false) => (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Earlier work", assigneeAgentId, urgent })).json() as { id: string };
+    const start = (id: string) => moveTicket(t!.db, id, "in_progress", { internal: true, overLimit: true });
+    const earlier = await ticket(sec!.id);
+    expect((await start(earlier.id)).held).toBeNull();
+    const owners = await ticket(c.ceo!.id, true);
+    expect((await start(owners.id)).held).toBeNull();
+    c.gh.secrets = [{ number: 1, state: "open", type: "Some token", value: secretValue }];
+    await c.svc.runOne(c.project.id);
+    const leak = (await allTickets(c.company.id)).find((r) => r.title.startsWith("Leaked secret"))!;
+    expect((await start(leak.id)).held).toMatch(/and the one kept place is taken/);
+    await t!.db.update(ticketsTable).set({ systemState: "done" }).where(eq(ticketsTable.id, owners.id));
+    expect((await start(leak.id)).held).toBeNull();
+    expect((await allTickets(c.company.id)).find((r) => r.id === leak.id)).toMatchObject({ keptMarkBy: "system", keptPlace: true });
   });
 
   it("falls back to the CEO for a secret alert when the company has no security reviewer", async () => {
