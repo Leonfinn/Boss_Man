@@ -891,7 +891,7 @@ export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   if (agentKind === "claude") {
     if (claudeAdapter) return claudeAdapter;
     throw new Error(
-      "Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected. Details: no ready Claude pack yet.",
+      "Claude Code, the program this agent runs on, isn't installed yet, so the run didn't start. Open the Dashboard. If a red bar there says your agents can't start, do what it says. If there is no red bar, Boss Man may still be installing Claude Code: wait 15 minutes, then try again. Details: no ready Claude pack yet.",
     );
   }
   const pkg = agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;

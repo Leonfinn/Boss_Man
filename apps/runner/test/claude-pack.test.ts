@@ -334,7 +334,7 @@ describe("source and version helpers", () => {
 
 describe("a runner with no pack reports Claude absent, not a missing module", () => {
   it("defaultBin for claude with no adapter says Claude isn't installed, in plain words", () => {
-    expect(() => defaultBin("claude")).toThrow(/^Claude Code isn't installed on this runner yet, so the run didn't start\. Codex and OpenCode agents are not affected\. Details: no ready Claude pack yet\.$/);
+    expect(() => defaultBin("claude")).toThrow(/^Claude Code, the program this agent runs on, isn't installed yet, so the run didn't start\. Open the Dashboard\. If a red bar there says your agents can't start, do what it says\. If there is no red bar, Boss Man may still be installing Claude Code: wait 15 minutes, then try again\. Details: no ready Claude pack yet\.$/);
     expect(() => defaultBin("claude")).not.toThrow(/npm|air-gapped/);
     // Given the pack's adapter path (as main.ts passes from a ready pack), it is used as is.
     expect(defaultBin("claude", "/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp")).toBe("/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp");
