@@ -6,9 +6,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { startPromise, type RunnerCommand, type SandboxReport, type StartHold } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
-import { openPglite } from "../src/db/client.js";
+import { openPglite, type Db } from "../src/db/client.js";
 import { decisions, wakes } from "../src/db/schema.js";
 import { FENCE_HELD, FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED, fenceDefaultSweep, GUARD_HELD, GUARD_KEEP_STOPPED, guardHoldSweep } from "../src/services/fence-default.js";
+import { HOLD_RELEASED_REASON } from "../src/services/maintenance.js";
 import { untilWords } from "../src/services/start-holds.js";
 import { HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "../src/services/wake-reasons.js";
 
@@ -24,6 +25,39 @@ const report = (o: { level?: SandboxReport["level"]; guard?: "on" | "absent"; pl
   platform: o.platform ?? PLATFORM,
 });
 
+/** Counts the select reads a request makes (BOS-5074 review: no per-task query growth on a Board read). */
+function countReads(inner: Db) {
+  const reads = { on: false, queries: 0 };
+  const wrap = (b: object): object =>
+    new Proxy(b, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== "function") return v;
+        if (prop === "then")
+          return (ok?: (r: unknown) => unknown, bad?: (e: unknown) => unknown) =>
+            v.call(
+              target,
+              (r: unknown) => {
+                if (reads.on && Array.isArray(r)) reads.queries++;
+                return ok ? ok(r) : r;
+              },
+              bad,
+            );
+        return (...a: unknown[]) => {
+          const out = v.apply(target, a);
+          return out && typeof out === "object" ? wrap(out) : out;
+        };
+      },
+    });
+  const db = new Proxy(inner, {
+    get: (t, p) =>
+      p === "select" || p === "selectDistinct"
+        ? (...a: unknown[]) => wrap((t[p] as (...x: unknown[]) => object).apply(t, a))
+        : Reflect.get(t, p, t),
+  }) as Db;
+  return { db, reads };
+}
+
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -32,7 +66,9 @@ afterEach(async () => {
 });
 
 async function setup() {
-  const { db, close } = await openPglite();
+  const { db: rawDb, close } = await openPglite();
+  const counted = countReads(rawDb);
+  const db = counted.db;
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 60_000 }, workspaceRoot: "/ws", requireRunnerProof: true, now: () => new Date("2026-12-28T21:00:00Z") } as never);
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
@@ -46,7 +82,7 @@ async function setup() {
   expect((await req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: plan.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => c.type === "run.start", ["fence"]);
-  const send = (r: SandboxReport, at = new Date()) => built.runners.recordSandbox(reg.runnerId, r, at);
+  const send = (r: SandboxReport, at = new Date("2026-12-28T21:00:00Z")) => built.runners.recordSandbox(reg.runnerId, r, at);
   const ticket = async (title = "First task") => (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: ceo.id })).json() as { id: string };
   const block = async () => (await req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }>; holds: StartHold[]; companyName: string; someCanStart: boolean };
   const board = async (id: string) => ((await req("GET", `/api/projects/${project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; startHold?: { code: string; reason?: string | null; variant?: string | null; until?: string | null } }> }> }).columns.flatMap((c) => c.tickets).find((t) => t.id === id)?.startHold ?? null;
@@ -55,7 +91,7 @@ async function setup() {
     (await db.select().from(decisions).where(eq(decisions.companyId, company.id))).filter((d) => (d.context as { type?: string } | null)?.type === type);
   // test-lines-ok: Settings choices and episode cards are written from separate real-time calls, so the later choice must have a later timestamp
   const pause = () => new Promise((r) => setTimeout(r, 5));
-  return { ...built, db, close, req, company, ceo, project, send, ticket, block, board, detail, cards, pause };
+  return { ...built, db, reads: counted.reads, close, req, company, ceo, project, send, ticket, block, board, detail, cards, pause };
 }
 
 describe("the shared start check (BOS-5074)", () => {
@@ -181,7 +217,7 @@ describe("the shared start check (BOS-5074)", () => {
     const until = new Date("2026-12-29T07:00:00Z");
     await c.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: until }).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
     // A later wake for a colleague on the same task must not hide the assignee's own quiet-hours wait.
-    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: colleague.id, ticketId: t.id, reason: "message", status: "queued", statusReason: null, priority: 2, createdAt: new Date("2030-01-01T00:00:00Z") });
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: colleague.id, ticketId: t.id, reason: "message", status: "queued", statusReason: null, priority: 2, createdAt: new Date(Date.now() + 60_000) });
     expect(await c.board(t.id)).toMatchObject({ code: "quiet_hours", until: ", on 29 Dec at 07:00 UTC" });
     // With no wake of its own, the answer is "nothing is set to start it", not the colleague's "Starting soon".
     await c.db.delete(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
@@ -198,6 +234,8 @@ describe("the shared start check (BOS-5074)", () => {
       expect(hold).toMatchObject({ code: "slots_agent" });
       expect(hold?.reason ?? null).toBeNull();
     }
+    await c.db.update(wakes).set({ status: "queued", statusReason: HOLD_RELEASED_REASON }).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
+    expect(await c.board(t.id)).toMatchObject({ code: "starting" });
     await c.db.update(wakes).set({ status: "queued", statusReason: "runner offline" }).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, c.ceo.id)));
     expect((await c.board(t.id))?.code).toBe("runner");
   });
@@ -318,5 +356,30 @@ describe("the shared start check (BOS-5074)", () => {
     // A card answered Keep agents stopped in this episode shows stopped.
     expect((await c.req("POST", `/api/decisions/${next.id}/answer`, { answer: GUARD_KEEP_STOPPED })).statusCode).toBe(200);
     expect((await c.block()).holds.find((h) => h.code === "guard")).toMatchObject({ variant: "stopped" });
+  });
+
+  it("does not grow the database reads of a Board start check with the number of unstarted tasks", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    // Turn the three start-hold limits on too, so the queue counts path is part of what is measured.
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { holdStartsMergesWaiting: 100, holdStartsQuickChecksQueued: 100, holdStartsOwnerWaiting: 100 })).statusCode).toBe(200);
+    const add = async (n: number) => {
+      for (let i = 0; i < n; i++) await c.ticket(`Start check task ${n}-${i}`);
+    };
+    const readsForBoard = async () => {
+      c.reads.on = true;
+      c.reads.queries = 0;
+      const r = await c.req("GET", `/api/projects/${c.project.id}/board`);
+      c.reads.on = false;
+      expect(r.statusCode).toBe(200);
+      return c.reads.queries;
+    };
+    await add(15);
+    await readsForBoard(); // settle any first-read cache (queue tally) before counting
+    const small = await readsForBoard();
+    await add(15);
+    const large = await readsForBoard();
+    expect(small).toBeGreaterThan(0);
+    expect(large).toBeLessThanOrEqual(small + 2);
   });
 });

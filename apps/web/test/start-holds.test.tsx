@@ -219,11 +219,9 @@ describe("the Board card leaves the start line out when the card already says it
     expect(line({ code: "share", variant: "firm", agentName: "CEO" }, { quotaHeldUntil: new Date(now + 60000).toISOString() })).toContain("Not started: no share of the account");
   });
 
-  it("leaves out working hours and next up when the card's own lines show them, and a parked recurring task", () => {
-    const now = Date.now();
+  it("leaves out working hours and next up when the card's own lines show them, and shows no_start when nothing is queued", () => {
     expect(line({ code: "working_hours", agentName: "CEO" }, { workingHoursNote: "Waiting for the CEO's working hours, from 08:00" })).not.toContain("board-start-hold");
     expect(line({ code: "next_up", agentName: "CEO" }, { systemState: "ready", nextUp: true })).not.toContain("board-start-hold");
-    expect(line({ code: "no_start", agentName: "CEO" }, { systemState: "blocked", recurring: true, blockedUntil: new Date(now + 86400000).toISOString() })).not.toContain("board-start-hold");
     expect(line({ code: "no_start", agentName: "CEO" })).toContain("Not started");
   });
 });

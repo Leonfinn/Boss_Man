@@ -3197,14 +3197,18 @@ export async function buildApp(opts: AppOptions) {
     owner.get("/api/projects/:id/board", async (req) => {
       const board = await work.board(IdParam.parse(req.params).id, { doneAll: (req.query as { done?: string }).done === "all", withText: (req.query as { text?: string }).text === "1" });
       // BOS-5074: the shared "can this start, and if not, why?" answer for each assigned task that has not started yet.
-      const companyId = board.project.companyId;
-      const block = await setup.startBlock(companyId);
-      if (block) {
-        const rows = board.columns.flatMap((c) => c.tickets);
-        const holds = await ticketStartHolds(db, companyId, rows.map((t) => ({ ...t, projectName: board.project.name })), block, startHoldDeps());
-        for (const t of rows) {
-          const h = holds.get(t.id);
-          if (h) (t as typeof t & { startHold?: typeof h }).startHold = h;
+      // Only read the company start facts when such a task is actually on the board (BOS-5074 review).
+      const rows = board.columns.flatMap((c) => c.tickets);
+      const candidates = rows.filter((t) => (t.systemState === "backlog" || t.systemState === "ready") && t.assigneeAgentId);
+      if (candidates.length) {
+        const companyId = board.project.companyId;
+        const block = await setup.startBlock(companyId);
+        if (block) {
+          const holds = await ticketStartHolds(db, companyId, candidates.map((t) => ({ ...t, projectName: board.project.name })), block, startHoldDeps());
+          for (const t of rows) {
+            const h = holds.get(t.id);
+            if (h) (t as typeof t & { startHold?: typeof h }).startHold = h;
+          }
         }
       }
       return board;
@@ -3272,8 +3276,9 @@ export async function buildApp(opts: AppOptions) {
       const workingHoursNote = needsAgent || row.t.systemState === "backlog" ? ((await workingHoursNotes(db, [{ id: row.t.id, assigneeAgentId: row.t.assigneeAgentId }], opts.now?.() ?? new Date())).get(row.t.id) ?? null) : null;
       // BOS-4626: the same criteria-aware watch end (and default flag) the Board uses, so the ticket page can't show another date.
       const watchEnd = row.t.systemState === "watching" ? ((await watchEndsFor(db, [row.t])).get(row.t.id) ?? { endsAt: null, explicit: false }) : null;
-      // BOS-5074: the shared answer for an assigned task not started yet (null for any other ticket).
-      const startBlock = await setup.startBlock(row.t.companyId);
+      // BOS-5074: the shared answer for an assigned task not started yet (null for any other ticket; no start read for done ones).
+      const needsStart = (row.t.systemState === "backlog" || row.t.systemState === "ready") && !!row.t.assigneeAgentId;
+      const startBlock = needsStart ? await setup.startBlock(row.t.companyId) : null;
       const startHold = startBlock ? ((await ticketStartHolds(db, row.t.companyId, [{ ...row.t, projectName: row.project }], startBlock, startHoldDeps())).get(row.t.id) ?? null) : null;
       // BOS-3953: the CEO's plan is shown read against the live cards and tickets it names ("Out of date: card … closed …").
       return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };

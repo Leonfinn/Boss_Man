@@ -863,8 +863,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           (t.startHold.code === "blocked" && t.startHold.variant !== "question" && blockers.length > 0) ||
           (["quota", "used_up", "share"].includes(t.startHold.code) && t.startHold.variant !== "firm" && !!t.quotaHeldUntil && !t.working?.length) ||
           (t.startHold.code === "working_hours" && !!t.workingHoursNote && !t.working?.length) ||
-          (t.startHold.code === "next_up" && !!t.nextUp && t.systemState === "ready") ||
-          (t.startHold.code === "no_start" && t.systemState === "blocked" && !!t.blockedUntil && isParkedByDate(t, Date.now()))
+          (t.startHold.code === "next_up" && !!t.nextUp && t.systemState === "ready")
         ) && (
           <span className={`state-line start-hold${startHoldTone(t.startHold) === "act" ? " act" : ""}`} data-testid="board-start-hold">
             <span className="start-hold-main">

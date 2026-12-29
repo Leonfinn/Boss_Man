@@ -1,17 +1,17 @@
 // BOS-5074: one server answer to "can this start, and if not, why?".
 // The company answer (companyGateHolds) is read by setup.startBlock and the per-task check; the per-task answer
 // (ticketStartHolds) adds the task's own waits and the wake's stored reason, mapped to the same codes shared with the web.
-import { and, desc, eq, inArray, isNull, like, or } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, like, or } from "drizzle-orm";
 import { WORKING_HOURS_REASON, SHARE_HELD_PREFIX, readShareHold, shareHoldEnds, type SandboxReport, type StartHold, type StartHoldCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
 import { USED_UP_NO_RESET, USED_UP_PREFIX } from "./account-used-up.js";
-import { agentWipHold, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { agentWipHolds, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { CEO_BATCH_BUSY_WHY } from "./ceo-batch.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
 import { agentHold, FENCE_HELD, FENCE_KEEP_STOPPED, fenceUnavailableKey, GUARD_HELD, GUARD_KEEP_STOPPED, guardUnavailableKey, REPORT_STALE_MS, UNPROVEN_HELD } from "./fence-default.js";
 import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, WRAPUP_HOLD_REASON } from "./maintenance.js";
-import { openBlockers } from "./ticket-links.js";
+import { openBlockersForTickets } from "./ticket-links.js";
 import { HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
 
 export type StartHoldDeps = { isConnected: (runnerId: string) => boolean; requireProof: boolean; now: Date };
@@ -104,12 +104,12 @@ async function choseKeepStopped(db: Db, companyId: string, feature: "fence" | "g
     ? or(eq(activity.summary, keepStoppedSummary), eq(activity.summary, "Owner chose to run agents without the fence: this company's runner can't fence agents"), like(activity.summary, "Owner set the agent fence to %"))
     : or(eq(activity.summary, keepStoppedSummary), eq(activity.summary, "Owner chose to run agents without the network guard on this runner"));
   const [latest] = await db
-    .select({ summary: activity.summary, at: activity.at })
+    .select({ summary: activity.summary })
     .from(activity)
-    .where(and(eq(activity.companyId, companyId), eq(activity.kind, "settings"), choice))
+    .where(and(eq(activity.companyId, companyId), eq(activity.kind, "settings"), gte(activity.at, card.createdAt), choice))
     .orderBy(desc(activity.at), desc(activity.id))
     .limit(1);
-  return !!latest && latest.summary === keepStoppedSummary && latest.at.getTime() >= card.createdAt.getTime();
+  return latest?.summary === keepStoppedSummary;
 }
 
 /**
@@ -177,8 +177,23 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
   const ran = new Set((await db.selectDistinct({ ticketId: runsTable.ticketId }).from(runsTable).where(inArray(runsTable.ticketId, ids))).map((r) => r.ticketId));
   const fresh = candidates.filter((t) => !ran.has(t.id));
   if (!fresh.length) return out;
+  const freshIds = fresh.map((t) => t.id);
   const agentIds = [...new Set(fresh.map((t) => t.assigneeAgentId!))];
-  const people = new Map((await db.select({ id: agents.id, name: agents.name, paused: agents.paused }).from(agents).where(inArray(agents.id, agentIds))).map((a) => [a.id, a]));
+  // Batch every per-task fact once: no query here grows with the number of unstarted tasks on the board.
+  const fullRows = new Map((await db.select().from(tickets).where(inArray(tickets.id, freshIds))).map((t) => [t.id, t]));
+  const people = new Map((await db.select({ id: agents.id, name: agents.name, paused: agents.paused, duty: agents.duty }).from(agents).where(inArray(agents.id, agentIds))).map((a) => [a.id, a]));
+  const blockersBy = await openBlockersForTickets(db, freshIds);
+  const wakeRows = await db
+    .select({ ticketId: wakes.ticketId, agentId: wakes.agentId, status: wakes.status, statusReason: wakes.statusReason, notBefore: wakes.notBefore })
+    .from(wakes)
+    .where(and(inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), inArray(wakes.ticketId, freshIds), inArray(wakes.agentId, agentIds)))
+    .orderBy(desc(wakes.createdAt));
+  const wakeBy = new Map<string, (typeof wakeRows)[number]>();
+  for (const w of wakeRows) {
+    const key = `${w.ticketId}:${w.agentId}`;
+    if (!wakeBy.has(key)) wakeBy.set(key, w);
+  }
+  const wipBy = await agentWipHolds(db, fresh.map((t) => fullRows.get(t.id)).filter((x): x is typeof tickets.$inferSelect => !!x));
   const blockIds = new Set(block.noFunding);
   const gate = block.holds.filter((h) => h.code !== "account" && h.code !== "funding" && h.code !== "runner");
   const runnerHeld = block.holds.some((h) => h.code === "runner");
@@ -201,7 +216,9 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
       out.set(t.id, hold("runner"));
       continue;
     }
-    const gateHit = gate.find((h) => !h.agentId || h.agentId === t.assigneeAgentId);
+    // BOS-5074 review: the scheduler lets a board-tools-only agent (the personal assistant) start without the fence/guard.
+    const boardToolsOnly = person?.duty === "assistant";
+    const gateHit = gate.find((h) => (!h.agentId || h.agentId === t.assigneeAgentId) && !(boardToolsOnly && (h.code === "fence" || h.code === "guard" || h.code === "unproven")));
     if (gateHit) {
       out.set(t.id, hold(gateHit.code, { cardId: gateHit.cardId ?? null, variant: gateHit.variant ?? null }));
       continue;
@@ -212,29 +229,24 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     }
     // 2. The task's own waits: blockers (or an open owner question), an unapproved plan (once one exists), then the
     // start limits (WIP, next up, the queue).
-    const blockers = await openBlockers(db, t.id);
+    const blockers = blockersBy.get(t.id) ?? [];
     if (blockers.length) {
       out.set(t.id, hold("blocked", { variant: blockers.some((b) => b.kind === "decision") ? "question" : null }));
       continue;
     }
-    if (t.planFirst && !t.planApprovedAt && (t.plan || t.hasPlan)) {
+    const fullRow = fullRows.get(t.id);
+    if (t.planFirst && !t.planApprovedAt && (t.plan || t.hasPlan || !!fullRow?.plan)) {
       out.set(t.id, hold("plan"));
       continue;
     }
-    const full = (await db.select().from(tickets).where(eq(tickets.id, t.id)))[0];
-    const wip = full ? (await agentWipHold(db, full)).hold : null;
+    const wip = fullRow ? (wipBy.get(t.id) ?? null) : null;
     if (wip) {
       const code: StartHoldCode = wip.scope === "queue" ? "queue" : wip.scope === "next_up" ? "next_up" : wip.scope === "company" ? "wip_company" : "wip_agent";
       out.set(t.id, hold(code, code === "queue" && /need you/.test(wip.reason) ? { variant: "ownerQueue" } : {}));
       continue;
     }
     // 3. The task's own wake and its stored reason (account holds, slots, quiet/working hours, update, budget, share...).
-    const [wake] = await db
-      .select({ status: wakes.status, statusReason: wakes.statusReason, notBefore: wakes.notBefore })
-      .from(wakes)
-      .where(and(inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(wakes.ticketId, t.id), eq(wakes.agentId, t.assigneeAgentId!)))
-      .orderBy(desc(wakes.createdAt))
-      .limit(1);
+    const wake = wakeBy.get(`${t.id}:${t.assigneeAgentId!}`);
     if (!wake) {
       out.set(t.id, hold("no_start"));
       continue;
