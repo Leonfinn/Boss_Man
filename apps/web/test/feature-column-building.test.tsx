@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Features } from "../src/pages/Features";
+import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-3632: a feature being built is always in Now, whatever column was pinned. The Roadmap column control on the
 // feature page says so and cannot pick another column while its status is In progress; a planned feature can still be
@@ -14,7 +15,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 const feature = (over: Record<string, unknown> = {}) => ({
   id: "f1", companyId: "c1", areaId: null, parentId: null, title: "Dark mode", description: null, status: "in_progress", effort: null, driverScores: {},
@@ -27,21 +27,21 @@ const feature = (over: Record<string, unknown> = {}) => ({
 function stub(initial: Record<string, unknown>) {
   let row: Record<string, unknown> = feature(initial);
   const patches: Array<{ url: string; body: Record<string, unknown> }> = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string, init?: RequestInit) => {
-      if (init?.method === "PATCH" && url.startsWith("/api/features/")) {
+  stubFetchByUrl({
+    "/api/companies/c1/features": () => ({ settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [row] }),
+    "/api/companies/c1/feedback-settings": { demandWeight: 1, ceoTriage: false, portalEnabled: true, portalToken: null, portalTitle: null, portalIntro: null, hasLogo: false, drivers: [], areas: [] },
+    "/api/companies/c1/objectives": [],
+    "/api/companies/c1/projects": [],
+    "/api/features/f1": (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         patches.push({ url, body });
         row = { ...row, ...body };
-        return json(row);
+        return row;
       }
-      if (url.endsWith("/features")) return json({ settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [row] });
-      if (url.startsWith("/api/features/")) return json({ feature: row, drivers: [], settings: { demandWeight: 1 }, maxDemand: 0, subfeatures: [], insights: [], tickets: [] });
-      if (url.includes("/feedback-settings")) return json({ demandWeight: 1, ceoTriage: false, portalEnabled: true, portalToken: null, portalTitle: null, portalIntro: null, hasLogo: false, drivers: [], areas: [] });
-      return json([]);
-    }),
-  );
+      return { feature: row, drivers: [], settings: { demandWeight: 1 }, maxDemand: 0, subfeatures: [], insights: [], tickets: [] };
+    },
+  });
   return { patches };
 }
 
