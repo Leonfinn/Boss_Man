@@ -353,6 +353,12 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     freshPrompt: z.string().optional(),
     /** No built-in tools (files, shell, web): only the Boss Man MCP tools. For the owner chat. */
     boardToolsOnly: z.boolean().optional(),
+    /**
+     * BOS-4253 (trim 2 from BOS-3708): whether this run loads the repository's developer hand-in / project
+     * instruction files (CLAUDE.md, AGENTS.md, CONTEXT.md). False for non-code roles and review wakes; omitted
+     * or true loads them as before, so older servers and runners stay compatible.
+     */
+    projectInstructions: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */
     mode: z.enum(["plan"]).optional(),
     /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */

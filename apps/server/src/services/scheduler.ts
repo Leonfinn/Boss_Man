@@ -23,7 +23,7 @@ import { IDLE_FINISHED_TICKET_STOP } from "./runs.js";
 import { STATUS_REASON } from "./progress.js";
 import { shareHoldOf, shareHolds, type ShareCheck } from "./share-holds.js";
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
-import { wakeProfile } from "../mcp-audience.js";
+import { loadsProjectInstructions, wakeProfile } from "../mcp-audience.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
 import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
@@ -1823,6 +1823,8 @@ export function schedulerService(
     }
     // A tool server saved with the git login as its secret (before BOS-373 refused it) is left out: the token would reach the agent's harness.
     const toolServers = !withTools ? [] : (await db.select({ name: mcpServers.name, url: mcpServers.url, transport: mcpServers.transport, headerName: mcpServers.headerName, headerValue: mcpServers.headerValue, secretEnv: mcpServers.secretEnv }).from(mcpServers).where(eq(mcpServers.companyId, w.companyId))).filter((s) => !s.secretEnv || !isDaemonOnlySecret(s.secretEnv));
+    // BOS-4253 (trim 2 from BOS-3708): only code-changing developer roles (outside review wakes) load the repo's developer hand-in file.
+    const projectInstructions = loadsProjectInstructions(agent, w.reason === REVIEW_REASON);
     const sent = deps.runners.send(runner.id, {
       type: "run.start",
       runId,
@@ -1836,6 +1838,7 @@ export function schedulerService(
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
+      ...(!projectInstructions ? { projectInstructions: false } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
       // and neither is the approver woken to answer the plan card, or any other run that is not the planner's (BOS-4425).

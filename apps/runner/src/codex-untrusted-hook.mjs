@@ -74,6 +74,8 @@ function readNote(file, max) {
 }
 
 globalThis.__bossmanProjectNotes = (cwd, config) => {
+  // BOS-4253: non-code roles and review wakes do not receive the repository's developer hand-in / AGENTS.md notes.
+  if (process.env.BOSSMAN_SKIP_PROJECT_NOTES === "1") return {};
   const notes = [];
   let left = LIMIT_BYTES;
   for (const folder of foldersFromRoot(cwd)) {
