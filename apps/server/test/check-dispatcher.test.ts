@@ -80,6 +80,21 @@ describe("check dispatcher", () => {
     expect(s.d.runnerSlots(s.runner.id)).toBeUndefined();
   });
 
+  it("says a merge slot is free only by the slots a connected runner can really run (BOS-4671)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 3 });
+    const free = async () => (await s.d.mergeRoom(s.runner.companyId, new Date(), 20 * 60_000)).free;
+    await s.d.onHello(s.runner.id, [], 1);
+    expect(await free()).toBe(true);
+    await s.req("room-a");
+    await s.d.pump();
+    expect(await free()).toBe(false);
+    await s.d.onHello(s.runner.id, [s.sent[0]!.command.jobId], 3);
+    expect(await free()).toBe(true);
+    s.setConnected(false);
+    expect(await free()).toBe(false);
+  });
+
   it("R46: a free runner slot held by the update pause is listed as idle with its reason, keeps its start time, and clears once the job starts", async () => {
     const s = await setup();
     const job = await s.req("idle1");
