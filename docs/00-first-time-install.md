@@ -364,7 +364,7 @@ If GitHub refuses the second account's token as suspended, blocked or revoked (a
 **Checks before merging.** Boss Man looks at the repo through the runner and proposes what runs before work merges. Under **Before merging, Boss Man will**, choose one. If the list is the standard one, choose **Re-detect** now that the runner and git token work.
 
 **What pays for the CEO.** If you saved anything in the connect step (step 9), the wizard skips this step: it already made the funding source. If nothing there was saved, the step says so above the form and sends you back to the connect step; the form below it is for a company that set its funding up by hand:
-1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Subscription (setup-token)** for a Pro or Max plan, or **API credit, monthly grant** for an API key (then give the monthly grant in USD).
+1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Monthly plan** for a Pro or Max plan, or **API key with a monthly credit** for an API key (then give the monthly grant in USD).
 2. Choose **Add**.
 3. Under "The CEO runs on", pick that source.
 

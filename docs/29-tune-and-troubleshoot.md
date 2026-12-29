@@ -259,7 +259,7 @@ A host with fewer than 6 threads stays off with `auto`. On a VM, give the guest 
 Synthetic (synthetic.new) is an OpenCode provider.
 
 1. Add its key under **Settings > Secrets > Add** as **Synthetic API key**. It reaches agents as `SYNTHETIC_API_KEY`, and OpenCode lists the models as `synthetic/<model>` (for example `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`).
-2. Under **Settings > Funding**, add a source with kind **Subscription (setup-token)** and provider **Synthetic** for a standard plan.
+2. Under **Settings > Funding**, add a source with kind **Monthly plan** and provider **Synthetic** for a standard plan.
 
 Boss Man reads the plan's usage with the key picked on the source (**Synthetic account key**). If none is picked, it looks at the companies that used the source in the last 7 days or have an agent set to pay from it. If they share one key, it uses that. It never uses any other company's key.
 
