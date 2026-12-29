@@ -201,7 +201,7 @@ This needs Boss Man 0.1.0-beta.8 or newer.
 There is no undo, except restoring a [database backup](/guides/updates-and-backups#where-backups-are-kept). Any work the company is doing is stopped and lost.
 
 1. Switch to another company. You can't delete the one you are in, or your only one.
-2. Open **Settings → Company → Delete a company**.
+2. Open **Settings**. In the **Company** group, choose **Delete a company**.
 3. Under **Company to delete**, choose the company. The page lists what goes and what stays.
 4. Type the company's name exactly as shown, then press the **Delete** button with its name on.
 
