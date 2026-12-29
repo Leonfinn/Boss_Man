@@ -272,8 +272,6 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Permission cards: you now get a card when an agent types a `sed` script that runs another program, or one Boss Man cannot read as safe. A script that `sed` reads from a file is not checked this way.
 - Roadmap: when a milestone is at risk or late, its plan now says when a card it names has closed, for example "Out of date: card … closed 3 Dec." The CEO can no longer save a plan that names a closed card.
 
-**In image 0.1.0-beta.7**
-
 - Agents that use OpenCode: on a very large history, giving the freed space back to the disk could run past its time limit and fail. It now works in smaller steps. This takes effect after you update the runners.
 - Agents that use OpenCode: when all your OpenCode agents share one history (**Agent fence** is off), the warning about a history over its size limit now says that the clean-up can briefly hold new runs for all of them. Before, it said only one agent's runs would wait.
 - Done when lines: a pass reported for one line is no longer also counted for another line that uses similar words.
