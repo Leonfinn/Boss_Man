@@ -2,7 +2,8 @@
 # Container tests for the built images, run natively on each CPU architecture by CI's `images` job (BOS-971).
 # Needs Docker and the images boss-man-runner:ci and boss-man-netguard:current (build them first).
 #   scripts/image-tests.sh                 all tests
-#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, sigusr1, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
+#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, sigusr1, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci),
+#                                          setup-keys (needs boss-man-updater:ci and boss-man-launcher:current)
 # The no-Anthropic check is a normal one now that the Claude pack has landed (BOS-972). XFAIL_NO_ANTHROPIC=1
 # still marks it as expected to fail, for trying an old image.
 # Safe to run twice: it removes the containers and the network it makes, even when a test fails.
@@ -402,6 +403,28 @@ test_updater() {
   say "updater ok (group 0 writes nothing; settings are required; /status needs the key)"
 }
 
+# BOS-5125: TrueNAS starts the app with a plain `up -d`, which makes every container before setup runs, so the new updater-key volume
+# takes the owner of the updater image's /run/updater. setup, run as the compose file runs it, must still write the key there.
+test_setup_keys() {
+  local launcher="${LAUNCHER_IMAGE:-boss-man-launcher:current}" updater="${UPDATER_IMAGE:-boss-man-updater:ci}"
+  local key="$tag-key" cfg="$tag-config" db="$tag-db" c="$tag-key-holder" owner out
+  vols+=("$key" "$cfg" "$db")
+  made+=("$c")
+  docker create --name "$c" -v "$key:/run/updater" "$updater" >/dev/null
+  owner="$(docker run --rm --entrypoint stat -v "$key:/k" "$updater" -c %u:%g /k)"
+  [[ "$owner" == 1000:1000 ]] || fail "setup-keys no longer reproduces a TrueNAS start: the new volume is owned by $owner, not 1000:1000"
+  # The output holds the one-time setup code, so only its other lines are ever printed.
+  out="$(docker run --rm --user 0:0 --network none --read-only --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges:true \
+    -v "$cfg:/config" -v "$db:/db-secret" -v "$key:/updater-key" "$launcher" node dist/setup.js 2>&1)" ||
+    fail "setup failed on a volume the updater image made first: $(grep -v 'setup code' <<<"$out" | tail -5)"
+  grep -q '^Created updater key$' <<<"$out" || fail "setup did not say it made the updater key"
+  docker run --rm --user 1000:1000 --cap-drop ALL --entrypoint sh -v "$key:/run/updater:ro" "$updater" -c 'cat /run/updater/key >/dev/null' ||
+    fail "the updater's user cannot read the key setup made"
+  owner="$(docker run --rm --entrypoint stat -v "$key:/k" "$updater" -c %u:%g /k)"
+  [[ "$owner" == 1000:1000 ]] || fail "setup did not give the key folder back: it is owned by $owner"
+  say "setup-keys ok (a TrueNAS-style start: setup writes the updater's key and the updater reads it)"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   ARCH="${ARCH:-$(docker version --format '{{.Server.Arch}}' 2>/dev/null || uname -m)}"
   trap cleanup EXIT
@@ -418,7 +441,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       netguard) test_netguard ;;
       no-anthropic) test_no_anthropic ;;
       updater) test_updater ;;
-      *) fail "unknown test $t (canary, hardened, sigusr1, fence, netguard, no-anthropic, updater)" ;;
+      setup-keys) test_setup_keys ;;
+      *) fail "unknown test $t (canary, hardened, sigusr1, fence, netguard, no-anthropic, updater, setup-keys)" ;;
     esac
   done
   say "all requested tests passed"

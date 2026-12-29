@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -727,8 +727,9 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
   const ceo = company.agents.find((a) => a.role === "ceo");
   const who = ceo ? (ceo.name === "CEO" ? "the CEO" : ceo.name) : "";
   const Who = who ? `${who[0]!.toUpperCase()}${who.slice(1)}` : "";
-  // BOS-5074: the tick's label follows the start check and its words are shared; the lines under it explain the choice.
+  // BOS-2814 / BOS-5074: the tick says what will really happen, from the shared start holds (account, runner, fence choice, pauses).
   const block = useStartBlock(company.id);
+  const promise = ceo ? startPromise({ block, assigneeId: ceo.id, assigneeName: ceo.name, companyName: company.name, companyId: company.id, mode: "wizard" }) : null;
   const metaKey = `setup-ticket-meta/${company.id}`;
   const [meta, setMeta, resetMeta, metaRestored] = useFormDraft<{ title: string; toCeo: boolean }>(metaKey, { title: "", toCeo: false }, (v) => !v.title && !v.toCeo);
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
@@ -743,18 +744,6 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
   useEffect(() => {
     if (!filled) setRestoredText(false);
   }, [filled]);
-  const missing = new Set((block?.items ?? []).map((i) => i.id));
-  const accountMissing = missing.has("claude") || missing.has("funding");
-  const runnerMissing = missing.has("runner");
-  const tickLabel = !block
-    ? `Give it to ${who}.`
-    : !accountMissing && !runnerMissing
-      ? `Give it to ${who} now. They start within a minute or so, if they are free.`
-      : accountMissing && runnerMissing
-        ? `Give it to ${who}. They start once an account and the runner are connected.`
-        : accountMissing
-          ? `Give it to ${who}. They start once an account is connected.`
-          : `Give it to ${who}. They start once the runner is connected.`;
   const add = async (e: FormEvent) => {
     e.preventDefault();
     if (!project || adding) return;
@@ -836,10 +825,19 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
         </div>
         {ceo && (
           <div className="field" style={{ gap: 4 }}>
-            <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
-              <input type="checkbox" style={{ minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
-              {tickLabel}
-            </label>
+            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+              <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2, minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
+                  {promise?.text ?? `Give it to ${who}.`}
+                </label>
+                {promise?.link && (
+                  <a className="linkish setup-ticket-choose" href={promise.link.href}>
+                    {promise.link.label}
+                  </a>
+                )}
+              </div>
+            </div>
             <small className="muted">
               {meta.toCeo
                 ? `${Who} reads the task, plans it and gets it going.`
