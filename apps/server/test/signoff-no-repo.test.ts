@@ -77,11 +77,11 @@ describe("the owner's sign-off card in a project with no code repo (BOS-4017)", 
     expect(card.options).toEqual([APPROVE_MERGE, "Send it back"]);
     expect(card.question).toMatch(/^Merge "/);
     expect(card.question).toContain("land it");
-    // BOS-3855: nobody reviewed this ticket, so the Why line says so (it never claims a reviewer approved it).
-    expect(card.recommendedWhy).toBe("nobody has reviewed it yet, and the work is checked before it merges");
+    // BOS-3855: the "No agent can review it" card says the owner's approval is the only review it gets.
+    expect(card.recommendedWhy).toBe("your approval is the only review it gets, and the work is checked before it merges");
   });
 
-  it("names a review still waiting for a reviewer, and never claims an approval nobody gave (BOS-3855)", async () => {
+  it("names the review the owner's approval settles, and never claims an approval nobody gave (BOS-3855)", async () => {
     const c = await setup();
     const t = await c.ticketNoReviewer(c.withRepo.id);
     const row = await c.rowOf(t.id);
@@ -92,7 +92,7 @@ describe("the owner's sign-off card in a project with no code repo (BOS-4017)", 
     const { restoreNoReviewerCard } = await import("../src/services/signoff.js");
     expect(await restoreNoReviewerCard(c.db, row)).toBeTruthy();
     const card = await c.openCard(t.id);
-    expect(card.recommendedWhy).toBe("1 review passed (code); the security review is still waiting for a reviewer, and the work is checked before it merges");
+    expect(card.recommendedWhy).toBe("1 review passed (code). Your approval is the only security review it gets, and the work is checked before it merges");
   });
 
   it("the ticket page's one press answers the card too: with no repo it finishes the work", async () => {

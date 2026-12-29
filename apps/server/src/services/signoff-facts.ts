@@ -7,7 +7,7 @@ import type { Db } from "../db/client.js";
 import { agents, checkJobs, tickets } from "../db/schema.js";
 import { latestRows } from "./review-kinds.js";
 
-export type SignoffReview = { name: string; kind: string; verdict: "passed" | "changes" | "waiting" | "overruled" };
+export type SignoffReview = { name: string; kind: string; verdict: "passed" | "changes" | "waiting" | "overruled"; /** A waiting review nobody has taken yet: the owner's approval settles it (BOS-3855). */ heldByOwner?: boolean };
 export type SignoffFacts = {
   reviews: SignoffReview[];
   quickCheck: { result: "passed" | "failed"; sha: string; at: string } | null;
@@ -38,7 +38,12 @@ export async function signoffFacts(db: Db, ticketId: string, files: number | nul
   const [held] = await db.select({ name: agents.name }).from(tickets).innerJoin(agents, eq(agents.id, tickets.assigneeAgentId)).where(eq(tickets.id, ticketId));
   return {
     builder: held?.name ?? null,
-    reviews: rows.map((r) => ({ name: (r.reviewerAgentId && names.get(r.reviewerAgentId)) || "A reviewer", kind: r.kind, verdict: VERDICT[r.status]! })),
+    reviews: rows.map((r) => ({
+      name: (r.reviewerAgentId && names.get(r.reviewerAgentId)) || "A reviewer",
+      kind: r.kind,
+      verdict: VERDICT[r.status]!,
+      ...(r.status === "pending" ? { heldByOwner: !r.reviewerAgentId } : {}),
+    })),
     quickCheck: job?.at ? { result: job.state === "passed" ? "passed" : "failed", sha: job.commit, at: job.at.toISOString() } : null,
     files,
   };

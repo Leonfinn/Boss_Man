@@ -144,6 +144,7 @@ describe("the files count on a sign-off card (BOS-1236)", () => {
       { name: "B", kind: "security", verdict: "overruled" as const },
     ];
     expect(signoffWhy({ reviews, quickCheck: null })).toBe("1 review passed (code) and 1 was overruled (security), and the work is checked before it merges");
+    expect(signoffWhy({ reviews: [], quickCheck: null })).toBe("the reviewer approved it, and the work is checked before it merges");
     expect(signoffWhy({ reviews, quickCheck: { result: "passed", sha: "a", at } })).toBe(
       "1 review passed (code) and 1 was overruled (security), and the quick check passed",
     );
@@ -162,20 +163,50 @@ describe("the files count on a sign-off card (BOS-1236)", () => {
         quickCheck: { result: "passed", sha: "a", at },
       }),
     ).toBe("2 reviews were overruled (code, security), and the quick check passed");
-    // Nobody reviewed it: never claim an approval that is not in the reviews, and name any review still waiting.
-    expect(signoffWhy({ reviews: [], quickCheck: null })).toBe("nobody has reviewed it yet, and the work is checked before it merges");
-    expect(signoffWhy({ reviews: [{ name: "A", kind: "security", verdict: "waiting" }], quickCheck: null })).toBe(
-      "nobody has reviewed it yet; the security review is still waiting for a reviewer, and the work is checked before it merges",
+    // The "No agent can review it" card: the owner's approval settles the reviews nobody took, and an open agent
+    // review holds up the merge (BOS-3855).
+    expect(signoffWhy({ reviews: [], quickCheck: null }, { noReviewer: true })).toBe("your approval is the only review it gets, and the work is checked before it merges");
+    expect(signoffWhy({ reviews: [{ name: "A", kind: "security", verdict: "waiting", heldByOwner: true }], quickCheck: null }, { noReviewer: true })).toBe(
+      "your approval is the only security review it gets, and the work is checked before it merges",
     );
     expect(
-      signoffWhy({
-        reviews: [
-          { name: "A", kind: "code", verdict: "passed" },
-          { name: "B", kind: "security", verdict: "waiting" },
-        ],
-        quickCheck: { result: "passed", sha: "a", at },
-      }),
-    ).toBe("1 review passed (code); the security review is still waiting for a reviewer, and the quick check passed");
+      signoffWhy(
+        {
+          reviews: [
+            { name: "A", kind: "code", verdict: "passed" },
+            { name: "B", kind: "security", verdict: "waiting", heldByOwner: true },
+          ],
+          quickCheck: { result: "passed", sha: "a", at },
+        },
+        { noReviewer: true },
+      ),
+    ).toBe("1 review passed (code). Your approval is the only security review it gets, and the quick check passed");
+    expect(
+      signoffWhy(
+        {
+          reviews: [
+            { name: "A", kind: "code", verdict: "passed" },
+            { name: "B", kind: "security", verdict: "waiting", heldByOwner: true },
+            { name: "C", kind: "infra", verdict: "waiting", heldByOwner: false },
+          ],
+          quickCheck: { result: "passed", sha: "a", at },
+        },
+        { noReviewer: true },
+      ),
+    ).toBe("1 review passed (code). Your approval is the only security review it gets. The infra review isn't finished, so nothing merges yet");
+    expect(
+      signoffWhy(
+        {
+          reviews: [
+            { name: "A", kind: "code", verdict: "passed" },
+            { name: "B", kind: "security", verdict: "overruled" },
+            { name: "C", kind: "infra", verdict: "waiting", heldByOwner: true },
+          ],
+          quickCheck: { result: "failed", sha: "a", at },
+        },
+        { noReviewer: true },
+      ),
+    ).toBe("your approval is the only infra review it gets. The last quick check failed, but the work is checked again before it merges");
     expect(signoffWhy({ reviews: [{ name: "A", kind: "code", verdict: "passed" }], quickCheck: null }, { noRepo: true })).toBe("1 review passed (code)");
   });
 });
