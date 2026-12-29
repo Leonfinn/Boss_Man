@@ -112,7 +112,7 @@ To check your own machine, look at **Settings → Permissions → Agent fence** 
 
 ### Check a machine before you install
 
-Run this in a terminal on the machine:
+Run this in a terminal on a Linux machine:
 
 ```
 cat /sys/kernel/security/lsm
