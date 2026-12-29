@@ -509,7 +509,7 @@ export const tickets = pgTable(
     touchesRunnerUpdate: boolean("touches_runner_update"),
     /** Whether the merge changed only tests, docs and CI, so nothing has to go live (BOS-1609); null = not known (counts as needing a deploy). */
     deploysNothing: boolean("deploys_nothing"),
-    /** What its after-merge checks still wait for ("server" | "runner" | "both" | "own") and since when (BOS-1021): null = not waiting. */
+    /** What its after-merge checks still wait for ("server" | "runner" | "both" | "own" | "later") and since when (BOS-1021, BOS-3681): null = not waiting. */
     goLiveWait: text("go_live_wait"),
     goLiveWaitSince: timestamp("go_live_wait_since", { withTimezone: true }),
     /** For a company that puts its own work live (BOS-1345): when its CEO marked the merge live, and the evidence given (a sha or a note). */
@@ -737,13 +737,14 @@ export const decisions = pgTable("decisions", {
   context: jsonb("context").notNull().default({}),
   createdAt: createdAt(),
   answeredAt: timestamp("answered_at", { withTimezone: true }),
+  /** BOS-5038: since when an open card's linked tickets differ from when it was raised, and how, in plain words; null while nothing changed (card-facts.ts). */
+  staleAt: timestamp("stale_at", { withTimezone: true }),
+  staleReason: text("stale_reason"),
   /**
-   * Retired by BOS-3984: these eight columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
+   * Retired by BOS-3984: these six columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
    * writes them. They stay because the release before this one still selects them, and an update can switch back to it
    * (docs/10-migrations.md, expand/contract); a later migration can drop them.
    */
-  staleAt: timestamp("stale_at", { withTimezone: true }),
-  staleReason: text("stale_reason"),
   recheckStage: text("recheck_stage"),
   recheckStageAt: timestamp("recheck_stage_at", { withTimezone: true }),
   recheckedAt: timestamp("rechecked_at", { withTimezone: true }),

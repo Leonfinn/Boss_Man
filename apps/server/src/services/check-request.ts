@@ -11,6 +11,7 @@ import { checkPlace } from "./check-wording.js";
 import { record } from "./activity.js";
 import { fixFirstOnEnqueue } from "./fix-first.js";
 import type { CiPreflight } from "./ci-preflight.js";
+import { checkTimedOutForSlot } from "./check-slot-wait.js";
 
 export class CheckRequestError extends Error {}
 
@@ -72,13 +73,15 @@ export async function quickCheckRefusal(db: Db, ticketId: string, diff: (t: type
   }
   if (!head) return null;
   const jobs = await db
-    .select({ state: checkJobs.state, requestedBy: checkJobs.requestedBy })
+    .select({ state: checkJobs.state, requestedBy: checkJobs.requestedBy, exitCode: checkJobs.exitCode, logTail: checkJobs.logTail })
     .from(checkJobs)
     .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.commit, head), eq(checkJobs.kind, "pre_review")))
     .orderBy(desc(checkJobs.queuedAt));
   if (!jobs.length || jobs.some((j) => j.state === "passed")) return null;
-  const { state, requestedBy } = jobs[0]!;
+  const { state, requestedBy, exitCode, logTail } = jobs[0]!;
   if (state !== "queued" && state !== "running" && state !== "failed") return null;
+  // BOS-4902: a check that only gave up waiting for a slot never ran, so there is nothing for the author to fix.
+  if (state === "failed" && checkTimedOutForSlot({ exitCode, output: logTail ?? "" })) return null;
   if (state !== "failed" && holdable) return null;
   const why = `the quick check on ${head.slice(0, 8)} hasn't passed yet (${state}).`;
   if (state === "failed") return `${why} Fix what it reports, commit, then move to review again (that queues a new check).`;

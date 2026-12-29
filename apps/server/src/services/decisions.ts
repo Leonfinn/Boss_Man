@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
+import { CARD_REF_PATTERN, resolveRefs } from "./card-refs.js";
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
@@ -25,6 +26,7 @@ import {
   ruleFor,
   rankDecision,
   orderOwnerCards,
+  linkWords,
   ticketRef,
   recommendedVerdict,
   isJudgeable,
@@ -36,12 +38,15 @@ import {
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
+  unreadableCommandRefusal,
+  UNREADABLE_COMMAND_REFUSAL_RULE,
   commandOf,
   activeJudgeMode,
   type JudgeReading,
   type PermissionJudgeMode,
   TEMP_CLEANUP_AUTO_RULE,
   TEMP_CLEANUP_RULE,
+  PROTECTED_FILE_RULE,
   UNKNOWN_TOOL_RULE,
   UNMATCHED_RULE,
   WORKING_COPY_RULE,
@@ -164,36 +169,8 @@ function cardText(d: typeof decisions.$inferSelect): string {
   return [d.question, typeof c.triedFirst === "string" ? c.triedFirst : "", ...(Array.isArray(c.steps) ? c.steps.filter((x): x is string => typeof x === "string") : [])].join("\n");
 }
 
-/**
- * Ticket references (BOS-70) written in each card's text, resolved to tickets in the card's own company only.
- * A reference that matches nothing there is left out, so it stays plain text.
- */
-async function resolveRefs(db: Db, cards: Array<{ id: string; companyId: string; text: string }>) {
-  const wanted = cards.map((c) => ({ ...c, found: [...new Set([...c.text.matchAll(/\b([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,9})\b/g)].map((m) => `${m[1]!.toUpperCase()}-${m[2]}`))] }));
-  const numbers = [...new Set(wanted.flatMap((w) => w.found.map((r) => Number(r.slice(r.lastIndexOf("-") + 1)))))];
-  // lost on restart, harmless because it only lives for this one call
-  const byCompany = new Map<string, Map<string, { ticketId: string; title: string; ref: string }>>();
-  if (numbers.length) {
-    const rows = await db
-      .select({ id: tickets.id, title: tickets.title, number: tickets.number, companyId: tickets.companyId, prefix: companies.ticketPrefix })
-      .from(tickets)
-      .innerJoin(companies, eq(companies.id, tickets.companyId))
-      .where(and(inArray(tickets.number, numbers), inArray(tickets.companyId, [...new Set(cards.map((c) => c.companyId))])));
-    for (const r of rows) {
-      const ref = ticketRef(r.prefix, r.number);
-      if (!ref) continue;
-      const m = byCompany.get(r.companyId) ?? new Map();
-      m.set(ref.toUpperCase(), { ticketId: r.id, title: r.title, ref });
-      byCompany.set(r.companyId, m);
-    }
-  }
-  return new Map(
-    wanted.map((w) => [
-      w.id,
-      Object.fromEntries(w.found.flatMap((r) => { const t = byCompany.get(w.companyId)?.get(r); return t ? [[r, t]] : []; })) as Record<string, { ticketId: string; title: string; ref: string }>,
-    ]),
-  );
-}
+// BOS-4167: kept exported here for the card-ref pattern tests; the resolver is shared with the ticket links route.
+export { CARD_REF_PATTERN };
 
 /** A do-this-next link the raiser asked for but that wasn't stored (BOS-625), and why. */
 export type DroppedOrderLink = { decisionId: string; link: "doAfter" | "doBefore"; reason: "another company" | "not open" | "unknown" };
@@ -1495,7 +1472,8 @@ async function postAnswerOnTickets(
   if (!answer) return [];
   const lines = [`${who} answered your card on this ticket: ${answer}`];
   if (note?.trim()) lines.push("", "Their note:", note.trim());
-  lines.push("", `The card asked: ${d.question.replace(/\s+/g, " ").trim().slice(0, 300)}${d.question.length > 300 ? "…" : ""}`);
+  const asked = linkWords(d.question).replace(/\s+/g, " ").trim();
+  lines.push("", `The card asked: ${asked.slice(0, 300)}${asked.length > 300 ? "…" : ""}`);
   const text = lines.join("\n");
   const wrote: string[] = [];
   for (const ticketId of [...new Set(ticketIds)]) {
@@ -2494,7 +2472,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2244 (R58): a command that is unreadable only because it runs a program through a variable it set itself in the same
       // command (`G="git -C $R"; $G grep x`) is refused at once, with the rewrite, and raises no card: nobody approves these.
       // Anything else about the command (another risk, `read`, `$(...)`, a variable set twice) keeps its card.
-      if (outcome !== "allow" && outcome !== "deny" && event.kind === "execute") {
+      // BOS-4417: never swallow a Protected-file write; it must reach the company's CEO first.
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
         const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? selfSetVariableRefusal(shell) : null;
         if (refusal) {
@@ -2509,7 +2488,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2856: a shell command that writes a file (`echo x >> f`, `tee`, a here-doc into a file, `sed -i`) is refused at once with
       // one fixed hint and raises no card: the rule is to use the Write or Edit tool. Like the refusal above it only replaces a card.
       // A plain `echo >> f` is a built-in allow (no card), so the rule applies to an allow too: the agent is sent to its Write tool either way.
-      if (outcome !== "deny" && event.kind === "execute") {
+      // BOS-4417: redirects/edits targeting Protected permission, hook, git config or start-up files must reach the company's CEO first, never silently.
+      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
         const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? shellFileWriteRefusal(shell) : null;
         if (refusal) {
@@ -2537,6 +2517,26 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             return { outcome: "deny" as const, rule: INLINE_CODE_REFUSAL_RULE, decisionId: null };
           }
           // The runner dropped off: carry on to the usual CEO-first card, so the verdict is not lost.
+        }
+      }
+      // BOS-5036: a command whose only risk is a part Boss Man couldn't read (a program, script path, option, find/tar option
+      // or inline code held in a shell variable, or syntax it couldn't parse) is refused at once with how to retype it in full,
+      // raising no card. Kept after PROTECTED_FILE_RULE and falls through to today's card if the runner is offline.
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE) {
+        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const rawVal = raw?.["command"] ?? raw?.["cmd"];
+        const rawCmd =
+          Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
+            ? rawVal
+            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+        const refusal = rawCmd ? unreadableCommandRefusal(rawCmd) : null;
+        if (refusal) {
+          send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
+          if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "deny" })) {
+            record(null, "deny", UNREADABLE_COMMAND_REFUSAL_RULE);
+            return { outcome: "deny" as const, rule: UNREADABLE_COMMAND_REFUSAL_RULE, decisionId: null };
+          }
+          // The runner dropped off: carry on to today's card, so the verdict is not lost.
         }
       }
       // BOS-376: the same tool call can come back as a new request (a harness retry, or a second run of the
@@ -2635,7 +2635,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (ceo && !ceo.paused) {
           ceoId = ceo.id;
           const since = now().toISOString();
-          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === INLINE_CODE_RULE ? "inline interpreter code goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
+          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === PROTECTED_FILE_RULE ? "writing to files that hold an agent's permissions or start-up rules goes to the CEO first" : rule === INLINE_CODE_RULE ? "inline interpreter code goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
           ladder = { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: run?.ticketId ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why }] };
         } else tier = "owner";
       }
@@ -2738,6 +2738,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                   "Two exceptions on that list reach outside /tmp. git worktree add writes into the project's repository (.git) and creates its -b branch there: check the branch name is the asking agent's own. pnpm or npm install runs the project's own install scripts, which can do anything: check that the folder is a checkout of the asking agent's own ticket branch.",
                   "Allow it when the rest of the command looks like the agent's own work. Deny it, or escalate it to the owner (decisions tool, action escalate), if anything in it reaches outside /tmp, pushes, or you can't account for it.",
                 ]
+              : rule === PROTECTED_FILE_RULE
+                ? [
+                    "This request writes to a file that holds an agent's permissions, hooks, git settings or shell start-up rules. Boss Man recommends Deny so an agent cannot switch off permission checks or plant hooks. Deny it unless the ticket explicitly requires editing a tracked repo config file, or escalate it to the owner (decisions tool, action escalate) if only they can settle it.",
+                  ]
               : rule === INLINE_CODE_RULE
                 ? [
                     "This command runs inline interpreter code (such as node -e or python3 -c) with no outside deletes, pushes or secrets that Boss Man detected, so it came to you rather than the owner.",
@@ -3277,7 +3281,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           id: d.id,
           // (BOS-3513) The card's company, so a take-back from the all-companies Answered list names the right one.
           companyId: d.companyId,
-          question: d.question.split("\n").slice(0, 3).join("\n").slice(0, 600),
+          question: linkWords(d.question).split("\n").slice(0, 3).join("\n").slice(0, 600),
           status: d.status as "answered" | "withdrawn",
           answer: d.status === "answered" ? d.answer : null,
           by: by as "owner" | "ceo" | "auto" | "withdrawn",
@@ -3376,7 +3380,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // The card is on the owner's queue again, so its closed push comes off the phone. The notification stays read.
       await Promise.resolve(pushClear?.(id)).catch((err) => log(`reopening card ${id} failed to clear its push: ${(err as Error).message}`));
       const shownAnswer = takenBack.answer.replace(/\s+/g, " ").trim().slice(0, 120) || "(no text)";
-      const shownTitle = d.question.split("\n")[0]?.slice(0, 120).trim() || "the card";
+      const shownTitle = linkWords(d.question).split("\n")[0]?.slice(0, 120).trim() || "the card";
       await record(db, { companyId: d.companyId, ...(ctx.ticketId ? { ticketId: ctx.ticketId } : {}), kind: "decision_taken_back", summary: `The owner took back their answer "${shownAnswer}" on "${shownTitle}"; the card is back on their queue.`, at });
       // Tell the agent that raised it, on the ticket it blocked (or the one the card was about).
       if (wake && d.raisedByAgentId) {
@@ -3394,7 +3398,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     /** Boss Man's alerts the team is still handling (BOS-64), for the owner's collapsed "being handled" line. */
     async withTeam() {
       const rows = await db
-        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, holder: agents.name })
+        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, staleReason: decisions.staleReason, holder: agents.name })
         .from(decisions)
         .leftJoin(agents, eq(agents.id, decisions.forAgentId))
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'rung' in ('scrum_master', 'ceo')`))
@@ -3408,7 +3412,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // An alert may bring an `ownerLine` written to the owner, which the page shows; otherwise the page shows what
         // the matter is from the first line, sent whole (no cut mid-sentence), see teamAlertLine in Decisions.tsx.
         const ownerLine = typeof ctx.ownerLine === "string" && ctx.ownerLine.trim() ? ctx.ownerLine.trim() : null;
-        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since };
+        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since, staleReason: r.staleReason };
       });
     },
 
@@ -3437,6 +3441,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         kind: d.kind,
         status: d.status,
         question: d.question,
+        /** BOS-5038: only an open card can be out of date; an answered one keeps the words it had. */
+        staleReason: d.status === "open" ? d.staleReason : null,
         options: d.options as string[],
         recommended: d.recommendedOption,
         recommendedWhy: d.recommendedWhy,
@@ -3747,7 +3753,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const label = (id: string) => {
         const r = byId.get(id);
         if (!r) return "";
-        return r.question.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80);
+        return linkWords(r.question).split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80);
       };
       const contextOf = (r: (typeof sorted)[number]) => r.context as DecisionContext;
       const linksOf = (c: DecisionContext): { doAfter: OrderLink[]; doBefore: OrderLink[] } =>
@@ -4295,18 +4301,18 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const id = (r.after as { decisionId?: string } | null)?.decisionId;
         const d = id ? resolvedById.get(id) : undefined;
         if (!id || !d || alreadyListed.has(id)) return [];
-        return [{ id, companyId: d.companyId, question: d.question.split("\n")[0]!.slice(0, 300), about: aboutOf(d), settled: { by: (r.actorAgentId && actorNames.get(r.actorAgentId)) || "the team", answer: d.answer ?? "Settled", note: r.reason, command: null, tempCleanup: false } }];
+        return [{ id, companyId: d.companyId, question: linkWords(d.question).split("\n")[0]!.slice(0, 300), about: aboutOf(d), settled: { by: (r.actorAgentId && actorNames.get(r.actorAgentId)) || "the team", answer: d.answer ?? "Settled", note: r.reason, command: null, tempCleanup: false } }];
       });
       return [
-        ...rows.map((r) => ({ id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), advice: adviceOf(r.context)!, about: aboutOf(r) })),
+        ...rows.map((r) => ({ id: r.id, companyId: r.companyId, question: linkWords(r.question).split("\n")[0]!.slice(0, 300), advice: adviceOf(r.context)!, about: aboutOf(r) })),
         ...permissions.map((r) => {
           const ctx = r.context as Extract<DecisionContext, { type: "permission" }>;
-          return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), about: aboutOf(r), settled: { by: ctx.settled?.name ?? "the team", answer: r.answer ?? "", note: ctx.settled?.note ?? null, command: ctx.explain?.command?.slice(0, 500) ?? null, tempCleanup: ctx.tempCleanup === true, ...(ctx.workingCopy ? { workingCopy: true } : {}) } };
+          return { id: r.id, companyId: r.companyId, question: linkWords(r.question).split("\n")[0]!.slice(0, 300), about: aboutOf(r), settled: { by: ctx.settled?.name ?? "the team", answer: r.answer ?? "", note: ctx.settled?.note ?? null, command: ctx.explain?.command?.slice(0, 500) ?? null, tempCleanup: ctx.tempCleanup === true, ...(ctx.workingCopy ? { workingCopy: true } : {}) } };
         }),
         ...withdrawn.map((r) => {
           const w = (r.context as { withdrawn: Withdrawal }).withdrawn;
           const closed = (r.context as { closedNotice?: { text?: string } }).closedNotice;
-          return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), about: aboutOf(r), withdrawn: { by: w.name ?? (w.by === "system" ? "Boss Man" : "the CEO"), note: w.note, ...(w.newer ? { newer: w.newer } : {}), ...(closed?.text ? { notice: closed.text } : {}) } };
+          return { id: r.id, companyId: r.companyId, question: linkWords(r.question).split("\n")[0]!.slice(0, 300), about: aboutOf(r), withdrawn: { by: w.name ?? (w.by === "system" ? "Boss Man" : "the CEO"), note: w.note, ...(w.newer ? { newer: w.newer } : {}), ...(closed?.text ? { notice: closed.text } : {}) } };
         }),
         ...fromAlerts,
       ];
@@ -4889,7 +4895,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       }
       // The activity line is cut at 300 characters, and the brief shows 100, so a long question is shortened here to
       // keep the answer in it (BOS-951 criterion 3: the whats_new line shows the option chosen, not only the question).
-      const asked = d.question.length > 80 ? `${d.question.slice(0, 79)}…` : d.question;
+      const askedWords = linkWords(d.question);
+      const asked = askedWords.length > 80 ? `${askedWords.slice(0, 79)}…` : askedWords;
       await record(db, { companyId: d.companyId, ticketId: freed[0]?.ticketId, kind: "decision_answered", summary: settled ? `${settled.name} settled "${asked}": ${answer}.${settled.note ? ` Reason: ${settled.note}` : ""}` : `${extra.by === "ceo" ? "The CEO settled" : "Owner answered"} "${asked}": ${answer}${extra.via && !settled && extra.by !== "ceo" ? ` (${extra.via})` : ""}`, at: now() });
       let unblocked: Array<typeof tickets.$inferSelect> = [];
       // Linked tickets the card never moved (BOS-919: one in review keeps its state): not released, but still

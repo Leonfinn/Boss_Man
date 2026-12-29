@@ -231,9 +231,12 @@ export function resetWords(d: Date): string {
   return `${day} ${d.toISOString().slice(11, 16)} UTC`;
 }
 
+/** Marks a used-up wake reason whose stored time is Boss Man's next try, not a reset the provider gave (BOS-5074). */
+export const USED_UP_NO_RESET = "no reset time given";
+
 /** The held wake's reason, shown on its ticket: "subscription used up: waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC". */
 export function usedUpReason(account: string, resetAt: Date, known: boolean): string {
-  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (no reset time given; Boss Man tries one run on it at ${resetWords(resetAt)})`;
+  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (${USED_UP_NO_RESET}; Boss Man tries one run on it at ${resetWords(resetAt)})`;
 }
 
 /**

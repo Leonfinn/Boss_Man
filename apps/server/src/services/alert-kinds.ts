@@ -45,6 +45,8 @@ export type ClearWhen =
   | { kind: "sweepStepOk"; step: string }
   /** A host warning's alert (BOS-2674): the host no longer reports that failing check or stopped add-on. */
   | { kind: "hostWarningGone"; key: string }
+  /** A release-result watch alert (BOS-4769): the GitHub releases list was read successfully again. */
+  | { kind: "releaseResultWatchOk"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
   /**
@@ -62,7 +64,9 @@ export type ClearWhen =
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again. */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
-  | { kind: "ceoCanAct"; companyId: string };
+  | { kind: "ceoCanAct"; companyId: string }
+  /** The watchdog's card for one rule (BOS-5038): none of the flags it lists is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -163,6 +167,12 @@ export const ALERT_KINDS = {
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
   github_watch: {
+    topRung: "owner",
+  },
+  // release-result-watch.ts (BOS-4769): the GitHub releases list couldn't be read for a day, so releases' install results
+  // are not being woken for. The CEO can find out what is wrong and ask the owner for a token if needed; one card per
+  // repository, closes by itself (releaseResultWatchOk) on the next good read.
+  release_result_watch_unreadable: {
     topRung: "owner",
   },
   // github-calls.ts (BOS-4245): more than 5 GitHub calls refused in one UTC hour. CEO checks token access/suspension.
@@ -350,6 +360,14 @@ export const ALERT_KINDS = {
     repeat: 60 * 60_000,
     groupBy: (c) => (c.companyId ? `spare-capacity:${c.companyId}` : null),
     title: (_c, n) => `Spare capacity: ${n} checks found the company under-used while work waits`,
+  },
+  // watchdog.ts ruleCards (BOS-5038): nobody is picked as Scrum Master, so the stuck tickets that need a choice go on one
+  // card per rule. The watchdog keeps the list up to date itself, so nothing folds here. Stops at the CEO.
+  watchdog_rule: {
+    topRung: "ceo",
+    // The flags' own back-off already spaces the repeats; this only stops a second card minutes after an answer.
+    repeat: 60 * 60_000,
+    clearWhen: () => [{ kind: "watchdogFlagsClosed" }],
   },
   // server-health.ts (BOS-640): the server's rss passed 60% of the memory it may use, or rose more than
   // 1 GiB an hour for two hours. The CEO can ask for the update or the restart; it never reaches the owner
