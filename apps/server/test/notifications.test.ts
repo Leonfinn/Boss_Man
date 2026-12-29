@@ -275,7 +275,7 @@ describe("notification ladder (R44)", () => {
     const asked = async (question: string) => (await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question, options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: c.worker.id, context: { type: "question", advice: { state: "asking", askedAt: new Date().toISOString() } } }).returning())[0]!;
     const plain = await asked("Plain question from an agent");
     const urgent = await asked("Urgent question from an agent");
-    const reissue = (id: string, extra: Record<string, unknown>) => ceo.callTool({ name: "decisions", arguments: { action: "advise", outcome: "reissue", id, question: "Clearer question?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Looked at the ticket and the agent's last run", ...extra } }) as Promise<{ isError?: boolean }>;
+    const reissue = (id: string, extra: Record<string, unknown>) => ceo.callTool({ name: "decisions", arguments: { action: "advise", outcome: "reissue", id, question: "Clearer question?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the clearer question keeps the same answer", triedFirst: "Looked at the ticket and the agent's last run", ...extra } }) as Promise<{ isError?: boolean }>;
     // A reason under 10 characters is refused and the card is left as it was.
     expect(textOf(await reissue(urgent.id, { urgent: true, urgentWhy: "now" }))).toMatch(/urgentWhy/);
     expect((await c.db.select().from(decisions).where(eq(decisions.id, urgent.id)))[0]!.status).toBe("open");

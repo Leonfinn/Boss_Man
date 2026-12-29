@@ -583,6 +583,7 @@ describe("R19d criterion 4: applies across raise_decision, reissue, escalate and
         question: "Nobody on our side can open GitHub's appeal page because it needs a sign-in.",
         options: ["Sent screenshot", "Can't open it"],
         recommended: "Sent screenshot",
+        recommendedWhy: "the real first screen is needed before the appeal steps can be written",
         triedFirst: "Tried opening the appeal page without a login; it only shows Loading.",
         ownerMustDo: true,
         openingWhy: "We need the real first screen before writing the appeal steps.",

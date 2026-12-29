@@ -489,7 +489,7 @@ describe("rule 5: the token table, decision_rev and revoking", () => {
     const [r1] = await c.db.select().from(approveTokens).where(eq(approveTokens.decisionId, d1.id));
     expect(r1!.revokedAt).not.toBeNull();
     const ceo = (await c.req("GET", `/api/companies/${c.company.id}/agents`)).json().find((a: { role: string }) => a.role === "ceo");
-    const re = await c.decisions.advise({ id: d1.id, companyId: c.company.id, agentId: ceo.id, outcome: "reissue", question: "One, clearer?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "The CEO looked into it first." });
+    const re = await c.decisions.advise({ id: d1.id, companyId: c.company.id, agentId: ceo.id, outcome: "reissue", question: "One, clearer?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the clearer question keeps the same answer", triedFirst: "The CEO looked into it first." });
     expect(re).toMatchObject({ inPlace: false });
     expect((await c.tap({ token: t1 })).json().outcome).toBe("no_longer_works");
     // The replacement carries advice, so it is Open only (and the rule-7 reissue exemption isn't needed).

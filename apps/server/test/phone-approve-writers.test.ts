@@ -85,7 +85,7 @@ describe("rule 1: every writer of a decision card is classified", () => {
 
     const orig = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Unclear?", options: ["Yes", "No"], recommended: "Yes", approveSummary: "Do it" });
     await c.req("POST", `/api/decisions/${orig.id}/ask-advice`, {});
-    const re = await c.decisions.advise({ id: orig.id, companyId: c.company.id, agentId: c.ceo.id, outcome: "reissue", question: "Clearer?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "The CEO looked into it." });
+    const re = await c.decisions.advise({ id: orig.id, companyId: c.company.id, agentId: c.ceo.id, outcome: "reissue", question: "Clearer?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the clearer question keeps the same answer", triedFirst: "The CEO looked into it." });
 
     // A permission answered while its runner is offline leaves a "couldn't reach the runner" notice.
     const [runner] = await c.db.insert(runners).values({ companyId: c.company.id, tokenHash: randomUUID() }).returning();

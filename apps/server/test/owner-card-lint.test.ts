@@ -768,6 +768,7 @@ describe("raise_decision checks the owner's steps", () => {
         question: "Set up the spare box?",
         options: ["Done", "It failed"],
         recommended: "Done",
+        recommendedWhy: "the spare box is set up once these steps are done",
         triedFirst: TRIED,
         openingWhy: "The spare box is set up once these steps are done.",
         minutes: 10,

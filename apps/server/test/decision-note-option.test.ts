@@ -152,7 +152,7 @@ describe("raising a card whose option promises a hand-over (DR-078 N2)", () => {
     const c = (ctx = await setup());
     const d = await c.ask(["Done", "Not now"]);
     await c.db.update(decisions).set({ context: sql`${decisions.context} || '{"advice":{"state":"asking"}}'::jsonb` }).where(eq(decisions.id, d.id));
-    const reissue = { id: d.id, companyId: c.company.id, agentId: null, outcome: "reissue" as const, question: "Run df -h on the host and paste what it prints.", options: [PASTED, "Not now"], recommended: PASTED, triedFirst: "Only the owner can reach the host shell." };
+    const reissue = { id: d.id, companyId: c.company.id, agentId: null, outcome: "reissue" as const, question: "Run df -h on the host and paste what it prints.", options: [PASTED, "Not now"], recommended: PASTED, recommendedWhy: "the pasted output answers what the ticket asks for", triedFirst: "Only the owner can reach the host shell." };
     await expect(c.decisions.advise(reissue)).rejects.toThrow(/flag this option needsNote/);
     const r = await c.decisions.advise({ ...reissue, noteOptions: [PASTED] });
     const made = await c.card(r!.id);
