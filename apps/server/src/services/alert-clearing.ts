@@ -26,6 +26,7 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { releaseResultWatchOkReason } from "./release-result-watch.js";
 import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
@@ -124,6 +125,8 @@ export type ClearWhen =
   /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
   | { kind: "sweepStepOk"; step: string }
   | { kind: "hostWarningGone"; key: string }
+  /** A release-result watch alert (BOS-4769): the GitHub releases list was read successfully again. */
+  | { kind: "releaseResultWatchOk"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
   /** A token-expiry card (BOS-2825): that secret now has a newer version (a new value was saved), or its end date changed (BOS-4012). */
@@ -278,6 +281,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "hostWarningGone":
         if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
         break;
+      case "releaseResultWatchOk":
+        if (typeof c.key === "string") out.push({ kind: "releaseResultWatchOk", key: c.key });
+        break;
       case "ceoCardAnswered":
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
@@ -422,7 +428,7 @@ const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
   "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
-  "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
 ]);
 
@@ -602,6 +608,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return sweepStepOkReason(db, c.step);
       case "hostWarningGone":
         return hostWarningGoneReason(db, c.key);
+      case "releaseResultWatchOk":
+        return releaseResultWatchOkReason(db, c.key);
       case "ceoCardAnswered":
         return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {

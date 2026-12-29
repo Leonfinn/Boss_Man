@@ -21,8 +21,10 @@ type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_
 export type CiRestart = { at: string; reason: string };
 /** BOS-3945: a seat's GitHub CI wait. Restarts and the total seat wait are absent when it never restarted. */
 export type CiWaitInfo = { minutes: number; waiting: string[]; /** BOS-4239: it pushed nothing itself; it rides on this ticket's run (BOS-n). */ rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null };
-type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: CiWaitInfo; ciBudget?: { since: string; nextSlotAt: string }; ranOn?: string | null; statusLine?: StatusLine };
+type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; stall?: { why: keyof typeof STALL_TAG }; ci?: CiWaitInfo; ciBudget?: { since: string; nextSlotAt: string }; ranOn?: string | null; statusLine?: StatusLine };
 export type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
+/** BOS-4671: what the tag of a running row that looks stuck says, by the server's reason. */
+const STALL_TAG = { silent: "no output", too_long: "taking too long", push: "push not finishing" } as const;
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
 /** The card a waiting merge is held by (BOS-1078): named, with who raised it and a link straight to it. */
@@ -330,7 +332,7 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
   const countText = filtered && total !== undefined ? `${shownCountText(rows.length, total)} merge ${total === 1 ? "check" : "checks"} running` : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running`;
   return (
     <section>
-      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${countText}${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
+      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${countText}${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged when one looks stuck`} />
       {!rows.length ? (
         filtered ? <NothingMatches onClear={onClearFilter ?? (() => {})} /> : <p className="muted">Nothing is checking or merging right now.</p>
       ) : (
@@ -339,7 +341,7 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
             <article key={r.ticketId} className={`card mq-item${r.overLimit ? " stuck" : ""}`}>
               <div className="mq-head">
                 <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
-                <span className={`tag ${r.overLimit ? "red" : "blue"}`}>{r.overLimit ? "over an hour" : "in progress"}</span>
+                <span className={`tag ${r.overLimit ? "red" : "blue"}`}>{r.overLimit ? (r.stall ? STALL_TAG[r.stall.why] : "looks stuck") : "in progress"}</span>
               </div>
               {r.statusLine ? (
                 <StatusLineView line={r.statusLine} />

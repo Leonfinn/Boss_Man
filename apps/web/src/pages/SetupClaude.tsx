@@ -206,13 +206,39 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
   const made = useRef<Made>({});
   const hasOther = !!company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   if (!s) return null;
+  const buttonLabel = hasOther ? `Set up ${o.name}` : `Pay for the CEO with ${o.name}`;
   return (
     <>
       <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-        <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
-        <li>{s.site}.</li>
+        {!s.noInstall && (
+          <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
+        )}
+        {s.noInstall ? (
+          <>
+            <li>
+              Press <strong>{buttonLabel}</strong> below to add your {o.name} to Boss Man{hasOther ? "" : " and have it pay for the CEO"}.
+            </li>
+            <li>
+              Open <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>, open your {o.name} account, {s.site}.
+            </li>
+          </>
+        ) : (
+          <li>{s.site}.</li>
+        )}
         <li className="muted">
-          Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}
+          {s.checked ? (
+            <>Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}</>
+          ) : (
+            <>
+              {s.note}
+              {s.needsFence && (
+                <>
+                  {" "}To stop agents reading your sign-in, Boss Man needs its built-in sandbox (the agent fence) turned on in{" "}
+                  <a href={`#/settings/${company.id}/permissions`}>Settings → Permissions</a>.
+                </>
+              )}
+            </>
+          )}
         </li>
       </ol>
       <button
@@ -233,7 +259,7 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
         {hasOther
           ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
-          : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}
+          : `This sets your ${o.name} to pay for the CEO. The CEO can start once you have signed in (step 2).`}
       </p>
       {act.view}
     </>

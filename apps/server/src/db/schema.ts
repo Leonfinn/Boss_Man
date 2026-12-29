@@ -128,6 +128,9 @@ export const companies = pgTable("companies", {
   /** When the owner chose to run agents without the network guard, and on which runner platform; a different platform asks again (DR-049 point 1). */
   guardOffChosenAt: timestamp("guard_off_chosen_at", { withTimezone: true }),
   guardOffFingerprint: text("guard_off_fingerprint"),
+  /** BOS-5076: the owner answered "Keep agents stopped"; while set, nothing asks again. Cleared once the lock works or the owner chooses to run without it. */
+  fenceKeptStoppedAt: timestamp("fence_kept_stopped_at", { withTimezone: true }),
+  guardKeptStoppedAt: timestamp("guard_kept_stopped_at", { withTimezone: true }),
   /** The Scrum Master watchdog's switch and limits (BOS-58), edited by the owner. */
   watchdog: jsonb("watchdog").$type<WatchdogSettings>().notNull().default(DEFAULT_WATCHDOG),
   /** Set when the watchdog hit its hourly cap and switched itself off; cleared when the owner switches it back on. */
@@ -1002,6 +1005,13 @@ export const runs = pgTable("runs", {
    * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
    */
   changeKind: text("change_kind"),
+  /**
+   * BOS-4735: whether the run's ticket was held when the run started, and by which kind of hold (merge-held-wakes.ts HoldKind):
+   * "none", "before_review" (behind a same-files merge) or "waiting_to_merge" (approved). Null: no ticket, or started before this was kept.
+   */
+  holdAtStart: text("hold_at_start"),
+  /** The hold in plain words ("waits on BOS-12"); null when it wasn't held. */
+  holdDetail: text("hold_detail"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
