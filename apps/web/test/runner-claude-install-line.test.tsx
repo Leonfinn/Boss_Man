@@ -41,8 +41,37 @@ describe("the Claude Code install line on Settings → Server and runner (BOS-37
     await waitFor(() => expect(retries).toBe(1));
     expect(fetchMock.stub.calls).toContain("POST /api/companies/c1/runner/pack/retry");
     expect(screen.getByRole("button", { name: "Reconnect runner" })).toBeTruthy();
+    expect(screen.queryByText("That didn't work.")).toBeNull();
     // Plain words: none of the code words the launcher's log uses.
     expect(line).not.toMatch(/pack|docker|container|launcher|exit/i);
+  });
+
+  it("shows Trying… while the request runs and That didn't work. if the install fails again", async () => {
+    stubFetchByUrl({
+      ...answer({ packFault: { reason: "the installer ran out of memory", kind: "memory", attempt: 1, since: "2026-12-06T07:00:00.000Z" } }),
+      "/api/companies/c1/runner/pack/retry": { ok: false, reason: "the installer ran out of memory", kind: "memory", attempt: 2, nextTryAt: soon },
+    });
+    render(<Runner company={company} />);
+    await screen.findByTestId("runner-pack-fault");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const trying = screen.getByRole("button", { name: "Trying…" });
+    expect(trying.hasAttribute("disabled")).toBe(true);
+    const note = await screen.findByText("That didn't work.");
+    expect(note.getAttribute("role")).toBe("status");
+    expect(screen.getByRole("button", { name: "Try again" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("shows plain words when the Try again request itself fails", async () => {
+    stubFetchByUrl({
+      ...answer({ packFault: { reason: "the installer ran out of memory", kind: "memory", attempt: 1, since: "2026-12-06T07:00:00.000Z" } }),
+      "/api/companies/c1/runner/pack/retry": () => new Response(JSON.stringify({ error: "The launcher's key isn't there yet" }), { status: 503, headers: { "content-type": "application/json" } }),
+    });
+    render(<Runner company={company} />);
+    await screen.findByTestId("runner-pack-fault");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const msg = await screen.findByText("Boss Man couldn't start the install. Wait a minute, then try again.");
+    expect(msg.getAttribute("role")).toBe("alert");
+    expect(document.body.textContent).not.toContain("launcher's key");
   });
 
   it("names the download cause plainly and says when Boss Man gave up", async () => {

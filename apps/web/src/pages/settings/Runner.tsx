@@ -228,21 +228,34 @@ export function nextTryWords(nextTryAt: string | undefined, nowMs = Date.now()):
 
 /** BOS-5077: runs the installer beside the runner now (no restart), used by the Settings line's Try again button. */
 function RetryClaudeButton({ companyId, onDone }: { companyId: string; onDone?: () => void }) {
-  const act = useAction();
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   return (
-    <button
-      type="button"
-      className="btn primary"
-      data-testid="claude-pack-retry"
-      onClick={() =>
-        act.run(async () => {
-          await api(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" });
-          onDone?.();
-        })
-      }
-    >
-      Try again
-    </button>
+    <span className="claude-pack-retry">
+      <button
+        type="button"
+        className="btn primary"
+        data-testid="claude-pack-retry"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setNote(null);
+          setError(null);
+          void api<{ ok: boolean }>(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" })
+            .then((r) => {
+              if (!r.ok) setNote("That didn't work.");
+              onDone?.();
+            })
+            .catch(() => setError("Boss Man couldn't start the install. Wait a minute, then try again."))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {busy ? "Trying…" : "Try again"}
+      </button>
+      {note && <span role="status" className="muted">{note}</span>}
+      {error && <span role="alert">{error}</span>}
+    </span>
   );
 }
 
