@@ -259,7 +259,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     // label names this ("waits on BOS-10 (approved, waiting to merge)"), so it is explained like the other review words.
     id: "approved-waiting-to-merge",
     term: "Approved, waiting to merge",
-    meaning: "The reviewers passed the work and it is on its way into the code, or held until something it waits on goes in first. Either way it merges by itself and needs nothing from you.",
+    meaning: "Every reviewer approved the work. Boss Man merges it by itself when its turn comes, or when whatever it is held for is finished.",
     pattern: /\bapproved,? waiting to merge\b/i,
   },
   {

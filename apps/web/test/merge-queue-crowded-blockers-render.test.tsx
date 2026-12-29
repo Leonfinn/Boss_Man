@@ -63,8 +63,8 @@ describe.skipIf(!browser)("Merge queue crowded blocker section (BOS-3715)", () =
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.text).toContain("Finished work waiting on one ticket");
-        expect(got.text).toContain("3 finished tickets wait on this one (APP-42, APP-43 and APP-44). It is in progress with Bartholomew Featherstonehaugh.");
-        expect(got.text).toContain("4 finished tickets wait on this one (APP-45, APP-46, APP-47 and APP-48). It is blocked, with nobody assigned.");
+        expect(got.text).toContain("3 finished tickets wait on this one (APP-42, APP-43 and APP-44). It is in progress. Assigned to Bartholomew Featherstonehaugh.");
+        expect(got.text).toContain("4 finished tickets wait on this one (APP-45, APP-46, APP-47 and APP-48). It is blocked. Nobody is assigned.");
         expect(got.tags).toEqual(["urgent"]);
         expect(got.rowTexts[0]).toContain("urgent");
         expect(got.rowTexts[1]).not.toContain("urgent");
@@ -97,12 +97,12 @@ describe("CrowdedBlockers stage words (BOS-3711)", () => {
     const owner = renderToStaticMarkup(
       <CrowdedBlockers rows={[{ ...rows[0]!, state: "blocked", reviewStage: null, waitingOnOwner: true }]} />,
     );
-    expect(owner).toContain("It is waiting for you with Bartholomew Featherstonehaugh.");
+    expect(owner).toContain("It is waiting for you. Assigned to Bartholomew Featherstonehaugh.");
     expect(owner).not.toContain("It is blocked");
     const merging = renderToStaticMarkup(
       <CrowdedBlockers rows={[{ ...rows[0]!, state: "review", reviewStage: "merging", waitingOnOwner: false }]} />,
     );
-    expect(merging).toContain("It is approved, waiting to merge with Bartholomew Featherstonehaugh.");
+    expect(merging).toContain("It is approved, waiting to merge. Assigned to Bartholomew Featherstonehaugh.");
   });
 });
 

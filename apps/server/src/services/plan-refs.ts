@@ -11,7 +11,7 @@
 //     the plans that name it, so the CEO is told once to rewrite or clear them.
 // planRefs() is written so card questions and owner-visible state notes can call it later; that is not part of this ticket.
 import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { settledFactRefusal, stateWords } from "@boss-man/shared";
+import { settledFactRefusal, stateWordsInSentence } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, milestones, objectives, tickets } from "../db/schema.js";
 import { CARD_REF } from "./owner-todo.js";
@@ -98,7 +98,7 @@ export async function planLiveNote(db: Db, companyId: string, text: string | nul
   const live = await ticketsNamed(db, companyId, prefix, refs.tickets);
   const parts: string[] = [];
   for (const c of closed) parts.push(`Out of date: card ${c.id.slice(0, 8)} closed ${dayOf(c.closedAt)}.`);
-  if (live.length) parts.push(`Now: ${live.sort((a, b) => a.number - b.number).map((t) => `${t.ref} ${stateWords(t.state).toLowerCase()}`).join(", ")}.`);
+  if (live.length) parts.push(`Now: ${live.sort((a, b) => a.number - b.number).map((t) => `${t.ref} ${stateWordsInSentence(t.state)}`).join(", ")}.`);
   return parts.length ? ` (${parts.join(" ")})` : "";
 }
 

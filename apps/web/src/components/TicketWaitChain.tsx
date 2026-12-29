@@ -11,23 +11,23 @@ function stateWord(l: WaitChainLink): string {
   return l.state === "signed_off" ? "signed off" : stateWords(l.state);
 }
 
-/** How a link reads in one line: "BOS-12 Build the card (in review, with X)". */
+/** How a link reads in one line: "BOS-12 Build the card (in review, assigned to X)". */
 export function linkWords(l: WaitChainLink): string {
   if (l.kind === "decision") return `${refOf(l)} ${l.title} (${stateWord(l)})`;
   const state = stateWord(l);
-  const who = l.assignee ? `, with ${l.assignee}` : "";
+  const who = l.assignee ? `, assigned to ${l.assignee}` : "";
   return `${refOf(l)} ${l.title} (${state}${who})`;
 }
 
 function stateAndWho(l: WaitChainLink): string {
   const state = stateWord(l);
   if (l.kind === "decision") return state;
-  const who = l.assignee ? ` with ${l.assignee}` : ", with nobody assigned";
+  const who = l.assignee ? `, assigned to ${l.assignee}` : ", nobody assigned";
   return `${state}${who}`;
 }
 
 /**
- * BOS-3715: what an approval did when the work is still held: "approved; merges after BOS-n, which is in review with X".
+ * BOS-3715: what an approval did when the work is still held: "approved; merges after BOS-n (in review, assigned to X)".
  * It names the direct blocker(s) first, then says where the list ends when the wait runs deeper than that.
  */
 export function approvalResultWords(links: WaitChainLink[]): string {
@@ -35,10 +35,7 @@ export function approvalResultWords(links: WaitChainLink[]): string {
   const direct = open.filter((l) => l.depth === 1);
   const named = direct.length ? direct : open.slice(0, 1);
   if (!named.length) return "approved; there is nothing left to wait on";
-  const directWords =
-    named.length === 1
-      ? `merges after ${refOf(named[0]!)}, which is ${stateAndWho(named[0]!)}`
-      : `merges after ${named.map((l) => `${refOf(l)}, which is ${stateAndWho(l)}`).join(" and ")}`;
+  const directWords = `merges after ${named.map((l) => `${refOf(l)} (${stateAndWho(l)})`).join(" and ")}`;
   const deepest = Math.max(...open.map((l) => l.depth));
   if (deepest > 1) {
     const ends = open.filter((l) => l.depth === deepest);

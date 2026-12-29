@@ -76,6 +76,14 @@ export function stateWords(systemState: string, outcome?: string | null): string
   return known[systemState] ?? systemState;
 }
 
+/**
+ * The owner's words for a stored state inside a sentence: "in the backlog", "in progress", "ready", "blocked".
+ * Backlog takes "in the ..." because that is how it reads mid-sentence ("the ticket is now in the backlog").
+ */
+export function stateWordsInSentence(systemState: string, outcome?: string | null): string {
+  return systemState === "backlog" ? "in the backlog" : stateWords(systemState, outcome).toLowerCase();
+}
+
 /** The word for a review sub-stage that already has its own stage (the base state is "review"). */
 function reviewStageWords(stage: ReviewStage): string {
   switch (stage) {

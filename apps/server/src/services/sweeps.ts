@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, boardLane, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, stateWords, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
+import { ageWords, boardLane, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, stateWords, stateWordsInSentence, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { attributeLegacyHoldLinks, releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
@@ -1772,7 +1772,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         duty: true,
         ticketId: ticket.id,
         about: ticket.assigneeAgentId ? [ticket.assigneeAgentId] : [],
-        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${stateWords(ticket.systemState).toLowerCase()}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
+        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${stateWordsInSentence(ticket.systemState)}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
         options: [REASSIGN, "Got it"],
         recommended: "Got it",
         dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,

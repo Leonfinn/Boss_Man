@@ -92,7 +92,7 @@ describe("BOS-3715 wait chain words follow open links (round 5)", () => {
       link({ id: "c", ref: "APP-53", state: "done", assignee: "Dana", open: false, depth: 2 }),
     ];
     const words = approvalResultWords(links);
-    expect(words).toBe("approved; merges after APP-50, which is in progress with Bella");
+    expect(words).toBe("approved; merges after APP-50 (in progress, assigned to Bella)");
     expect(words).not.toContain("APP-53");
     const html = renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links, chainEnds: true }} approved={true} />);
     expect(html).toContain("APP-53");
@@ -100,19 +100,19 @@ describe("BOS-3715 wait chain words follow open links (round 5)", () => {
   });
 
   it("a finished ticket still saying review reads merged", () => {
-    expect(linkWords(link({ id: "c", ref: "APP-51", state: "review", assignee: "Carl", open: false, depth: 2 }))).toContain("(merged, with Carl)");
+    expect(linkWords(link({ id: "c", ref: "APP-51", state: "review", assignee: "Carl", open: false, depth: 2 }))).toContain("(merged, assigned to Carl)");
   });
 
   it("an owner-waiting blocker reads waiting for you, not blocked (BOS-3711)", () => {
     const b = link({ id: "b", ref: "APP-50", state: "blocked", waitingOnOwner: true, reviewStage: null, assignee: "Bella", depth: 1 });
-    expect(linkWords(b)).toContain("(waiting for you, with Bella)");
+    expect(linkWords(b)).toContain("(waiting for you, assigned to Bella)");
     expect(linkWords(b)).not.toContain("blocked");
-    expect(approvalResultWords([b])).toBe("approved; merges after APP-50, which is waiting for you with Bella");
+    expect(approvalResultWords([b])).toBe("approved; merges after APP-50 (waiting for you, assigned to Bella)");
   });
 
   it("a passed review blocker reads approved, waiting to merge from its lane facts (BOS-3711)", () => {
     const b = link({ id: "b", ref: "APP-50", state: "review", reviewStage: "merging", waitingOnOwner: false, assignee: "Bella", depth: 1 });
-    expect(linkWords(b)).toContain("(approved, waiting to merge, with Bella)");
+    expect(linkWords(b)).toContain("(approved, waiting to merge, assigned to Bella)");
   });
 
   it("a chain whose only deeper link is finished does not show the chain on a held ticket", () => {
@@ -132,10 +132,10 @@ describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () =
         await p.setContent(heldHtml, { waitUntil: "load" });
         const got = await p.evaluate(read);
         expect(got.text).toContain("What it is waiting on, to the end");
-        expect(got.text).toContain("APP-50 Plan the export job so it survives a restart mid-run (in progress, with Bartholomew Featherstonehaugh)");
-        expect(got.text).toContain("APP-51 Decide the storage layout (in review, with Carl)");
+        expect(got.text).toContain("APP-50 Plan the export job so it survives a restart mid-run (in progress, assigned to Bartholomew Featherstonehaugh)");
+        expect(got.text).toContain("APP-51 Decide the storage layout (in review, assigned to Carl)");
         expect(got.text).toContain("APP-52 Agree the data retention rule (blocked)");
-        expect(got.text).toContain("APP-53 Approve the retention rule (ready, with Dana)");
+        expect(got.text).toContain("APP-53 Approve the retention rule (ready, assigned to Dana)");
         // Every link is a real, visible link to its own ticket page.
         expect(got.links.map((l) => l.href)).toEqual(["#/tickets/b", "#/tickets/c", "#/tickets/d", "#/tickets/e"]);
         expect(got.links.every((l) => l.visible)).toBe(true);
@@ -154,8 +154,8 @@ describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () =
         await p.setContent(approvedHtml, { waitUntil: "load" });
         const got = await p.evaluate(read);
         expect(got.text).toContain("This approval did not put the work live");
-        expect(got.text).toContain("approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh");
-        expect(got.text).toContain("the list ends at APP-53 (ready with Dana)");
+        expect(got.text).toContain("approved; merges after APP-50 (in progress, assigned to Bartholomew Featherstonehaugh)");
+        expect(got.text).toContain("the list ends at APP-53 (ready, assigned to Dana)");
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(await p.evaluate(contentEdgeProblems, { boxSelector: '[data-ticket-wait-chain="true"]' })).toEqual([]);
       } finally {

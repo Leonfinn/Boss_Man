@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STAGE_STATES, stateWords, ticketStage } from "../src/stage-words.js";
+import { STAGE_STATES, stateWords, stateWordsInSentence, ticketStage } from "../src/stage-words.js";
 import { SYSTEM_STATES } from "../src/board.js";
 
 describe("stateWords: the one base word for a stored state (BOS-3711)", () => {
@@ -21,6 +21,14 @@ describe("stateWords: the one base word for a stored state (BOS-3711)", () => {
 
   it("STAGE_STATES is the same seven as the board, so a new state cannot slip past", () => {
     expect([...STAGE_STATES]).toEqual([...SYSTEM_STATES]);
+  });
+
+  it("reads mid-sentence with 'in the backlog', and lowercase otherwise", () => {
+    expect(stateWordsInSentence("backlog")).toBe("in the backlog");
+    expect(stateWordsInSentence("in_progress")).toBe("in progress");
+    expect(stateWordsInSentence("blocked")).toBe("blocked");
+    expect(stateWordsInSentence("review")).toBe("in review");
+    expect(stateWordsInSentence("done", "cancelled")).toBe("cancelled");
   });
 });
 

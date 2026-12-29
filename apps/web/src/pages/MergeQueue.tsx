@@ -55,8 +55,8 @@ export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
             </div>
             <p className="mq-line">
               {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}
-              {boardLane({ systemState: r.state, reviewStage: r.reviewStage ?? null, waitingOnOwner: r.waitingOnOwner ?? null }).words || stateWords(r.state)}
-              {r.assignee ? ` with ${r.assignee}` : ", with nobody assigned"}.
+              {boardLane({ systemState: r.state, reviewStage: r.reviewStage ?? null, waitingOnOwner: r.waitingOnOwner ?? null }).words || stateWords(r.state).toLowerCase()}.{" "}
+              {r.assignee ? `Assigned to ${r.assignee}.` : "Nobody is assigned."}
             </p>
           </article>
         ))}

@@ -4,10 +4,10 @@ import { STAGE_STATES } from "../src/stage-words.js";
 import { SYSTEM_STATES } from "../src/board.js";
 import { APPS, REPO, SCAN_TEST_MS, SHARED, sourcesUnder } from "./owner-text-scan.js";
 
-// BOS-3711: the guard for the one stage-to-words function (packages/shared/src/stage-words.ts). Ten separate tables turned
-// a stored state into the owner's words ("Review" here, "In review" there), so a ticket read differently on different
-// screens. ticketStage()/stateWords() are now the one source, and this guard fails a branch that adds a new table or
-// prints the raw stored state.
+// BOS-3711: the guard for the one stage-to-words function (packages/shared/src/stage-words.ts). It scans apps/web/src,
+// apps/server/src and packages/shared/src at test time. Ten separate tables turned a stored state into the owner's words
+// ("Review" here, "In review" there), so a ticket read differently on different screens. ticketStage()/stateWords() are
+// now the one source, and this guard fails a branch that adds a new table or prints the raw stored state.
 //
 // What counts as a mapping outside stage-words.ts:
 // 1. an object literal inside which two or more of the seven stored states are keys mapped to a quoted WORD, capitalised
