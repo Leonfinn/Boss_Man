@@ -3,11 +3,12 @@
 // names (a clean filter, an fsmonitor) is held to the clone if it runs (BOS-332's config guard now
 // removes the known ones first, fenced or not); and an agent fenced in a clone can't write the shared repo at all. Needs Landlock.
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { fencedCommand, fenceProfile, levelFor, probeLandlock, repoGrant } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { branchFor, Workspaces } from "../src/workspace.js";
 
 const live = levelFor(probeLandlock().abi).level !== "unavailable";
@@ -101,7 +102,7 @@ describe.skipIf(!live)("the runner's git in a clone, fenced (BOS-323)", () => {
     git(dir, "--git-dir", evilGit, "config", "filter.planted.clean", `sh -c 'touch ${outside}/filter; cat'`);
     writeFileSync(path.join(evilGit, "info", "attributes"), "* filter=planted\n");
     writeFileSync(path.join(dir, "left.txt"), "uncommitted\n");
-    rmSync(path.join(dir, ".git"), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await retryRemoveFolder(path.join(dir, ".git"));
     writeFileSync(path.join(dir, ".git"), `gitdir: ${evilGit}\n`);
     await ws.checkpoint(spec, "after a turn").catch(() => undefined);
     await ws.diff(spec).catch(() => undefined);

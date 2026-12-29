@@ -39,7 +39,7 @@ echo "browser-check tests passed"
 
 # Demo with the real browser (skipped without one or node): a clipboard-dependent control sees the clipboard
 # API on localhost but not on the runner's own address, which is why checks must not run on localhost.
-chrome=$(command -v chromium chromium-browser google-chrome 2>/dev/null | head -n 1 || true)
+chrome=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
 if [ -n "$chrome" ] && command -v node >/dev/null && addr=$("$here/browser-check.sh" --print-url --port 1 2>/dev/null); then
   node -e '
     const s = require("http").createServer((q, r) => r.end("<script>document.title = String(typeof navigator.clipboard)</script>"));

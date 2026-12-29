@@ -29,13 +29,13 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceBranchState, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
 import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
 import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
-import { clearUnsafeGitConfig, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
+import { clearUnsafeGitConfig, copyNeedsNoMend, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { asLeft, onDisk, readSetAside, same, writeSetAside, type SetAside } from "./set-aside.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
@@ -788,6 +788,22 @@ export class Workspaces {
   private async mendCopy(repo: string, dir: string) {
     const gitDir = path.join(dir, ".git");
     if (this.fenceCloneGit) {
+      // BOS-5025: a healthy copy needs no cleanup child (two per review prep at ~340 ms each on the CI runner). Read-only check
+      // first, then the guard; anything unusual falls through to the fenced child as before.
+      if (copyNeedsNoMend(dir)) {
+        const guardOk = await this.configGuard.check(path.join(gitDir, "config"), dir).then(
+          () => true,
+          () => false,
+        );
+        if (guardOk) {
+          const index = lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false });
+          if (!index) return;
+          if (index.isFile()) {
+            await this.ensureIndexReadable(repo, dir);
+            return;
+          }
+        }
+      }
       const mended = await runFencedCleanup<MendCopyResult>({
         roots: [dir],
         op: { kind: "mendCopy", dir, pathEnv: this.baseEnv.PATH },
@@ -805,15 +821,7 @@ export class Workspaces {
         console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
         await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
       } else if (mended.indexIsFile) {
-        const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
-          () => "",
-          (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
-        );
-        if (/index file|bad signature|bad index/i.test(err)) {
-          await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
-          console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
-          await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
-        }
+        await this.ensureIndexReadable(repo, dir);
       }
       return;
     }
@@ -821,6 +829,18 @@ export class Workspaces {
     openCopy(dir);
     await this.mendConfig(repo, dir, gitDir);
     await this.mendIndex(repo, dir, gitDir);
+  }
+
+  /** Replaces a copy's index with one made from its last commit when git can't read it (BOS-4417). */
+  private async ensureIndexReadable(repo: string, dir: string) {
+    const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
+      () => "",
+      (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
+    );
+    if (!/index file|bad signature|bad index/i.test(err)) return;
+    await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
+    console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
+    await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
   }
 
   /** The copy's index entries as [tag, path]: `H` is an ordinary one, `S` one git doesn't look for on disk (skip-worktree). */
@@ -1182,6 +1202,47 @@ export class Workspaces {
     return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
       throw new Error(none);
     });
+  }
+
+  /**
+   * BOS-3681: the ticket's branch head against the freshly fetched default branch. Read without reopening, syncing
+   * or diffing the ticket's copy, so a released copy stays released and its saved patch file is left alone. A fetch
+   * or comparison that fails comes back as `staleBase`, never as "no later commits". A squash or rebase merge counts
+   * as merged when merging the head into the default branch would change nothing.
+   */
+  async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
+    const repo = this.repoDir(spec.projectId);
+    const head = await this.head(spec);
+    const dir = this.ticketDir(spec.ticketId);
+    // A clone copy carries commits of its own that the shared repo may not have yet: compare from inside it.
+    const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+    let step = "fetching origin";
+    try {
+      const tip = await this.withRepoLock(spec.projectId, async () => {
+        await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
+        step = `reading origin/${baseRef}`;
+        return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+      });
+      step = `comparing head with origin/${baseRef}`;
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code === 0) return { head, inDefaultBranch: true, commits: [] };
+      // BOS-3681: a hand squash or rebase merge leaves the branch head outside the default branch even though its work
+      // is already in it. Merging the head into the default branch would change nothing when the merge's tree is the
+      // default branch's own tree. A clash stays "later" (an accepted limit).
+      step = `checking whether merging ${head} into origin/${baseRef} changes anything`;
+      const tried = await this.gitCode(["merge-tree", "--write-tree", "--no-messages", tip, head], opts);
+      if (tried.code === 0) {
+        const mergedTree = (tried.stdout.split("\n")[0] ?? "").trim();
+        const baseTree = await this.git(["rev-parse", `${tip}^{tree}`], opts);
+        if (mergedTree && mergedTree === baseTree) return { head, inDefaultBranch: true, commits: [] };
+      } else if (tried.code !== 1) {
+        return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: git merge-tree failed (exit ${tried.code}): ${firstLine(tried.stderr)}`.slice(0, 300) };
+      }
+      const log = await this.git(["log", "--format=%H%x09%s", `${tip}..${head}`], opts);
+      const commits = log ? log.split("\n").map((l) => ({ sha: l.slice(0, 40), subject: l.slice(41) })) : [];
+      return { head, inDefaultBranch: false, commits };
+    } catch (err) {
+      return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: ${firstLine(err)}`.slice(0, 300) };
+    }
   }
 
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {
@@ -2769,9 +2830,9 @@ export class Workspaces {
    * Whether the ticket's branch still merges into the target (BOS-426): the same merge-tree try as a
    * merge, but nothing is built or pushed. A clone's branch is synced first (BOS-832), so it reads the
    * ticket's real head, not a stale one. A branch that is gone here, or a failed git call, throws:
-   * the caller must not read "couldn't tell" as "clean".
+   * the caller must not read "couldn't tell" as "clean". `why`: the renumber step's reason, when it looked and refused (BOS-4982).
    */
-  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[] }> {
+  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[]; why?: string }> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
@@ -2781,7 +2842,7 @@ export class Workspaces {
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       const tried = await this.tryMerge(repo, `refs/heads/${branchFor(spec.ticketId)}`, target, auth);
-      return tried.status === "conflicts" ? { clashes: true, files: tried.files } : { clashes: false, files: [] };
+      return tried.status === "conflicts" ? { clashes: true, files: tried.files, ...(tried.why ? { why: tried.why } : {}) } : { clashes: false, files: [] };
     });
   }
 

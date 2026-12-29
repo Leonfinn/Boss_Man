@@ -547,6 +547,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         overLimit: true,
         assigneeAgentId: ceo?.id ?? null,
         createdByAgentId: null,
+        createdBySystem: true,
       });
       await tellCeo(made, "flaky test on GitHub", `${line} Boss Man opened "${made.title}" for it. Assign it to whoever should fix the test.`).catch(() => undefined);
     }

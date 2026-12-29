@@ -1,11 +1,12 @@
 // BOS-4700: the check of a merge that lands through a pull request ran in the ticket's own copy, unfenced. The agent
 // writes that copy, git-ignored folders included, and nothing git-ignored shows in the diff a reviewer reads.
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
@@ -22,8 +23,8 @@ const tmp = (prefix: string, base = tmpdir()) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); // git's detached maintenance can still be writing
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d); // git's detached maintenance can still be writing
 });
 
 /** An install that keeps what is already there, as pnpm does for an up-to-date node_modules, then the tool it installed. */

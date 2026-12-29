@@ -1,14 +1,16 @@
 // BOS-4417 (security round 3): verifies fenced OpenCode DB clean-up, fenced set-aside, cross-root isolation between
 // home and working copy, and fail-closed behaviour when the fenced clean-up child cannot start on a fenced runner.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
-import { levelFor, probeLandlock, runnerFence } from "../src/fence.js";
+import { fencedCommand, levelFor, probeLandlock, runnerFence } from "../src/fence.js";
+import { cleanupFenceRules } from "../src/fenced-cleanup.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 
 const failFence = vi.hoisted(() => ({ on: false }));
 vi.mock("../src/fence.js", async (original) => {
@@ -44,9 +46,9 @@ beforeEach(() => {
   failFence.on = false;
 });
 
-afterEach(() => {
+afterEach(async () => {
   failFence.on = false;
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 function makePlantedOpencodeDb(file: string) {
@@ -253,4 +255,43 @@ describe.skipIf(level === "unavailable")("fenced run-start clean-up isolation an
     const miss = loader.resolve("node:fs", { parentURL }, (s) => ({ url: s }));
     expect(miss).toEqual({ url: "node:fs" });
   });
+
+  // BOS-5044: reproduces CI's exact failure on ubuntu-latest, where `actions/checkout@v7` adds an `includeIf.gitdir`
+  // entry to the checkout's `.git/config` pointing to a credentials file in `$RUNNER_TEMP`. Inside the Landlock-fenced
+  // clean-up child (`APP_ROOT` read-only, `$RUNNER_TEMP` denied), `git config --file` used to discover the ambient repo
+  // from cwd, hit EACCES on the included credentials file via `check_pager_config`, and delete the ticket copy's config.
+  it("fenced resetCwd preserves git remotes when the child's cwd is a read-only repo with an includeIf outside the fence (BOS-5044)", () => {
+    const root = temp();
+    const ambient = path.join(root, "ambient-checkout");
+    const sub = path.join(ambient, "apps", "runner");
+    mkdirSync(sub, { recursive: true });
+    git(ambient, "init", "-q", "-b", "main");
+    const outsideCreds = path.join(root, "runner-temp", "git-credentials-test.config");
+    mkdirSync(path.dirname(outsideCreds), { recursive: true });
+    writeFileSync(outsideCreds, '[http "https://example.com/"]\n\tsslVerify = true\n');
+    git(ambient, "config", `includeIf.gitdir:${path.join(ambient, ".git")}.path`, outsideCreds);
+
+    const copy = path.join(root, "ticket-copy");
+    mkdirSync(copy, { recursive: true });
+    git(copy, "init", "-q", "-b", "main");
+    git(copy, "remote", "add", "origin", "https://example.com/project.git");
+    git(copy, "remote", "add", "shared", path.join(root, "shared.git"));
+    const remotesBefore = git(copy, "remote", "-v");
+
+    const baseRules = cleanupFenceRules([copy]);
+    const rules = { ...baseRules, ro: [...baseRules.ro, ambient] };
+    const loader = path.resolve(import.meta.dirname, "../src/fenced-cleanup-loader.mjs");
+    const main = path.resolve(import.meta.dirname, "../src/fenced-cleanup-main.ts");
+    const cmd = fencedCommand(rules, process.execPath, ["--no-warnings", "--experimental-transform-types", "--import", loader, main]);
+    const res = spawnSync(cmd.bin, cmd.args, {
+      cwd: sub,
+      env: { PATH: process.env.PATH },
+      input: `${JSON.stringify({ op: { kind: "resetCwd", cwd: copy, hasReviewed: false, pathEnv: process.env.PATH } })}\n`,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(existsSync(path.join(copy, ".git", "config"))).toBe(true);
+    expect(git(copy, "remote", "-v")).toBe(remotesBefore);
+  }, 30_000);
 });

@@ -113,12 +113,16 @@ If you saved a token or key at the connect step, this step is already done, and 
 
 A task is one piece of work for an agent. For how to write a good one, with examples, see [Tasks and the board](/guides/tasks-and-the-board). To see how tasks differ from features, see [Features, tasks and sub-tasks](/guides/how-boss-man-works#features-tasks-and-sub-tasks).
 
-Type a **Title** and, under **Description**, say what you want back. For example:
+Type a **Title** and, under **Description**, say what you want back. The task goes on the Board, in the project named at the top of the step. For example:
 
 - Documents: "Compare the three biggest garden centres near us and write a one-page summary".
 - Code: "Read the repo and propose a roadmap".
 
-Tick **Give it to** your CEO **now (it starts straight away)**. The box shows your CEO's name, which is "CEO" unless you changed it. Choose **Add the task to** your project.
+Tick **Give it to the CEO now**. If you renamed your CEO, the box shows that name. They start within a minute or so, if they are free. If something is stopping them, the words beside the box say so instead. If you leave the box unticked, the task waits on the Board until you give it to someone.
+
+Choose **Add this task**, then **Next: Before you go**. If you don't want a first task yet, leave the form empty and choose **Skip for now**.
+
+In older releases the button is called **Add the task to**, followed by your project's name. Press it before **Next**, or the task isn't added.
 
 The last step, **Before you go**, lists what is ready and what still stops agents starting, with **Fix this** beside each gap. Choose **Leave setup for now** to close the wizard.
 
@@ -193,6 +197,25 @@ You don't need the setup wizard for a second company.
 5. Under **Approve your starter team**, untick anyone you don't want and choose **Hire the starter team**. Then choose **Continue to create your first project**.
 
 To leave a step for now, choose **Skip for now** or **Do this later**. Either one closes the first screen and takes you to the project step. You can still pick the purpose in **Settings → Company → Purpose and toggles**.
+
+## Delete a company
+
+This needs Boss Man 0.1.0-beta.8 or newer.
+
+There is no undo, except restoring a [database backup](/guides/updates-and-backups#where-backups-are-kept). Any work the company is doing is stopped and lost.
+
+1. Switch to another company. You can't delete the one you are in, or your only one.
+2. Open **Settings**. In the **Company** group, choose **Delete a company**.
+3. Under **Company to delete**, choose the company. The page lists what goes and what stays.
+4. Type the company's name exactly as shown, then press the **Delete** button with its name on.
+
+If the company has work open with another of your companies, close that work first.
+
+**What goes, for good:** its tasks, wiki pages, runs, agents, projects and settings, its runner, and its folder on the server.
+
+**What stays:** your other companies, shared funding sources and secrets, database backups you already have, and its GitHub repositories. The deleted company can no longer use the secrets, but the secrets themselves are kept. Money it has already spent still counts towards the limits on a shared account.
+
+It can take a few minutes, and you can leave the page. If the delete stops partway, the company stays paused and Boss Man tries again by itself every few minutes. The page then also offers **Try again** and **Keep this company**. If its runner was already removed when you keep the company, it gets a new one with empty folders.
 
 ## If nothing starts
 
