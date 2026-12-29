@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -53,6 +53,7 @@ describe("setup", () => {
   it("gives a kept key its owner again when an earlier run died between the link and the chown", () => {
     const dir = tmp();
     const dbDir = tmp();
+    writeFileSync(path.join(dir, "master.key"), "mine\n", { mode: 0o400 });
     writeFileSync(path.join(dbDir, "db_password"), "mine\n", { mode: 0o440 });
     const owner: string[] = [];
     runSetup(dir, dbDir, (f, uid, gid) => owner.push(`${path.basename(f)} ${uid}:${gid}`));
@@ -64,6 +65,17 @@ describe("setup", () => {
     writeFileSync(path.join(dir, "master.key"), "mine\n");
     expect(runSetup(dir, tmp(), () => {})).toEqual({ created: ["db_password", "setup.code"], kept: ["master.key"] });
     expect(readFileSync(path.join(dir, "master.key"), "utf8")).toBe("mine\n");
+  });
+  it("stops, and makes no new master key, when the database password is there but the key is lost", () => {
+    for (const leftBehind of [null, ""]) {
+      const dir = tmp();
+      const dbDir = tmp();
+      writeFileSync(path.join(dbDir, "db_password"), "mine\n");
+      if (leftBehind !== null) writeFileSync(path.join(dir, "master.key"), leftBehind);
+      expect(() => runSetup(dir, dbDir, () => {})).toThrow(/made no new key.*lost its master key.*Put your saved master\.key back/);
+      expect(existsSync(path.join(dir, "master.key")) ? readFileSync(path.join(dir, "master.key"), "utf8") : null).toBe(leftBehind);
+      expect(readFileSync(path.join(dbDir, "db_password"), "utf8")).toBe("mine\n");
+    }
   });
   it("makes again a key file left empty by a crashed run, and clears a stray temp file", () => {
     const dir = tmp();
@@ -134,6 +146,28 @@ describe("updater key", () => {
     expect(prepareUpdaterKey(d, () => {})).toBe(false);
     expect(readFileSync(path.join(d, "key"), "utf8")).toBe(first);
     expect(prepareUpdaterKey(path.join(d, "nope"), () => {})).toBe(false);
+  });
+
+  // BOS-5125: a TrueNAS `up -d` leaves the new volume owned by uid 1000, and setup has no DAC_OVERRIDE. A folder with no write bit
+  // stands for that here, and the fake chown opens it while setup owns it.
+  it("takes a folder it can't write in to make the key, then gives it back", () => {
+    const d = tmp();
+    const { uid, gid } = statSync(d);
+    chmodSync(d, 0o500);
+    const calls: string[] = [];
+    let taken = false;
+    const chown = (f: string, u: number, g: number) => {
+      calls.push(`${f === d ? "folder" : path.basename(f)} ${u}:${g}`);
+      if (f === d) chmodSync(d, (taken = !taken) ? 0o700 : 0o500);
+    };
+    try {
+      expect(prepareUpdaterKey(d, chown)).toBe(true);
+      expect(calls).toEqual([`folder ${process.getuid!()}:${process.getgid!()}`, "key 1000:1000", `folder ${uid}:${gid}`]);
+      expect(readFileSync(path.join(d, "key"), "utf8").trim()).toHaveLength(43);
+      expect(statSync(d).mode & 0o777).toBe(0o500);
+    } finally {
+      chmodSync(d, 0o700);
+    }
   });
 });
 

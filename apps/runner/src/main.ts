@@ -1,5 +1,6 @@
 // Runner daemon: one per company. Dials out to the Boss Man server, runs agents over ACP
 // on its commands, and journals every event until the server has it (R31).
+import "./sigusr1.js";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
@@ -17,12 +18,14 @@ import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
-import { fencedRemover, historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
-import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
+import { fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "./agent-history.js";
+import { cleanUpFenceLine } from "./remove-folder.js";
+import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, opencodeDiskReport, pruneOpencodeSessions, totalMaxBytesFrom, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
 import { Antigravity } from "./antigravity.js";
+import { ChatgptSignin } from "./chatgpt-signin.js";
 import { agyCommandCheck } from "./agy-canary.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
@@ -97,6 +100,7 @@ workspaces.cpuLanes = CpuLanes.create({ slots: Math.max(1, checkSlots), env, log
 // A merge check asked to run fenced gets a home of its own beside the agents', and the shared pnpm store.
 if (sandbox.level !== "unavailable") workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check"), pnpmStore: storeDir, tmpRoot: path.join(dataDir, "ct") };
 log(`agent fence: ${sandbox.level} (Landlock ABI ${sandbox.landlockAbi}${sandbox.errno ? `, ${sandbox.errno}` : ""}${sandbox.missing.length ? `; missing: ${sandbox.missing.join(", ")}` : ""})`);
+log(cleanUpFenceLine(sandbox.level !== "unavailable"));
 
 let connection: RunnerConnection;
 // BOS-2182: free space on the workspaces volume. Below the floor new runs and checks wait; running ones are left alone.
@@ -156,8 +160,18 @@ const antigravity = new Antigravity({
   log,
 });
 antigravity.clearRunDirs();
-const sessions = new SessionManager({
+// BOS-4885: the owner's ChatGPT sign-in, kept and renewed here only. It is given up before anything works outside the fence.
+const chatgpt = new ChatgptSignin({
+  root: path.join(dataDir, "chatgpt"),
+  fence: sandbox.level,
+  emit: (reading) => connection.emit(reading),
+  log,
+  unfencedLive: () => sessions.unfencedRunLive() || workspaces.unfencedWorkLive(),
+});
+workspaces.removeSavedLogin = () => chatgpt.removeForUnfenced();
+const sessions: SessionManager = new SessionManager({
   antigravity,
+  chatgpt,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
   emit: (event) => connection.emit(event),
@@ -176,6 +190,7 @@ const sessions = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  protectHome: true,
   // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
   memory: {
     peekPeak: (runId) => memGuard.peekPeak(runId),
@@ -219,6 +234,7 @@ const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
 antigravity.startTimer(); // does nothing until agy was installed here once
+chatgpt.startTimer(); // says and does nothing until somebody signed in here once
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).
 // Reported with the sandbox report at start and every 5 minutes.
 // BOS-1362: the launcher connects the runner's network only after the guard loads, so the first probe waits
@@ -251,6 +267,8 @@ let lastDiskReport: Awaited<ReturnType<typeof workspaces.housekeeping>> | null =
 const folderSizes = folderMeter({ paths: folderPaths(env, workspacesRoot, dataDir) });
 // BOS-4049: per-database OpenCode sizes, session counts, oldest session ages and consecutive prune failures.
 let lastOpencodeDatabases: OpencodeDatabaseReport[] | undefined;
+// BOS-4776: whether the latest clean-up pass finished with no deferred OpenCode work (so a total still over the limit is a real warning).
+let lastOpencodeTotalSettled = false;
 const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
   const space = diskGuard.read();
   const folders = folderSizes.peek();
@@ -258,7 +276,7 @@ const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
     ...report,
     ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}),
     ...(folders ? { folders } : {}),
-    ...(lastOpencodeDatabases ? { opencodeDatabases: lastOpencodeDatabases } : {}),
+    ...opencodeDiskReport(opencodeTotalMaxBytes, lastOpencodeTotalSettled, lastOpencodeDatabases),
     holding: diskGuard.hold() !== null,
   };
 };
@@ -286,6 +304,14 @@ const pruneHistory = async () => {
   } catch (err) {
     log(`Agent history clean-up failed: ${(err as Error).message}`);
   }
+  // BOS-4102: the runner's own Claude folder too, which runs with no fence share. Only the folder the image names: a runner
+  // started by hand without CLAUDE_CONFIG_DIR would otherwise clean that person's own ~/.claude.
+  if (!env.CLAUDE_CONFIG_DIR) return;
+  try {
+    await pruneSharedHistory({ configDir: env.CLAUDE_CONFIG_DIR, keepDays: historyKeepDays, liveSessionIds: () => sessions.liveSessionIds(), log });
+  } catch (err) {
+    log(`Shared Claude history clean-up failed: ${(err as Error).message}`);
+  }
 };
 // While space is low the report is repeated every 5 minutes with fresh free-space figures (no clean-up pass again),
 // so the server can warn the owner, and sees when space comes back.
@@ -293,13 +319,15 @@ setInterval(() => {
   if (lastDiskReport && diskGuard.state() !== "ok") connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
 }, 5 * 60_000).unref();
 
-// OpenCode never deletes its old sessions (BOS-616, BOS-4049, BOS-3475): drop ones untouched for
-// BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off) and cap each database at
-// BOSSMAN_OPENCODE_MAX_DB_GB (default 10 GB, 0 = off), 50 per database per pass, then give the
+// OpenCode never deletes its old sessions (BOS-616, BOS-4049, BOS-3475, BOS-4776): drop ones untouched for
+// BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off), cap each database at
+// BOSSMAN_OPENCODE_MAX_DB_GB (default 10 GB, 0 = off), and hold all databases together under
+// BOSSMAN_OPENCODE_TOTAL_MAX_GB (default 35 GB, 0 = off), 50 per database per pass, then give the
 // space back (one VACUUM per database while no run of that database's agent is live, small steps after that).
 // Each database is backed up and checked into runner-data/opencode-prune before its first delete.
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
+const opencodeTotalMaxBytes = totalMaxBytesFrom(env.BOSSMAN_OPENCODE_TOTAL_MAX_GB, log);
 const opencodeFailures: OpencodePruneFailureState = new Map();
 const opencodeDeferrals = new Map<string, number>(); // BOS-4519: consecutive deferrals per database
 let pruning = false;
@@ -327,10 +355,11 @@ const pruneOpencode = async (deferredRetry = false) => {
     const onlyDataHomes = deferredRetry ? new Set(deferredOpencodeHomes) : undefined;
     if (!deferredRetry) deferredOpencodeHomes.clear();
     let changed = false;
-    if (opencodeKeepDays > 0 || opencodeMaxDbBytes > 0) {
+    if (opencodeKeepDays > 0 || opencodeMaxDbBytes > 0 || opencodeTotalMaxBytes > 0) {
       const r = await pruneOpencodeSessions({
         keepDays: opencodeKeepDays,
         maxDbBytes: opencodeMaxDbBytes,
+        totalMaxBytes: opencodeTotalMaxBytes,
         dataHomes,
         onlyDataHomes,
         agentsRoot,
@@ -352,9 +381,14 @@ const pruneOpencode = async (deferredRetry = false) => {
       else for (const d of r.deferredDataHomes) deferredOpencodeHomes.add(d);
       changed = r.deleted > 0 || r.converted > 0 || r.reclaimedBytes > 0;
       if (r.deleted || r.failed || r.reclaimedBytes > 0 || r.converted > 0)
-        log(`OpenCode session prune${deferredRetry ? " (deferred retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+        log(`OpenCode session prune${deferredRetry ? " (deferred retry)" : ""} (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB each / ${Math.round(opencodeTotalMaxBytes / 1024 ** 3)} GB total): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
     }
-    if (!deferredRetry || changed) {
+    // BOS-4776: settled once no OpenCode database is deferred, so the server warns about a total still over the
+    // configured limit only after a clean-up pass had its full chance (not before one ran, or while retries pend).
+    const settledNow = deferredOpencodeHomes.size === 0;
+    const settledChanged = settledNow !== lastOpencodeTotalSettled;
+    lastOpencodeTotalSettled = settledNow;
+    if (!deferredRetry || changed || settledChanged) {
       lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
       if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
     }

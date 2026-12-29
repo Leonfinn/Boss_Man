@@ -30,10 +30,16 @@ Release step: adding to this file is part of every release (Release Manager, on 
    and say in the log entry whether the site was republished. Run `scripts/publish-site.sh` (docs/18-website.md): it builds,
    deploys and sends the IndexNow notice of the changed pages in one go.
 6. The install guide's "Last tested on ..." line comes from the release's Install test, which starts when the Release
-   workflow ends and takes 10 minutes or more, so the publish in step 5 shows the previous result. Before you finish the
-   wake, check the new release (`gh release view v<version>`, or the releases page): it has an `install-result.json` file
-   once the test is done. Wait for it (schedule_check, do not poll). Then republish the site yourself from the release's
-   commit with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
+   workflow ends and takes 10 minutes or more, so the publish in step 5 shows the previous result. You do not wait for
+   it and you do not poll: Boss Man watches the public releases list every 10 minutes (BOS-4228) and, once a release has
+   an `install-result.json` file (pass or fail), wakes you once with the reason "live release" on its own ticket,
+   "Release site: publish v<version>", whether or not a deploy happened near it. That ticket's note names the commit the
+   release was made from. If the Install test is run again and replaces the file, you are woken once more. Finish the
+   step 5 wake without waiting for the result. On the "Release site" wake, first confirm the release's commit is on
+   origin/main (the note gives the command; if it is not, publish nothing and raise a CEO ticket), then
+   republish the site yourself from that commit, or from the commit the site was last published from if that is newer
+   (the newest release log entry saying the website was republished names it; an older commit would take newer pages
+   off the live site), with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
    publishes from this release's commit once its install test finishes (Boss Man), not from GitHub", and GitHub's own
    "site" job runs only where the repository variable SITE_PUBLISH_IN_GITHUB is true); check the live guide shows the
    new date, version and minutes. Where that variable is true, also read the release notes (`gh release view
@@ -41,7 +47,7 @@ Release step: adding to this file is part of every release (Release Manager, on 
    republish shows there as a "Website republish FAILED" line and a red `site` job (a workflow cannot message Boss Man);
    run `scripts/publish-site.sh` a second time yourself. If the release title ends "(install test FAILED)", also raise a ticket for the CEO with
    `create_ticket` (project Development, risk high, size 1), saying which release failed. In the log entry say what the
-   test gave (pass or fail, minutes) and whether the site was republished.
+   test gave (pass or fail, minutes), whether the site was republished and from which commit.
 7. Record the docs check, on every Monday docs-vs-code check (BOS-2667) as well as on a release wake: the Release
    workflow's docs gate (BOS-2666, scripts/release-docs-gate.sh) refuses a release whose docs check does not cover the
    commit. The check is ONE line of its own, outside this comment and above the first dated heading: the words "Docs
@@ -71,7 +77,8 @@ Release step: adding to this file is part of every release (Release Manager, on 
    scripts/release-candidate.sh newest on an up-to-date main. It prints the newest commit that can be released now (a green
    push CI run, every image published for both architectures, workflow files equal to main's), or the reason each of the
    newest commits fails; record that commit's sha, or when it prints none, fix the reason it names (no green CI run, an
-   image missing, or workflow files that differ) before recording anything. A branch that moves this line to a commit
+   image missing, or workflow files that differ) before recording anything. Since BOS-4846 a green run that skipped a test
+   job counts only when that job passed the last time it really ran on main; the reason names the job and the commit. A branch that moves this line to a commit
    these three rules turn down is refused before it can merge, so a wrong line is caught where it is written. Write the
    line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record --label
    0.1.0-beta.N <sha> writes the line (replacing the old one, never adding a second), refuses a commit Release cannot
@@ -120,11 +127,107 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
 
+## 28 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Ready-made images install: Claude Code now installs as it should, so your first task can start. In versions 0.1.0-beta.3 to beta.7 it might not install. The first task then failed, and **Settings → Server and runner → Runner** said "Claude Code isn't installed on this runner". If the page still says so once the update has finished, press **Reconnect runner**. Installs built from source were not affected.
+- Memory messages: the setup wizard's "The runner is connected" step now says in plain words how much memory there is, whether that may be too little and what could go wrong, and that you can carry on. It no longer says "Has 0 GB now". Settings → Server and runner → Limits and checks and the card about runner memory are clearer too. Where Docker can't limit memory, such as on 64-bit Raspberry Pi OS, they now say so instead of naming a limit that isn't there.
+- Settings → **Delete a company** is new: you can now delete a company you no longer want. Choose it, type its name to confirm and press **Delete**. This removes its tasks, wiki pages, runs, agents, projects and settings, its runner and its folder on the server, for good. Your other companies, shared accounts and secrets, database backups and GitHub repositories are not touched. You can't delete the company you are in, or your only one.
+- Agents: when you hire or edit an agent, a line under **Paid from** now says how the account charges: **Fixed monthly plan** or **Pay as you go**. The agent's row says the same. If you change the model or account while the agent is working, the form says the change applies from its next run.
+- Settings → Funding: each account's card now lists the agents that are set to be paid from it, with a link to each one.
+- Settings → Funding: you can now sign in to a ChatGPT plan with **Continue with ChatGPT** on the plan's card. Agents can't use the plan yet, and the card says so. This takes effect after you update the runners.
+- Ready-made images install: **Server health** now shows how much memory each part of Boss Man is using, and names any container whose log has no size limit. Only the size of the logs isn't measured there. If the reading is old, the card says when it was last read.
+- Agents that use OpenCode: the session history of all of a company's agents together now has a limit of 35 GB, as well as 10 GB for each agent. Above it, Boss Man clears the oldest sessions first. It never clears a session that is in use or was used in the last 24 hours. If the total is still over the limit, you get a card at most once a day, and nothing is stopped. This takes effect after you update the runners.
+- Disk space: the 30 GB limit on kept working files now counts all your companies on the same disk together. Before, each company had its own 30 GB. You get one card a day at most, in the company that holds the most.
+- Agents' logins: when Claude runs on an API key, the key is now kept out of the commands and hooks the agent starts. This takes effect after you update the runners.
+- Agents' permission files: at the start of each run, Boss Man now puts back or clears files that could change what an agent may do, if an earlier run left them. If an agent asks to change one, the CEO is asked first. A task can still change such a file in its project, but the change isn't used until it is merged. This takes effect after you update the runners.
+- Agents' commands: when Boss Man can't read part of a command, it now refuses it and tells the agent how to type it out in full. Before, you got a card. Commands with a risky part that Boss Man can read, such as deleting files, still follow your permission rules.
+- Cards: when you attach a picture or text file to your answer with **Attach file**, the file is now added again. It had stopped working.
+- Cards: when a card names a wiki page, it now shows the page's title as a link.
+- Go-live cards: a card no longer asks you to update runners that already have the change. If that was all it asked for, it closes by itself. If other steps are left, it shows the runner step as done.
+- Task page: a task that is held or blocked now lists everything it is waiting on, to the end. If you have approved it and it still has to wait, the page says that your approval did not put the work live, and what comes first.
+- Merge queue: when three or more finished tasks wait on the same unfinished one, Boss Man now marks that one urgent. It is shown at the top, under **Finished work waiting on one ticket**.
+- Reopened tasks: when part of a task is live and later changes on it still need merging, its go-live line now says so. This takes effect after you update the runners.
+- GitHub CI before review: when a finished task is held because GitHub refused Boss Man or couldn't be reached, the task now also gives GitHub's own reason.
+- Release window: when a release was only half made, the note above the merge queue now says clearly when the window closes.
+- Settings → Server and runner → Updates: when a runner update you queued can't start, the page now says what is holding it up, and your agents carry on working in the meantime. If a pause for an update is lifted because the update didn't start, the notice says why.
+- "Stuck task" cards: you no longer get one while the task in the way has a plan from the CEO that is still within its deadline.
+- Agents who also review: new reviews no longer keep pushing back the agent's own work. Its own work goes first once it has waited an hour, unless a review is urgent.
+- New tasks that wait on another task now stay in **Backlog** and start by themselves when that task is finished. Before, they sat in **Blocked**.
+- Installing: if the installer can't be downloaded, the install command now says that nothing was installed and to try again in a few minutes.
+
+## 27 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Setup wizard: when you choose an account that isn't Claude, the wizard now also gives the CEO a program and a model that work with that account. Before, the CEO stayed on Claude Code and the first task couldn't start. **Google AI plan** is now in the list. **ChatGPT plan** and **Ollama Cloud plan** are marked "Not available yet", because agents can't use those sign-ins yet; an API key from the same provider works.
+- "Can't start yet" banner: when only some of your agents have no account to run on, the banner now names them. If the CEO isn't one of them, it links to **Agents**, where you change their account.
+- TrueNAS: Boss Man can now be installed by pasting one file into **Install via YAML**, with no commands to type. This has not yet been confirmed on a real TrueNAS machine.
+- Ready-made images install: the updater is repaired, so the **Install** button on the Updates page has what it needs to work. An install made from 0.1.0-beta.5 or later, before this fix, needs one step by hand first, once: see "Updating when the Install button fails" in the guide Updating and backups. If an update still can't start, the page gives a clearer reason.
+- Ready-made images install: after an update, the page no longer says the previous version is ready to go back to. It says when the 15-minute watch is over, and that going back after that means restoring a backup.
+- Settings → Team and CEO: **A cheaper model for look-only wakes** is new. Some runs that Boss Man starts by itself only read what is going on and reply. You can pick a cheaper model for each kind of these, and see how many runs there were, what they cost and how many only looked. If a cheaper run does real work, the next run on that task goes back to the agent's own model. It is off until you choose a model.
+- Agents' logins: agent programs now start from protected files. This closes one way that an agent's own commands could read a login, out of the running program. If the protected copy is missing, the run doesn't start, and it tells you to press **Build and update runners**. This takes effect after you update the runners.
+- Agents' commands: the safety check now catches short scripts that hide what they read by building a name from pieces. If such a script reads the environment settings, it needs permission first. For now, a few harmless scripts may ask too.
+- Used-up accounts: when Boss Man can't tell when an account's limit resets, it now tries again after 30 minutes, then 1, 2, 4 and 8 hours, then every 12 hours. Before, it tried every 30 minutes. The card and the task say when the next try is, and **Run now** tries at once.
+- Settings → Funding, Google AI plan: each group of models now shows its own limits, and agents wait only for the limits of the group their model is in. If Boss Man can't tell which group a model is in, the agent waits for all of them. A group you haven't used says "Not used yet". Before, it could show a date in 1970.
+- Settings → Funding: a dated note now says which older OpenCode figures are too low, and the Ollama Cloud card says "at least" for the weeks they fall in.
+- Settings → Permissions → **Second opinion**: the choice for a model on your own Ollama now fills in an example network address for you to change, instead of one that could never reach your computer. The help text says which Ollama setting to change.
+- Lessons: a lesson card now asks **Where should it apply?** Tick **Every project in this company** and agents on all your projects read it, including projects you add later. Left unticked, it stays with the one project, as before. A company can keep 20 of these. There is no screen for removing one yet.
+- Reviews: an agent can no longer ask for review while some of its work isn't saved to the task's branch. If such files turn up later, the **Changes** view names them, so nobody approves work that wouldn't be merged. This takes effect after you update the runners.
+- Merge queue: a row that is waiting for a place now says why, for example "every place in the merge queue is taken".
+- **Watching**: the board and the task page now show the same end date for a check that is made after going live. When that date passes, Boss Man closes the check as not observed. If the check needs a real reading, Boss Man first reminds the agent once and gives it 12 hours.
+- Settings → Server and runner → Updates: in **Updates and held starts**, "restarted" now counts only merges whose check was running when the update came and had to start again. Before, it also counted merges that were only waiting. Earlier days are counted again the same way.
+- Projects → **Edit settings** → **GitHub CI**: the message after you change this setting now describes the change from the choice you had before. In the first company on a server, the card about a merge waiting for GitHub also offers **Only before review of CI and image changes**.
+- Release window: a scheduled release run on GitHub that skips no longer closes an open release window. The window closes when a release run really makes a release or is refused, or at the time shown.
+- Cards about other websites: before a card asks you to press something on an outside website, it must quote the words seen on that page and give the date, or ask you for a screenshot first.
+- Model changes: a card that suggests a new model for an agent now also says what its thinking level stays at.
+- Agents' tools: each agent is now offered only the tools its role can use, and a reviewer is no longer told to save work or run the author's checks.
+- Your words in chat: the line Boss Man uses to mark your messages now counts only when Boss Man itself puts it there. The same words inside a task, page or file are not treated as yours.
+- The CEO: it is asked about idle agents again when the work changes or an agent could start something new, not each time another agent goes idle.
+- Feedback portal: in a company with no Support agent, new notes now reach the CEO together, at most every 10 minutes, instead of one at a time.
+- Disk space: a finished task's scratch folder, where its agent kept test files, is now cleared after about 6 quiet hours. Before, some stayed for a week. When Boss Man clears a task's folder, the clean-up is now locked to that one folder on machines that can fence agents. The second part takes effect after you update the runners.
+
+## 26 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings → Secrets: a new key now goes only to the agents you choose. Pick **Every agent in this company** or **Only the agents I tick** when you add it. The Penpot form asks the same. An agent you hire later doesn't get a key that is limited to ticked agents until you tick it. In the setup wizard, your AI account still goes to every agent, and the wizard says so. No agent is handed the git token: Boss Man keeps it and uses it to save their work.
+- Agents → Hire: an agent on Claude Code, Codex or Antigravity that is left on the default model is now paid from a plan you have connected. Lists of accounts show only those the company can use. If there is nothing to pay from, **No account to run on yet** comes with a button that fixes it: **Choose one** or **Connect one**.
+- Settings → Funding: each account's card now has a daily check that compares the provider's own usage figure with Boss Man's count. If they don't match, the CEO is told. Where the provider gives no figure to compare, the card says so and why. This covers Claude, Synthetic and Google plans, OpenRouter and Ollama Cloud.
+- Settings → Funding: the example for your own Ollama server now uses the address of the computer it runs on, and lists the two settings it needs. Before, it used an address that agents can't reach.
+- Settings → Server and runner → Updates: **Server health** now shows how much memory each part of Boss Man is using, and names any container whose log has no size limit. This works on a ready-made images install too. Only the size of the logs isn't measured there, and the card says so.
+- Projects → **Edit settings** → **GitHub CI**: whether to wait for GitHub CI (GitHub's own automatic checks) is now set for each project, in one place. There is a new choice, **Only before review of CI and image changes**. The company-wide switch **Wait for GitHub CI before merging** is gone. Your projects keep working as they did.
+- Roadmap: when a milestone's date no longer fits, the product manager or the CEO can suggest a new one, with a reason. You get a card with **Approve** and **Keep the old date**. If you approve, Boss Man changes the date for you.
+- Projects with their own Codex or OpenCode settings: agents no longer load those settings from the project's folder, so a project can't add a tool or let one run without asking. Notes for agents in AGENTS.md are still read. Boss Man won't start an agent on a project that has its own OpenCode add-on, and the message names the file. The run says which settings were not loaded. This takes effect after you update the runners.
+- Agents' commands: code that an agent runs directly with `tsx -e` or `ts-node -e` is now read by the safety check. If it deletes files or reads the runner's environment settings, it needs permission first.
+- Stopping a merge now stops its check too, so the next task can use the merge slot and a runner update no longer waits for it.
+- Merged tasks: a task no longer shows as merging long after it has merged.
+- GitHub CI before review: if GitHub refuses the check or can't be reached, the finished task now stays in Review, marked **Held**, and carries on by itself. Before, it was sent back to its agent.
+- Failing merge checks: when a task is marked as the fix, its agent now starts on it at once, and the red banner says what is being done.
+- "Nothing merged" alert: it no longer appears while merge checks are still running.
+- "No agent can review" card: it is no longer raised when a reviewer has just asked for changes.
+- Failing background jobs: when one of Boss Man's own background jobs keeps failing, the CEO is now told first, with the reason. A few that the alerts themselves depend on still come to you.
+- Finished-task reports: a report card you haven't answered now closes by itself after 7 days, unless you asked the CEO for advice on it. You can still read it in the chat and on the task.
+- Messages between agents: a message stopped by a limit is no longer lost. The other agent gets it on its next run, and the sender is told.
+- Plan cards: a plan with its walk-through under a "Real use" heading no longer gets a warning that the walk-through is missing. A very long plan is now shortened in the middle, so you still see how it ends. The second part takes effect after you update the runners.
+- Disk space: when the agent fence is off, records of past Claude runs that nobody has touched for 14 days are now deleted. A session in use and agents' memory notes are always kept. This takes effect after you update the runners.
+- Moving Boss Man to another machine: the old copy is now left alone once it is marked as moved. Boss Man no longer restarts it or sends a false "Boss Man is down" alert about it.
+
+## 25 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Runs: the **Runs** page and each run's own page now show the most memory a run used, for example "1.2 GB agent, 3.4 GB child" on the **Runs** page. The second figure is for the programs the agent started. The two peaks can come at different moments, so do not add them up. The CSV download has both figures. A run with no memory reading shows nothing. This takes effect after you update the runners.
+- Runs: when an agent is stopped because the runner ran out of memory, the run now says so, with how much memory it had used. Boss Man starts the task again by itself, at most twice an hour. After that, or if the run was putting an update live, a card is raised. The CEO is also told which runs were working at that moment. This takes effect after you update the runners.
+- New installs: creating the owner account now needs a one-time setup code, so nobody else on your network can claim a new install first. The installer shows the code in the terminal. The code stops working once the owner account exists. An install that already has an owner is not affected.
+- Ready-made images install: the one-command installer now warns you when the address you choose is a public internet address. The install carries on.
+
 ## 24 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
 
-- Settings → Funding: on a subscription's card, **By company** now shows how much of each weekly limit each of your companies has used, in percent. When the companies' use doesn't add up to the plan's own reading, a last line shows the rest, such as use from outside Boss Man. The split between companies is an estimate, worked out from what each company's work would cost at list price. It is there for you to read and doesn't hold any work. The last 7 days' tokens are still shown below it.
+- Settings → Funding: on a subscription's card, **By company** now shows how much of each weekly limit each of your companies has used, in percent. When the companies' use doesn't add up to the plan's own reading, a last line shows the rest, such as use from outside Boss Man. The split between companies is an estimate, worked out from what each company's work would cost at list price. It holds work only if you set shares between companies. The last 7 days' tokens are still shown below it.
 - Finished work that touches the same files as approved work: Boss Man now tries the merge first, and holds a task's reviews only when the two changes really clash. The tag on the board names the other task and the file, for example "Held · clashes with FERN-12 in app.ts". Before, sharing a file was enough to be held. Tasks already held are tested again, and the ones that don't clash are released by themselves. This takes effect after you update the runners.
 - Settings → Server and runner → Updates, on a ready-made images install: when the updater replaces itself and has something to tell you, the page now shows it. An example is "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." That one goes away once the connection is back, or when you choose **Got it**. Before, that notice was never shown.
 - Agents' commands: an agent can now search its own scratch folder (where it keeps test scripts and logs) with a read-only `find` without you getting a permission card. A `find` that deletes files is still checked as before.
@@ -134,6 +237,28 @@ Remember to put an empty line after any line you add outside this comment, so th
 - GitHub, if you set up a second account for checks: when GitHub refuses to take a merge copy because that account is suspended or blocked, or its token was revoked, Boss Man now pauses GitHub's checks at once. You get one card saying what GitHub said, not one for each merge. The waiting merges start again by themselves when the pause ends: after six hours, or as soon as you give Boss Man a new token. Your own GitHub token is never used in its place.
 - Done when lines: when an agent's report repeats the wording of a line, such as "failing" where the line says "fails", Boss Man no longer reads that as a failed check.
 - Tool servers that read web pages: the example file and its guide now say that each tool server needs its own guard and its own volume, and how to fill in the start command if your old Compose file set one.
+- Chat: when you send a message while an agent is still replying, Boss Man now passes it into that reply. The chat then says "Your new message has been passed to it." Agents that use Claude Code or Codex read it at their next step. Agents that use OpenCode read it when their current turn ends. If the reply ends before the agent has read your message, a new run answers it. This does not apply to your assistant.
+- New companies: a company you create or import now starts with a run time limit of 480 minutes (8 hours). When a run reaches it, the run stops and a card asks whether to give it more time. You can change the limit in the setup wizard, under **Longest an agent may work in one go (minutes)**, or later in Settings → Team and CEO. Companies you already have keep their own setting.
+- Decisions: an alert about a task that has held up other work for a long time now goes to the CEO only. It no longer counts as waiting for you, and you get no notification about it. When you update, Boss Man closes the open alerts of this kind once. It also closes "Got it" report cards for tasks that are already done.
+- Settings → Server and runner → Updates: a new table, **Updates and held starts**, covers the last 14 days. For each day it shows the server updates, the runner updates, how long new runs were held and how many merges had to restart. It only measures, and changes nothing.
+- Settings → Server and runner → Updates: a runner update now waits for a merge that is going into main. It waits up to 5 minutes for one whose check has just passed, and up to 20 minutes for one being pushed. This applies even when you choose to update now. When the runners restart for a changed setting, the page now says why.
+- Updates, if you built Boss Man from source: when an update needs steps from you on the machine, its card now stays open after the server has updated. It shows which steps are done and which are left. It closes by itself once the machine confirms them all. If the machine cannot confirm a step, you mark it done yourself.
+- Runner disk: the working copy of a merged task is now cleared after about 6 hours with no activity. Before, it stayed for 7 days. Unsaved work is saved as a file first, and the task's branch stays. If the task starts again, Boss Man makes a new copy. The **Workspaces** size now counts shared packages once, so it can read lower than before. This takes effect after you update the runners.
+- Permission cards: you now get a card for two more kinds of JavaScript or Python typed straight into a command. One is code that hides the name of what it calls. The other is code that writes to a file when Boss Man cannot tell that the file is in the agent's own folders. Code that only reads files is not affected by the second check.
+- GitHub, if you set up a second account for checks: if GitHub still refuses that account after the six-hour pause and you have closed the card, you now get a new card. While a card is open, you do not get a second one.
+- Settings → Funding: on a card with OpenCode 1.x runs, the note about low figures now gives the dates of the runs it means. A separate note covers runs that miss only the short call that names a new session.
+- Alerts: the warning about a run that has not posted on its task now closes by itself when the agent posts or the run ends.
+- Agents that use Claude Code: with **Agent fence** on, Boss Man now deletes the records of an agent's earlier runs once nothing has touched them for 14 days. It checks every hour and skips an agent that is working. The agent's memory notes stay. Deleted records cannot be brought back, because no copy is made. To change the 14 days or turn this off, see `BOSSMAN_AGENT_HISTORY_DAYS` in `docs/29-tune-and-troubleshoot.md`. This takes effect after you update the runners.
+- Settings → Server and runner → Updates → Server health: the disk card now shows what is inside the runner's larger folders, for example "Inside: OpenCode history in agent homes 4.2 GB". It also gives the total size of your agents' own OpenCode histories, the largest one, and the space not yet given back. This takes effect after you update the runners.
+- Settings → Funding: when several companies use one Claude plan, you can now give each company a share of its weekly allowance. On the plan's card, press **Set shares** beside **Shares between companies**. A company that has used its share borrows what is spare, or its routine work waits. You can also choose to keep unused shares until the reset. Work that is already running is never stopped by this. No shares are set until you set them.
+- Decisions: Boss Man no longer sends a waiting card back for a re-check when something about its task changes, so the "Being re-checked" mark is gone. The card stays with you until it is answered, withdrawn or no longer needed.
+- Phone notifications: you can no longer approve a go-live card from the notification itself. Open the card to answer it, because it shows the security alerts that are open at that moment.
+- Decisions: a card with setup steps now also shows the notes that Boss Man adds after the steps.
+- Skills: the CEO can now ask to remove skills that nobody uses. You get one card, with **Remove them** and **Keep them**. Nothing is removed until you agree. Skills built in to Boss Man cannot be on the card. A skill given to an agent after the card was made is kept.
+- Backups, if you built Boss Man from source: old database backups are now cleared by number and by size. Boss Man keeps up to 14 of each kind, and removes older ones when all of them together pass 35 GiB. The newest of each kind always stays. Nothing is removed while the newest daily backup is missing or more than 24 hours old. With the host deployer installed, you also get an alert when backups pass the limit or grow fast.
+- Runner disk: Boss Man now warns about large files that agents keep. When one task's kept files pass 5 GiB, its agent is told on its next run. When a runner's kept files pass 30 GiB together, you get a **Got it** card that names the two biggest, at most once a day. Nothing is deleted because of its size.
+- Permission cards: you now get a card when an agent types a `sed` script that runs another program, or one Boss Man cannot read as safe. A script that `sed` reads from a file is not checked this way.
+- Roadmap: when a milestone is at risk or late, its plan now says when a card it names has closed, for example "Out of date: card … closed 3 Dec." The CEO can no longer save a plan that names a closed card.
 
 **In image 0.1.0-beta.7**
 

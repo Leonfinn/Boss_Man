@@ -28,9 +28,11 @@ needed_path() {
     docs/06-install-truenas.md | docs/15-penpot.md | docs/23-updating.md | docs/29-tune-and-troubleshoot.md) return 0 ;; # scripts/host-deployer-backup-modes.test.sh checks their manual backup and lock-down commands (BOS-4367)
     apps/site/src/guides/install-on-*.md) return 0 ;; # scripts/install-images-script.test.sh checks the Linux, Proxmox and TrueNAS guides (BOS-3691)
     apps/site/src/guides/_shared/install/*) return 0 ;; # scripts/install-images.test.sh checks their compose commands and removal steps (BOS-3067)
+    apps/site/src/guides/updates-and-backups.md) return 0 ;; # scripts/update-by-hand-guide.test.sh runs its update-by-hand block (BOS-4805)
     apps/site/scripts/build.mjs) return 0 ;; # scripts/release-pick.test.sh checks the notes match its "Built from source" box
     apps/launcher/src/launcher.ts) return 0 ;; # scripts/install-images.test.sh checks its guard-missing compose command
     CHANGELOG.md) return 0 ;; # scripts/changelog-label.test.sh reads the real changelog's label rules
+    docs/21-move-to-new-host.md | apps/server/src/services/moved-away.ts) return 0 ;; # scripts/move-guide-commands.test.sh runs the guide's commands and checks the key the server reads
   esac
   return 1
 }

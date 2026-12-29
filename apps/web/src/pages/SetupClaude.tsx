@@ -1,8 +1,8 @@
 // Set-up wizard steps (BOS-2815): "Connect" is one equal list of every way to pay for an agent, each with its
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
-import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -37,7 +37,8 @@ export async function existingConnection(company: Company): Promise<ConnectOptio
  * new or rotated key actually takes effect (not a second secret, and never a silent reuse of the old value).
  */
 export async function runConnect(o: ConnectOption & { secret: NonNullable<ConnectOption["secret"]> }, company: Company, value: string, made: Made, known: SourceBySecret): Promise<string> {
-  const grantBody = { companyId: company.id, envName: o.secret.envName };
+  // BOS-4444: the model login goes to every agent on purpose, so every agent can start in this one pass (and any agent hired later too); the step says so, and Settings → Secrets can narrow it afterwards.
+  const grantBody = { companyId: company.id, envName: o.secret.envName, everyAgent: true };
   // An already save grants this option's key: that secret is used again, and its value replaced with the new one,
   // so changing a revoked key works and no second secret is made. The `replaced` flag stops a retry rotating twice.
   if (!made.secretId) made.secretId = known[`env:${o.secret.envName}`];
@@ -66,7 +67,11 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
   const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
   if (kept) return `${stored} ${kept}`;
-  await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
+  // as that program reads this account's login.
+  if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
+    await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
+  }
   return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
 }
 
@@ -112,6 +117,7 @@ export function theCeoAccountInUse(
  * pasted here, so this is the one pick step 7 offers for a plan row instead of the full funding form.
  */
 export async function runPlan(o: ConnectOption, company: Company, made: Made): Promise<string> {
+  if (!connectAvailable(o)) return `${o.name} isn't available yet: ${o.notAvailable}`;
   if (!made.sourceId) {
     const all = await api<Array<{ id: string; kind: string; provider: string }>>("/api/funding-sources");
     const found = Array.isArray(all) ? all.find((s) => s.kind === o.kind && s.provider === o.provider)?.id : undefined;
@@ -120,9 +126,13 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
   const ceo = company.agents.find((a) => a.role === "ceo");
   const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
   if (kept) return kept;
-  if (ceo) await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
+  // as that program reads this account's login.
+  if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
+    await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
+  }
   return ceo
-    ? `${o.name} now pays for the CEO. Sign in to it on the computer the runner runs on, as the steps above say.`
+    ? `${o.name} now pays for the CEO. Sign in to it under Settings → Funding, as the steps above say.`
     : "This company has no CEO yet, so there is nothing to point at it. The funding source is ready for when there is.";
 }
 
@@ -147,19 +157,45 @@ function KeySteps({ o }: { o: ConnectOption }) {
 function CommandSteps({ o }: { o: ConnectOption }) {
   const c = o.command;
   if (!c) return null;
+  const claude = o.id === "claude-plan";
   return (
-    <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-      <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
-      <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
-      <li>
-        Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
-      </li>
-      <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
-      <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
-      <li className="muted">
-        Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
-      </li>
-    </ol>
+    <>
+      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+        {claude ? (
+          <>
+            <li>
+              Use any computer with a web browser. It doesn't have to be the one running Boss Man. Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.
+            </li>
+            <li>
+              Install Claude Code. Paste the line for your computer and press Enter. Mac or Linux: <code>{c.install.mac}</code>. Windows: <code>{c.install.windows}</code>. If it fails, see <a href={c.installUrl} target="_blank" rel="noreferrer">Claude Code's setup page</a>.
+            </li>
+            <li>Close that window, open a new terminal, type <code>{c.run}</code> and press Enter.</li>
+            <li>
+              Your browser opens. Sign in with the account that has your Claude plan, and approve access. If the browser shows you a code, paste it into the terminal window that is waiting, not into Boss Man. That code is not the setup token.
+            </li>
+            <li>The terminal then prints the setup token: a long line starting with <code>sk-ant-oat01-</code>. Copy the whole line and paste it below. It is shown once.</li>
+          </>
+        ) : (
+          <>
+            <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
+            <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
+            <li>
+              Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
+            </li>
+            <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
+            <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
+            <li className="muted">
+              Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
+            </li>
+          </>
+        )}
+      </ol>
+      {claude && (
+        <p className="muted" style={{ margin: "8px 0 0" }}>
+          These steps come from <a href={c.makeUrl} target="_blank" rel="noreferrer">Claude Code's authentication page</a>, checked {c.checked}. We haven't run the command ourselves yet, so what your terminal shows may look slightly different.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -290,6 +326,9 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
           {act.busy ? "Saving…" : "Save and connect"}
         </button>
+        <small className="muted" style={{ fontSize: 13 }}>
+          This login goes to every agent in {company.name}, so each one can start. You can limit it to named agents later under Settings → Secrets.
+        </small>
       </form>
       {act.view}
     </div>
@@ -304,13 +343,31 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
   return (
     <div role="list" aria-label="Ways to connect an agent" className="connect-list">
       {options.map((o) => {
-        const isOpen = open === o.id;
+        const available = connectAvailable(o);
+        const isOpen = open === o.id && available;
         return (
           <div key={o.id} role="listitem" className="connect-row" data-testid={`setup-connect-row-${o.id}`}>
-            <button type="button" className="connect-pick" aria-expanded={isOpen} onClick={() => onPick(o.id)}>
+            <button
+              type="button"
+              className="connect-pick"
+              aria-expanded={isOpen}
+              disabled={!available}
+              title={o.notAvailable}
+              onClick={() => {
+                if (available) onPick(o.id);
+              }}
+            >
               <span className="connect-name">{o.name}</span>
               <span className="connect-meta">
-                {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                {available ? (
+                  <>
+                    {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                  </>
+                ) : (
+                  <>
+                    {"Not available yet"} · {o.cost}
+                  </>
+                )}
               </span>
             </button>
             {isOpen && (
@@ -397,8 +454,15 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
   const status = usePoll((signal) => api<RunnerState>(`/api/companies/${company.id}/runner`, { signal }), 5_000, `setup-runner-${company.id}`);
   const act = useAction();
   const s = status.data;
+  const connected = !!s?.registered && !!s.connected;
+  // BOS-4987 review: the runner can connect without a save, so tell the wizard (and the sidebar's setup count) once it does.
+  const toldConnected = useRef(false);
+  useEffect(() => {
+    if (!connected || toldConnected.current) return;
+    toldConnected.current = true;
+    onChanged();
+  }, [connected, onChanged]);
   if (!s) return <p className="muted">Checking the runner…</p>;
-  const connected = s.registered && s.connected;
   const problems = connected ? [] : runnerProblems(s.launcher);
   const start = () =>
     void act.run(async () => {
@@ -439,7 +503,7 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
       {/* BOS-1498: what the runner is given and why ("11 GB: 6 agents at once and 1 check, on a 16 GB machine."). */}
       {s.memoryLine && (
         <p className="muted" style={{ margin: 0, fontSize: 14 }} data-testid="setup-runner-memory">
-          Memory: {s.memoryLine}
+          {s.memoryLine}
         </p>
       )}
       {!connected &&

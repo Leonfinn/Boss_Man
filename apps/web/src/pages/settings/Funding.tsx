@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, type Company, type FundingSource, type Project } from "../../api";
+import { fundingKindLabel, providerLabel } from "@boss-man/shared";
 import { usePoll } from "../../hooks";
 import { ProjectBudget } from "../ProjectBudget";
 import { Section, useAction } from "./shared";
@@ -47,7 +48,7 @@ export function FundingKeyField({
   const what =
     provider === "ollama" ? "Ollama's own balance and usage" : provider === "openrouter" ? "OpenRouter's own usage" : "Synthetic's own quota";
   return (
-    <div className="field">
+    <div className="field funding-key-field">
       <label htmlFor="fs-provider-key">
         {provider === "ollama" ? "Ollama account key" : provider === "openrouter" ? "OpenRouter account key" : "Synthetic account key"}
       </label>
@@ -97,10 +98,10 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   const remove = (s: FundingSource) => {
     if (!window.confirm(`Delete the funding source "${s.name}"? Agents using it will have no funding source until you choose one.`)) return;
     void act.run(async () => {
-      const r = await api<{ agentsUnlinked: number }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
+      const r = await api<{ agentsUnlinked: number; chatgptSignOut?: { message: string | null } }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
       sources.reload();
       onChanged?.();
-      return `Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`;
+      return [`Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`, r.chatgptSignOut?.message].filter(Boolean).join(" ");
     });
   };
   const add = (e: FormEvent) => {
@@ -135,7 +136,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
         <ul style={{ margin: 0, paddingLeft: 18 }}>
           {sources.data.map((s) => (
             <li key={s.id}>
-              {s.name} <span className="muted">· {s.kind.replace(/_/g, " ")} · {s.provider}</span>{" "}
+              {s.name} <span className="muted">· {fundingKindLabel(s.kind)} · {providerLabel(s.provider)}</span>{" "}
               <button type="button" className="btn small" aria-label={`Edit ${s.name}`} onClick={() => edit(s)}>
                 Edit
               </button>{" "}
@@ -194,7 +195,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
             </p>
             <ul style={{ margin: 0, paddingLeft: 18 }}>
               <li>Subscription + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
-              <li>Subscription + OpenAI: a ChatGPT plan, used by Codex agents.</li>
+              <li>Subscription + OpenAI: a ChatGPT plan. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets. Agents can't use this plan yet.</li>
               <li>Subscription + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
               <li>Subscription + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
               <li>API kinds: a key from that provider (Anthropic, OpenAI).</li>
@@ -211,7 +212,10 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
             <p>Claude agents only: Codex runs on OpenAI.</p>
             <p>
               OpenCode agents (pick "OpenCode" when hiring) read <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_API_KEY</code> (Ollama Cloud), <code>SYNTHETIC_API_KEY</code> (Synthetic), <code>OPENAI_API_KEY</code> and <code>ANTHROPIC_API_KEY</code> by themselves; models are named <code>provider/model</code>. A local Ollama has no key: add a credential with "Other" named <code>OPENCODE_CONFIG_CONTENT</code>, whose value is JSON such as{" "}
-              <code>{`{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"http://host.docker.internal:11434/v1"},"models":{"qwen3:8b":{"name":"Qwen3 8B"}}}}}`}</code>.
+              <code>{`{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"http://192.168.1.50:11434/v1"},"models":{"qwen3:8b":{"name":"Qwen3 8B"}}}}}`}</code>.
+            </p>
+            <p>
+              That example uses the address of the computer running Ollama on your network, not <code>host.docker.internal</code>: a runner container can't reach that name (Linux doesn't set it up, and on Docker Desktop the network guard blocks it). Make Ollama listen on all network interfaces (its <code>OLLAMA_HOST=0.0.0.0:11434</code> setting) and replace <code>192.168.1.50</code> with that computer's address. Then open the address and port for the company under Settings → Server and runner → This server → Network guard → Extra addresses for a company (here <code>192.168.1.50:11434</code>).
             </p>
           </div>
         </details>

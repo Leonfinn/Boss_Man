@@ -14,6 +14,14 @@ afterEach(() => {
 
 const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
 const view = { slots: 1, maxSlots: 8, defaultSlots: 1, runnersTooOld: [] as string[] };
+// Every other request the panel makes, each with its own shape (stubFetchByUrl fails the test on any it can't answer).
+const others = {
+  "/api/companies": [],
+  "/api/host-facts": { hostName: null, reportedAt: null, ownerFacts: [], facts: {} },
+  "/api/settings/check-workers/stats": [],
+  "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
+  "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
+};
 
 describe("Checks in Settings", () => {
   it("offers no choice of who runs the checks (BOS-1503), says what the queue does, and saves the slots with no mode", async () => {
@@ -103,33 +111,33 @@ describe("Checks in Settings", () => {
   it("BOS-1498: shows what memory the runners are given and why", async () => {
     const memoryLine = "11 GB: 6 agents at once and 1 check, on a 16 GB machine.";
     const runner = { slots: 1, memoryBytes: 11 * 1024 ** 3, reason: null, pending: 0, applying: false, runnerCount: 1 };
-    vi.stubGlobal("fetch", vi.fn(async () => json({ ...view, runner: { ...runner, memoryLine } })));
+    stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner: { ...runner, memoryLine } } });
     render(<CheckQueueSetting />);
     expect((await screen.findByTestId("runner-memory-line")).textContent).toBe(memoryLine);
     cleanup();
     // An older launcher sends no line: the panel shows the limit alone.
-    vi.stubGlobal("fetch", vi.fn(async () => json({ ...view, runner })));
+    stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner } });
     render(<CheckQueueSetting />);
     expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("11 GB memory limit");
     expect(screen.queryByTestId("runner-memory-line")).toBeNull();
+    cleanup();
+    // BOS-5070: the "a limit is a cap" note is left out when no runner has a limit.
+    stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner: { ...runner, hasMemoryLimit: true } } });
+    render(<CheckQueueSetting />);
+    expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("A limit is the most a runner can use, not memory set aside for it.");
+    cleanup();
+    stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner: { ...runner, hasMemoryLimit: false } } });
+    render(<CheckQueueSetting />);
+    expect((await screen.findByTestId("check-runner-limit")).textContent).not.toContain("A limit is the most a runner can use");
   });
 
   it("BOS-4032: a launcher that shares the machine: no single runner size, no 'not a share of it' warning, each company's size in the line", async () => {
     const memoryLine = "All runners together: 27 GB of this 39.1 GB machine; 5.9 GB kept for the server and database. Each company's runner: boss-man-co 15 GB, holidayhours 6 GB, stainbeck-homelab 6 GB.";
     const runner = { slots: 1, memoryBytes: 25 * 1024 ** 3, reason: null, pending: 0, applying: false, runnerCount: 3, shared: true, memoryLine };
-    // Every request the panel makes, each with its own shape (stubFetchByUrl fails the test on any it can't answer).
-    const others = {
-      "/api/companies": [],
-      "/api/host-facts": { hostName: null, reportedAt: null, ownerFacts: [], facts: {} },
-      "/api/settings/check-workers/stats": [],
-      "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
-      "/api/settings/wait-for-ci": { on: false },
-      "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
-    };
     stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner } });
     render(<CheckQueueSetting />);
     const line = await screen.findByTestId("check-runner-limit");
-    expect(line.textContent).toContain("each company's runner has its own memory limit");
+    expect(line.textContent).toContain("Each runner can run up to 1 check at once.");
     expect(line.textContent).not.toContain("25 GB memory limit");
     expect(line.textContent).not.toContain("Applying");
     expect(screen.getByTestId("runner-memory-line").textContent).toBe(memoryLine);

@@ -111,7 +111,7 @@ export type SelfDeployView = {
   /** A rate-limit refusal counted from its own time (BOS-953): the panel counts down to `until`, then says you can deploy now. */
   deployWait?: { until: string; target?: string } | null;
   /** BOS-1086: the owner's queued runner update and what it waits for (null when none is queued). */
-  runnerQueue?: { pressedAt: string; startsAt: string | null; why: string } | null;
+  runnerQueue?: { pressedAt: string; startsAt: string | null; why: string; /** BOS-4751: the lasting blocker, if any, even while a trial runs. */ blocked?: string | null } | null;
   /** A server deploy approved while a runner update was queued or under way: it goes by itself once the runner update is with the host. */
   heldDeploy?: { id: string; commit: string; since: string } | null;
   /** Why a queued runner update was cancelled (a rolled-back server update), until the next press. */

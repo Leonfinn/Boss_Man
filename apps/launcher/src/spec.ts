@@ -105,7 +105,9 @@ export type LauncherConfig = {
   opencodeSessionDays?: number;
   /** BOSSMAN_OPENCODE_MAX_DB_GB: per-database size cap in GB for each OpenCode session database (BOS-4049). Unset = the runner's default (10); 0 = size cap off. */
   opencodeMaxDbGb?: number;
-  /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts in agents' homes untouched this many days. Unset = the runner's default (14); 0 = never. */
+  /** BOSSMAN_OPENCODE_TOTAL_MAX_GB: combined size limit in GB across all OpenCode session databases on a runner (BOS-4776). Unset = the runner's default (35); 0 = total limit off. */
+  opencodeTotalMaxGb?: number;
+  /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts untouched this many days, in agents' homes and its own Claude folder. Unset = the runner's default (14); 0 = never. */
   agentHistoryDays?: number;
   /** BOSSMAN_CHECK_CPU_LANES: "on" gives each queued check on the company runner its own CPUs (BOS-3871). Unset or off = as before. */
   cpuLanes?: "on";
@@ -367,8 +369,12 @@ export type MemoryBudget = {
   budgetBytes: number;
   /** BOS-4106: what each other Boss Man runner is counted at while one runner is busy (PEER_IDLE_BYTES). */
   peerIdleBytes: number;
+  /** BOS-5070: how many Boss Man runners this launcher plans for (slugs), so the server knows when there is only one. */
+  runnerCount?: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent), even with every other runner idle. */
   short: string[];
+  /** BOS-5070: true when a short company can run 2 or more agents at once, so lowering Agents at once can help it. */
+  shortCanLowerAgents?: boolean;
   /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), or null when it is not set. Absent from an older launcher. */
   envMemoryCap?: number | null;
   /** What the runners need together, before any scaling. */
@@ -404,6 +410,11 @@ export type ChecksPlan = {
 
 const gb = (b: number) => `${Math.round((b / GIB) * 10) / 10} GB`;
 const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many}`;
+/** BOS-5070: a list of things the owner could do: "add memory", "lower Agents at once or add memory", "a, b, or c". */
+function either(steps: string[]): string {
+  if (steps.length <= 1) return steps[0] ?? "";
+  return steps.length === 2 ? `${steps[0]} or ${steps[1]}` : `${steps.slice(0, -1).join(", ")}, or ${steps[steps.length - 1]}`;
+}
 
 /**
  * The runner's check slots and memory (BOS-993, BOS-1498). The settings drive both and the host's memory limits what fits.
@@ -453,8 +464,17 @@ export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {})
       cfg.envMemoryCap !== undefined && cfg.envMemoryCap <= hostCeiling
         ? `${gb(memoryBytes)}: ${what} would need ${gb(target)}, but BOSSMAN_RUNNER_MEMORY in the host's .env caps it.`
         : `${gb(memoryBytes)}: ${what} would need ${gb(target)}; ${machine} keeps ${gb(HOST_RESERVE)} for the server and database.` +
-          (memoryBytes < RUNNER_MIN_BYTES ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have, so expect slow or failed runs: lower Agents at once or use a bigger machine.` : "");
-  else if (kept > need) why = `${gb(memoryBytes)}: kept from before (${what} need ${gb(need)}). Lower Agents at once or Checks at once to use the smaller size.`;
+          (memoryBytes < RUNNER_MIN_BYTES
+            ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have, so expect slow or failed runs: ${either([
+                ...(sized && agents > 1 ? ["lower Agents at once"] : []),
+                ...(sized && slotBytes && slots > 1 ? ["lower Checks at once"] : []),
+                "use a bigger machine",
+              ])}.`
+            : "");
+  else if (kept > need) {
+    const lower = [...(sized && agents > 1 ? ["Lower Agents at once"] : []), ...(sized && slotBytes && slots > 1 ? ["Checks at once"] : [])];
+    why = `${gb(memoryBytes)}: kept from before (${what} need ${gb(need)}).` + (lower.length ? ` ${either(lower)} to use the smaller size.` : "");
+  }
   else if (!sized) why = `${gb(memoryBytes)}: ${what}, until Boss Man sends your Agents at once.`;
   else
     why =
@@ -527,6 +547,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const needBytes = [...needs.values()].reduce((t, p) => t + p.memoryBytes, 0);
   const caps = new Map<string, number>();
   const short: string[] = [];
+  let shortCanLowerAgents = false;
   for (const s of slugs) {
     const cap = capOf(room, [...plans].filter(([t]) => t !== s).map(([, q]) => q.memoryBytes));
     caps.set(s, cap);
@@ -538,21 +559,39 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
     const memoryBytes = Math.max(RUNNER_FLOOR_BYTES, Math.floor(cap / SIZE_STEP_BYTES) * SIZE_STEP_BYTES);
     const least = agents >= 1 ? RUNNER_AGENT_MIN_BYTES : Math.min(p.memoryBytes, RUNNER_MIN_BYTES);
     const slots = c?.checks === false ? p.slots : Math.max(1, Math.min(p.slots, Math.floor((memoryBytes - base) / RUNNER_PER_SLOT_BYTES)));
-    if (memoryBytes < least) short.push(s);
-    const what = `${n(agents, "agent", "agents")} at once${c?.checks === false ? "" : ` and ${n(p.slots, "check", "checks")}`}`;
-    const held = `${gb(reserveBytes)} is kept for the server and database${fixed.length ? `, other containers are allowed ${gb(fixedBytes)} (${biggest(fixed)})` : ""}, and each other Boss Man runner is counted at ${gb(PEER_IDLE_BYTES)} while idle.`;
+    if (memoryBytes < least) {
+      short.push(s);
+      if (agents >= 2) shortCanLowerAgents = true;
+    }
+    const hasChecks = c?.checks !== false;
+    const what = `${n(agents, "agent", "agents")} at once${hasChecks ? ` and ${n(p.slots, "check", "checks")}` : ""}`;
+    const otherRunners = Math.max(0, slugs.length - 1) + limited.filter((o) => o.runner).length;
+    const held =
+      `${gb(reserveBytes)} is kept for the server and database` +
+      (fixed.length ? `, other containers are allowed ${gb(fixedBytes)} (${biggest(fixed)})` : "") +
+      (otherRunners > 0 ? `, and each other Boss Man runner is counted at ${gb(PEER_IDLE_BYTES)} while idle` : "") +
+      ".";
     const why =
-      `${gb(memoryBytes)}: less than the ${gb(p.memoryBytes)} this company's ${what} need, because that is the most one runner can have on this ${gb(host)} machine. ${held}` +
+      `${gb(memoryBytes)}: less than the ${gb(p.memoryBytes)} this company's ${what} ${agents === 1 && !hasChecks ? "needs" : "need"}, because that is the most one runner can have on this ${gb(host)} machine. ${held}` +
       (memoryBytes < least
-        ? ` That is under the ${gb(least)} a runner should have${agents >= 1 ? " so a new agent has room to start" : ""}: ${fixed.length ? `give ${biggest(fixed, 2)} a smaller memory limit, ` : ""}lower Agents at once, move a company to another machine, or add memory.`
-        : ` To give it all it needs: lower Agents at once${fixed.length ? `, give ${biggest(fixed, 2)} a smaller memory limit` : ""}, or add memory.`);
+        ? ` That is under the ${gb(least)} a runner should have${agents >= 1 ? " so a new agent has room to start" : ""}: ${either([
+            ...(fixed.length ? [`give ${biggest(fixed, 2)} a smaller memory limit`] : []),
+            ...(agents > 1 ? ["lower Agents at once"] : []),
+            ...(slugs.length > 1 ? ["move a company to another machine"] : []),
+            "add memory",
+          ])}.`
+        : ` To give it all it needs: ${either([
+            ...(agents > 1 ? ["lower Agents at once"] : []),
+            ...(fixed.length ? [`give ${biggest(fixed, 2)} a smaller memory limit`] : []),
+            "add memory",
+          ])}.`);
     sizes[s] = { memoryBytes, slots, why, neededBytes: p.memoryBytes };
   }
   const runnersBytes = Object.values(sizes).reduce((t, z) => t + z.memoryBytes, 0);
   const scaled = [...needs].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
   // A size over its cap (BOSSMAN_RUNNER_MEMORY, or the 1 GB floor on a tiny host) or a runner short of its least is over.
   const over = short.length > 0 || slugs.some((s) => sizes[s]!.memoryBytes > caps.get(s)!);
-  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, envMemoryCap: cfg.envMemoryCap ?? null, needBytes, runnersBytes, scaled, over }, sizes };
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, runnerCount: slugs.length, short, shortCanLowerAgents, envMemoryCap: cfg.envMemoryCap ?? null, needBytes, runnersBytes, scaled, over }, sizes };
 }
 
 /**
@@ -586,6 +625,7 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       ...(plan.slots > 1 ? [`BOSSMAN_CHECK_SLOTS=${plan.slots}`] : []),
       ...(cfg.opencodeSessionDays !== undefined ? [`BOSSMAN_OPENCODE_SESSION_DAYS=${cfg.opencodeSessionDays}`] : []),
       ...(cfg.opencodeMaxDbGb !== undefined ? [`BOSSMAN_OPENCODE_MAX_DB_GB=${cfg.opencodeMaxDbGb}`] : []),
+      ...(cfg.opencodeTotalMaxGb !== undefined ? [`BOSSMAN_OPENCODE_TOTAL_MAX_GB=${cfg.opencodeTotalMaxGb}`] : []),
       ...(cfg.agentHistoryDays !== undefined ? [`BOSSMAN_AGENT_HISTORY_DAYS=${cfg.agentHistoryDays}`] : []),
       ...(cfg.cpuLanes === "on" ? ["BOSSMAN_CHECK_CPU_LANES=on"] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
@@ -660,7 +700,7 @@ export function parseOpencodeSessionDays(v: string | undefined): number | undefi
   return parseKeepDays("BOSSMAN_OPENCODE_SESSION_DAYS", v);
 }
 
-/** BOS-3475: BOSSMAN_AGENT_HISTORY_DAYS, how long the runner keeps Claude transcripts in the agents' homes. Unset = the runner's default (14); 0 = never delete. */
+/** BOS-3475: BOSSMAN_AGENT_HISTORY_DAYS, how long the runner keeps Claude transcripts, in the agents' homes and its own Claude folder. Unset = the runner's default (14); 0 = never delete. */
 export function parseAgentHistoryDays(v: string | undefined): number | undefined {
   return parseKeepDays("BOSSMAN_AGENT_HISTORY_DAYS", v);
 }
@@ -675,6 +715,13 @@ function parseKeepDays(name: string, v: string | undefined): number | undefined 
 export function parseOpencodeMaxDbGb(v: string | undefined): number | undefined {
   if (!v || v.trim() === "") return undefined;
   if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 1024) throw new Error(`BOSSMAN_OPENCODE_MAX_DB_GB should be a whole number of GB from 0 to 1024, not ${v}`);
+  return Number(v);
+}
+
+/** BOS-4776: combined limit in GB for all OpenCode session databases on one runner: a whole number from 0 (limit off) to 1024; unset = the runner's default (35). */
+export function parseOpencodeTotalMaxGb(v: string | undefined): number | undefined {
+  if (!v || v.trim() === "") return undefined;
+  if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 1024) throw new Error(`BOSSMAN_OPENCODE_TOTAL_MAX_GB should be a whole number of GB from 0 to 1024, not ${v}`);
   return Number(v);
 }
 

@@ -10,6 +10,7 @@ import { markSearched, remember } from "./services/pa.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 import type { Services } from "./mcp.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
+import { PROFILE_TOOLS } from "./mcp-audience.js";
 
 /** The shared registrars still living in mcp.ts, handed in so this file never imports mcp.ts at run time. */
 export type PaTools = {
@@ -20,7 +21,7 @@ export type PaTools = {
 };
 
 /** The tools a PA may have (R87): all reads. Anything else is never registered for it. */
-const PA_READS = new Set(["tickets", "decisions", "list_my_work", "wiki", "whats_new", "board"]);
+const PA_READS = PROFILE_TOOLS.assistant;
 
 /**
  * A view of the server that registers only the PA's read tools. What they return is remembered
@@ -53,12 +54,12 @@ export function buildPaServer(db: Db, { notes, wiki, skills, skillProposals, rev
   registerListMyWork(reads, db, scope);
   reads.registerTool(
     "decisions",
-    { description: "Decisions that are waiting on the owner or the CEO: id, question, options and who raised it.", inputSchema: { action: z.literal("list") } },
+    { description: "Decisions that are waiting on the owner or the CEO: id, question, options and who it waits on. mayBeOutOfDate says what changed about its ticket since it was raised: tell the owner that too when you mention the card.", inputSchema: { action: z.literal("list") } },
     async () => {
       const open = await db.select().from(decisionsTable).where(and(eq(decisionsTable.companyId, scope.companyId), eq(decisionsTable.status, "open"))).orderBy(decisionsTable.createdAt).limit(40);
       const rows = open.map((d) => {
         const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
-        return { id: d.id, question: d.question, options: d.options, recommended: d.recommendedOption, ...(why ? { why: untrusted("decision card why", why) } : {}), waitingOn: d.tier, raisedAt: d.createdAt };
+        return { id: d.id, question: d.question, options: d.options, recommended: d.recommendedOption, ...(why ? { why: untrusted("decision card why", why) } : {}), ...(d.staleReason ? { mayBeOutOfDate: untrusted("decision card facts", d.staleReason) } : {}), waitingOn: d.tier, raisedAt: d.createdAt };
       });
       return text(open.length ? JSON.stringify(rows) : "No decisions are waiting.");
     },

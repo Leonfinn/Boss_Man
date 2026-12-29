@@ -22,7 +22,7 @@ import { ticketRef, TRIAL_MERGE_BATCH } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, runners, settings, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { approvedAhead, heldBeforeReviewBy, OVERLAP_HOLD_KIND, overlapHold, releaseWithin } from "./overlap-hold.js";
+import { approvedAhead, attributeLegacyHoldLinks, heldBeforeReviewBy, OVERLAP_HOLD_KIND, overlapHold, releaseWithin } from "./overlap-hold.js";
 import { RETEST_RELEASED_KIND } from "./overlap-return.js";
 import { openBlockers, openCardIds } from "./ticket-links.js";
 import { TRIAL_STEP_BUDGET_MS, trialBatch, trialWithin, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
@@ -69,12 +69,15 @@ export type RetestDeps = {
   budgetMs?: number;
   /** The clock that time is measured on, in ms (tests pin it, so a slow machine can't end a pass early). */
   clock?: () => number;
+  /** The sweep already ran attributeLegacyHoldLinks before its release passes. */
+  attributed?: boolean;
 };
 
 export type RetestTally = { projects: number; tested: number; released: number; stillHeld: number; noAnswer: number };
 
 /** One pass over every project whose runner can try a merge and whose re-test isn't done yet. Never throws per ticket. */
 export async function retestOverlapHolds(db: Db, deps: RetestDeps): Promise<RetestTally> {
+  if (!deps.attributed) await attributeLegacyHoldLinks(db);
   const now = deps.now ?? (() => new Date());
   const budgetMs = deps.budgetMs ?? TRIAL_STEP_BUDGET_MS;
   const trial = trialWithin(deps.trial, budgetMs, deps.clock);
@@ -204,7 +207,7 @@ async function settleOne(db: Db, deps: RetestDeps, h: typeof tickets.$inferSelec
   // Something ahead couldn't be read and nothing clashes: nothing is known, so nothing changes, not even one link.
   if (answer.unreadable.length && !answer.clashes.length) return "unreadable";
   const by = await heldBeforeReviewBy(db, h.id);
-  const r = await overlapHold(db, h.id, { answer, now: () => at });
+  const r = await overlapHold(db, h.id, { answer, now: () => at, attributed: true });
   if (r.tested === "error") return "error";
   if (r.tested !== "clean" && r.tested !== "clash") return "wait";
   // A real clash with one ticket and no answer about another: held, and tried again for the other.
@@ -213,14 +216,18 @@ async function settleOne(db: Db, deps: RetestDeps, h: typeof tickets.$inferSelec
   if (r.tested === "clean" && r.unreadable?.length) return "unreadable";
   // Lifted. A clash that holds nothing is an urgent ticket's: it is never held behind one that isn't (BOS-2968).
   const clashing = new Set(answer.clashes.map((c) => c.ticketId));
-  const named = r.tested === "clean" ? by : r.yielded.length ? by.filter((b) => r.yielded.includes(b.id)) : by.filter((b) => clashing.has(b.id));
+  // BOS-4657: or it is urgent, but the ticket ahead already has its merge check under way and lands first.
+  const first = r.landsFirst ?? [];
+  const named = r.tested === "clean" ? by : r.yielded.length ? by.filter((b) => r.yielded.includes(b.id)) : first.length ? by.filter((b) => first.includes(b.id)) : by.filter((b) => clashing.has(b.id));
   const names = (named.length ? named : by).map((b) => ticketRef(prefix, b.number) ?? `"${b.title}"`).join(", ");
   const lifted =
     r.tested === "clean"
       ? { why: `a trial merge found no real clash with ${names}`, summary: `Same-files hold lifted by the trial-merge re-test: no real clash with ${names}` }
       : r.yielded.length
         ? { why: `a trial merge found a real clash with ${names}, but this ticket is urgent, so it goes first and ${names} now waits for it`, summary: `Same-files hold turned round by the trial-merge re-test: urgent, so it goes before ${names}` }
-        : { why: `this ticket is urgent, and ${names} is back with its author to fix a clash with main, so it doesn't go first`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} is not approved now` };
+        : first.length
+          ? { why: `this ticket is urgent, so its reviews don't wait; ${names} still lands first, because its merge check is already under way`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} lands first with its merge check under way` }
+          : { why: `this ticket is urgent, and ${names} is back with its author to fix a clash with main, so it doesn't go first`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} is not approved now` };
   const text = `No longer held before review: ${lifted.why}. Boss Man opens the reviews if the branch is unchanged, passed and clean with main; otherwise it is woken to merge main and move to review again.`;
   await db.insert(ticketMessages).values({ companyId: h.companyId, ticketId: h.id, author: "system", text });
   await db.update(tickets).set({ lastActivityAt: at }).where(eq(tickets.id, h.id));

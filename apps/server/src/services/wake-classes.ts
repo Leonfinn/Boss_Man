@@ -20,6 +20,8 @@ const WAKE_TABLE = {
   message: "waiting",
   "rule request": "waiting",
   "decision answered": "waiting",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told. Never dropped.
+  "milestone date answered": "waiting",
   // BOS-3513: the owner took back an answer they gave by mistake; the raiser must treat it as not given. Never dropped.
   "decision taken back": "waiting",
   "deploy approved": "waiting",
@@ -41,12 +43,16 @@ const WAKE_TABLE = {
   "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
+  // A ticket three or more finished ones wait on is marked urgent and the CEO is told once (BOS-3715). Never dropped.
+  "blocker marked urgent": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
   "idle check slot": "waiting",
   // Line holder sent back (BOS-1669): a ticket others wait on to merge failed the gate; the CEO may have promised the owner word.
   "line holder sent back": "waiting",
   // Line holder stuck (R40, BOS-1685): a main fix has held the merge line over 2 hours; the CEO picks quarantine or revert, once per fix.
   "line holder stuck": "waiting",
+  // BOS-4386: a ticket was marked as the fix for the merge check: the CEO hears it was moved to Ready and its assignee woken. Never dropped.
+  "merge fix marked": "waiting",
   // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
   "fix first picked": "waiting",
   // BOS-4234: a prioritised or fixesLive ticket's next check ended (pass, fail or stuck); the CEO hears at once. Never dropped.
@@ -226,6 +232,8 @@ const CEO_TREATMENT = {
   message: "immediate",
   "rule request": "immediate",
   "decision answered": "immediate",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told the result. Never dropped.
+  "milestone date answered": "immediate",
   "decision taken back": "immediate",
   "deploy approved": "immediate",
   "deploy rejected": "immediate",
@@ -245,9 +253,11 @@ const CEO_TREATMENT = {
   // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
   "run repeating": "immediate",
   "milestone at risk": "immediate",
+  "blocker marked urgent": "immediate",
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
+  "merge fix marked": "immediate",
   "fix first picked": "immediate",
   "live check result": "immediate",
   "merge start brake off": "immediate",
@@ -352,4 +362,33 @@ export function agedRank(priority: number, cls: WakeClass, waitedMs: number): nu
   if (cls === "waiting") return priority;
   const steps = Math.max(0, Math.floor(waitedMs / AGE_STEP_MS));
   return Math.max(priority, Math.min(priority + steps, AGE_RANK_CAP));
+}
+
+/**
+ * BOS-4706: an agent who also reviews gets a fair turn at its own queued work. A new "review requested"
+ * wake is class waiting, so it always sorts ahead of the agent's own work wakes (assigned, nudge, review
+ * sent back, unblocked, check result, and a resume of the agent's own cut-off run). After an own-work wake
+ * has waited this long, or after this many work runs in a row were reviews, that agent's own-work wakes go
+ * ahead of its ordinary review requests, within the queue positions that agent already holds. Reviews still
+ * go first otherwise; urgent and fixes-live tickets keep their place.
+ *
+ * Rollback: set OWN_WORK_FAIR_TURN to false to switch the fair turn off and restore the old order.
+ */
+export const OWN_WORK_FAIR_TURN = true;
+/** How long an own-work wake may wait before it gets the next run ahead of a review request. */
+export const FAIR_TURN_WAIT_MS = 60 * 60_000;
+/** How many review runs in a row give the agent's oldest own-work wake the next run. */
+export const FAIR_TURN_REVIEWS_IN_A_ROW = 3;
+
+/** Whether an own-work wake is owed the next run (BOS-4706). */
+export function fairTurnDue(waitedMs: number, reviewsInARow: number): boolean {
+  return waitedMs >= FAIR_TURN_WAIT_MS || reviewsInARow >= FAIR_TURN_REVIEWS_IN_A_ROW;
+}
+
+/**
+ * A wake for work on the agent's own ticket: not a review request or a watch report. A resume of the agent's
+ * own cut-off run counts as its own work (BOS-4706 round 2); BOS-3133 still keeps it ahead of fresh work.
+ */
+export function isOwnWorkWake(w: { agentId: string; ticketId: string | null; reason: string }, assignee: string | null | undefined): boolean {
+  return !!w.ticketId && assignee === w.agentId && w.reason !== "review requested" && w.reason !== "ticket watch";
 }

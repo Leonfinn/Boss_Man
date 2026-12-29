@@ -3,7 +3,7 @@
 // that the rehearsal skips exactly the steps that publish and nothing else, that every step that could write is guarded, and
 // that the watcher and the install test treat a rehearsal as its own thing.
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,7 +98,7 @@ describe("which runs are rehearsals", () => {
   it("starts on a push to main that touches the Release workflow, its scripts or its files, and on the CHANGELOG", () => {
     expect(wf.on.push.branches).toEqual(["main"]);
     const paths = wf.on.push.paths;
-    for (const p of [".github/workflows/release.yml", "scripts/release-*.sh", "scripts/publish-images.sh", "scripts/install-images.sh", "scripts/render-image-env.sh", "scripts/changelog-label*.sh", "docker-compose.images.yml", "deploy/penpot.yml", "CHANGELOG.md"]) {
+    for (const p of [".github/workflows/release.yml", "scripts/release-*.sh", "scripts/publish-images.sh", "scripts/install-images.sh", "scripts/render-image-env.sh", "scripts/render-truenas-compose.sh", "scripts/changelog-label*.sh", "docker-compose.images.yml", "deploy/penpot.yml", "deploy/truenas-apps.yml", "CHANGELOG.md"]) {
       expect(paths, p).toContain(p);
     }
     // Every script and file the Release steps name must be a start path, so a change to one of them is rehearsed.
@@ -133,9 +133,10 @@ describe("the steps are one list for both", () => {
     expect(wf.jobs.release!.if).not.toContain("needs.addons.result == 'success'");
   });
 
-  it("adds in a rehearsal only the publication rehearsal and the line that says it passed", () => {
+  it("adds in a rehearsal only the publication rehearsal, QA's candidate files and the line that says it passed", () => {
     expect(all.filter(onlyInRehearsal).map((s) => s.name)).toEqual([
       "Rehearse the publication (a throwaway draft release with the same files, deleted again; no tag, no public release)",
+      "Keep the candidate's signed files where QA can fetch them (an image tagged candidate-, never a release tag)",
       "Say what the rehearsal proved",
     ]);
   });
@@ -144,8 +145,10 @@ describe("the steps are one list for both", () => {
     const inside = all.filter((s) => /REHEARSAL/.test(s.run ?? "")).map((s) => s.name);
     expect(inside).toEqual([
       "Pick the commit and the version (weekly runs and rehearsals nobody pressed; a weekly skip ends the run green with its reason)",
+      "Pick the commit to release (a half-finished release of this version resumes on its own commit)",
       "Docs gate (BOS-2666; stage wording, What's new, a recorded docs check; before any tag or release, both ways of starting)",
       'Image label gate (BOS-2841; the What\'s new entries of this release say "In image <version>" in the commit being released)',
+      "QA gate (BOS-5090; QA's recorded walk of this exact version and commit, before any tag or release)",
       "Hand what was decided to the next jobs",
       "Check every image in every registry (identical digest, signature, SBOM, provenance)",
       "Add the version and beta tags (the same digests, nothing is rebuilt)",
@@ -200,6 +203,7 @@ describe("the steps are one list for both", () => {
     const script = read("scripts/release-publish.sh");
     expect(script).toContain("install-images.sh install-images.sh.sigstore.json");
     expect(script).toContain("penpot.yml penpot.yml.sigstore.json");
+    expect(script).toContain("docker-compose.truenas.yml docker-compose.truenas.yml.sigstore.json");
   });
 });
 
@@ -218,6 +222,9 @@ function runStep(dir: string, name: string, env: Record<string, string>) {
   });
   return { status: r.status, out: `${r.stdout}${r.stderr}`, githubEnv: readFileSync(join(dir, "github-env"), "utf8"), githubOutput: readFileSync(join(dir, "github-output"), "utf8") };
 }
+
+const QA_GATE = fileURLToPath(new URL("../../../scripts/release-qa-gate.sh", import.meta.url));
+const passedWalk = (version: string, sha: string) => execFileSync(QA_GATE, ["template", version, sha], { encoding: "utf8" }).replaceAll("- [ ] ", "- [pass] ");
 
 function sandbox(commands: Record<string, string[]>) {
   const dir = mkdtempSync(join(tmpdir(), "rehearsal-"));
@@ -303,6 +310,80 @@ describe("a rehearsal's steps, run", () => {
     }
   });
 
+  // BOS-5090: the step's own text and the real gate script, against a repository whose main may or may not hold the pass.
+  describe("the QA gate", () => {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const version = "0.1.0-beta.9";
+
+    function walk(record?: (walked: string) => string) {
+      const dir = sandbox({});
+      symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir } }).trim();
+      git("init", "-q", "-b", "main");
+      git("commit", "-q", "--allow-empty", "-m", "the candidate");
+      const sha = git("rev-parse", "HEAD");
+      if (record) {
+        mkdirSync(join(dir, "docs/qa-passes"), { recursive: true });
+        writeFileSync(join(dir, "docs/qa-passes", `${version}.md`), record(sha));
+        git("add", "docs");
+        git("commit", "-q", "--author=Quinn - QA <qa@example.com>", "-m", "the walk");
+      }
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+      const run = (REHEARSAL: string, GITHUB_EVENT_NAME: string) => runStep(dir, "QA gate", { VERSION: version, SHA: sha, REHEARSAL, GITHUB_EVENT_NAME });
+      return { run, sha };
+    }
+
+    const template = (sha: string) => execFileSync(QA_GATE, ["template", version, sha], { encoding: "utf8" });
+    const passed = (sha: string) => passedWalk(version, sha);
+
+    it.each([["schedule", "the weekly timed run"], ["workflow_dispatch", "a run started by hand or by Boss Man"]])("refuses %s (%s) without a pass", (event) => {
+      const r = walk().run("0", event);
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toContain(`::error title=Release blocked: no QA pass::Release blocked: QA has not passed version ${version}`);
+      expect(r.githubEnv).toBe("");
+    });
+
+    it("lets a rehearsal go on, so that QA can walk what it rehearsed", () => {
+      const r = walk().run("1", "schedule");
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain(`::notice title=A real release of ${version} still needs QA's pass::`);
+      expect(r.githubEnv).toBe("");
+    });
+
+    it("lets the release go on with a pass for this commit and version, and says so in the log", () => {
+      const w = walk(passed);
+      const r = w.run("0", "schedule");
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain(`QA pass read for version ${version} at commit ${w.sha}, recorded by Quinn - QA`);
+    });
+
+    it("refuses an unfinished walk", () => {
+      const r = walk(template).run("0", "workflow_dispatch");
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toContain("not passed: - [ ] install");
+    });
+
+    it("runs before the release job can tag anything", () => {
+      expect(wf.jobs.resolve!.steps!.some((s) => s.name?.startsWith("QA gate"))).toBe(true);
+      expect(wf.jobs.release!.if).toContain("needs.resolve.result == 'success'");
+    });
+  });
+
+  // BOS-5090: the one other thing a rehearsal puts in a registry.
+  it.each([["1", true], ["0", false]] as const)("with REHEARSAL=%s keeps the listed files for QA under a candidate- tag: %s", (rehearsal, pushes) => {
+    const dir = sandbox({ "bin/docker": ['printf "%s\\n" "$*" >> "$HOME/docker-args"', 'ls "${@: -1}/files" > "$HOME/pushed"'] });
+    symlinkSync(fileURLToPath(new URL("../../../scripts", import.meta.url)), join(dir, "scripts"));
+    for (const f of ["images.env", "release.json", "not-listed"]) writeFileSync(join(dir, f), "x\n");
+    writeFileSync(join(dir, "release-assets.txt"), "release.json\nimages.env\n");
+    const r = runStep(dir, "Keep the candidate's signed files", { REHEARSAL: rehearsal, VERSION: "0.1.0-beta.9", RELEASE_SHA: "0123456789ab".padEnd(40, "0"), IMAGE_PREFIXES: "ghcr.io/me\ndocker.io/me", GITHUB_REPOSITORY_OWNER: "me", RETRY_PAUSE: "0" });
+    expect(r.status === 0, r.out).toBe(pushes);
+    expect(existsSync(join(dir, "docker-args"))).toBe(pushes);
+    if (!pushes) return;
+    expect(readFileSync(join(dir, "docker-args"), "utf8")).toMatch(/^buildx build --push --platform linux\/amd64,linux\/arm64 --provenance=false -t ghcr\.io\/me\/boss-man-updater:candidate-0\.1\.0-beta\.9-0123456789ab \S+\n$/);
+    expect(readFileSync(join(dir, "pushed"), "utf8")).toBe("images.env\nrelease.json\n");
+    expect(r.out).toContain("::notice title=Candidate 0.1.0-beta.9 for QA::");
+  });
+
   it.each(["refuse", "skip"])("a pick that says %s ends a rehearsal green as not run", (word) => {
     const dir = sandbox({ "scripts/release-pick.sh": [`echo '${word}=no commit has images yet'`] });
     const r = runStep(dir, "Pick the commit and the version", { REHEARSAL: "1", GITHUB_EVENT_NAME: "push" });
@@ -326,6 +407,103 @@ describe("a rehearsal's steps, run", () => {
     expect(notReady.out).not.toContain("PASSED");
     const ready = runStep(dir, "Say what the rehearsal proved", { ...env, NOT_READY: "" });
     expect(ready.out).toContain(`Release rehearsal PASSED: version 0.1.0-beta.9, commit ${"0".repeat(40)}`);
+  });
+});
+
+// BOS-4846: GitHub calls a CI run that skipped its test jobs a success, so a press on such a commit has to look at the job's
+// last real run. The step's own text and the real scripts run here; only GitHub (scripts/fake-github-ci.sh) and docker are fake.
+describe("a pressed Release on a commit whose CI run skipped its tests", () => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const skipped = '{"jobs":{"changes":"success","check":"skipped"}}';
+
+  /** With `walked`, main also holds a docs check and QA's pass for the commit, one commit later, and the box is blank. */
+  function press(earlier: string, own = skipped, walked = false) {
+    const dir = sandbox({
+      "bin/curl": ["cat > /dev/null", 'url="${@: -1}"', 'exec "$HOME/scripts/fake-github-ci.sh" "${url#*/repos/acme/boss-man}"'],
+      "bin/docker": ['echo "$*" >> "$HOME/docker-calls"', 'echo "ERROR: not found" >&2', "exit 1"],
+    });
+    symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("commit", "-q", "--allow-empty", "-m", "tests ran here");
+    const before = git("rev-parse", "HEAD");
+    git("commit", "-q", "--allow-empty", "-m", "a change that skips the tests");
+    const sha = git("rev-parse", "HEAD");
+    git("update-ref", "refs/remotes/origin/main", sha);
+    mkdirSync(join(dir, "ci"));
+    writeFileSync(join(dir, "ci", before), `${earlier}\n`);
+    writeFileSync(join(dir, "ci", sha), `${own}\n`);
+    if (walked) {
+      mkdirSync(join(dir, "docs/qa-passes"), { recursive: true });
+      writeFileSync(join(dir, "docs/qa-passes/0.1.0-beta.9.md"), passedWalk("0.1.0-beta.9", sha));
+      writeFileSync(join(dir, "CHANGELOG.md"), `<!-- Docs checked up to ${sha} -->\n`);
+      git("add", "docs", "CHANGELOG.md");
+      git("commit", "-q", "--author=Quinn - QA <qa@example.com>", "-m", "the walk");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+    }
+    const r = runStep(dir, "Pick the commit to release", {
+      VERSION: "0.1.0-beta.9",
+      COMMIT_INPUT: walked ? "" : sha,
+      REHEARSAL: "0",
+      GITHUB_SHA: git("rev-parse", "HEAD"),
+      GITHUB_REPOSITORY: "acme/boss-man",
+      GH_TOKEN: "made-up",
+      IMAGE_PREFIXES: "ghcr.io/me",
+      RETRY_PAUSE: "0",
+      FAKE: dir,
+    });
+    return { ...r, before, sha, tags: git("tag"), dockerCalls: readFileSync(join(dir, "docker-calls"), "utf8") };
+  }
+
+  it("is refused, naming the job that failed, before anything is tagged", { timeout: 60_000 }, () => {
+    const r = press('{"conclusion":"failure","jobs":{"changes":"success","check":"failure"}}');
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain("::error title=Release blocked by main's test results::");
+    expect(r.out).toContain(`check ended in failure on ${r.before.slice(0, 12)}`);
+    expect(r.githubOutput).toBe("");
+    expect(r.tags).toBe("");
+    expect(r.dockerCalls).not.toContain("create");
+    // The step that writes tags is in the job that runs only after this one succeeded.
+    expect(wf.jobs.resolve!.steps!.some((s) => s.name?.startsWith("Pick the commit to release"))).toBe(true);
+    expect(wf.jobs.release!.steps!.some((s) => s.name?.startsWith("Add the version and beta tags"))).toBe(true);
+    expect(wf.jobs.release!.if).toContain("needs.resolve.result == 'success'");
+  });
+
+  it("goes on when the skipped job passed the last time it ran", { timeout: 60_000 }, () => {
+    const r = press('{"jobs":{"changes":"success","check":"success"}}');
+    expect(r.status, r.out).toBe(0);
+    expect(r.githubOutput).toContain(`sha=${r.sha}\n`);
+  });
+
+  // BOS-5090: the record's own commit is newer and docs-only, so without the pass a blank box would take that one.
+  it("takes the commit QA passed when the commit box is blank", { timeout: 60_000 }, () => {
+    const passing = '{"jobs":{"changes":"success","check":"success"}}';
+    const r = press(passing, passing, true);
+    expect(r.status, r.out).toBe(0);
+    expect(r.githubOutput).toContain(`sha=${r.sha}\n`);
+    expect(r.out).toContain("the commit QA passed for 0.1.0-beta.9");
+  });
+
+  // The advice comes last, so a cut meant for short reasons would drop it and leave only the list of failures.
+  it("keeps what to do next on the run page however many jobs failed", { timeout: 60_000 }, () => {
+    const names = Array.from({ length: 12 }, (_, i) => `test-job-${i}`);
+    const jobs = (conclusion: string) => JSON.stringify({ jobs: { changes: "success", ...Object.fromEntries(names.map((n) => [n, conclusion])) } });
+    const pressed = press(jobs("failure"), jobs("skipped"));
+    expect(pressed.status, pressed.out).toBe(1);
+    const reason = /::error title=Release blocked by main's test results::(.*)/.exec(pressed.out)![1]!.trim();
+    for (const n of names) expect(reason).toContain(`${n} ended in failure`);
+    expect(reason).toMatch(/release a later main commit whose jobs have all passed\.$/);
+
+    for (const [REHEARSAL, status, title] of [["0", 1, "::error title=Release refused::"], ["1", 0, "::warning title=Release rehearsal not run: nothing can be released yet::"]] as const) {
+      const dir = sandbox({ "scripts/release-pick.sh": [`echo "refuse=Weekly release refused: ${reason}"`] });
+      const weekly = runStep(dir, "Pick the commit and the version", { REHEARSAL, GITHUB_EVENT_NAME: "schedule" });
+      expect(weekly.status, weekly.out).toBe(status);
+      expect(weekly.out).toContain(`${title}Weekly release refused: ${reason}`);
+    }
+  });
+
+  it("may read main's CI runs", () => {
+    expect((parse(text) as { jobs: Record<string, { permissions: Record<string, string> }> }).jobs.resolve!.permissions.actions).toBe("read");
   });
 });
 

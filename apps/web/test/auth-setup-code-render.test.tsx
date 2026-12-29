@@ -77,7 +77,10 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
           const hBox = hint.getBoundingClientRect();
           const aBox = again.getBoundingClientRect();
           const bBox = btn.getBoundingClientRect();
+          const truenas = [...document.querySelectorAll("details p")].find((p) => p.textContent!.includes("View Logs")) as HTMLElement;
+          const tBox = truenas.getBoundingClientRect();
           return {
+            truenas: { shown: truenas.checkVisibility(), fits: tBox.left >= fBox.left - 0.5 && tBox.right <= fBox.right + 0.5 && truenas.scrollWidth <= truenas.clientWidth, above: tBox.bottom < bBox.top },
             overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             codeHeight: cBox.height,
             codeInsideForm: cBox.left >= fBox.left - 0.5 && cBox.right <= fBox.right + 0.5,
@@ -100,6 +103,7 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
         expect(metrics.belowAgain).toBe(true);
         expect(metrics.aboveSubmit).toBe(true);
         expect(metrics.commands.map((c) => c.shown)).toEqual([false, false]);
+        expect(metrics.truenas.shown).toBe(false);
 
         const out = shotPath(d.name);
         if (out) await page.screenshot({ path: out, fullPage: true });
@@ -107,6 +111,7 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
         await page.evaluate(() => document.querySelector("details")!.setAttribute("open", ""));
         const opened = await page.evaluate(measure);
         expect(opened.overflowX).toBe(false);
+        expect(opened.truenas).toEqual({ shown: true, fits: true, above: true });
         expect(opened.commands).toEqual([
           { shown: true, fits: true, above: true },
           { shown: true, fits: true, above: true },
