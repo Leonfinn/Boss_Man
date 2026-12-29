@@ -53,7 +53,8 @@ import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { holdAtStart, mergeHeldDrop, WAITING_TO_MERGE_DROP } from "./merge-held-wakes.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { briefSlug, companyLessons, findBrief, findWikiKeeper } from "./project-brief.js";
@@ -1474,6 +1475,11 @@ export function schedulerService(
     if ((t.state === "blocked" || (t.state === "review" && !!t.reviewHeldAt)) && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && (await isHeldBeforeReview(db, w.ticketId))) {
       return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
     }
+    // BOS-4735: the same for the hold after review: approved and waiting to merge, unless the wake asks its agent to act.
+    if (t.state === "review" && t.assignee === w.agentId) {
+      const waiting = await mergeHeldDrop(db, { ticketId: w.ticketId, reason: w.reason, note: w.note }, now());
+      if (waiting) return waiting;
+    }
     // BOS-4201: a watchdog re-wake only makes sense while the ticket is still in an actionable working state
     // (ready, in_progress, blocked) for its assignee. Once it moves to review, watching, done or backlog, or is
     // unassigned/reassigned, launching the queued re-wake only wastes a run.
@@ -1696,6 +1702,14 @@ export function schedulerService(
     // The owner chat runs with board tools only, in its own folder, outside the CEO's chapters.
     const chat = w.reason === CHAT_REASON && deps.chat ? deps.chat : null;
     const runTicketId = onTicket ?? w.ticketId;
+    // BOS-4735: whether the ticket was held as the run starts, for runs history. Read before anything below moves the ticket;
+    // the wake is already claimed, so a read that fails leaves it unrecorded and never stops the start.
+    const hold = runTicketId
+      ? await holdAtStart(db, runTicketId, now()).catch((err) => {
+          deps.log?.(`the hold on ticket ${runTicketId} was not recorded for run ${runId}: ${(err as Error).message}`, w.companyId);
+          return null;
+        })
+      : null;
     // Starting work is for a wake with a ticket of its own; a reviewer was handed a ticket in
     // review, so neither starting nor the start check applies to it.
     const reply = isReplyLane(w.reason);
@@ -1762,7 +1776,7 @@ export function schedulerService(
     // What the run may have, decided here once. It is written on the run (toolServersGiven) as well as used below for what is sent, so the server
     // answers the runner's secrets fetch from this record and never works it out again from the agent's role, duty or the run's purpose (BOS-4547).
     const caps = runCapabilities(agent, !!chat);
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: probeAt ?? now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, holdAtStart: hold?.kind ?? null, holdDetail: hold?.detail ?? null, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: probeAt ?? now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -3442,7 +3456,7 @@ export function schedulerService(
         const parked = await parkedTicketWake(w, wt);
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
-          if ((w.reason === WATCHDOG_REWAKE_REASON || w.reason === CHECK_RESULT_REASON) && w.ticketId) {
+          if ((w.reason === WATCHDOG_REWAKE_REASON || w.reason === CHECK_RESULT_REASON || parked.startsWith(WAITING_TO_MERGE_DROP)) && w.ticketId) {
             await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake (${parked}) instead of starting a run`, at: now() });
           }
           await tellNudgeSenders([w.id], parked);
@@ -3895,7 +3909,7 @@ export function schedulerService(
           ticketId: w.id,
           reason: "unblocked",
           causedByRunId,
-          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}${ASKED_ONCE}if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
         });
         woken++;
       }
