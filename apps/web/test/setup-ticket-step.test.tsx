@@ -17,7 +17,7 @@ const archived: Project = {
   id: "p0",
   companyId: "c1",
   name: "A old project",
-  archivedAt: "2026-01-01T00:00:00.000Z",
+  archivedAt: new Date().toISOString(),
   repoUrl: null,
   defaultBranch: "main",
   verifyCommand: null,

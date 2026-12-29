@@ -18,7 +18,7 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const ceo = { id: "a-ceo", companyId: "c1", name: "Maeve", role: "ceo", agentKind: "claude", model: null, fundingSourceId: null, paused: false, starred: false, duty: null };
 const company = { id: "c1", name: "Harbour Studio", mission: null, paused: false, ticketPrefix: "HAR", agents: [ceo] };
 const project = { id: "p1", companyId: "c1", name: "Client reports", repoUrl: null, defaultBranch: "main", verifyCommand: null, deepVerifyCommand: null, landing: "merge", gitHost: null, gitApiBase: null, starred: false, ticketCostCapMicros: null, monthlyCapMicros: null, archivedAt: null };
-const archived = { ...project, id: "p0", name: "A old project", archivedAt: "2026-01-01T00:00:00.000Z" };
+const archived = { ...project, id: "p0", name: "A old project", archivedAt: new Date().toISOString() };
 
 const browser = await launch();
 const server = browser ? await startVite() : null;
