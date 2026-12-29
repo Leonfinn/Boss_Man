@@ -2504,7 +2504,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const behind = approved ? await mergeWaits(db, b) : [];
         if (!behind.length) return approved ? boardLane({ systemState: "review", reviewStage: "held" }).words : `${base}${who}`;
         const refs = await db.select({ number: tickets.number, prefix: companies.ticketPrefix, id: tickets.id }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inArray(tickets.id, behind));
-        return `${boardLane({ systemState: "review", reviewStage: "held" }).words}, its merge held behind ${refs.map((r) => ticketRef(r.prefix, r.number) ?? r.id).join(", ")}`;
+        return `${boardLane({ systemState: "review", reviewStage: "held" }).words}, held behind ${refs.map((r) => ticketRef(r.prefix, r.number) ?? r.id).join(", ")}`;
       }
       case "in_progress":
         return `${base}${who}`;

@@ -1,6 +1,6 @@
 // The dashboard (R74): what a company's agents are doing, the headline numbers, the last
 // 14 days of runs and tickets, and what happened recently. One read, for the home screen.
-import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
 import { isShareHeldReason } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";

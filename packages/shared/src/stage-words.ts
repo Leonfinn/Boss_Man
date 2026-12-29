@@ -149,9 +149,10 @@ export function ticketStage(t: StageInput, now: number = Date.now(), ref: (n: nu
     return { stage: "waiting_for_you", words: "Waiting for you", waitsOn: "you" };
   }
 
-  if (t.systemState === "review" && t.reviewStage) {
-    const stage = reviewStageKind(t.reviewStage);
-    return { stage, words: reviewStageWords(t.reviewStage), waitsOn: reviewWaitWords(t.reviewStage) };
+  if (t.systemState === "review") {
+    const reviewStage: ReviewStage = t.reviewStage ?? "awaiting_review";
+    const stage = reviewStageKind(reviewStage);
+    return { stage, words: reviewStageWords(reviewStage), waitsOn: reviewWaitWords(reviewStage) };
   }
 
   if (t.systemState === "blocked") {
