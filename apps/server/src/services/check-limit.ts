@@ -386,26 +386,31 @@ const share = (r: Reading) => (r.usedBytes !== undefined && r.memoryBytes > 0 ? 
 /** By kind, not name: an update swaps the server's colour, so the container that raised the card may be gone for good. */
 const kindOf = (name: string): ReservedKind => (/(^|[-_])db([-_]\d+)?$/.test(name) ? "database" : "server");
 
-/** The card's text: which container, how much of its limit, and what to do. Never names a path or a host. */
+function reservedMemoryPart(kind: ReservedKind, r: Reading, imageInstall: boolean): string {
+  const using = `Boss Man's ${kind} is close to its memory limit: it is using ${gb(r.usedBytes!)} of ${gb(r.memoryBytes)} (${Math.round(share(r)! * 100)}%).`;
+  const bigger = `${Math.ceil(r.memoryBytes / GIB) + 1}g`;
+  if (kind === "server") {
+    const todo = imageInstall
+      ? "What to do: restart the server now, which frees its memory. Run `docker restart $(docker ps -q --filter label=com.bossman.colour)` on the machine that runs Boss Man (not yet confirmed on a real image install). Pages stop working for a minute or two. " +
+        "If this card comes back, report it on Boss Man's GitHub page: there is no tested way yet to give the server more room on this kind of install."
+      : "What to do: restart the server now, which frees its memory: Settings → Server and runner → Updates → Restart the server. " +
+        `If this card comes back, give the server more room, as long as this machine has memory to spare: set BOSSMAN_SERVER_MEMORY=${bigger} in the .env file Boss Man starts with, then restart the server the same way.`;
+    return `${using} It usually uses less than 1 GB. If it reaches the limit, it stops and restarts by itself. Pages stop working for a minute or two, then agents pick their work up again.\n\n${todo}`;
+  }
+  const how = imageInstall
+    ? `Set BOSSMAN_DB_MEMORY=${bigger} in images.env. Then, at a quiet moment, run \`docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy\` in the install folder. Boss Man is offline while the database restarts, usually for under a minute.`
+    : `Set BOSSMAN_DB_MEMORY=${bigger} in the .env file Boss Man starts with. Then, at a quiet moment, run \`docker compose up -d --no-deps db\` in your Boss Man folder, adding any \`-f\` files you normally start Boss Man with. Boss Man is offline for a few seconds while the database restarts.`;
+  return `${using} It usually uses about 1 GB. If it reaches the limit, it stops and usually recovers by itself. Pages and agents may show errors for a few seconds.\n\nWhat to do: give the database more room, as long as this machine has memory to spare. ${how}`;
+}
+
+/** The card's text: a part for each of the server and database that is near its limit. Never names a path or a host. */
 export function reservedMemoryText(reads: Reading[], imageInstall = false): string {
-  const near = reads.filter((r) => (share(r) ?? 0) >= RESERVED_NEAR_SHARE);
-  const list = near.map((r) => `${r.name} is using ${gb(r.usedBytes!)} of its ${gb(r.memoryBytes)} limit (${Math.round(share(r)! * 100)}%)`).join("; ");
-  const restart = imageInstall
-    ? "restart it by running `docker restart $(docker ps -q --filter label=com.bossman.colour)` on the machine that runs Boss Man (not yet confirmed on a real image install)"
-    : "restart it (Settings → Server and runner → Updates → Restart the server)";
-  const room = imageInstall
-    ? "To give the database more room, raise BOSSMAN_DB_MEMORY in images.env, then run `docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy` in the install folder, which restarts the database at once. " +
-      "The server's limit is read by the updater, and there is no tested way to re-create that after an update in the app."
-    : "To give a container more room, raise BOSSMAN_SERVER_MEMORY or BOSSMAN_DB_MEMORY in the .env the stack starts with, then re-create that container: the server with Restart the server, " +
-      "the database with `docker compose up -d --no-deps db` in your Boss Man folder, with the same `-f` files you start Boss Man with, if any. The database stops for a few seconds.";
-  return (
-    `Before it reaches its memory limit: ${list}. At the limit the system kills what is using the memory. The server then restarts, so pages stop for a minute or two and running work is picked up again afterwards; ` +
-    `the database usually recovers by itself, dropping its connections for a few seconds. ` +
-    `The usual readings are under 1 GB for the server and about 1 GB for the database, so this is far above normal.\n\n` +
-    `What to do: if the server is the one, ${restart}; if the database is, ask the CEO to look at what is running long queries. ` +
-    `${room} The guide "Tune and troubleshoot" lists both settings (0 lifts a limit). ` +
-    `This card closes itself once the server and the database both give a reading under ${Math.round(RESERVED_CALM_SHARE * 100)}% of their limits.`
-  );
+  const parts = (["server", "database"] as const).flatMap((kind) => {
+    // An update can leave two servers near at once: only the higher reading is shown.
+    const [worst] = reads.filter((r) => kindOf(r.name) === kind && (share(r) ?? 0) >= RESERVED_NEAR_SHARE).sort((a, b) => share(b)! - share(a)!);
+    return worst ? [reservedMemoryPart(kind, worst, imageInstall)] : [];
+  });
+  return [...parts, `This card closes itself once the server and the database are both under ${Math.round(RESERVED_CALM_SHARE * 100)}% of their limits.`].join("\n\n");
 }
 
 /**

@@ -57,9 +57,11 @@ describe("a warning before the server or database reaches its memory limit (BOS-
     expect(w.raised).toHaveLength(1);
     expect(w.raised[0]).toMatchObject({ kind: "reserved_memory_near", from: "ceo", dedupeKey: RESERVED_MEMORY_ALERT_KEY, clearWhen: [{ kind: "reservedMemoryOk" }] });
     const q = String(w.raised[0]!.question);
-    expect(q).toContain("boss-man-db-1 is using 1.7 GB of its 2 GB limit (85%)");
-    expect(q).not.toContain("boss-man-server-1");
-    expect(q).toContain("closes itself once the server and the database both give a reading under 70%");
+    expect(q).toContain("Boss Man's database is close to its memory limit: it is using 1.7 GB of 2 GB (85%).");
+    expect(q).toContain("BOSSMAN_DB_MEMORY=3g");
+    expect(q).not.toContain("Boss Man's server is close");
+    expect(q).not.toContain("boss-man-db-1");
+    expect(q.endsWith("\n\nThis card closes itself once the server and the database are both under 70% of their limits.")).toBe(true);
     await w.watch(budget(0.5, 1.9));
     expect(w.raised).toHaveLength(1);
   });
@@ -68,7 +70,27 @@ describe("a warning before the server or database reaches its memory limit (BOS-
     const w = watcher();
     await w.watch(budget(2.5, 1.0));
     expect(w.raised).toHaveLength(1);
-    expect(String(w.raised[0]!.question)).toContain("boss-man-server-1 is using 2.5 GB of its 3 GB limit (83%)");
+    const q = String(w.raised[0]!.question);
+    expect(q).toContain("Boss Man's server is close to its memory limit: it is using 2.5 GB of 3 GB (83%).");
+    expect(q).toContain("BOSSMAN_SERVER_MEMORY=4g");
+    expect(q).not.toContain("database is close");
+    expect(q).not.toContain("BOSSMAN_DB_MEMORY");
+  });
+
+  it("shows the server's part then the database's when both are near, and only the higher of two servers", () => {
+    const both = budget(2.5, 1.7).reserved!;
+    both.push({ name: "boss-man-server-green-1", memoryBytes: 3 * GB, usedBytes: 2.8 * GB });
+    const text = reservedMemoryText(both);
+    expect(text.match(/Boss Man's server is close/g)).toHaveLength(1);
+    expect(text).toContain("2.8 GB of 3 GB (93%)");
+    expect(text).not.toContain("2.5 GB");
+    expect(text.indexOf("Boss Man's server is close")).toBeLessThan(text.indexOf("Boss Man's database is close"));
+    expect(text.match(/This card closes itself/g)).toHaveLength(1);
+  });
+
+  it("suggests the next whole GB up plus one for a small limit the owner set", () => {
+    const half = reservedMemoryText([{ name: "boss-man-server-1", memoryBytes: 0.5 * GB, usedBytes: 0.45 * GB }]);
+    expect(half).toContain("BOSSMAN_SERVER_MEMORY=2g");
   });
 
   it("closes only under 70% of every limit, on a reading from the last 10 minutes", async () => {
@@ -126,15 +148,17 @@ describe("a warning before the server or database reaches its memory limit (BOS-
   });
 
   it("words the card for the install it is on: an image install has other settings and no Restart button", () => {
-    const image = reservedMemoryText(budget(2.6, 1.0).reserved!, true);
+    const image = reservedMemoryText(budget(2.6, 1.7).reserved!, true);
     // A bare `up -d` clashes with the updater after an in-app update (BOS-4820), so only the database's services are named.
     expect(image).toContain("-f docker-compose.images.yml up -d db backup proxy`");
-    expect(image).toContain("BOSSMAN_DB_MEMORY in images.env");
+    expect(image).toContain("BOSSMAN_DB_MEMORY=3g in images.env");
     expect(image).toContain("docker restart $(docker ps -q --filter label=com.bossman.colour)");
-    expect(image).not.toContain("Restart the server)");
-    const source = reservedMemoryText(budget(2.6, 1.0).reserved!);
-    expect(source).not.toContain("BOSSMAN_SERVER_MEMORY_BYTES");
-    expect(source).toContain("BOSSMAN_SERVER_MEMORY or BOSSMAN_DB_MEMORY");
+    expect(image).not.toContain("Restart the server");
+    expect(image).not.toContain("BOSSMAN_SERVER_MEMORY");
+    const source = reservedMemoryText(budget(2.6, 1.7).reserved!);
+    expect(source).toContain("BOSSMAN_SERVER_MEMORY=4g in the .env file");
+    expect(source).toContain("BOSSMAN_DB_MEMORY=3g in the .env file");
+    expect(source).not.toContain("images.env");
   });
 
   // A source install: the server update sets the limits before "Build and update runners" rebuilds the launcher.
@@ -180,7 +204,7 @@ describe("a warning before the server or database reaches its memory limit (BOS-
   it("is registered as an owner-ladder alert that clears with reservedMemoryOk, and the text names no path or host", () => {
     expect(kindCeiling("reserved_memory_near", undefined)).toBe("owner");
     expect(clearWhenOf({ clearWhen: [{ kind: "reservedMemoryOk" }] })).toEqual([{ kind: "reservedMemoryOk" }]);
-    const text = reservedMemoryText(budget(0.5, 1.8).reserved!);
+    const text = reservedMemoryText(budget(2.6, 1.8).reserved!);
     expect(text).not.toMatch(/\/(srv|mnt|home)\b/);
     expect(text).toContain("Settings → Server and runner → Updates → Restart the server");
   });
