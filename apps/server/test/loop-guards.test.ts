@@ -183,6 +183,15 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     expect(credit.raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: credit.servedId } });
   });
 
+  it("keeps today's words for a credit-balance error on a Claude plan, not the API account no-credit card (BOS-5088)", async () => {
+    const plan = { name: "Claude Max", provider: "anthropic" as const, kind: "subscription" as const };
+    const { raised } = await guardRuns(["Claude Max: Your credit balance is too low", "Claude Max: Your credit balance is too low", "Claude Max: Your credit balance is too low"], plan);
+    const q = String(raised[0]!.question);
+    expect(q).not.toContain("no credit left");
+    expect(q).not.toContain("platform.claude.com");
+    expect(q).toContain("Last output:");
+  });
+
   it("the alert's heading keeps the full card for an auth or credit failure, and counts a real limit", async () => {
     const claude = kindRow("account_limit", "owner");
     const title = claude.title!;

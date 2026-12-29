@@ -2,10 +2,10 @@
 // times, or too many rounds, goes to the owner instead of round four. Failures (run errors,
 // failed checks) are reduced to signatures; the same one three times in two hours means the
 // agent is going round in circles and needs a different approach.
-import { and, count, eq, gt } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNull } from "drizzle-orm";
 import { AGY_SIGNIN_NEEDED, failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, decisions, failureSignatures, fundingSources, runs, ticketReviews, tickets } from "../db/schema.js";
+import { agents, decisions, failureSignatures, fundingSources, runs, secretGrantAgents, secretGrants, ticketReviews, tickets } from "../db/schema.js";
 import { servedAccounts } from "./served-account.js";
 import { DEFAULT_LOGIN_ID, defaultLogin, usedUpView } from "./account-used-up.js";
 import { addTicketDependency } from "./ticket-links.js";
@@ -42,6 +42,9 @@ export const ANTHROPIC_NO_CREDIT = (who = "The CEO") =>
 const CREDIT_EMPTY = /out of credit|credit balance/i;
 const CREDENTIAL_REFUSED = /invalid api key|authentication|unauthori[sz]ed|forbidden|logged out|sign in again/i;
 
+/** Which account served a failing run, as the run records it; `defaultLogin` marks a run that records no account (BOS-5088). */
+type FailureSource = { id: string; name: string; provider?: string; kind?: string; defaultLogin?: boolean };
+
 /**
  * With `alert`, the guards' decisions go up the alert ladder (BOS-64) instead of straight to the
  * owner: a stuck review to the CEO first (stopping work is beyond the Scrum Master), a circular
@@ -63,14 +66,39 @@ export function loopGuards(
    * BOS-469 point 3) and names the right one even after the agent is moved to another account. Never the agent's setting.
    * A failure with no run (a failed check) or a run with no record of an account has none: the card is the company's.
    */
-  async function servingSource(runId: string | null | undefined): Promise<{ id: string; name: string; provider?: string; kind?: string } | null> {
+  async function servingSource(runId: string | null | undefined): Promise<FailureSource | null> {
     if (!runId) return null;
     const [run] = await db.select({ id: runs.id, fundingSourceId: runs.fundingSourceId }).from(runs).where(eq(runs.id, runId));
     if (!run) return null;
     const served = (await servedAccounts(db, [run])).get(run.id);
-    if (!served) return null;
+    // BOS-5088: a run that records no account ran on the company's own login (BOS-3730); its granted login says which one.
+    if (!served) return { id: DEFAULT_LOGIN_ID, name: "", defaultLogin: true };
     const [account] = await db.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, served.id));
     return { id: served.id, name: served.name, ...(account ? { provider: account.provider, kind: account.kind } : {}) };
+  }
+
+  /**
+   * BOS-5088: the Claude login a run with no account of its own used, read from the company's grants: a setup-token
+   * is a plan, an API key pays as you go. Claude Code reads the setup-token first when both are granted; OpenCode
+   * reads only the API key. Other harnesses, providers and logins keep today's words.
+   */
+  async function companyLogin(companyId: string, agentId: string | null): Promise<{ provider: "anthropic"; kind: "subscription" | "api_payg" } | null> {
+    if (!agentId) return null;
+    const [agent] = await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, agentId));
+    if (!agent) return null;
+    const wanted = agent.agentKind === "claude" ? ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] : agent.agentKind === "opencode" ? ["ANTHROPIC_API_KEY"] : [];
+    if (!wanted.length) return null;
+    const grants = await db
+      .select({ id: secretGrants.id, envName: secretGrants.envName })
+      .from(secretGrants)
+      .where(and(eq(secretGrants.companyId, companyId), isNull(secretGrants.deployTargetId), inArray(secretGrants.envName, wanted)));
+    if (!grants.length) return null;
+    // A grant limited to other agents never reaches this run.
+    const limits = await db.select({ grantId: secretGrantAgents.grantId, agentId: secretGrantAgents.agentId }).from(secretGrantAgents).where(inArray(secretGrantAgents.grantId, grants.map((g) => g.id)));
+    const envs = grants.filter((g) => !limits.some((l) => l.grantId === g.id) || limits.some((l) => l.grantId === g.id && l.agentId === agentId)).map((g) => g.envName);
+    if (agent.agentKind === "claude" && envs.includes("CLAUDE_CODE_OAUTH_TOKEN")) return { provider: "anthropic", kind: "subscription" };
+    if (envs.includes("ANTHROPIC_API_KEY")) return { provider: "anthropic", kind: "api_payg" };
+    return null;
   }
 
   return {
@@ -137,7 +165,13 @@ export function loopGuards(
       // (DR-015 D, DR-017 B, BOS-469 point 3): the same failure for three agents on one plan is one problem,
       // not three cards and three CEO runs.
       const named = accountOutage(input.text);
-      const source: { id: string; name: string; provider?: string; kind?: string } | null = named ? ((await servingSource(input.runId)) ?? { id: "company", name: named.name }) : null;
+      const served = named ? await servingSource(input.runId) : null;
+      const source: FailureSource | null = !named ? null : served ? { ...served, name: served.name || named.name } : { id: DEFAULT_LOGIN_ID, name: named.name };
+      // BOS-5088: a refused login on the company's own login is named by the granted token or key, not left as raw text.
+      if (source?.defaultLogin && named?.auth) {
+        const login = await companyLogin(input.companyId, input.agentId);
+        if (login) Object.assign(source, login);
+      }
       // A refused credential or an empty balance reads as its own problem, not as a usage limit (BOS-2825, BOS-5088):
       // the owner's next step is a new token/key or credit, and saying "usage limit" would send them to wait for room.
       const anthropicAccount = !!source && (source.provider ? source.provider === "anthropic" : /claude|anthropic/i.test(source.name));
@@ -145,7 +179,10 @@ export function loopGuards(
       const ownWords: ((who?: string) => string) | null =
         named?.auth && anthropicAccount
           ? CREDIT_EMPTY.test(input.text)
-            ? ANTHROPIC_NO_CREDIT
+            ? // The no-credit card is for an Anthropic API account; a plan keeps today's words until it has its own row.
+              planToken
+              ? null
+              : ANTHROPIC_NO_CREDIT
             : CREDENTIAL_REFUSED.test(input.text)
               ? planToken
                 ? REFUSED_CLAUDE

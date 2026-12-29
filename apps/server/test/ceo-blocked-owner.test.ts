@@ -6,7 +6,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, fundingSources, runs, secretGrants, secrets } from "../src/db/schema.js";
 import { alertLadder, type Ladder } from "../src/services/alert-ladder.js";
-import { REFUSED_CLAUDE } from "../src/services/loop-guards.js";
+import { REFUSED_ANTHROPIC_KEY, REFUSED_CLAUDE } from "../src/services/loop-guards.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -117,6 +117,28 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
     expect(open[0]!.question).toContain("Rotate: new value");
     expect(open[0]!.question).not.toContain("under Add");
+  });
+
+  it("a bare refused API key on the CEO running on the company's own login opens the API key card on the first failure", async () => {
+    const [secret] = await ctx.db.insert(secrets).values({ name: "Anthropic API key", kind: "anthropic_api_key", ciphertext: "x", wrappedKey: "x", hint: "…abcd" }).returning({ id: secrets.id });
+    await ctx.db.insert(secretGrants).values({ secretId: secret!.id, companyId: ctx.companyId, envName: "ANTHROPIC_API_KEY" });
+    const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, fundingSourceId: null, startedAt: ctx.now(), endedAt: ctx.now() }).returning({ id: runs.id });
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: run!.id, text: "Invalid API key", what: "An agent run" });
+    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(REFUSED_ANTHROPIC_KEY("The CEO"));
+    expect((open[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_limit");
+  });
+
+  it("a bare refused key on the CEO running on the company's own Claude setup-token opens the token card, not the API key one", async () => {
+    const [secret] = await ctx.db.insert(secrets).values({ name: "Claude login", kind: "claude_oauth_token", ciphertext: "x", wrappedKey: "x", hint: "…abcd" }).returning({ id: secrets.id });
+    await ctx.db.insert(secretGrants).values({ secretId: secret!.id, companyId: ctx.companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, fundingSourceId: null, startedAt: ctx.now(), endedAt: ctx.now() }).returning({ id: runs.id });
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: run!.id, text: "Invalid API key", what: "An agent run" });
+    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
+    expect(open[0]!.question).not.toContain("platform.claude.com");
   });
 
   it("a repeated refusal on another agent keeps the card's steps instead of replacing them with a count", async () => {
