@@ -2,13 +2,13 @@
 // open_attachment recording in ticket_image_opens, review diff listing, and approval enforcement.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, reviewRequests, ticketDependencies, ticketImageOpens, ticketImages, ticketReviews, tickets, ticketTransitions } from "../src/db/schema.js";
+import { agents, decisions, reviewRequests, ticketDependencies, ticketImageOpens, ticketImages, ticketReviews, tickets, ticketTransitions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { CHECK_AGAIN, CHECK_SEND_BACK } from "../src/services/card-check.js";
 import { siteCheckForMove, siteReviewCheck } from "../src/services/site-shots-move.js";
@@ -309,6 +309,43 @@ describe("BOS-4147: reviewer must open all site screenshots before approving", (
     );
     expect(sentBack).toContain("Changes requested");
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+
+  it("refuses approval while the first quick check is running (no review rows) until the shots exist and are opened", async () => {
+    const t = await ctx.ticket({ state: "review" });
+    await ctx.db.update(tickets).set({ checkHoldAt: new Date() }).where(eq(tickets.id, t.id));
+    const [ceo] = await ctx.db.select().from(agents).where(and(eq(agents.companyId, ctx.co.company.id), eq(agents.role, "ceo")));
+    const ceoClient = await mcpClient(ceo!.id);
+
+    // No pictures yet: refused.
+    const refusedMissing = textOf(
+      await ceoClient.callTool({
+        name: "review",
+        arguments: { action: "submit", ticketId: t.id, verdict: "approved", summary: "Looks good. New words: none" },
+      }),
+    );
+    expect(refusedMissing).toContain("missing required per-engine screenshots");
+
+    // Pictures attached, none opened by this reviewer: refused, naming all four.
+    const ids = await ctx.attachFour(t.id);
+    const refusedUnopened = textOf(
+      await ceoClient.callTool({
+        name: "review",
+        arguments: { action: "submit", ticketId: t.id, verdict: "approved", summary: "Looks good. New words: none" },
+      }),
+    );
+    expect(refusedUnopened).toContain("haven't opened all of its per-engine screenshots yet");
+    for (const id of ids) expect(refusedUnopened).toContain(`open_attachment id="${id}"`);
+
+    // Open all four as the reviewer: accepted.
+    for (const id of ids) await ceoClient.callTool({ name: "open_attachment", arguments: { id } });
+    const approved = textOf(
+      await ceoClient.callTool({
+        name: "review",
+        arguments: { action: "submit", ticketId: t.id, verdict: "approved", summary: "Opened all four shots, looks good. New words: none" },
+      }),
+    );
+    expect(approved).toContain("Approved");
   });
 });
 

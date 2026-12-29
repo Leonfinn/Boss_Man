@@ -312,7 +312,15 @@ export async function submit(
   if (input.verdict === "changes_requested" && input.comments?.some((c) => !c.code)) diffText = await this.diff(ticketId).then((d) => d.diff, () => "");
   if (!rows.length) {
     if (input.hold) throw new ReviewError(422, "You have no review on this ticket to hold the merge from.");
-    if (input.verdict === "approved") return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
+    if (input.verdict === "approved") {
+      // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+      // This path never calls readNowHead(), so the diff read cannot use up BOS-4503's retries.
+      if (ownRepo) {
+        const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+        if (siteProblem) throw new ReviewError(422, siteProblem);
+      }
+      return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
+    }
     // The owner sending it back ends any reviews still open.
     if (!input.reviewerAgentId) await skipPending(db, await latestRows(db, ticketId));
     return this.sendBackRound(t, { reviewer: input.reviewer, comments: input.comments ?? [], text: formatReviewComments(input.reviewer, input.comments ?? [], diffText, input.summary), causedByRunId: input.causedByRunId });
