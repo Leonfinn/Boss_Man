@@ -859,6 +859,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {/* BOS-5074: why a task given to an agent has not started yet, in the shared words, with its fix button.
           Leave the line out when the card already says the same thing (Sooty's layout note). */}
       {t.startHold &&
+        !t.working?.length &&
         !(
           (t.startHold.code === "blocked" && t.startHold.variant !== "question" && blockers.length > 0) ||
           (["quota", "used_up", "share"].includes(t.startHold.code) && t.startHold.variant !== "firm" && !!t.quotaHeldUntil && !t.working?.length) ||

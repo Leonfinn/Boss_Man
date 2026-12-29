@@ -533,4 +533,24 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
       }
     });
   }
+
+  it("leaves the start line off a Board card while an agent is shown working on it", async () => {
+    const api = boardApi({ code: "no_start", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" });
+    const b = api["/api/projects/p1/board"] as ReturnType<typeof board>;
+    Object.assign(b.columns[0]!.tickets[0]!, { working: ["CEO"], workingSince: new Date().toISOString() });
+    const page = (await browser!.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })) as Page;
+    await stubApi(page, api);
+    await page.goto(`${server!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await page.waitForSelector('[data-live-work-mark="card"]', { timeout: 30_000 });
+    try {
+      const r = await page.evaluate(() => ({
+        holds: document.querySelectorAll('[data-testid="board-start-hold"]').length,
+        working: document.querySelector('[data-live-work-mark="card"]')?.textContent?.trim() ?? "",
+      }));
+      expect(r.holds).toBe(0);
+      expect(r.working).toContain("CEO");
+    } finally {
+      await page.close();
+    }
+  });
 });
