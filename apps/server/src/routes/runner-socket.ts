@@ -106,6 +106,9 @@ export async function runnerSocketRoutes(
               if (touched?.imageChanged) void opts.onRebuilt?.(runner.companyId)?.catch((err) => app.log.warn({ err, runnerId: runner.id }, "flagging cards after a runner rebuild failed"));
               if (msg.imageCommit) void opts.onImage?.(runner.companyId)?.catch((err) => app.log.warn({ err, runnerId: runner.id }, "starting go-live checks failed"));
               await runners.bootSeen(runner, msg.bootId, { previousExit: msg.previousExit, hostBootAt: msg.hostBootAt }).catch((err) => app.log.error({ err, runnerId: runner.id, companyId: runner.companyId }, "marking parked checks after a restart failed"));
+              // BOS-4839: capture before marking the runner connected so a job dispatched by a concurrent pump
+              // between connect() and onHello() (startedAt >= helloAt) is not mistaken for a lost check.
+              const helloAt = new Date();
               release = runners.connect(runner.id, (command) => {
                 if (socket.readyState !== socket.OPEN) return false;
                 send({ type: "command", id: randomUUID(), command });
@@ -117,7 +120,7 @@ export async function runnerSocketRoutes(
               // The runs the runner really has: any other open run of this runner is closed after a short wait (BOS-583).
               if (msg.liveRuns) runners.reconcileLater(runner, msg.liveRuns);
               if (msg.pending?.length) await runners.resumed(runner, msg.pending).catch((err) => app.log.error({ err, runnerId: runner.id, companyId: runner.companyId }, "re-sending verdicts failed"));
-              await opts.checks?.onHello(runner.id, msg.checkJobs, msg.checkSlots).catch((err) => app.log.error({ err, runnerId: runner.id }, "check queue hello failed"));
+              await opts.checks?.onHello(runner.id, msg.checkJobs, msg.checkSlots, helloAt).catch((err) => app.log.error({ err, runnerId: runner.id }, "check queue hello failed"));
               // BOS-4031: touch() and lastSeq() read the database; a timeout there must not end the process
               // (every runner says hello again after an outage). The link is closed instead, as a failed event
               // does, so the runner reconnects and says hello again once the database answers.

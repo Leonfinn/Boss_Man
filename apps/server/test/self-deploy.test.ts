@@ -2246,6 +2246,51 @@ describe("an approved server update that leaves the live commit unchanged (BOS-1
     await c.selfDeploy.sync();
     expect((await c.db.select().from(wakes)).filter((w) => w.reason === DEPLOY_UNCHANGED_REASON)).toHaveLength(0);
   });
+
+  // BOS-5101: "nothing new" because the approved commit is already live (even inside a later commit) is not an update
+  // that left the server as it was, so it wakes nobody.
+  it("nothing new when the live server already contains the approved commit wakes nobody", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const now = Date.now();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Approved", number: 4001, mergeCommit: B, mergedAt: new Date(now - 120_000) });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Later", number: 4002, mergeCommit: C, mergedAt: new Date(now - 60_000) });
+    await c.available({ deployed: A, tip: B });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.available({ deployed: C, tip: C });
+    await c.status({ id: d!.id, result: "nothing_new", message: "Nothing new: cccccccc is already deployed.", from_commit: C, to_commit: C });
+    await c.selfDeploy.sync();
+    expect((await c.db.select().from(wakes)).filter((w) => w.reason === DEPLOY_UNCHANGED_REASON)).toHaveLength(0);
+  });
+
+  it("BOS-5101: a replay refusal is read by lastReplay() from replayed.json (new host) or status.json (old host) and left out of status()", async () => {
+    const c = (ctx = await setup());
+    const svc = selfDeployService(c.db, { dir: c.dir, notify: async () => ({}) });
+    const id = randomUUID();
+    const now = Date.now();
+    const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
+    const replay = { id, target: "server", result: "rejected", message: "Rejected: this request was already handled.", from_commit: A, to_commit: B, started: iso(10_000), ended: iso(9_000), backup: "" };
+    await c.status({ id: B, result: "deployed", message: "Deployed.", ended: iso(60_000) });
+    await c.outbox("replayed.json", { ...replay, replayed: "true" });
+    expect(await svc.status()).toMatchObject({ id: B, result: "deployed" });
+    expect(await svc.lastReplay()).toMatchObject({ id, result: "rejected", replayed: "true" });
+    // Old host script wrote the replay refusal over status.json, and an older rate-limit refusal is still in refused.json.
+    await rm(path.join(c.dir, "outbox", "replayed.json"));
+    await c.status(replay);
+    await c.outbox("refused.json", { id: randomUUID(), target: "server", result: "rejected", message: "Refused: another deploy ran 3 minutes ago. Try again in 7 minute(s).", from_commit: A, to_commit: B, started: iso(300_000), ended: iso(299_000), backup: "" });
+    expect(await svc.status()).toBeNull();
+    expect(await svc.lastReplay()).toMatchObject({ id, result: "rejected" });
+    expect((await svc.overview()).previousRun).toBeNull();
+    // A runner-target replay is ignored as a result too: a real runner build stays the last result.
+    await rm(path.join(c.dir, "outbox", "refused.json"));
+    await c.status({ id: randomUUID(), target: "runner", result: "deployed", message: "Runner image built.", ended: iso(20_000) });
+    await c.outbox("replayed.json", { ...replay, id: randomUUID(), target: "runner", replayed: "true" });
+    expect(await svc.status()).toMatchObject({ target: "runner", result: "deployed" });
+  });
 });
 
 // BOS-2554 (24 Nov 22:25): the update to f30c4e2f failed at "Building green"; Boss Man at once offered a new card with
@@ -4580,6 +4625,34 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.selfDeploy.sync();
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
     expect(await runnerOpen()).toHaveLength(0);
+  });
+
+  // BOS-5101: the host says "nothing new" because the approved commit is already live (inside a newer C). The owner's
+  // "update runners after the trial" must still run: queue the owner's press for the live commit with no trial to wait for.
+  it("nothing_new when the approved commit is already live still queues and sends the runner update the owner chose", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    vi.setSystemTime(new Date(t0));
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values([
+      { companyId: co!.id, projectId: p!.id, title: "Approved", number: 4001, mergeCommit: B, mergedAt: new Date(t0 - 120_000), touchesRunner: true },
+      { companyId: co!.id, projectId: p!.id, title: "Later", number: 4002, mergeCommit: C, mergedAt: new Date(t0 - 60_000), touchesRunner: true },
+    ]);
+    await hostTicks(c, new Date(t0).toISOString());
+    await c.available({ deployed: A, tip: B, runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy, then update runners after the trial" })).statusCode).toBe(200);
+    await rm(inbox(c), { force: true });
+    // The live server is already C, which contains the approved B: the host reports nothing new and starts no trial.
+    await c.available({ deployed: C, tip: C });
+    await c.status({ id: d!.id, target: "server", result: "nothing_new", message: "Nothing new: cccccccc is already deployed.", from_commit: C, to_commit: C, started: new Date(t0 + 20_000).toISOString(), ended: new Date(t0 + 20_000).toISOString() });
+    await hostTicks(c, new Date(t0 + 30_000).toISOString());
+    vi.setSystemTime(new Date(t0 + 30_000));
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: C });
   });
 
   // BOS-4751: the deploy card's "then update runners" queued a runner update that could not start because a merged
