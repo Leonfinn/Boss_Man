@@ -260,7 +260,7 @@ fi
 run_case sh "$cmd_default" \
   "cid-blue-1|boss-man|blue|exited
 cid-db-1|boss-man||running" 0 ""
-if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && grep -qF "No running Boss Man server container was found. Start Boss Man first." <<<"$LAST_OUT"; then
+if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && grep -qF "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on." <<<"$LAST_OUT"; then
   ok "no running server: prints plain error, runs no docker exec, exits non-zero ($LAST_RC)"
 else
   bad "no running server: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -269,7 +269,7 @@ fi
 # 7. docker exec fails (e.g. cancelled / mismatched passwords): exit code preserved, no false "not found" message.
 run_case sh "$cmd_default" \
   "cid-blue-1|boss-man|blue|running" 1 "The two passwords do not match. Password was not changed."
-if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "-it cid-blue-1 node dist/reset-password.js" ] && ! grep -qF "No running Boss Man server container was found" <<<"$LAST_OUT"; then
+if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "-it cid-blue-1 node dist/reset-password.js" ] && ! grep -qF "No running Boss Man server was found" <<<"$LAST_OUT"; then
   ok "docker exec failure: preserves exit code 1 with no false not-found message"
 else
   bad "docker exec failure: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -346,7 +346,7 @@ fi
 run_compose_case sh "$cmd_source" "$bg_svcs" \
   "db
 proxy" "" 0 ""
-if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && grep -qF "No running Boss Man server container was found. Start Boss Man first." <<<"$LAST_OUT"; then
+if [ "$LAST_RC" -ne 0 ] && [ -z "$LAST_LOG" ] && grep -qF "No running Boss Man server was found. Run this in the folder that holds the Boss Man code." <<<"$LAST_OUT"; then
   ok "build-from-source no running server: prints plain error, runs no exec, exits non-zero ($LAST_RC)"
 else
   bad "build-from-source no running server: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"
@@ -357,7 +357,7 @@ run_compose_case sh "$cmd_source" "$bg_svcs" \
   "db
 proxy
 server-green" "server-green" 1 "The two passwords do not match. Password was not changed."
-if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "compose exec server-green node dist/reset-password.js" ] && ! grep -qF "No running Boss Man server container was found" <<<"$LAST_OUT"; then
+if [ "$LAST_RC" = 1 ] && [ "$LAST_LOG" = "compose exec server-green node dist/reset-password.js" ] && ! grep -qF "No running Boss Man server was found" <<<"$LAST_OUT"; then
   ok "build-from-source exec failure: preserves exit code 1 with no false not-found message"
 else
   bad "build-from-source exec failure: rc=$LAST_RC log='$LAST_LOG' out='$LAST_OUT'"

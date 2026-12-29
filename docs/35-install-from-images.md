@@ -222,15 +222,28 @@ Company data (workspaces, agent sessions) lives in Docker volumes created by Bos
 
 ### Reset a forgotten owner password
 
-There is no reset email. If you forget the owner password, run this in a terminal on the machine Boss Man runs on (it works from any folder, and finds whichever server colour is live, including after in-app updates). If you set a custom `COMPOSE_PROJECT_NAME`, replace `boss-man` with your project name:
+There is no reset email. If you forget the owner password, open a terminal on the machine Boss Man runs on and run this command. If you set your own `COMPOSE_PROJECT_NAME`, change `boss-man` to that name.
 
 ```
-C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
 ```
 
-It prints your owner username, asks twice for a new password of at least 12 characters with terminal echo turned off (never pass a password as an argument on the command line), updates the password in place, ends every existing browser sign-in, and clears any login lockout from earlier wrong guesses without restarting the server. Your companies, agents, tickets, wiki pages, secrets, preferences and device profiles stay intact, and no network reset route is added. On TrueNAS SCALE, use the `ix-boss-man` command under [TrueNAS: reset a forgotten owner password](#truenas-reset-a-forgotten-owner-password). Not yet confirmed on a real host (28 Dec 2026); covered by unit/integration tests, clean-shell command tests, and the real-Docker install and post-update swap checks in `scripts/install-images.test.sh`.
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
 
-**Older releases.** Releases `0.1.0-beta.7` and earlier (and any release made before this reset tool was added; see `CHANGELOG.md` for which release first includes it) do not include `dist/reset-password.js`, so the command stops with `Cannot find module`. You do not need to sign in to update first: follow "Updating when the Install button fails" below (using the paste block in [Updating and backups](../apps/site/src/guides/updates-and-backups.md#updating-when-the-install-button-fails), or [Install a release by hand](../apps/site/src/guides/install-a-release-by-hand.md) for installs from before `0.1.0-beta.5`). That paste block applies even though you never pressed **Install**; skip step 1 under "Before you start" (which reads Settings), copy off your keys and backups from the terminal, and paste the block in the folder with `images.env`. To see when the update has finished without signing in, run `docker logs --tail 20 boss-man-updater` (replace `boss-man` with your project name if you set `COMPOSE_PROJECT_NAME`) and wait for a line containing `The server was moved to the release` (about 15–20 minutes including the safety watch), then run the reset command again.
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real host (28 Dec 2026); covered by unit/integration tests, clean-shell command tests, and the real-Docker install and post-update swap checks in `scripts/install-images.test.sh`.
+
+On TrueNAS SCALE, use the `ix-boss-man` command under [TrueNAS: reset a forgotten owner password](#truenas-reset-a-forgotten-owner-password).
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.7` and earlier don't have it. Update first, from the same terminal. You don't need to sign in.
+
+1. Look in `CHANGELOG.md` for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. Open [Updating when the Install button fails](../apps/site/src/guides/updates-and-backups.md#updating-when-the-install-button-fails). Use it even if you never pressed **Install**. If you installed before `0.1.0-beta.5`, follow [Install a release by hand](../apps/site/src/guides/install-a-release-by-hand.md) instead, then go to step 5 here.
+3. Under "Before you start", skip steps 1 and 2, because they need you to be signed in. Do step 3: copy your keys and backups off the machine. Any work agents are doing stops during the update.
+4. Paste the block from that page in the folder with `images.env`.
+5. Wait about 15 to 20 minutes, then run `docker logs --tail 20 boss-man-updater`. If you set your own project name, use it in place of `boss-man`.
+6. When a line says `The server was moved to the release`, run the reset command again. If a line says `did not finish`, the update failed and your old version is still running: see [If an update fails](../apps/site/src/guides/how-updates-work.md#if-an-update-fails).
 
 ### Updating to a new release
 
@@ -636,15 +649,27 @@ Not yet confirmed on a real TrueNAS machine (22 Dec 2026). The install test that
 
 #### TrueNAS: reset a forgotten owner password
 
-There is no reset email. If you forget the owner password, open **System → Shell** in the TrueNAS web page (`sudo -i` if Docker answers "permission denied") and run:
+There is no reset email. If you forget the owner password, open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run:
 
 ```
-C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
 ```
 
-It finds whichever server container is live (including after in-app updates), shows your owner username, and asks twice for a new password of at least 12 characters without echoing it. All companies, work, secrets and settings stay intact, every existing browser sign-in is ended, and any earlier login lockout is cleared. Not yet confirmed on a real TrueNAS machine (28 Dec 2026).
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
 
-**Older releases.** Releases `0.1.0-beta.7` and earlier (and any release made before this reset tool was added; see `CHANGELOG.md` for which release first includes it) do not include `dist/reset-password.js`, so the command stops with `Cannot find module`. If you are locked out on a TrueNAS app install from an older release, copy your keys and daily database backups off the machine (see [TrueNAS: copy the keys and database backups off](#truenas-copy-the-keys-and-database-backups-off)), install a newer release that includes the tool, restore onto it (see [TrueNAS: restore onto a fresh install](#truenas-restore-onto-a-fresh-install)), and then run this reset command there.
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, work, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real TrueNAS machine (28 Dec 2026).
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.7` and earlier don't have it. You then need to install a newer release and restore your backup onto it.
+
+**This takes you back to your newest daily backup.** Anything done in Boss Man after that backup is lost, and so are files in agents' working folders that were never merged.
+
+1. Look in `CHANGELOG.md` for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. [Copy the keys and the daily backups off this machine](#truenas-copy-the-keys-and-database-backups-off). Check that both copies are on another machine or disk before you go on.
+3. If you are using the same machine, [remove Boss Man completely](#truenas-remove-boss-man-completely). This deletes everything you did not copy.
+4. Install the newer release and [restore onto it](#truenas-restore-onto-a-fresh-install).
+5. Run the reset command again.
 
 #### TrueNAS: remove Boss Man completely
 

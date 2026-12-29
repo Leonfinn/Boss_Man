@@ -543,7 +543,7 @@ describe("host-only owner password reset (BOS-4985)", () => {
       });
 
       expect(rc).toBe(1);
-      expect(stderr.text()).toContain("Password reset failed: simulated database write failure");
+      expect(stderr.text()).toBe("Password reset failed: simulated database write failure\nCheck that Boss Man is running, wait a minute, then run the command again.\n");
       const allOut = stdout.text() + stderr.text();
       expect(allOut).not.toContain("scrypt$");
       expect(allOut).not.toContain("Failed query");

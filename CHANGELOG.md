@@ -127,6 +127,12 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
 
+## 29 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Sign-in: **Forgot your password?** is new. It shows a command that sets a new owner password from the machine Boss Man runs on. Your companies and work stay as they are, and every browser that was signed in is signed out. Not yet confirmed on a real machine.
+
 ## 28 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).

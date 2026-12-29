@@ -280,15 +280,22 @@ You see "Create the owner account. There's only one, and it controls every compa
 
 You are logged in and the **setup wizard** opens. It has seven steps, or nine if your team works on code (**A git token** and **Checks before merging** are the two extra). Once you have created the company, you can skip any step. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 
-**If you forget the owner password later:** there is no reset email. In `$B/src`, run (works on both single-server and blue/green installs):
+**If you forget the owner password later:** there is no reset email. Open a terminal on the machine Boss Man runs on, type the `B=` line again (for example `B=/opt/boss-man`), then `cd $B/src`, and run:
 
 ```sh
-S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi
+S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
 ```
 
-It picks the running server container (preferring whichever colour has the reset tool during a blue/green update), shows your owner username, asks twice for a new password of at least 12 characters without echoing it, ends every existing browser sign-in, clears any earlier login lockout, and keeps all companies and work. Not yet confirmed on a real host. If it stops with `Cannot find module`, your build predates the reset tool:
-- **Single-server install:** run `cd $B/src && scripts/deploy.sh` from the terminal (no browser sign-in needed; skip any browser wrap-up steps and wait until the script reports the server healthy or `docker compose ps` shows `server` healthy), then run the reset command again.
-- **Blue/green install** (`deploy/truenas-bluegreen.yml` in `COMPOSE_FILE`, where `scripts/deploy.sh` refuses to run): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh` from the terminal (no browser sign-in needed; it backs up the database, rebuilds the live colour in place with about 20–30 seconds of downtime, and waits until it reports in charge — see [docs/06, section 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional)), then run the reset command again.
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies and work stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command works on a single-server and a blue/green install. Not yet confirmed on a real host.
+
+**If it stops with `Cannot find module`,** your copy of Boss Man is older than this command. Update it first, from the same terminal. You don't need to sign in.
+
+- **Single-server install:** run `cd $B/src && scripts/deploy.sh`. Skip any steps in the update guide that use the browser. When it says "The server is healthy", run the reset command again.
+- **Blue/green install** (`COMPOSE_FILE` in `.env` names `deploy/truenas-bluegreen.yml`): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh`. It backs up the database, then Boss Man is away for about 20 to 30 seconds. When it says the server "is in charge", run the reset command again. More about this is in [docs/06, section 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional).
 
 ## 7. Wizard step "Your company"
 

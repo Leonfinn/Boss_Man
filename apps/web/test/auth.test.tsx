@@ -43,7 +43,7 @@ describe("first run (BOS-2826)", () => {
     expect(screen.getByText(/every company in this Boss Man/)).toBeTruthy();
     const box = screen.getByLabelText("Password", { selector: "input" });
     expect(document.getElementById(box.getAttribute("aria-describedby")!)!.textContent).toBe(
-      "At least 12 characters. Write it down: there is no reset email (if you forget it, reset it from the machine Boss Man runs on).",
+      "At least 12 characters. Write it down: there is no reset email. If you forget it, you can set a new one from the machine Boss Man runs on.",
     );
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
     fireEvent.change(box, { target: { value: "correct horse battery" } });
@@ -115,12 +115,12 @@ describe("first run refusals (BOS-3640)", () => {
     const { rerender } = render(<Auth firstRun={false} onDone={() => {}} />);
     const help = screen.getByText("Forgot your password?").closest("details")!;
     expect(help.textContent).toContain("There is no reset email.");
-    expect(help.textContent).toContain("your companies and work stay intact");
+    expect(help.textContent).toContain("Your companies and work stay as they are.");
     expect([...help.querySelectorAll("pre code")].map((c) => c.textContent)).toEqual([
-      'C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
-      'C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
+      'C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi',
+      'C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi',
       // test-lines-ok: expected copyable host command string, not executed by the test
-      'S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server container was found. Start Boss Man first."; false; fi',
+      'S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi',
     ]);
     rerender(<Auth firstRun={true} onDone={() => {}} />);
     expect(screen.queryByText("Forgot your password?")).toBeNull();

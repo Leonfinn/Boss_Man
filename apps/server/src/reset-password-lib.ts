@@ -298,7 +298,7 @@ export async function runResetPasswordCli(opts: {
     let newPassword: string;
     if (mode.kind === "interactive") {
       opts.stdout.write(`Resetting password for owner account "${owner.username}".\n`);
-      const first = await readHiddenLine(`New password (at least ${MIN_PASSWORD_LENGTH} characters): `, opts.stdin, opts.stdout);
+      const first = await readHiddenLine(`New password (at least ${MIN_PASSWORD_LENGTH} characters; nothing shows as you type): `, opts.stdin, opts.stdout);
       const err = validateNewPassword(first);
       if (err) {
         opts.stderr.write(`${err} Password was not changed.\n`);
@@ -329,7 +329,7 @@ export async function runResetPasswordCli(opts: {
       opts.stderr.write(`${err.message}\n`);
       return 1;
     }
-    opts.stderr.write(`Password reset failed: ${formatResetError(err)}\n`);
+    opts.stderr.write(`Password reset failed: ${formatResetError(err)}\nCheck that Boss Man is running, wait a minute, then run the command again.\n`);
     return 1;
   } finally {
     if (conn) await conn.close().catch(() => undefined);
