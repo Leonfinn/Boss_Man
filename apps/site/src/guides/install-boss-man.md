@@ -52,10 +52,11 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 
 | | Platform |
 |---|---|
-| Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
+| Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer with [Landlock](/guides/what-keeps-agents-fenced-in#check-a-machine-before-you-install). Kernel 6.12 or newer gives the full agent fence. |
+| Installs, but protections are missing | 64-bit Raspberry Pi OS, seen on a Raspberry Pi 4 on 26 December 2026: no agent fence, so agent work waits for your choice, and no memory limits. [What you get](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os). |
 | Preview | Docker Desktop 4.60 or newer on macOS and Windows. Not yet proven on a real machine. Docker Desktop's enhanced container isolation must be off, or the Boss Man images allowed. |
 | Preview | A Proxmox LXC container, with Nesting and keyctl turned on: agents run only if the network guard loads (a virtual machine is the better choice). Not yet proven on a real machine. |
-| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM (use a 64-bit OS). |
+| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM. |
 
 Boss Man needs the Linux kernel for two safety features: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. On a platform outside the first row, Boss Man refuses to run agents unless both are proven on that machine, or you choose otherwise in **Settings → Server and runner**. **Settings → Permissions → Agent fence** shows whether each one is working. What each one blocks, platform by platform, is in [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
 
