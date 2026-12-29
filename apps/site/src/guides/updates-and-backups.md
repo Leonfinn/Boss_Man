@@ -121,7 +121,7 @@ To go back to an earlier version after that, restore a database backup into a fr
 
 The restore steps were confirmed on an x86 Debian 12 machine with Docker on 20 December 2026, and stopping an old 0.1.0-beta.7 install with the four commands in docs/35 was confirmed on that same machine on 28 December 2026. Going back to an older release (restoring a pre-update 0.1.0-beta.6 backup into 0.1.0-beta.6) was confirmed on 28 December 2026 inside a throwaway Debian 12 container with its own Docker, not on a second real machine: the server started healthy with its data, and HTTP sign-in worked after setting a new password in the restored copy.
 
-On 29 December 2026, with 0.1.0-beta.8, a backup from the x86 Debian 12 machine was restored onto a second real machine, a Raspberry Pi (64-bit ARM, Debian 13, Docker 29.10.2). Boss Man started healthy with its data, and signing in through a browser with the old owner password worked. The four stop commands also stopped an 0.1.0-beta.8 install on the x86 machine, and it stayed stopped after a Docker restart. Not yet confirmed: going back to an older release on a second real machine, the stop commands on 64-bit ARM, and Proxmox or TrueNAS.
+On 29 December 2026, with 0.1.0-beta.8, a backup from the x86 Debian 12 machine was restored onto a second real machine, a Raspberry Pi (64-bit ARM, Debian 13, Docker 29.10.2). Boss Man started healthy with its data, and signing in through a browser with the old owner password worked. The four stop commands also stopped a 0.1.0-beta.8 install on the x86 machine, and it stayed stopped after a Docker restart. Not yet confirmed: going back to an older release on a second real machine, the stop commands on 64-bit ARM, and Proxmox or TrueNAS.
 
 ### Build from source
 
