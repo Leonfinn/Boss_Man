@@ -52,6 +52,7 @@ export type ChatgptReading = z.infer<typeof ChatgptReading>;
 /** What the server keeps of a runner's last reading. `lost`: the runner was signed in and then had no saved login any more. */
 export type ChatgptSaved = Omit<ChatgptReading, "type"> & { lost?: boolean };
 export const CHATGPT_LOST = "The runner no longer has its saved sign-in.";
+export const hasChatgptLogin = (s: ChatgptSaved | null | undefined) => s?.state === "signed_in" || s?.state === "sign_in_again";
 
 /** Why a runner can't sign in right now, known before the owner tries. */
 export type ChatgptBlocked = "offline" | "old_runner" | "fence_off" | "no_fence";
@@ -98,8 +99,6 @@ export type ChatgptError = keyof typeof CHATGPT_ERRORS;
 
 /** Before the fence is turned off, wherever that can be chosen. */
 export const CHATGPT_FENCE_OFF_WARNING = "If you signed in with ChatGPT, this also signs you out: the runner removes the sign-in before an agent works outside the fence.";
-/** Where the owner reads that agent work is held because the runner can't fence: chat still runs there, outside the fence. */
-export const CHAT_OUTSIDE_FENCE = "Chat with the CEO still works, but outside the fence: if you signed in with ChatGPT, your next chat signs you out.";
 /** A run outside the fence that ended before it began, because the sign-in is still on the disk. */
 export const CHATGPT_NOT_REMOVED =
   "This run didn't start: it works outside the agent fence, where an agent could read your ChatGPT sign-in, and the runner couldn't remove the sign-in from its disk first. Check the runner's disk, then press Disconnect in Settings → Funding.";

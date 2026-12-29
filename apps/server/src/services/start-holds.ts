@@ -1,7 +1,7 @@
 // BOS-5074: one server answer to "can this start, and if not, why?".
 // The company answer (companyGateHolds) is read by setup.startBlock and the per-task check; the per-task answer
 // (ticketStartHolds) adds the task's own waits and the wake's stored reason, mapped to the same codes shared with the web.
-import { and, desc, eq, gte, inArray, isNull, like, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, like } from "drizzle-orm";
 import { WORKING_HOURS_REASON, SHARE_HELD_PREFIX, readShareHold, shareHoldEnds, type SandboxReport, type StartHold, type StartHoldCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, runners, settings, tickets, wakes } from "../db/schema.js";
@@ -9,7 +9,7 @@ import { USED_UP_NO_RESET, USED_UP_PREFIX } from "./account-used-up.js";
 import { agentWipHolds, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { CEO_BATCH_BUSY_WHY } from "./ceo-batch.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
-import { agentHold, FENCE_HELD, FENCE_KEEP_STOPPED, fenceUnavailableKey, GUARD_HELD, GUARD_KEEP_STOPPED, guardUnavailableKey, REPORT_STALE_MS, UNPROVEN_HELD } from "./fence-default.js";
+import { agentHold, FENCE_HELD, fenceUnavailableKey, GUARD_HELD, guardUnavailableKey, REPORT_STALE_MS, UNPROVEN_HELD } from "./fence-default.js";
 import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { openBlockersForTickets } from "./ticket-links.js";
 import { HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
@@ -81,38 +81,6 @@ async function openChoiceCards(db: Db, companyId: string): Promise<{ fence?: str
 }
 
 /**
- * True when the owner chose to keep agents stopped in the current episode: the current episode's card was answered that
- * way, or the latest choice in Settings (made during this episode) was to keep them stopped. An older episode's choice,
- * a saved fence mode (Watch is not "keep stopped"), or a later choice to run without it does not count (BOS-5074 review).
- */
-async function choseKeepStopped(db: Db, companyId: string, feature: "fence" | "guard"): Promise<boolean> {
-  const key = feature === "fence" ? fenceUnavailableKey(companyId) : guardUnavailableKey(companyId);
-  const [card] = await db
-    .select({ status: decisions.status, answer: decisions.answer, createdAt: decisions.createdAt })
-    .from(decisions)
-    .where(eq(decisions.dedupeKey, key))
-    .orderBy(desc(decisions.createdAt))
-    .limit(1);
-  // No current episode card means no current-episode choice to show; the choice-needed message is shown instead.
-  if (!card) return false;
-  const keepStopped = feature === "fence" ? FENCE_KEEP_STOPPED : GUARD_KEEP_STOPPED;
-  if (card.status === "answered" && card.answer === keepStopped) return true;
-  // Settings records these choices in the activity log (no column holds "keep stopped" for the guard). The latest
-  // choice wins, and it must have been made during this episode (not before the episode's card was raised).
-  const keepStoppedSummary = feature === "fence" ? "Owner chose to keep agents stopped until the fence works" : "Owner chose to keep agents stopped until the network guard is proven";
-  const choice = feature === "fence"
-    ? or(eq(activity.summary, keepStoppedSummary), eq(activity.summary, "Owner chose to run agents without the fence: this company's runner can't fence agents"), like(activity.summary, "Owner set the agent fence to %"))
-    : or(eq(activity.summary, keepStoppedSummary), eq(activity.summary, "Owner chose to run agents without the network guard on this runner"));
-  const [latest] = await db
-    .select({ summary: activity.summary })
-    .from(activity)
-    .where(and(eq(activity.companyId, companyId), eq(activity.kind, "settings"), gte(activity.at, card.createdAt), choice))
-    .orderBy(desc(activity.at), desc(activity.id))
-    .limit(1);
-  return latest?.summary === keepStoppedSummary;
-}
-
-/**
  * The company-wide holds besides the setup checklist's account, funding and runner facts: the runner's safety gate
  * (fence, network guard, no report yet), all work stopped, the company paused, and an update or wrap-up hold.
  * Uses the same facts and the same agentHold rule as the scheduler's tickOnce.
@@ -128,6 +96,8 @@ export async function companyGateHolds(db: Db, companyId: string, deps: StartHol
       fenceOffFingerprint: companies.fenceOffFingerprint,
       guardOffChosenAt: companies.guardOffChosenAt,
       guardOffFingerprint: companies.guardOffFingerprint,
+      fenceKeptStoppedAt: companies.fenceKeptStoppedAt,
+      guardKeptStoppedAt: companies.guardKeptStoppedAt,
       runnerId: runners.id,
       sandbox: runners.sandbox,
       sandboxCheckedAt: runners.sandboxCheckedAt,
@@ -142,11 +112,9 @@ export async function companyGateHolds(db: Db, companyId: string, deps: StartHol
     const checkedAt = row.sandboxCheckedAt ?? null;
     const why = agentHold(row, sandbox, checkedAt, { requireProof: deps.requireProof, now: deps.now });
     if (why === FENCE_HELD) {
-      const stopped = await choseKeepStopped(db, companyId, "fence");
-      holds.push(stopped ? { code: "fence", variant: "stopped", companyName: row.name } : { code: "fence", cardId: (await openChoiceCards(db, companyId)).fence ?? null, companyName: row.name });
+      holds.push(row.fenceKeptStoppedAt ?{ code: "fence", variant: "stopped", companyName: row.name } : { code: "fence", cardId: (await openChoiceCards(db, companyId)).fence ?? null, companyName: row.name });
     } else if (why === GUARD_HELD) {
-      const stopped = await choseKeepStopped(db, companyId, "guard");
-      holds.push(stopped ? { code: "guard", variant: "stopped", companyName: row.name } : { code: "guard", cardId: (await openChoiceCards(db, companyId)).guard ?? null, companyName: row.name });
+      holds.push(row.guardKeptStoppedAt ?{ code: "guard", variant: "stopped", companyName: row.name } : { code: "guard", cardId: (await openChoiceCards(db, companyId)).guard ?? null, companyName: row.name });
     } else if (why === UNPROVEN_HELD) {
       const stale = !!checkedAt && deps.now.getTime() - checkedAt.getTime() >= REPORT_STALE_MS;
       holds.push({ code: "unproven", ...(stale ? { variant: "stale" as const } : {}), companyName: row.name });

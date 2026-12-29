@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { standingFilesReviewed } from "../src/canary.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const HOOK = pathToFileURL(fileURLToPath(new URL("../src/codex-untrusted-hook.mjs", import.meta.url))).href;
@@ -98,7 +99,7 @@ afterAll(async () => {
     s.close();
   }
   // Codex can still be writing into its home for a moment after it is told to stop.
-  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  await retryRemoveFolder(root);
 });
 
 beforeEach(() => {

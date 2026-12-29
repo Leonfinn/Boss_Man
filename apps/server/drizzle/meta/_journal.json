@@ -1874,8 +1874,15 @@
     {
       "idx": 286,
       "version": "7",
-      "when": 1798527687957,
-      "tag": "0286_work_in_hand",
+      "when": 1798526813024,
+      "tag": "0286_safety_kept_stopped",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798548437384,
+      "tag": "0287_work_in_hand",
       "breakpoints": true
     }
   ]
