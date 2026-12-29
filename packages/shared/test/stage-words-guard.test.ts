@@ -14,12 +14,16 @@ import { APPS, REPO, SCAN_TEST_MS, SHARED, sourcesUnder } from "./owner-text-sca
 //    or lowercase ({ review: "Review", … } or { review: "in review", blocked: "blocked", in_progress: "in progress" });
 // 2. an object literal pair { key: "blocked", label: "Blocked" } / label "blocked" (the filter/chart list shape, also
 //    `state`/`words`);
-// 3. a ternary chain that turns stored-state comparisons into stage words (state === "review" ? "in review" : …);
-// 4. a switch whose state cases return stage words (case "review": return "Review";);
-// 5. a raw ticket state shown with `.replace(/_/g, " ")` or `.replace("_", " ")`.
+// 3. a ternary chain that turns stored-state comparisons into stage words (state === "review" ? "in review" : …), on
+//    one line or split over several;
+// 4. a switch whose state cases return stage words (case "review": return "Review";), whatever the switch subject is
+//    called;
+// 5. a raw ticket state shown with `.replace` or `.replaceAll` of "_" with " " (regex or string form).
 // It deliberately does not flag colour/tone values ({ review: "purple" }), an import code map whose values equal their
 // keys ({ backlog: "backlog" }), or a sentence (empty-column hints): those are not the owner's stage words. A branch
 // that calls stateWords()/boardLane()/ticketStage() is using the shared function, not a new mapping.
+// Separate if-returns (`if (state === "review") return "Review"`) and `new Map([["review", "Review"], …])` are not
+// covered.
 
 /** One mapping hit in a source file. */
 type MapHit = { file: string; line: number; keys: string[]; text: string };
@@ -43,8 +47,8 @@ function isStageWording(key: string, value: string, excludeEqualKey: boolean): b
 }
 /** { key: "review", label: "Review" } / { state: "blocked", words: "Blocked" }: the Features and Dashboard list shape. */
 const KEY_LABEL = /(["']?)(key|state)\1\s*:\s*(["'])([A-Za-z_]+)\3[\s\S]{0,120}?(["']?)(label|words)\5\s*:\s*(["'`])([^"'`]+)\7/g;
-/** state.replace(/_/g, " ") or state.replace("_", " "): the raw stored state printed as words. */
-const RAW_STATE_REPLACE = /\b(?:[A-Za-z_$][\w$]*\.)?(?:systemState|state)\s*\.replace\(\s*(?:\/_\s*\/g|["']_["'])\s*,\s*["'] ["']\s*\)/g;
+/** state.replace(/_/g, " ") / state.replaceAll("_", " "): the raw stored state printed as words. */
+const RAW_STATE_REPLACE = /\b(?:[A-Za-z_$][\w$]*\.)?(?:systemState|state)\s*\.(?:replace|replaceAll)\(\s*(?:\/_\s*\/g|["']_["'])\s*,\s*["'] ["']\s*\)/g;
 /** The few allowed exceptions, each with why it is not a new stage-words table. */
 const ALLOWED_STAGE_HITS: Array<{ file: string; text: string; why: string }> = [
   { file: "web/src/check-words.ts", text: 'state.replace(/_/g, " ")', why: "check job results (queued, running, passed, failed), not ticket states (BOS-3648)" },
@@ -198,9 +202,9 @@ type ChainRead = { keys: string[]; words: string[]; start: number; qs: number[] 
  * comparison, and return the state keys compared and the literal words its branches yield.
  */
 function readTernary(source: string, q: number): ChainRead | null {
-  const lineStart = source.lastIndexOf("\n", q - 1) + 1;
-  let boundary = lineStart;
-  for (let i = q - 1; i >= lineStart; i--) {
+  const floor = Math.max(0, q - 800);
+  let boundary = floor;
+  for (let i = q - 1; i >= floor; i--) {
     if (source[i] === ";" || source[i] === "{" || source[i] === "}") {
       boundary = i + 1;
       break;
@@ -306,8 +310,15 @@ function readTernary(source: string, q: number): ChainRead | null {
           altEnd = k;
           break;
         }
-      } else if (ch === ";" || ch === "," || ch === "\n") {
+      } else if (ch === ";" || ch === ",") {
         if (p === 0 && b === 0 && c === 0) {
+          altEnd = k;
+          break;
+        }
+      } else if (ch === "\n" && p === 0 && b === 0 && c === 0) {
+        // A chain split over lines continues when the next line starts with ? or : (or a continuation operator).
+        const next = source.slice(k + 1).match(/^\s*(.)/)?.[1] ?? "";
+        if (!"? :&|.".includes(next)) {
           altEnd = k;
           break;
         }
@@ -350,7 +361,7 @@ function ternaryHits(file: string, source: string, add: (at: number, keys: strin
 
 /** Switches whose state cases return stage words, e.g. case "review": return "Review". */
 function switchHits(file: string, source: string, add: (at: number, keys: string[], text: string) => void): void {
-  for (const m of source.matchAll(/\bswitch\s*\(([^)]*(?:systemState|state|\bs\b)[^)]*)\)\s*\{/g)) {
+  for (const m of source.matchAll(/\bswitch\s*\(([^)]*)\)\s*\{/g)) {
     const open = (m.index ?? 0) + m[0].length - 1;
     const end = closingBrace(source, open);
     const body = source.slice(open + 1, end);
@@ -464,14 +475,21 @@ describe("one stage-to-words function, guarded (BOS-3711)", () => {
     expect(stageMapHits("web/src/x.tsx", 'const w = systemState.replace(/_/g, " ");')).toHaveLength(1);
   });
 
-  it("catches state-to-words ternaries, chained or with one comparison and two stage words", () => {
+  it("catches state-to-words ternaries, chained, split over lines, or with one comparison and two stage words", () => {
     expect(stageMapHits("web/src/x.tsx", 'const w = o.state === "review" ? "in review" : o.state === "blocked" ? "blocked" : "in progress";')).toHaveLength(1);
     expect(stageMapHits("server/src/x.ts", 'const w = t.state === "done" ? "Done" : t.state === "watching" ? "Watching" : null;')).toHaveLength(1);
     expect(stageMapHits("server/src/x.ts", 'const w = busy.systemState === "review" ? "in review" : "in progress";')).toHaveLength(1);
     expect(stageMapHits("web/src/x.tsx", 'const w = s === "backlog" ? "Backlog" : s === "ready" ? "Ready" : "Blocked";')).toHaveLength(1);
+    const multi = `const w =
+  t.state === "review"
+    ? "In review"
+    : t.state === "blocked"
+      ? "Blocked"
+      : "In progress";`;
+    expect(stageMapHits("server/src/x.ts", multi)).toHaveLength(1);
   });
 
-  it("catches a state switch and the string form of replace on a state", () => {
+  it("catches a state switch whatever its subject is called, and replace or replaceAll of a state", () => {
     const sw = `switch (t.state) {
   case "review":
     return "Review";
@@ -481,8 +499,17 @@ describe("one stage-to-words function, guarded (BOS-3711)", () => {
     return t.state;
 }`;
     expect(stageMapHits("server/src/x.ts", sw)).toHaveLength(1);
+    const swAny = `switch (kind) {
+  case "review":
+    return "Review";
+  case "blocked":
+    return "Blocked";
+}`;
+    expect(stageMapHits("server/src/x.ts", swAny)).toHaveLength(1);
     expect(stageMapHits("server/src/x.ts", 'const w = t.state.replace("_", " ");')).toHaveLength(1);
     expect(stageMapHits("web/src/x.tsx", 'const w = systemState.replace("_", " ");')).toHaveLength(1);
+    expect(stageMapHits("server/src/x.ts", 'const w = t.state.replaceAll("_", " ");')).toHaveLength(1);
+    expect(stageMapHits("web/src/x.tsx", 'const w = systemState.replaceAll(/_/g, " ");')).toHaveLength(1);
   });
 
   it("does not catch a ternary or switch that uses stateWords, colours, or non-stage labels", () => {
