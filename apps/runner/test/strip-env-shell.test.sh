@@ -19,7 +19,7 @@ out="$(run BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="MODEL_LOGIN_A MODEL_L
 grep -qx MODEL_LOGIN_A <<<"$out" && fail "MODEL_LOGIN_A reached the command"
 grep -qx MODEL_LOGIN_B <<<"$out" && fail "MODEL_LOGIN_B reached the command"
 grep -qx OWNER_KEY <<<"$out" || fail "an unrelated variable was taken out"
-if run BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="MODEL_LOGIN_A" MODEL_LOGIN_A=dummy-a | grep -q 'dummy-a'; then fail "a value of a stripped name reached the command"; fi
+if run BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="MODEL_LOGIN_A" MODEL_LOGIN_A=dummy-a | grep 'dummy-a' >/dev/null; then fail "a value of a stripped name reached the command"; fi
 
 # A shell the command starts, and a child of that, inherit none of them (names only in the output).
 nested="$(env -i PATH="$PATH" BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES="MODEL_LOGIN_A" MODEL_LOGIN_A=dummy-a "$wrapper" -c 'sh -c "env | sed s/=.*//; nohup env | sed s/=.*//"' 2>"$tmp/nested.err" | sort -u)"

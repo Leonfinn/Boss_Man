@@ -71,7 +71,7 @@ import { selfDeployService } from "./services/self-deploy.js";
 import { buildNtfyRouteReader, releaseWatchService } from "./services/release-watch.js";
 import { deployWaitService } from "./services/deploy-wait.js";
 import { readUpdateChain } from "./services/update-chain.js";
-import { hostFactsService, OWNER_FACTS } from "./services/host-facts.js";
+import { hostFactsService, OWNER_FACTS, type ImageContainersReport } from "./services/host-facts.js";
 import { gitTokenActionsProbe } from "./services/owner-record.js";
 import { netguardAllowReport } from "./services/netguard-allow.js";
 import { deviceProfilesService } from "./services/device-profiles.js";
@@ -89,6 +89,7 @@ import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
 import { closeInvalidCards } from "./services/card-validity.js";
+import { markStaleCards } from "./services/card-facts.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
 import { alertLadder, GOT_IT } from "./services/alert-ladder.js";
 import { EngagementError, engagementsService } from "./services/engagements.js";
@@ -145,6 +146,7 @@ import { secretScanService } from "./services/secret-scan.js";
 import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
+import { raiseCrowdedBlockers } from "./services/wait-chain.js";
 import { milestoneDateService } from "./services/milestone-date.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
@@ -169,7 +171,7 @@ import { SecondOpinionSettings, secondOpinionService } from "./services/second-o
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
-import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
+import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, checkImportPreconditions, fetchPointedSkills, ImportError, previewPackage, readPackage } from "./services/company-import.js";
 import { importChecklist } from "./services/import-checklist.js";
@@ -543,7 +545,7 @@ export async function buildApp(opts: AppOptions) {
   // The live commit each company's server runs (BOS-284): a deploy, a switch-back, a rollback or a
   // restart after a hand-apply wakes the Release Manager. Its deps are filled in further down.
   const releaseLog = releaseLogService(db, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
@@ -557,7 +559,17 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   // What each host says about itself (BOS-427), for the owner-card lint's R6 and the hand-apply cards' host line.
-  const hostFacts = hostFactsService({ dir: opts.deployerDir, db, now: opts.now, log: (m) => app.log.warn(m) });
+  // BOS-4655: on an image install (no host.json), falls back to the updater's per-container memory and log-limit readings.
+  let imageContainersLate: (() => Promise<ImageContainersReport | null>) | null = null;
+  let imageContainersLastAtLate: (() => string | null) | null = null;
+  const hostFacts = hostFactsService({
+    dir: opts.deployerDir,
+    db,
+    now: opts.now,
+    imageContainers: () => (imageContainersLate ? imageContainersLate() : Promise.resolve(null)),
+    imageContainersLastAt: () => (imageContainersLastAtLate ? imageContainersLastAtLate() : null),
+    log: (m) => app.log.warn(m),
+  });
   // BOS-2336: Boss Man's own owner cards (raiseOwnerTodo) are checked against this host's reported facts before they go out.
   setOwnerTodoFacts(() => ownerSetupFacts(hostFacts));
   const deviceProfiles = deviceProfilesService(db);
@@ -566,7 +578,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-1648: the CEO is woken once when Boss Man can't tell whether a runner update is needed.
     wake: (agentId, input) => scheduler.notify(agentId, input),
     // BOS-2609: a failed update opens its own diagnosis ticket.
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     // Both colours, the same probe Settings shows: the runner trial ends as soon as the standby is stopped (BOS-953). `build` is defined further down; this only runs per request.
     colours: () => probeColours(colour(), build),
     // Quiet = no agent run in flight (an owner chat doesn't count) and no merge landing: a few seconds' outage of the database or proxy would cut them short (BOS-487).
@@ -1348,6 +1360,8 @@ export async function buildApp(opts: AppOptions) {
     priorityWatch: () => priorityWatch.run(),
     // BOS-2581: a milestone the owner put in the CEO's hands turning At risk or Late; tells only.
     milestoneRisk: () => milestoneRisk.run(),
+    // BOS-3715: an open ticket three or more finished ones wait on is marked urgent and the CEO told once.
+    raiseCrowded: () => raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input), log: (message) => app.log.error(message) }),
     // BOS-2863: an event check ends 7 days after go-live; it closes as "not observed" and its assignee is warned a day before.
     // BOS-2934: also the old watches, builds watching their own event, and builds left with only their check tickets.
     // BOS-3016: first, the one-time split of builds left Blocked on a watch with no check ticket, so this pass can close them.
@@ -1371,6 +1385,8 @@ export async function buildApp(opts: AppOptions) {
       let closed = await clearing.check();
       // BOS-1193: the validity table runs over every open agent card: a dead one closes by itself.
       closed += await closeInvalidCards(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now, notify: (n) => notes.notify(n) }).catch((err) => { app.log.error({ err }, "closing dead cards failed"); return 0; });
+      // BOS-5038: what is left open is marked when the tickets it is about have moved on.
+      await markStaleCards(db, { now: opts.now, log: (line) => app.log.error(line) }).catch((err) => app.log.error({ err }, "marking cards that may be out of date failed"));
       return closed;
     },
     // A feature the roadmap commits to but nothing is working on (BOS-595): the sweep raises one CEO
@@ -1467,7 +1483,7 @@ export async function buildApp(opts: AppOptions) {
   const starterJobs = starterJobsService(db, { work, wiki });
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     raiseRemovalDecision: (input) => decisionsSvc.raiseSkillRemoval(input),
     raiseDecision: (input, tx) => decisionsSvc.raiseSkill(input, tx),
     withdrawDecision: (id) => decisionsSvc.withdrawSkill(id),
@@ -1558,6 +1574,12 @@ export async function buildApp(opts: AppOptions) {
   let liveMergePhases: () => Promise<Map<string, string>> = async () => new Map();
   const ledger = stuckLedger(db, {
     alerts,
+    // BOS-3677: a fault whose fixer's run just ended is closed here if its cause is gone, before it can climb to the CEO.
+    closeIfOver: async (card) => {
+      const n = await clearing.check([card]);
+      if (n) await notes.syncDecisions();
+      return n;
+    },
     updateWaits: () => currentUpdateWaits(),
     homeCompany: serverCo,
     // BOS-3247: the merge line's kinds read the train's seated tickets (leader memory) and the owner's sign-off facts.
@@ -1608,7 +1630,7 @@ export async function buildApp(opts: AppOptions) {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     alert: (input) => alerts.raise(input),
     clearCard: (key, summary) => clearOwnerTodo(db, key, summary),
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     closeTicket: (ticketId, note) => work.updateTicket(ticketId, { state: "done", outcome: "completed", stateNote: note }),
     onCall: (event) => githubCalls.record(event),
     rateLimit: githubRateLimit,
@@ -1756,7 +1778,7 @@ export async function buildApp(opts: AppOptions) {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     // BOS-3247: main failing at the same workflow, job and step as an open shared-check fault joins that fault.
     joinFault: (p) => joinMainCiFailure(db, { fault: (kind, f) => ledger.found(kind, f) }, p),
     notify: (agentId, input) => scheduler.notify(agentId, input),
@@ -1774,7 +1796,7 @@ export async function buildApp(opts: AppOptions) {
   const releaseResultWatch = releaseResultWatchService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -1782,7 +1804,7 @@ export async function buildApp(opts: AppOptions) {
   // The nightly whole-repo secrets pass (BOS-1932): one ticket per key-shaped match on main, for the security reviewer.
   const secretScan = secretScanService(db, {
     runners,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -2135,7 +2157,12 @@ export async function buildApp(opts: AppOptions) {
       if (!ceo) return;
       await scheduler.notify(ceo.id, { reason, note });
     },
+    onContainers: async () => {
+      await hostFacts.sync();
+    },
   });
+  imageContainersLate = () => releaseWatch.containerReadings();
+  imageContainersLastAtLate = () => releaseWatch.lastContainerReadingsAt();
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-4235: about 15 minutes after the owner presses "Done" on a go-live setup card whose step names a fact Boss Man can read
@@ -2677,7 +2704,7 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
     });
-    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), containers: () => hostFacts.containers(), imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1", backupsReport: () => hostFacts.backupsReport(), githubWrites, now: opts.now, screenSpeed: () => ownerTiming.summary().lastDay });
+    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), containers: () => hostFacts.containers(), containersStatus: () => hostFacts.containersStatus(), imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1", backupsReport: () => hostFacts.backupsReport(), githubWrites, now: opts.now, screenSpeed: () => ownerTiming.summary().lastDay });
 
     // BOS-419: Settings → This host. The facts the host reported (with source and any conflict) and the ones only the owner can give.
     owner.get("/api/host-facts", async () => {
@@ -2720,8 +2747,8 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const [r] = await db.select().from(runnersTable).where(eq(runnersTable.companyId, id));
       const launcher = await launch.status(id);
-      // BOS-1498: what this company's runner is given and why, for the wizard's runner step.
-      const memory = launcher ? memoryLine(await launch.checks(), launcher.slug, await checksRunHere(db, id)) : null;
+      // BOS-1498: what this company's runner is given and why, for the wizard's runner step. BOS-5070: one short message.
+      const memory = launcher ? wizardMemoryLine(await launch.checks(), launcher.slug) : null;
       if (!r) return { registered: false, launcher, memoryLine: memory };
       const report = await runnerReport.companyPanel(id);
       // One entry per safety feature for Settings' cards (DR-049 point 1): proven, or the owner chose to run without it on this platform.

@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { api, FEATURE_STATUS_LABEL, type ScoredFeatures, type TicketDetail, type TicketLinks as Links } from "../api";
 import { usePoll } from "../hooks";
 import { short } from "../short-date";
+import { plainText } from "./MessageText";
 
 const KIND_WORDS = { ticket: "Task", engagement: "Another company's work", decision: "Your decision" } as const;
 
@@ -87,21 +88,24 @@ export function TicketLinks({ t, onChanged, bare = false, links: given }: { t: T
         <p className="label">Waits on</p>
         {links.data?.waitsOn.length ? (
           <ul className="link-list">
-            {links.data.waitsOn.map((w) => (
-              <li key={w.dependencyId}>
-                <span className={`tag ${w.open ? "red" : "green"}`}>{w.open ? "Open" : "Done"}</span>
-                <span className="muted">{KIND_WORDS[w.kind]}</span>
-                <a href={w.link}>{w.title}</a>
-                {w.kind === "ticket" && w.until && <span className="muted">(until {w.until})</span>}
-                {w.kind === "decision" ? (
-                  <span className="muted">Answer it to release this task.</span>
-                ) : (
-                  <button type="button" className="btn small" aria-label={`Remove wait on ${w.title}`} onClick={() => window.confirm(`Stop this ticket waiting on ${w.title}? It may start straight away.`) && remove(w.dependencyId)}>
-                    Remove
-                  </button>
-                )}
-              </li>
-            ))}
+            {links.data.waitsOn.map((w) => {
+              const title = plainText(w.title);
+              return (
+                <li key={w.dependencyId}>
+                  <span className={`tag ${w.open ? "red" : "green"}`}>{w.open ? "Open" : "Done"}</span>
+                  <span className="muted">{KIND_WORDS[w.kind]}</span>
+                  <a href={w.link}>{title}</a>
+                  {w.kind === "ticket" && w.until && <span className="muted">(until {w.until})</span>}
+                  {w.kind === "decision" ? (
+                    <span className="muted">Answer it to release this task.</span>
+                  ) : (
+                    <button type="button" className="btn small" aria-label={`Remove wait on ${title}`} onClick={() => window.confirm(`Stop this ticket waiting on ${title}? It may start straight away.`) && remove(w.dependencyId)}>
+                      Remove
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         ) : (
           links.data && <p className="muted">Nothing.</p>

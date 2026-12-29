@@ -22,6 +22,7 @@ import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
 import { oldToolLines, resolveChoice, rewriteTicket, suggestTemplate, templateChoices, templateInstructions } from "./import-role-templates.js";
+import { markSystemTicket } from "./system-tickets.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "./run-time-limit.js";
 
 export class ImportError extends Error {
@@ -895,18 +896,23 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         continue;
       }
       const t = rewriteTicket(a.name, oldToolLines(a.instructions));
-      await tx.insert(tickets).values({
-        companyId,
-        projectId: firstProject,
-        title: t.title,
-        number: nextNumber++,
-        body: t.body,
-        systemState: "backlog",
-        columnId: columnsOf.get(firstProject)!.find((col) => col.systemState === "backlog")?.id ?? null,
-        assigneeAgentId: ceoId ? agentId.get(ceoId.slug)! : null,
-        assignedToOwner: false,
-        acceptanceCriteria: [],
-      });
+      const [rewrite] = await tx
+        .insert(tickets)
+        .values({
+          companyId,
+          projectId: firstProject,
+          title: t.title,
+          number: nextNumber++,
+          body: t.body,
+          systemState: "backlog",
+          columnId: columnsOf.get(firstProject)!.find((col) => col.systemState === "backlog")?.id ?? null,
+          assigneeAgentId: ceoId ? agentId.get(ceoId.slug)! : null,
+          assignedToOwner: false,
+          acceptanceCriteria: [],
+        })
+        .returning({ id: tickets.id });
+      // BOS-4987 review: Boss Man opened this ticket on import, so it is not the owner's first task.
+      if (rewrite) await markSystemTicket(tx as unknown as Db, companyId, rewrite.id);
     }
     // The old instructions of an agent that got a template stay on a wiki page, for reference.
     const oldPages = plans
