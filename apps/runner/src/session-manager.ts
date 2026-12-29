@@ -691,6 +691,11 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
       ...(skillsFolder ? { skills: { ...(existing.skills as object | undefined), paths: [...(((existing.skills as { paths?: string[] } | undefined)?.paths) ?? []), skillsFolder] } } : {}),
       autoupdate: false,
       share: "disabled",
+      // BOS-4969 (BOS-4957): OpenCode's turn snapshots re-read and diff every file changed in the turn after each step,
+      // costing several GB when hundreds of files change (e.g. a merge of main). Boss Man reads changes from git and uses
+      // neither OpenCode's undo nor its turn summary. Placed after `...existing` so Boss Man's `snapshot: false` always
+      // wins (even over `snapshot: true` in the owner's OPENCODE_CONFIG_CONTENT), while keeping the rest of the owner's text.
+      snapshot: false,
       permission: lockOpencodePermission(existing.permission, verdict),
       ...lockOpencodeAgents(existing, verdict),
       disabled_providers: disabled,
