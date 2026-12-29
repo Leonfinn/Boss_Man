@@ -245,6 +245,7 @@ fetch(process.env.BOSSMAN_UPDATER_URL + p, { method: m, headers: { authorization
   echo "$out"
 }
 updater_digest() { docker inspect -f '{{.Config.Image}}' "$UP" 2>&1 | sed 's/.*@//'; }
+launcher_digest() { docker inspect -f '{{.Config.Image}}' "$P-launcher" 2>&1 | sed 's/.*@//'; }
 
 if [ "$by_hand" = 1 ]; then
   echo "--- Pasting the guide's block, and waiting for the server to move to $to by itself"
@@ -317,7 +318,13 @@ while [ "$SECONDS" -lt "$end" ]; do
       failed|rolled-back) break ;;
       done|idle)
         if jq -e '(.report.text // "") | contains("Updater update failed")' <<<"$body" >"$T/report.log"; then break; fi
-        if [ "$(jq -r .currentVersion <<<"$body")" = "$to" ] && [ "$(updater_digest)" = "$(digest_of updater)" ]; then pressed=1; break; fi ;;
+        if [ "$(jq -r .currentVersion <<<"$body")" = "$to" ] && [ "$(updater_digest)" = "$(digest_of updater)" ]; then
+          # The updater can already be $to's from the start (a release before this one whose own updater cannot work starts
+          # with $to's, see above), so its digest does not say the launcher and guard have moved too: "done" is set when the
+          # server swap ends, and they move after that. Wait for the launcher too, or for the problem report a failed move
+          # records, which the checks below then fail on.
+          if [ "$(launcher_digest)" = "$(digest_of launcher)" ] || jq -e '.report.level == "problem"' <<<"$body" >/dev/null; then pressed=1; break; fi
+        fi ;;
     esac
   fi
   sleep 5
@@ -328,7 +335,7 @@ said_last="$(jq -c '{stage, version, currentVersion, error, report: .report.text
 echo "--- After the update"
 now="$(health)"
 [ "$(jq -r .version <<<"$now")" = "$to" ] && [ "$(jq -r .role <<<"$now")" = leader ] && ok "the page is served by $to" || bad "the page is not served by $to: $now"
-launcher="$(docker inspect -f '{{.Config.Image}}' "$P-launcher" 2>&1 | sed 's/.*@//')"
+launcher="$(launcher_digest)"
 [ "$launcher" = "$(digest_of launcher)" ] && ok "the launcher is $to's" || bad "the launcher is not $to's: $launcher"
 if [ "$began_with" = "$(digest_of updater)" ]; then say "NOTE: the updater was already $to's, so it had no reason to replace itself"
 elif [ "$(docker inspect -f '{{.Id}}' "$UP")" != "$first_updater" ]; then ok "the updater replaced itself with $to's"
