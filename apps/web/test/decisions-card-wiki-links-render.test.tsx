@@ -72,12 +72,12 @@ const agent = `Please read [[${SLUG}]] and the plan at #/wiki/${COMPANY}/${ARCH}
 
 const card = (id: string, question: string) => (
   <article className="card" data-card={id} style={{ maxWidth: 720, margin: 12 }}>
-    <h2 style={{ whiteSpace: "pre-wrap", margin: 0 }}>
+    <h2 style={{ whiteSpace: "break-spaces", margin: 0 }}>
       <Linked text={question} refs={refs} companyId={COMPANY} />
     </h2>
   </article>
 );
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<>{card("report", report)}{card("agent", agent)}</>)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<>{card("report", report)}{card("agent", agent)}</>)}</main></body></html>`;
 
 /** What the owner sees in each card, read from the rendered page. */
 const read = () =>

@@ -1297,17 +1297,17 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} companyId={d.companyId} /></h2>
+                      <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : d.context?.type === "instructions" && d.context.instructions ? (
                       <>
                         {/* The question holds only the start of the new text; the decision keeps all of it, and that is what's applied. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         <MoreText label="New instructions" text={d.context.instructions} companyId={d.companyId} />
                       </>
                     ) : d.context?.type === "standing_rules" ? (
                       <>
                         {/* The decision holds the exact text that will be saved, already stripped and capped; show all of it. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} companyId={d.companyId} /></h2>
+                        <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={d.question} refs={d.refs} companyId={d.companyId} /></h2>
                         {d.context.text ? <MoreText label="New rules" text={d.context.text} companyId={d.companyId} /> : <p>This clears the standing rules.</p>}
                       </>
                     ) : d.context?.type === "owner_setup" && setup ? (
@@ -1316,7 +1316,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592), and
                       // the notes the server adds after them show below them (BOS-4615).
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={setup.heading} refs={d.refs} companyId={d.companyId} /></h2>
+                        <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={setup.heading} refs={d.refs} companyId={d.companyId} /></h2>
                         {setup.opening.map((p, i) => (
                           <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
@@ -1325,7 +1325,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
                             one row below with its technical details folded, so the card is not read twice. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         {d.context.covered && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>Already covered: {d.context.covered}</p>}
                         {d.context.costLine && <p style={{ margin: 0, fontWeight: 600 }}>{d.context.costLine}</p>}
                         <p style={{ margin: 0 }}>
@@ -1334,20 +1334,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       </>
                     ) : !x && !rule && d.question.split("\n").length > PREVIEW_LINES + 2 ? (
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} />
                       </>
                     ) : x ? (
-                      <h2 style={{ whiteSpace: "pre-wrap" }}>{d.agentName && !x.push ? `Let ${d.agentName} run a command that ${EFFECT_WORDS[x.effect]}?` : x.title}</h2>
+                      <h2 style={{ whiteSpace: "break-spaces" }}>{d.agentName && !x.push ? `Let ${d.agentName} run a command that ${EFFECT_WORDS[x.effect]}?` : x.title}</h2>
                     ) : rule ? (
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                      <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : (
                       // (BOS-1236) The first sentence is the heading; whatever follows reads as a normal paragraph.
                       (() => {
                         const [head, rest] = firstSentence(d.question);
                         return (
                           <>
-                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} companyId={d.companyId} /></h2>
+                            <h2 style={{ whiteSpace: "break-spaces" }}><Linked text={head} refs={d.refs} companyId={d.companyId} /></h2>
                             {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} companyId={d.companyId} /></p>}
                           </>
                         );
