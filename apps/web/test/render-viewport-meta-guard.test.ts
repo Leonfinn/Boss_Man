@@ -13,6 +13,17 @@ export const VIEWPORT_META = '<meta name="viewport" content="width=device-width,
 
 export type ViewportFinding = { file: string; reason: string };
 
+/** A head may pull the meta from a shared constant (for example `const head = \`...${VIEWPORT_META}...\``). */
+function headCarriesMeta(source: string, head: string): boolean {
+  if (head.includes(VIEWPORT_META)) return true;
+  for (const m of head.matchAll(/\$\{\s*([A-Za-z_$][\w$]*)\s*\}/g)) {
+    const name = m[1]!;
+    const decl = source.match(new RegExp(`(?:const|let|var)\\s+${name}\\s*=\\s*[\\s\\S]*?;`));
+    if (decl && decl[0].includes(VIEWPORT_META)) return true;
+  }
+  return false;
+}
+
 /** Findings for one test file: each page HTML built with setContent must carry the full viewport meta in its head. */
 export function viewportMetaFindings(file: string, source: string): ViewportFinding[] {
   if (!/\bsetContent\s*\(/.test(source)) return [];
@@ -26,7 +37,7 @@ export function viewportMetaFindings(file: string, source: string): ViewportFind
     const start = m.index ?? 0;
     const close = source.indexOf("</head>", start + m[0].length);
     const head = close === -1 ? source.slice(start, start + 1000) : source.slice(start, close);
-    if (!head.includes(VIEWPORT_META)) {
+    if (!headCarriesMeta(source, head)) {
       findings.push({ file, reason: `page <head> (offset ${start}) omits ${VIEWPORT_META}` });
     }
   }
@@ -60,6 +71,14 @@ describe("browser render tests set the viewport meta (BOS-4895)", () => {
     expect(viewportMetaFindings("partial.test.ts", page('<meta name="viewport" content="width=device-width">'))).toHaveLength(1);
     expect(viewportMetaFindings("ok.test.ts", page(VIEWPORT_META))).toEqual([]);
     expect(viewportMetaFindings("fragment.test.ts", `await page.setContent("<p>not a page</p>");`)).toEqual([]);
+  });
+
+  it("accepts a shared head constant that carries the meta, and still catches one that does not", () => {
+    const shared = (meta: string) => `const head = \`<meta charset="utf-8">${meta}<style></style>\`;
+const html = \`<!doctype html><html><head>\${head}</head><body></body></html>\`;
+await page.setContent(html);`;
+    expect(viewportMetaFindings("shared-ok.test.ts", shared(VIEWPORT_META))).toEqual([]);
+    expect(viewportMetaFindings("shared-missing.test.ts", shared(""))).toHaveLength(1);
   });
 
   it("checks each page HTML in a file, not just the first", () => {
