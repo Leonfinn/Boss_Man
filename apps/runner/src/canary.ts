@@ -9,13 +9,14 @@
 // will run, and its tool command also tries to write outside its folder, which must be refused.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
 import { commandStripNames, modelLoginNames } from "./command-env.js";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 import { realProc, type ProcSource } from "./program-check.js";
 import { blobId, verifyManagedPolicies, type ManagedPolicyCheckResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { RunProcs } from "./run-procs.js";
@@ -579,7 +580,7 @@ export async function runCanary(
   await toolServer.close();
   await plantedServer.close();
   try {
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await retryRemoveFolder(home);
   } catch {
     // A leftover temp directory doesn't change the verdict.
   }
