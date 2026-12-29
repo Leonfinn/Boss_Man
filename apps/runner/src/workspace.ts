@@ -431,6 +431,9 @@ export class Workspaces {
   /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
 
+  /** BOS-4840: last repo address confirmed in both .url and the bare repo's config, keyed by repo folder. */
+  private syncedOriginUrl = new Map<string, { url: string; hash: string | null }>();
+
   /**
    * BOS-4885: takes the owner's saved ChatGPT login off this runner's disk (chatgpt-signin.ts). Called before a check or an
    * install runs the project's code outside the fence, where that code could read it; when it throws, the code doesn't run.
@@ -519,9 +522,59 @@ export class Workspaces {
   /** Where a repo's fetches and pushes go: the address the runner recorded, outside the repo, so no config can move it (BOS-332). */
   private urlFile = (repo: string) => repo.replace(/\.git$/, ".url");
 
-  private recordUrl(repo: string, url: string) {
+  /** SHA-256 of a regular git config file, or null if absent or not a regular file. */
+  private configFingerprint(configPath: string): string | null {
+    try {
+      if (!lstatSync(configPath).isFile()) return null;
+      return createHash("sha256").update(readFileSync(configPath)).digest("hex");
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * BOS-4840: takes up the project's current upstream address in both repos/<projectId>.url and the shared
+   * bare repo's own config (remote.origin.url). Callers hold the repo lock. Does nothing when no address
+   * was sent (an older server) or the shared repo isn't cloned yet.
+   */
+  private async syncRepoUrl(repo: string, repoUrl?: string) {
+    const url = repoUrl?.trim();
+    if (!url || url.startsWith("-") || !existsSync(path.join(repo, "HEAD"))) return;
     const file = this.urlFile(repo);
-    if (url && (!existsSync(file) || readFileSync(file, "utf8") !== url)) writeFileSync(file, url);
+    const prev = existsSync(file) ? readFileSync(file, "utf8") : null;
+    if (prev !== url) {
+      writeFileSync(file, url);
+      // A new upstream invalidates the cached fetch time so the next trial merge fetches from it.
+      if (prev !== null) this.lastFetchAt.delete(repo);
+    }
+    const configPath = path.join(repo, "config");
+    const hash = this.configFingerprint(configPath);
+    const cached = this.syncedOriginUrl.get(repo);
+    if (cached && cached.url === url && cached.hash !== null && cached.hash === hash) return;
+    const urls = (await this.git(["config", "--get-all", "remote.origin.url"], { cwd: repo }).catch(() => "")).split("\n").filter(Boolean);
+    if (urls.length !== 1 || urls[0] !== url) {
+      await this.git(["config", "--replace-all", "--", "remote.origin.url", url], { cwd: repo });
+    }
+    this.syncedOriginUrl.set(repo, { url, hash: this.configFingerprint(configPath) });
+  }
+
+  /**
+   * BOS-4840: keeps an existing copy's `origin` remote pointed at the project's recorded address,
+   * so `git fetch origin` in the copy matches copyGitConfig's insteadOf rewrite and goes to the
+   * origin view (never the old address) and pushes hit NO_PUSH_URL. Runs through the copy's fenced
+   * git; skips any address that carries a credential.
+   */
+  private async syncCopyOrigin(repo: string, dir: string) {
+    const url = (await this.remoteUrl(repo).catch(() => "")).trim();
+    if (!url || url.startsWith("-") || hasCredential(url)) return;
+    const urls = (await this.git(["config", "--get-all", "remote.origin.url"], { cwd: dir, repo }).catch(() => "")).split("\n").filter(Boolean);
+    if (urls.length !== 1 || urls[0] !== url) {
+      await this.git(["config", "--replace-all", "--", "remote.origin.url", url], { cwd: dir, repo });
+    }
+    const fetchSpecs = (await this.git(["config", "--get-all", "remote.origin.fetch"], { cwd: dir, repo }).catch(() => "")).split("\n").filter(Boolean);
+    if (fetchSpecs.length === 0) {
+      await this.git(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], { cwd: dir, repo });
+    }
   }
 
   /**
@@ -640,6 +693,9 @@ export class Workspaces {
       (err: unknown) => err,
     );
     if (r) console.warn(`[runner] couldn't bring origin's branches into ticket copy ${dir} at run start (BOS-853): ${firstLine(r)}`);
+    await this.syncCopyOrigin(repo, dir).catch((err: unknown) =>
+      console.warn(`[runner] couldn't update origin address in copy ${dir} at run start (BOS-4840): ${firstLine(err)}`),
+    );
   }
 
   /**
@@ -1169,7 +1225,7 @@ export class Workspaces {
    * kept) is put back from the branch, with any work saved at release; with no branch either,
    * there is nothing to check.
    */
-  private async reopen(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<string> {
+  private async reopen(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }): Promise<string> {
     const dir = this.ticketDir(spec.ticketId);
     if (await this.hasCopy(dir)) return dir;
     return this.withRepoLock(spec.projectId, async () => {
@@ -1178,6 +1234,7 @@ export class Workspaces {
       const branch = branchFor(spec.ticketId);
       const has = existsSync(repo) && (await this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: repo }).then(() => true, () => false));
       if (!has) throw new Error("That ticket has no workspace or branch on this runner.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       await this.addCopy(repo, dir, await this.git(["rev-parse", `refs/heads/${branch}`], { cwd: repo }), branch);
       const patch = this.patchFile(spec.ticketId);
       if (existsSync(patch)) {
@@ -1210,7 +1267,7 @@ export class Workspaces {
    * or comparison that fails comes back as `staleBase`, never as "no later commits". A squash or rebase merge counts
    * as merged when merging the head into the default branch would change nothing.
    */
-  async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
+  async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
     const repo = this.repoDir(spec.projectId);
     const head = await this.head(spec);
     const dir = this.ticketDir(spec.ticketId);
@@ -1219,6 +1276,7 @@ export class Workspaces {
     let step = "fetching origin";
     try {
       const tip = await this.withRepoLock(spec.projectId, async () => {
+        await this.syncRepoUrl(repo, spec.repoUrl);
         await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
         step = `reading origin/${baseRef}`;
         return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
@@ -1247,12 +1305,12 @@ export class Workspaces {
 
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {
     const repo = this.repoDir(spec.projectId);
-    if (existsSync(path.join(repo, "HEAD"))) return this.recordUrl(repo, spec.repoUrl);
+    if (existsSync(path.join(repo, "HEAD"))) return this.syncRepoUrl(repo, spec.repoUrl);
     mkdirSync(path.dirname(repo), { recursive: true });
     await this.git(["clone", "--bare", "--quiet", spec.repoUrl, repo], { env: auth });
     // Remote branches go under refs/remotes, so fetching never touches the bossman/* branches.
     await this.git(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], { cwd: repo });
-    this.recordUrl(repo, spec.repoUrl);
+    await this.syncRepoUrl(repo, spec.repoUrl);
   }
 
   /**
@@ -1780,7 +1838,7 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
@@ -1792,6 +1850,7 @@ export class Workspaces {
     }
     // Fetches under the repo lock, like every other git call that touches the shared refs.
     const { base: baseCommit, tip, staleBase, unsynced, dirty } = await this.withRepoLock(spec.projectId, async () => {
+      await this.syncRepoUrl(repo, spec.repoUrl);
       // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
       // only on the ticket's own branch name. A check job opens its work area from the shared repo, so head must be there
       // now, not after the turn. When it isn't (the sync failed, or the copy's HEAD is on another branch or detached, as an
@@ -1986,11 +2045,12 @@ export class Workspaces {
    * and the other open branches. Read-only on the bare clone: nothing is checked out or run, and a
    * branch it can't read gives "couldn't say" rather than stopping the ticket.
    */
-  async migrations(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, others: string[], secrets: Record<string, string | undefined> = {}): Promise<MigrationsResult> {
+  async migrations(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, others: string[], secrets: Record<string, string | undefined> = {}): Promise<MigrationsResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(repo)) return { needed: null, reason: "This runner has no copy of the repository yet, so there was nothing to compare." };
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       // Fetch from the recorded address (BOS-332), never `origin` from config, which an agent can repoint to take the token.
@@ -2006,11 +2066,12 @@ export class Workspaces {
    * branch, then the result is committed onto the branch and pushed there (a fast-forward: the branch head is a parent),
    * so its journal is right before the author hands it in. A clash beyond update numbers is refused and nothing moves.
    */
-  async adoptMerge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<AdoptMergeResult> {
+  async adoptMerge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, secrets: Record<string, string | undefined> = {}): Promise<AdoptMergeResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) return { status: "refused", reason: "this runner has no copy of that project's repo." };
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       if (await this.hasCopy(dir)) {
         const dirty = await this.uncommitted(repo, dir);
@@ -2561,12 +2622,13 @@ export class Workspaces {
    * worktree can't be touched. If the target moved meanwhile, the push is rejected and the
    * merge is tried once more.
    */
-  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
+  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, message: string, secrets: Record<string, string | undefined> = {}, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
     if (phase?.phase === "publish" || phase?.phase === "unpublish") return this.ciPublish(spec, secrets, phase, scanList);
     if (phase) return this.mergePhase(spec, target, message, secrets, phase, pin);
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       const branch = `refs/heads/${branchFor(spec.ticketId)}`;
       if (await this.hasCopy(dir)) {
@@ -2601,7 +2663,7 @@ export class Workspaces {
    * ref so the queued check can open exactly that commit; nothing is pushed. "finish" pushes the checked commit only if the merge
    * of the branch and the target's current tip still has the checked tree; otherwise main_moved, and the server prepares again.
    */
-  private async mergePhase(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, phase: MergeStep, pin?: string): Promise<MergeResult> {
+  private async mergePhase(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, message: string, secrets: Record<string, string | undefined>, phase: MergeStep, pin?: string): Promise<MergeResult> {
     const auth = gitAuthEnv(secrets);
     // Merge train (BOS-1366): prepare stacks on a given base; finish refuses unless main's tip is exactly the expected base.
     const base = phase.phase === "prepare" ? phase.base : phase.expectBase;
@@ -2609,6 +2671,7 @@ export class Workspaces {
     const branch = `refs/heads/${branchFor(spec.ticketId)}`;
     const keep = `refs/bossman/merge/${spec.ticketId}`;
     return this.withRepoLock(spec.projectId, async (): Promise<MergeResult> => {
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const ticketDir = this.ticketDir(spec.ticketId);
       if (await this.hasCopy(ticketDir)) {
         const dirty = await this.uncommitted(repo, ticketDir);
@@ -2709,11 +2772,12 @@ export class Workspaces {
    * no CI to run, so nothing is pushed and the server is told. "unpublish" deletes that branch once the merge is done.
    * Neither records a refs/remotes/origin ref (unlike pushOrigin): the branch is the host's, not a ticket's.
    */
-  private async ciPublish(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, secrets: Record<string, string | undefined>, phase: { phase: "publish"; commit: string; mainWorkflows?: boolean } | { phase: "unpublish" }, scanList?: string): Promise<MergeResult> {
+  private async ciPublish(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, secrets: Record<string, string | undefined>, phase: { phase: "publish"; commit: string; mainWorkflows?: boolean } | { phase: "unpublish" }, scanList?: string): Promise<MergeResult> {
     const auth = gitAuthEnv(ciPushSecrets(secrets));
     const repo = this.repoDir(spec.projectId);
     const branch = ciBranchFor(spec.ticketId);
     return this.withRepoLock(spec.projectId, async (): Promise<MergeResult> => {
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const url = await this.remoteUrl(repo);
       if (phase.phase === "unpublish") {
         const r = await this.gitCode(["push", "--quiet", url, `:refs/heads/${branch}`], { cwd: repo, env: auth });
@@ -2832,11 +2896,12 @@ export class Workspaces {
    * ticket's real head, not a stale one. A branch that is gone here, or a failed git call, throws:
    * the caller must not read "couldn't tell" as "clean". `why`: the renumber step's reason, when it looked and refused (BOS-4982).
    */
-  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[]; why?: string }> {
+  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[]; why?: string }> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       // A clone's branch reaches the shared repo only when it's synced (BOS-343). Merge and push sync
       // first; so must this check, or it merges a stale branch (BOS-832: false clashes, and real ones missed).
       const dir = this.ticketDir(spec.ticketId);
@@ -2851,11 +2916,12 @@ export class Workspaces {
    * merges it recorded, so a merge whose answer was lost (a runner swap between push and record) is still recorded.
    * Read-only. `filesFor`: commits to list changed files for, against their first parent (what a merge brought in).
    */
-  async mainLog(projectId: string, target: string, max: number, filesFor: string[] = [], secrets: Record<string, string | undefined> = {}): Promise<MainLogResult> {
+  async mainLog(projectId: string, target: string, max: number, filesFor: string[] = [], secrets: Record<string, string | undefined> = {}, repoUrl?: string): Promise<MainLogResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(projectId, async () => {
       const repo = this.repoDir(projectId);
       if (!existsSync(path.join(repo, "HEAD"))) return { commits: [] };
+      await this.syncRepoUrl(repo, repoUrl);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
       const ref = `refs/remotes/origin/${target}`;
       if ((await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo })).code !== 0) return { commits: [] };
@@ -2890,7 +2956,7 @@ export class Workspaces {
    * only, so merges don't wait the scan's ~20 s; the commit's objects can't change under it. The answer never holds a
    * matched value (the scanner prints none).
    */
-  async secretScan(projectId: string, target: string, secrets: Record<string, string | undefined> = {}): Promise<SecretScanResult> {
+  async secretScan(projectId: string, target: string, secrets: Record<string, string | undefined> = {}, repoUrl?: string): Promise<SecretScanResult> {
     const none = (reason: string): SecretScanResult => ({ scanned: null, reason, files: 0, skipped: [], findings: [] });
     const script = this.baseEnv.BOSSMAN_SCAN_SCRIPT;
     if (!script || !path.isAbsolute(script) || !existsSync(script)) return none("This runner has no secrets scanner installed (an older runner image).");
@@ -2898,6 +2964,7 @@ export class Workspaces {
     const repo = this.repoDir(projectId);
     const sha = await this.withRepoLock(projectId, async () => {
       if (!existsSync(path.join(repo, "HEAD"))) return null;
+      await this.syncRepoUrl(repo, repoUrl);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
       return (await this.gitCode(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${target}^{commit}`], { cwd: repo })).stdout.trim() || null;
     });
@@ -2920,11 +2987,12 @@ export class Workspaces {
    * The same three calls `tryMerge` makes, but nothing is written, built or pushed, and a branch that can't be read
    * here is left out rather than reported as clean: the caller shows this to the owner and mustn't invent a clash.
    */
-  async mergeLineConflicts(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<MergeLineConflictsResult> {
+  async mergeLineConflicts(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<MergeLineConflictsResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       // A clone's branch reaches the shared repo only when it's synced (BOS-343), as for a clash check (BOS-832).
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
@@ -2971,11 +3039,12 @@ export class Workspaces {
    * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS; one that
    * fails doesn't fail the trial.
    */
-  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}): Promise<TrialMergeResult> {
+  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}, repoUrl?: string): Promise<TrialMergeResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(projectId, async () => {
       const repo = this.repoDir(projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, repoUrl);
       let fetched = false;
       if (fetch && Date.now() - (this.lastFetchAt.get(repo) ?? 0) > TRIAL_MERGE_FETCH_FRESH_MS) {
         // The attempt counts, not only a success: with the remote not answering, the next batch must not wait for it again
@@ -3078,11 +3147,12 @@ export class Workspaces {
    * Whether the owner's sign-off on `signed` still covers the ticket's branch head (BOS-734, DR-038): only
    * clean automatic merges of the target came in since. Fails closed: any git doubt says "does not cover".
    */
-  async signoffCovers(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, signed: string, secrets: Record<string, string | undefined> = {}, expectHead?: string): Promise<SignoffCover> {
+  async signoffCovers(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, signed: string, secrets: Record<string, string | undefined> = {}, expectHead?: string): Promise<SignoffCover> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
       const head = await this.git(["rev-parse", "--verify", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo });
       // The caller checked this head; if the branch ref says otherwise, the answer would be about different code (BOS-734).
@@ -3148,11 +3218,12 @@ export class Workspaces {
    * A commit on this branch that only reached it by merging B means B was carried in; missing
    * branches are skipped, so a released branch on origin isn't known here and can't be checked.
    */
-  async carried(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<CarriedResult> {
+  async carried(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<CarriedResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
@@ -3215,10 +3286,11 @@ export class Workspaces {
    * Pushes the ticket's branch to origin for a pull request into target (R59), after the same
    * checks as a merge: nothing uncommitted, no conflicts with target. The host merges it.
    */
-  async pushForReview(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}, pin?: string): Promise<PushResult> {
+  async pushForReview(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, secrets: Record<string, string | undefined> = {}, pin?: string): Promise<PushResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       const name = branchFor(spec.ticketId);
       if (await this.hasCopy(dir)) {

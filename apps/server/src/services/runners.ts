@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, REPO_URL_COMMAND_TYPES, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -13,7 +13,7 @@ import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
-import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { agents, costEvents, decisions, engagements, fundingSources, notifications, projects, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
 import { endUsedUpOnCleanRun, giveBackProbe, recordUsedUp } from "./account-used-up.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
@@ -845,17 +845,73 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Sends a request command and waits for the runner's reply. */
     request<T>(runnerId: string, build: (requestId: string) => RunnerCommand, timeoutMs = 15_000): Promise<T> {
       const requestId = randomBytes(12).toString("base64url");
+      const raw = build(requestId);
+      const needsRepoUrl =
+        (REPO_URL_COMMAND_TYPES as readonly string[]).includes(raw.type) &&
+        "projectId" in raw &&
+        typeof raw.projectId === "string" &&
+        !("repoUrl" in raw && raw.repoUrl);
+      if (!needsRepoUrl) {
+        return new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pending.delete(requestId);
+            reject(new RunnerTimeout());
+          }, timeoutMs);
+          pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
+          if (!connected.get(runnerId)?.(raw)) {
+            clearTimeout(timer);
+            pending.delete(requestId);
+            reject(new RunnerGone("The company's runner is offline."));
+          }
+        });
+      }
+      if (!connected.has(runnerId)) return Promise.reject(new RunnerGone("The company's runner is offline."));
       return new Promise<T>((resolve, reject) => {
+        // BOS-4840: attach the project's current saved repoUrl (scoped to this runner's company) on the way out so
+        // every remote-touching job picks up a repo-address change without every call site passing it by hand.
+        let settled = false;
         const timer = setTimeout(() => {
+          settled = true;
           pending.delete(requestId);
           reject(new RunnerTimeout());
         }, timeoutMs);
-        pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
-        if (!connected.get(runnerId)?.(build(requestId))) {
-          clearTimeout(timer);
-          pending.delete(requestId);
-          reject(new RunnerGone("The company's runner is offline."));
-        }
+        pending.set(requestId, {
+          resolve: (d: unknown) => {
+            settled = true;
+            resolve(d as T);
+          },
+          reject: (err: Error) => {
+            settled = true;
+            reject(err);
+          },
+          timer,
+          runnerId,
+        });
+        void db
+          .select({ repoUrl: projects.repoUrl })
+          .from(projects)
+          .innerJoin(runners, eq(runners.companyId, projects.companyId))
+          .where(and(eq(projects.id, raw.projectId), eq(runners.id, runnerId)))
+          .then(
+            ([row]) => {
+              if (settled) return;
+              const repoUrl = row?.repoUrl?.trim() || undefined;
+              const cmd = repoUrl ? ({ ...raw, repoUrl } as RunnerCommand) : raw;
+              if (!connected.get(runnerId)?.(cmd)) {
+                settled = true;
+                clearTimeout(timer);
+                pending.delete(requestId);
+                reject(new RunnerGone("The company's runner is offline."));
+              }
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              pending.delete(requestId);
+              reject(err instanceof Error ? err : new Error(String(err)));
+            },
+          );
       });
     },
 
