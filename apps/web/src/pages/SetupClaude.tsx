@@ -470,7 +470,7 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
       {/* BOS-1498: what the runner is given and why ("11 GB: 6 agents at once and 1 check, on a 16 GB machine."). */}
       {s.memoryLine && (
         <p className="muted" style={{ margin: 0, fontSize: 14 }} data-testid="setup-runner-memory">
-          Memory: {s.memoryLine}
+          {s.memoryLine}
         </p>
       )}
       {!connected &&
