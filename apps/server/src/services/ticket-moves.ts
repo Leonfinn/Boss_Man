@@ -87,9 +87,11 @@ export type MoveResult = { ticket: TicketRow; before: TicketRow; changed: boolea
  * changed, the done steps, the review round and the feature sync.
  */
 export async function moveTicket(db: Db, ticketId: string, to: SystemState | null, opts: MoveOpts = {}): Promise<MoveResult> {
-  const [ref] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
   const write = () => writeMove(db, ticketId, to, opts);
-  // From the limit checks to the write, one move of a company at a time: two starts must not both take the last place.
+  // From the limit checks to the write, one start of a company at a time: two starts must not both take the last place.
+  // Only a move that may start work waits. A held review's release moves to Ready inside a transaction, which the start in front may itself be waiting for.
+  const mayStart = to === "in_progress" || to === "review" || opts.columnId !== undefined;
+  const [ref] = mayStart ? await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
   const { t, updated, target, changed, held, urgentOver, at } = await (ref ? inTurn(ref.companyId, write) : write());
   if (changed) {
     const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
