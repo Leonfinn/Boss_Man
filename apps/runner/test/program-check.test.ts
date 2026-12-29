@@ -268,10 +268,11 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
     const m = new SessionManager({
       mcpUrl: "http://127.0.0.1:1/mcp",
       baseEnv: { PATH: process.env.PATH },
-      // The run's environment comes from here (the base keeps only known names): the login and the fake's settings. The fake
-      // starts FAKE_PROGRAM the way claude-agent-acp starts CLAUDE_CODE_EXECUTABLE, so both name the same file.
+      // The run's environment comes from here (the base keeps only known names): the subscription login (BOS-4627 keeps
+      // API keys out of Claude's start-up environment altogether, so CLAUDE_CODE_OAUTH_TOKEN is the login Claude holds) and
+      // the fake's settings. The fake starts FAKE_PROGRAM the way claude-agent-acp starts CLAUDE_CODE_EXECUTABLE.
       resolveEnv: async () => ({
-        ANTHROPIC_API_KEY: LOGIN.ANTHROPIC_API_KEY,
+        CLAUDE_CODE_OAUTH_TOKEN: LOGIN.ANTHROPIC_API_KEY,
         FAKE_PROMPTED: prompted,
         ...(opts.program ? { FAKE_PROGRAM: opts.program, CLAUDE_CODE_EXECUTABLE: opts.program } : {}),
         ...(opts.helper ? { FAKE_HELPER: opts.helper } : {}),
@@ -303,7 +304,7 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
     const r = await run({ program: sleepXo, helper: sleepReadable });
     expect(r.end).toMatchObject({ stopReason: "end_turn", error: null });
     expect(r.prompted).toBe(true);
-    expect(r.logs.join("\n")).toMatch(/sleep-readable: ANTHROPIC_API_KEY/);
+    expect(r.logs.join("\n")).toMatch(/sleep-readable: CLAUDE_CODE_OAUTH_TOKEN/);
   });
 
   it("a Stop pressed while the program check is still waiting ends the run, and the program never gets its prompt (Rod, round 2)", async () => {
@@ -315,7 +316,7 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
   it("a program started from a readable file stops the run before its prompt, with the plain message", async () => {
     const r = await run({ program: sleepReadable });
     expect(r.end?.error).toMatch(/^This run was stopped before it started work/);
-    expect(r.end?.error).toMatch(/holds ANTHROPIC_API_KEY/);
+    expect(r.end?.error).toMatch(/holds CLAUDE_CODE_OAUTH_TOKEN/);
     expect(r.prompted).toBe(false);
     expect(r.started).toBe(false);
   });
