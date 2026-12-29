@@ -145,7 +145,9 @@ const HOLD_TERMS: Array<{ key: string; test: RegExp }> = [
 const BOUND_WORD = /\b(?:until|till|pending|awaiting|before|after|once|when|while|waiting\s+(?:for|on))\b/i;
 const NEGATED_BEFORE = /(?:\bnot|\bnever|\bno|\bwithout|\bdon'?t|\bdoesn'?t|\bdidn'?t|\bwon'?t|\bwouldn'?t|\bshouldn'?t|\bmustn'?t|\bcan'?t|\bcannot)\s+(?:[a-z]+\s+){0,2}$/i;
 const ENDED_PROGRESSIVE_BEFORE = /\b(?:was|were|had been|has been|is no longer|are no longer|no longer)\s+(?:still\s+)?$/i;
-const ENDED_AFTER = /\b(?:has|have|had)\s+(?:now\s+)?(?:merged|ended|lifted|cleared|resolved|closed|finished|completed)\b/i;
+// Only completed status/history lines ("→ has merged", "has now merged") count as ended. A present-perfect verb inside
+// an active condition ("On hold until BOS-12 has merged") names what ends the hold, not an ended wait.
+const ENDED_AFTER = /(?:→|->)\s*(?:has|have|had)\s+(?:now\s+)?(?:merged|ended|lifted|cleared|resolved|closed|finished|completed)\b|\b(?:has|have|had)\s+now\s+(?:merged|ended|lifted|cleared|resolved|closed|finished|completed)\b/i;
 // Without a date, a hold must wait on something a person or ticket ends: its owner, sign-off, approval, a ticket
 // reference or a named phase. Ordinary technical wording ("waiting for checks", "waiting via X when Y") does not.
 const HOLD_ENDER_PATTERNS: RegExp[] = [

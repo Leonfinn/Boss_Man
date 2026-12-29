@@ -188,6 +188,16 @@ describe("hold wording detection", () => {
     expect(findHolds("Do not start until the owner approves the setup plan")).toHaveLength(1);
     expect(findHolds("On hold until BOS-12 is signed off by the owner")).toHaveLength(1);
   });
+
+  it("keeps real holds whose condition uses present perfect (BOS-4873)", () => {
+    for (const line of [
+      "On hold until BOS-12 has merged.",
+      "Blocked until BOS-12 has closed.",
+      "After BOS-10 has merged, keep the server read-only until 18 Dec.",
+    ]) {
+      expect(findHolds(line), line).toHaveLength(1);
+    }
+  });
 });
 
 describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
@@ -262,6 +272,22 @@ describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
     await c.ticket({ title: "Old setup", body: "Read-only until 18 Dec.", systemState: "done" });
     await c.db.update(agents).set({ instructions: "Keep the server read-only until 18 Dec.", retiredAt: new Date() }).where(eq(agents.id, c.eng.id));
     const card = await c.signoffCard(source.id, 'Approve the setup sign-off? The "read-only until 18 Dec" hold ends on sign-off.');
+    await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
+    expect(staleWakes(c.woken)).toEqual([]);
+  });
+
+  it("sends no wake when the BOS-4449 start-up sentence is in the ticket and on a wiki page", async () => {
+    const c = (ctx = await setup());
+    const sentence =
+      "It writes oom_score_adj from the start wrapper (no-core.ts) before landlock_restrict_self (the fence makes /proc read-only, fence.ts L47) and before exec, best-effort: a refused write (AppArmor, BOS-4032) is logged once and never aborts";
+    const source = await c.ticket({ body: sentence });
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id,
+      slug: "dr-098",
+      title: "DR-098",
+      body: sentence,
+    });
+    const card = await c.signoffCard(source.id);
     await c.svc.answer(card.id, APPROVE_MERGE, { by: "leon" });
     expect(staleWakes(c.woken)).toEqual([]);
   });
