@@ -125,11 +125,11 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
+<!-- Docs checked up to d13294d1c5e4fdc6fbd8b79f2f44522e532f23ba -->
 
 ## 29 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Setup wizard, **Claude Pro or Max plan**: the steps for getting a setup token are clearer. You can use any computer with a web browser. It doesn't have to be the one running Boss Man. If the browser shows you a code after you sign in, the steps now say to paste it into the terminal window, not into Boss Man. They also say what the setup token itself looks like, so you copy the right one.
 - Setup wizard: **First task** is now ticked only once you have added a task yourself. Before, a task that Boss Man or an agent had opened could tick it. The "Setup" count in the menu now changes as soon as you finish a step, instead of up to a minute later.
@@ -141,7 +141,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 28 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Ready-made images install: Claude Code now installs as it should, so your first task can start. In versions 0.1.0-beta.3 to beta.7 it might not install. The first task then failed, and **Settings → Server and runner → Runner** said "Claude Code isn't installed on this runner". If the page still says so once the update has finished, press **Reconnect runner**. Installs built from source were not affected.
 - Memory messages: the setup wizard's "The runner is connected" step now says in plain words how much memory there is, whether that may be too little and what could go wrong, and that you can carry on. It no longer says "Has 0 GB now". Settings → Server and runner → Limits and checks and the card about runner memory are clearer too. Where Docker can't limit memory, such as on 64-bit Raspberry Pi OS, they now say so instead of naming a limit that isn't there.
@@ -171,7 +171,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 27 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Setup wizard: when you choose an account that isn't Claude, the wizard now also gives the CEO a program and a model that work with that account. Before, the CEO stayed on Claude Code and the first task couldn't start. **Google AI plan** is now in the list. **ChatGPT plan** and **Ollama Cloud plan** are marked "Not available yet", because agents can't use those sign-ins yet; an API key from the same provider works.
 - "Can't start yet" banner: when only some of your agents have no account to run on, the banner now names them. If the CEO isn't one of them, it links to **Agents**, where you change their account.
@@ -202,7 +202,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 26 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Settings → Secrets: a new key now goes only to the agents you choose. Pick **Every agent in this company** or **Only the agents I tick** when you add it. The Penpot form asks the same. An agent you hire later doesn't get a key that is limited to ticked agents until you tick it. In the setup wizard, your AI account still goes to every agent, and the wizard says so. No agent is handed the git token: Boss Man keeps it and uses it to save their work.
 - Agents → Hire: an agent on Claude Code, Codex or Antigravity that is left on the default model is now paid from a plan you have connected. Lists of accounts show only those the company can use. If there is nothing to pay from, **No account to run on yet** comes with a button that fixes it: **Choose one** or **Connect one**.
@@ -228,7 +228,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 25 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Runs: the **Runs** page and each run's own page now show the most memory a run used, for example "1.2 GB agent, 3.4 GB child" on the **Runs** page. The second figure is for the programs the agent started. The two peaks can come at different moments, so do not add them up. The CSV download has both figures. A run with no memory reading shows nothing. This takes effect after you update the runners.
 - Runs: when an agent is stopped because the runner ran out of memory, the run now says so, with how much memory it had used. Boss Man starts the task again by itself, at most twice an hour. After that, or if the run was putting an update live, a card is raised. The CEO is also told which runs were working at that moment. This takes effect after you update the runners.
@@ -237,7 +237,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 24 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Settings → Funding: on a subscription's card, **By company** now shows how much of each weekly limit each of your companies has used, in percent. When the companies' use doesn't add up to the plan's own reading, a last line shows the rest, such as use from outside Boss Man. The split between companies is an estimate, worked out from what each company's work would cost at list price. It holds work only if you set shares between companies. The last 7 days' tokens are still shown below it.
 - Finished work that touches the same files as approved work: Boss Man now tries the merge first, and holds a task's reviews only when the two changes really clash. The tag on the board names the other task and the file, for example "Held · clashes with FERN-12 in app.ts". Before, sharing a file was enough to be held. Tasks already held are tested again, and the ones that don't clash are released by themselves. This takes effect after you update the runners.
