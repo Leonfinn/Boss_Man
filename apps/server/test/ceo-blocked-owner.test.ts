@@ -6,7 +6,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, fundingSources, runs, secretGrants, secrets } from "../src/db/schema.js";
 import { alertLadder, type Ladder } from "../src/services/alert-ladder.js";
-import { REFUSED_ANTHROPIC_KEY, REFUSED_CLAUDE } from "../src/services/loop-guards.js";
+import { OTHER_ACCOUNT_PROBLEM, PROVIDER_NO_CREDIT, REFUSED_ANTHROPIC_KEY, REFUSED_CLAUDE, REFUSED_PROVIDER_KEY } from "../src/services/loop-guards.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -224,14 +224,33 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect((cards[0]!.context as { ladder: Ladder }).ladder.about).toEqual([dev.id]);
   });
 
-  it("a refused non-Anthropic key on the CEO opens the account_limit card on the first failure", async () => {
+  it("a refused OpenAI API key on the CEO opens its own card on the first failure (BOS-5088)", async () => {
     const [source] = await ctx.db.insert(fundingSources).values({ name: "OpenAI Pro", kind: "api_payg", provider: "openai" }).returning({ id: fundingSources.id });
     await ctx.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, ctx.ceo.id));
     await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source!.id), text: "OpenAI Pro: invalid api key", what: "An agent run" });
     const open = await openCards("account_limit");
     expect(open).toHaveLength(1);
-    expect(open[0]!.question).toContain("Last output:");
+    expect(open[0]!.question).toBe(REFUSED_PROVIDER_KEY("The CEO", "OpenAI"));
     expect(open[0]!.question).not.toContain("Claude refused");
+    expect(open[0]!.question).not.toContain("Last output:");
+  });
+
+  it("no credit left at OpenAI opens the no-credit card, and any other refused login opens the general card (BOS-5088)", async () => {
+    const [openai] = await ctx.db.insert(fundingSources).values({ name: "OpenAI Pro", kind: "api_payg", provider: "openai" }).returning({ id: fundingSources.id });
+    await ctx.db.update(agents).set({ fundingSourceId: openai!.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, openai!.id), text: "OpenAI Pro: Your credit balance is too low", what: "An agent run" });
+    const credit = await openCards("account_limit");
+    expect(credit).toHaveLength(1);
+    expect(credit[0]!.question).toBe(PROVIDER_NO_CREDIT("The CEO", "OpenAI"));
+    await ctx.decisions.answer(credit[0]!.id, "Got it");
+    ctx.advance(25 * 60);
+
+    const [gateway] = await ctx.db.insert(fundingSources).values({ name: "The owner's account", kind: "api_payg", provider: "gateway" }).returning({ id: fundingSources.id });
+    await ctx.db.update(agents).set({ fundingSourceId: gateway!.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, gateway!.id), text: "identity verification required", what: "An agent run" });
+    const other = await openCards("account_limit");
+    expect(other).toHaveLength(1);
+    expect(other[0]!.question).toBe(OTHER_ACCOUNT_PROBLEM("The CEO", "your AI account", "identity verification required"));
   });
 
   it("the card comes back after a clean run closes it while the CEO keeps failing", async () => {
@@ -284,13 +303,15 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(still[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
   });
 
-  it("a ChatGPT plan not signed in on the CEO's only agent opens the owner card", async () => {
+  it("a ChatGPT plan not signed in on the CEO's only agent opens the ChatGPT sign-in owner card", async () => {
     const [source] = await ctx.db.insert(fundingSources).values({ name: "ChatGPT Plus", kind: "subscription", provider: "openai" }).returning({ id: fundingSources.id });
-    await ctx.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.db.update(agents).set({ fundingSourceId: source!.id, agentKind: "codex" }).where(eq(agents.id, ctx.ceo.id));
     await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-chatgpt`);
     const cards = await ownerBlockedCards();
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("The CEO can't work: no working account.");
+    expect(cards[0]!.question).toBe(
+      "The CEO can't work: ChatGPT Plus isn't signed in to ChatGPT.\n\nTasks at App Co are waiting because the CEO's work is paid for by this plan. Go to Settings → Funding and find ChatGPT Plus. Tick \"Agents may use my ChatGPT plan when I'm not here\", then press Continue with ChatGPT.\n\nThis card closes by itself once the CEO can work again.",
+    );
   });
 
   it("does not open a second owner card when the ChatGPT sign-in card is already open", async () => {

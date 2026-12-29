@@ -3,7 +3,7 @@
 // failed checks) are reduced to signatures; the same one three times in two hours means the
 // agent is going round in circles and needs a different approach.
 import { and, count, eq, gt, inArray, isNull } from "drizzle-orm";
-import { AGY_SIGNIN_NEEDED, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, failureSignature, findingFingerprint, movableFailures, providerLabel, readCriteria, type ReviewComment } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, failureSignatures, fundingSources, runs, secretGrantAgents, secretGrants, ticketReviews, tickets } from "../db/schema.js";
 import { servedAccounts } from "./served-account.js";
@@ -39,8 +39,31 @@ export const REFUSED_ANTHROPIC_KEY = (who = "The CEO") =>
 export const ANTHROPIC_NO_CREDIT = (who = "The CEO") =>
   `${who} can't work: its Anthropic account has no credit left.\n\nWaiting won't fix it. Go to platform.claude.com, open Billing and buy some credit. You don't need a new key.\n\n${ACCOUNT_CLOSING}`;
 
+/** A refused API key at OpenAI (not a ChatGPT plan), OpenRouter, Ollama or Synthetic (BOS-5088, Soo's third version). */
+export const REFUSED_PROVIDER_KEY = (who: string, provider: string) =>
+  `${who} can't work: ${provider} refused its API key.\n\nThe key is wrong, has expired or was cancelled, so waiting won't fix it. Sign in on ${provider}'s website and create a new API key. Then go to Settings → Secrets and find All stored secrets. Open the old ${provider} key, paste the new one into Rotate: new value and press Rotate.\n\n${ACCOUNT_CLOSING}`;
+
+/** No credit left at one of those four providers (BOS-5088, Soo's third version): buy credit, no new key needed. */
+export const PROVIDER_NO_CREDIT = (who: string, provider: string) =>
+  `${who} can't work: its ${provider} account has no credit left.\n\nWaiting won't fix it. Sign in on ${provider}'s website, open the billing page and buy some credit. You don't need a new key.\n\n${ACCOUNT_CLOSING}`;
+
+/** Any other refused login (BOS-5088, Soo's third version): says what Boss Man can't fix and shows the start of the error. */
+export const OTHER_ACCOUNT_PROBLEM = (who: string, account: string, error: string) =>
+  `${who} can't work: there is a problem with its AI account.\n\nBoss Man can't fix this one, and it may not clear by itself. Sign in to ${account} on its provider's website and look for a notice, such as an unpaid bill or an identity check. If you have to make a new key, go to Settings → Secrets, find All stored secrets, open the old key, paste the new one into Rotate: new value and press Rotate. The error was: "${error}"\n\n${ACCOUNT_CLOSING}`;
+
 const CREDIT_EMPTY = /out of credit|credit balance/i;
 const CREDENTIAL_REFUSED = /invalid api key|authentication|unauthori[sz]ed|forbidden|logged out|sign in again/i;
+/** The four providers whose API-key and credit cards share Soo's wording (OpenAI plans are ChatGPT, not keys). */
+const KEY_PROVIDERS = new Set(["openai", "openrouter", "ollama", "synthetic"]);
+
+/** The start of an error for the "any other refused login" card: one line, at most 200 characters, cut at a word. */
+function errorStart(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= 200) return clean;
+  const cut = clean.slice(0, 200);
+  const space = cut.lastIndexOf(" ");
+  return (space > 0 ? cut.slice(0, space) : cut).trimEnd();
+}
 
 /** Which account served a failing run, as the run records it; `defaultLogin` marks a run that records no account (BOS-5088). */
 type FailureSource = { id: string; name: string; provider?: string; kind?: string; defaultLogin?: boolean };
@@ -176,23 +199,34 @@ export function loopGuards(
       // the owner's next step is a new token/key or credit, and saying "usage limit" would send them to wait for room.
       const anthropicAccount = !!source && (source.provider ? source.provider === "anthropic" : /claude|anthropic/i.test(source.name));
       const planToken = !!source && (source.provider ? source.kind === "subscription" : /claude/i.test(source.name));
+      const keyProvider = !!source && !!source.provider && KEY_PROVIDERS.has(source.provider) && !(source.provider === "openai" && source.kind === "subscription");
+      const provider = source?.provider ? providerLabel(source.provider) : null;
+      const accountName = source?.name && source.name !== "The owner's account" ? source.name : "your AI account";
       const ownWords: ((who?: string) => string) | null =
-        named?.auth && anthropicAccount
+        named?.auth && source
           ? CREDIT_EMPTY.test(input.text)
-            ? // The no-credit card is for an Anthropic API account; a plan keeps today's words until it has its own row.
-              planToken
-              ? null
-              : ANTHROPIC_NO_CREDIT
-            : CREDENTIAL_REFUSED.test(input.text)
+            ? anthropicAccount
               ? planToken
-                ? REFUSED_CLAUDE
-                : REFUSED_ANTHROPIC_KEY
-              : null
+                ? (who = "The CEO") => OTHER_ACCOUNT_PROBLEM(who, accountName, errorStart(input.text))
+                : ANTHROPIC_NO_CREDIT
+              : keyProvider && provider
+                ? (who = "The CEO") => PROVIDER_NO_CREDIT(who, provider)
+                : (who = "The CEO") => OTHER_ACCOUNT_PROBLEM(who, accountName, errorStart(input.text))
+            : CREDENTIAL_REFUSED.test(input.text)
+              ? anthropicAccount
+                ? planToken
+                  ? REFUSED_CLAUDE
+                  : REFUSED_ANTHROPIC_KEY
+                : keyProvider && provider
+                  ? (who = "The CEO") => REFUSED_PROVIDER_KEY(who, provider)
+                  : (who = "The CEO") => OTHER_ACCOUNT_PROBLEM(who, accountName, errorStart(input.text))
+              : (who = "The CEO") => OTHER_ACCOUNT_PROBLEM(who, accountName, errorStart(input.text))
           : null;
       // BOS-5088: any auth refusal on the CEO itself opens its owner card on the first failure: with the CEO as the
-      // only agent there may never be a third, and a dead credential never retries itself. With its own words for a
-      // refused Claude token, Anthropic key or empty Anthropic credit; today's words for anything else. Every refusal
-      // reaches the alert so folding keeps one open card and the 24-hour key lets it come back after "Got it".
+      // only agent there may never be a third, and a dead credential never retries itself. With Soo's own words for a
+      // refused Claude token, Anthropic key or empty Anthropic credit, a refused key or empty credit at OpenAI,
+      // OpenRouter, Ollama or Synthetic, and any other refused login. Every refusal reaches the alert so folding keeps
+      // one open card and the 24-hour key lets it come back after "Got it".
       let ceoRefusal = false;
       let authWho = "The CEO";
       if (named?.auth && input.agentId) {

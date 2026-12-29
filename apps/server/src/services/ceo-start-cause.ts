@@ -6,11 +6,11 @@
 // The agent fence and network guard are left out: they have their own owner cards (fence-default.ts).
 // Google sign-in and a lapsed ChatGPT sign-in have their own cards; pauses the owner chose open no card;
 // a usage limit and anything Boss Man is still retrying clears by itself, and a refused token or key has
-// the account_limit owner card. A refused CEO login the shared start answer still reports as blocked
-// (such as a ChatGPT plan not signed in yet) falls through to its cause below.
+// the account_limit owner card. A ChatGPT plan connected to the CEO but not signed in gets Soo's own
+// card 4 here (before the general no-account cards), as the account is already there to sign in to.
 import { and, eq, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions } from "../db/schema.js";
+import { agents, companies, decisions, fundingSources } from "../db/schema.js";
 
 /** One cause from the shared start answer that stops the CEO and needs the owner. */
 export type CeoStartCause = {
@@ -35,7 +35,7 @@ export function ceoStartCauseService(
     /** scheduler.ceoRunBlock: why the CEO can't run (`usage`, `refused`, `google`), or null. */
     ceoRunBlock: (companyId: string) => Promise<"usage" | "refused" | "google" | null>;
     /** setup.startBlock: the existing "can this start" answer (BOS-2814/BOS-5074). */
-    startBlock: (companyId: string) => Promise<{ items?: Array<{ id: string }>; ceoBlocked?: boolean; accountsConnected?: boolean } | null>;
+    startBlock: (companyId: string) => Promise<{ items?: Array<{ id: string; label?: string; reason?: string }>; ceoBlocked?: boolean; accountsConnected?: boolean } | null>;
   },
 ) {
   return {
@@ -62,6 +62,20 @@ export function ceoStartCauseService(
         .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), eq(decisions.dedupeKey, `chatgpt-signin:${companyId}`)));
       if (chatgptCard) return null;
       const who = ceoWho(ceo.name);
+      // BOS-5088 (Soo's card 4): a ChatGPT plan that is connected to the CEO but not signed in is not "no working
+      // account"; the owner already has the account and just needs to sign in under Settings → Funding.
+      if (ceo.fundingSourceId != null && /^ChatGPT sign-in needed:/i.test(block.items?.find((i) => i.id === "claude")?.reason ?? "")) {
+        const [source] = await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
+        const account = source?.name ?? "Your ChatGPT plan";
+        return {
+          code: "chatgpt_plan",
+          question: card(
+            who,
+            `${cap(who)} can't work: ${account} isn't signed in to ChatGPT.`,
+            `Tasks at ${company.name} are waiting because ${possessive(who)} work is paid for by this plan. Go to Settings → Funding and find ${account}. Tick "Agents may use my ChatGPT plan when I'm not here", then press Continue with ChatGPT.`,
+          ),
+        };
+      }
       // Accounts are connected but none is chosen for the CEO: the next step is to choose, not to connect one.
       if (ceo.fundingSourceId == null && block.accountsConnected) {
         return {

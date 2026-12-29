@@ -99,7 +99,7 @@ describe("circular failures (R50)", () => {
 });
 
 describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-3395)", () => {
-  type Account = { name: string; provider: "anthropic" | "openai"; kind?: "subscription" | "api_payg" };
+  type Account = { name: string; provider: "anthropic" | "openai" | "openrouter" | "ollama" | "synthetic"; kind?: "subscription" | "api_payg" };
   // The guards alone, with a stub that records what would reach the alert ladder and who it names as the account. Each
   // failure is a real run stored on `served` (or with no account of its own when `served` is null); `moveTo` then sets the
   // agent's own account to another one before the failures are recorded, as an owner does after a run has failed.
@@ -162,9 +162,29 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     expect((raised[0]!.cause as { account: { auth?: boolean } }).account.auth).toBeUndefined();
   });
 
-  it("keeps the plain auth wording for an account that isn't Claude's", async () => {
-    const { raised } = await guardRuns(["OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key"], { name: "OpenAI Pro", provider: "openai" });
-    expect(String(raised[0]!.question)).not.toContain("Claude refused the account's token");
+  it("a refused API key at OpenAI (not a ChatGPT plan), OpenRouter, Ollama or Synthetic has its own words (BOS-5088)", async () => {
+    for (const [provider, label] of [["openai", "OpenAI"], ["openrouter", "OpenRouter"], ["ollama", "Ollama"], ["synthetic", "Synthetic"]] as const) {
+      const { raised } = await guardRuns([`${label} Pro: invalid api key`, `${label} Pro: invalid api key`, `${label} Pro: invalid api key`], { name: `${label} Pro`, provider, kind: "api_payg" });
+      const q = String(raised[0]!.question);
+      expect(q).toContain(`Engineer can't work: ${label} refused its API key.`);
+      expect(q).toContain(`Open the old ${label} key`);
+      expect(q).not.toContain("Claude refused the account's token");
+      expect(q).not.toContain("Last output:");
+    }
+  });
+
+  it("no credit left at those four providers has its own words, while a ChatGPT plan keeps the general card (BOS-5088)", async () => {
+    const { raised } = await guardRuns(["OpenAI Pro: Your credit balance is too low", "OpenAI Pro: Your credit balance is too low", "OpenAI Pro: Your credit balance is too low"], { name: "OpenAI Pro", provider: "openai", kind: "api_payg" });
+    const q = String(raised[0]!.question);
+    expect(q).toContain("Engineer can't work: its OpenAI account has no credit left.");
+    expect(q).toContain("You don't need a new key.");
+    expect(q).not.toContain("Last output:");
+
+    const plan = await guardRuns(["ChatGPT Plus: Your credit balance is too low", "ChatGPT Plus: Your credit balance is too low", "ChatGPT Plus: Your credit balance is too low"], { name: "ChatGPT Plus", provider: "openai", kind: "subscription" });
+    const planQ = String(plan.raised[0]!.question);
+    expect(planQ).toContain("Engineer can't work: there is a problem with its AI account.");
+    expect(planQ).toContain("The error was:");
+    expect(planQ).not.toContain("no credit left");
   });
 
   it("an Anthropic API key refusal and an empty credit balance have their own words (BOS-5088)", async () => {
@@ -183,13 +203,14 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     expect(credit.raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: credit.servedId } });
   });
 
-  it("keeps today's words for a credit-balance error on a Claude plan, not the API account no-credit card (BOS-5088)", async () => {
+  it("a credit-balance error on a Claude plan gets the general refused-login card, not the API account no-credit card (BOS-5088)", async () => {
     const plan = { name: "Claude Max", provider: "anthropic" as const, kind: "subscription" as const };
     const { raised } = await guardRuns(["Claude Max: Your credit balance is too low", "Claude Max: Your credit balance is too low", "Claude Max: Your credit balance is too low"], plan);
     const q = String(raised[0]!.question);
+    expect(q).toContain("Engineer can't work: there is a problem with its AI account.");
+    expect(q).toContain('The error was: "Claude Max: Your credit balance is too low"');
     expect(q).not.toContain("no credit left");
     expect(q).not.toContain("platform.claude.com");
-    expect(q).toContain("Last output:");
   });
 
   it("the alert's heading keeps the full card for an auth or credit failure, and counts a real limit", async () => {
