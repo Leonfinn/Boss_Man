@@ -5221,19 +5221,30 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     expect(await memory()).toMatchObject({ mergeLineCount: 6 });
     await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", dedupeKey: null, answeredAt: new Date() }).where(eq(decisions.id, card.id));
 
-    // A new merge lands on main while 4 are still waiting: still Leave, so no card and the memory stays.
-    await c.available({ tip: C, commits: [{ sha: B, subject: "Add rate limiting" }, { sha: C, subject: "Add caching" }] });
+    // Five further merges land on main while 4 are still waiting: still Leave, so no card and the memory stays.
     line = 4;
-    await svc.sync();
-    expect(await c.open()).toHaveLength(0);
-    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+    let lastSha = C;
+    for (let i = 1; i <= 5; i++) {
+      lastSha = i.toString(16).padStart(40, "0");
+      await c.available({
+        tip: lastSha,
+        commits: [
+          { sha: B, subject: "Add rate limiting" },
+          { sha: C, subject: "Add caching" },
+          ...Array.from({ length: i }, (_, j) => ({ sha: (j + 1).toString(16).padStart(40, "0"), subject: `Add change ${j + 1}` })),
+        ],
+      });
+      await svc.sync();
+      expect(await c.open()).toHaveLength(0);
+      expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+    }
 
     // The line drops to 3: the next (forced) pass asks again, and the memory clears.
     line = 3;
     await svc.syncPass(await svc.status(), await svc.available());
     const [again] = await c.open();
     expect(again).toBeTruthy();
-    expect((again!.context as { commit?: string }).commit).toBe(C);
+    expect((again!.context as { commit?: string }).commit).toBe(lastSha);
     expect(again!.recommendedOption).toBe("Deploy");
     expect(await memory()).toBeUndefined();
   });
@@ -5316,5 +5327,68 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     expect(d!.recommendedWhy).toContain("5 in the merge line wait");
     expect((d!.context as { ruleFacts?: { liveFixes?: { symptom: string }[] } }).ruleFacts?.liveFixes?.[0]?.symptom).toBe("server freezes as memory climbs");
     expect((await svc.overview()).deployRule).toMatchObject({ action: "deploy", button: "Deploy", asksAgain: null });
+  });
+
+  it("on a busy line the ceiling (oldest change waited 8 hours) raises Deploy at once", async () => {
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => 5);
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [t] = await c.db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "A slow wait", number: 3860, mergeCommit: B, mergedAt: new Date(Date.now() - 9 * 3_600_000) })
+      .returning();
+    await c.available({ commits: [{ sha: B, subject: `Merge "A slow wait" (${t!.id})` }], paths: ["apps/server/src/x.ts"] });
+    await svc.sync();
+    const [d] = await c.open();
+    expect(d).toMatchObject({ options: ["Deploy", "Leave it for now"], recommendedOption: "Deploy" });
+    expect(d!.recommendedWhy).toContain("waited since");
+    expect((d!.context as { ruleFacts?: { changeCount?: number } }).ruleFacts?.changeCount).toBe(1);
+  });
+
+  it("the by-hand card recommends the combined answer when runner code changed and plain Approve otherwise, and neither card says 'separate approval after this'", async () => {
+    const c = (ctx = await setup());
+    await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml", "apps/runner/Dockerfile"], runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [withRunners] = await c.open();
+    expect(withRunners).toMatchObject({
+      options: ["Approve, then update runners after the trial", "Approve", "Leave it for now"],
+      recommendedOption: "Approve, then update runners after the trial",
+    });
+    expect(withRunners!.question).not.toContain("separate approval after this");
+    await c.db.delete(decisions);
+    await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml"], runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [plain] = await c.open();
+    expect(plain).toMatchObject({ options: ["Approve", "Leave it for now"], recommendedOption: "Approve" });
+    expect(plain!.question).not.toContain("separate approval after this");
+  });
+
+  it("the press saves the fresh facts at the press and acts on the button pressed", async () => {
+    const c = (ctx = await setup());
+    await c.available();
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [card] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: co!.id,
+        kind: "approval",
+        tier: "owner",
+        question: "Update Boss Man now? 1 change is ready.",
+        options: ["Deploy", "Leave it for now"],
+        recommendedOption: "Leave it for now",
+        recommendedWhy: "Nothing in it is urgent (1 change) and 9 are in the merge line; deploying now holds them about 30 minutes.",
+        dedupeKey: `self-deploy:server:${B}`,
+        context: { type: "self_deploy", target: "server", commit: B, fromCommit: A } as never,
+      })
+      .returning();
+    const r = await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Deploy" });
+    expect(r.statusCode).toBe(200);
+    expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ target: "server", commit: B });
+    const [pressed] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(pressed!.recommendedOption).toBe("Deploy");
+    expect(pressed!.recommendedWhy).toContain("quiet (0 in it)");
+    expect((pressed!.context as { ruleFacts?: { mergeLineCount?: number } }).ruleFacts?.mergeLineCount).toBe(0);
   });
 });
