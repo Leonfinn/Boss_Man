@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
+import { agents, checkJobs, checkWorkers, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { checkDispatcher, MACHINE_FAULT_MARKER, MACHINE_FAULT_RETRIES } from "../src/services/check-dispatcher.js";
 import { checkHoldService } from "../src/services/check-hold.js";
@@ -461,4 +461,128 @@ describe("check dispatcher", () => {
     const [stored] = await s.db.select({ command: checkJobs.command }).from(checkJobs).where(eq(checkJobs.id, m40.id));
     expect(stored!.command).toBe("scripts/check-quick.sh");
   });
+
+  it("sends a stop when a runner reconnects still listing a check cancelled while it was disconnected (BOS-4839)", async () => {
+    const s = await setup();
+    const a = await s.req("dc1", { kind: "merge" });
+    await s.d.pump();
+    expect(s.sent.map((m) => [m.command.type, m.command.jobId])).toEqual([["check.run", a.id]]);
+    s.sent.length = 0;
+
+    // Runner disconnects; server cancels the check (cancel message cannot be delivered).
+    s.setConnected(false);
+    await s.d.cancel(a.id, "Stopped while disconnected.");
+    expect(s.sent).toHaveLength(0);
+    const [cancelled] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(cancelled!.state).toBe("cancelled");
+
+    // Another check waits in the queue for the freed slot.
+    const b = await s.req("dc2", { kind: "merge" });
+
+    // Runner reconnects still listing the cancelled check: server cancels it and starts the next check.
+    s.setConnected(true);
+    await s.d.onHello(s.runner.id, [a.id], 1, new Date());
+    expect(s.sent.map((m) => [m.runnerId, m.command.type, m.command.jobId])).toEqual([
+      [s.runner.id, "check.cancel", a.id],
+      [s.runner.id, "check.run", b.id],
+    ]);
+  });
+
+  it("keeps a running check on reconnect, including one dispatched just after hello arrived (BOS-4839)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 2 });
+    const before = await s.req("keep1");
+    await s.d.pump();
+    // Simulate a job started well before hello arrived.
+    const helloAt = new Date();
+    await s.db.update(checkJobs).set({ startedAt: new Date(helloAt.getTime() - 5_000) }).where(eq(checkJobs.id, before.id));
+
+    // A concurrent pump dispatches a second check right after hello arrived (startedAt >= helloAt),
+    // so the runner's hello message could not list it yet.
+    const after = await s.req("keep2");
+    await s.d.pump();
+    await s.db.update(checkJobs).set({ startedAt: new Date(helloAt.getTime() + 10) }).where(eq(checkJobs.id, after.id));
+    s.sent.length = 0;
+
+    await s.d.onHello(s.runner.id, [before.id], 2, helloAt);
+    expect(s.sent).toHaveLength(0);
+    const rows = await s.db.select().from(checkJobs);
+    expect(rows.find((r) => r.id === before.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+    expect(rows.find((r) => r.id === after.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+  });
+
+  it("stops a job listed by a reconnecting runner only on that runner when another machine now runs it (BOS-4839)", async () => {
+    const s = await setup();
+    const [worker] = await s.db
+      .insert(checkWorkers)
+      .values({ name: "W1", tokenHash: `w${Math.random()}`, companyIds: [s.runner.companyId], slots: 1, enabled: true })
+      .returning();
+    const runnerSent: Array<{ runnerId: string; command: any }> = [];
+    const workerSent: Array<{ workerId: string; command: any }> = [];
+    const d = checkDispatcher(s.db, {
+      drainPending: async () => false,
+      send: (runnerId, command) => (runnerSent.push({ runnerId, command }), true),
+      isConnected: () => true,
+      can: () => true,
+      workers: {
+        eligible: async () => [],
+        send: (workerId, command) => (workerSent.push({ workerId, command }), true),
+        isConnected: () => true,
+      },
+    });
+
+    const a = await s.req("handoff1", { kind: "merge" });
+    await d.pump();
+    runnerSent.length = 0;
+
+    // Job was handed off to the check worker while the runner was away.
+    await s.db.update(checkJobs).set({ runnerId: null, workerId: worker!.id, state: "running" }).where(eq(checkJobs.id, a.id));
+
+    await d.onHello(s.runner.id, [a.id], 1, new Date());
+    expect(runnerSent.map((m) => [m.runnerId, m.command.type, m.command.jobId])).toEqual([[s.runner.id, "check.cancel", a.id]]);
+    expect(workerSent).toHaveLength(0);
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(row).toMatchObject({ state: "running", runnerId: null, workerId: worker!.id });
+  });
+
+  for (const slots of [1, 3, 5]) {
+    it(`at ${slots} slot(s), after a server restart partway through, stops a cancelled check on reconnect and keeps running ones (BOS-4839 / BOS-3955)`, async () => {
+      const s = await setup();
+      await s.db.insert(settings).values({ key: "check_slots", value: slots });
+      const initial = [];
+      for (let i = 0; i < slots; i++) initial.push(await s.req(`rs-${slots}-${i}`, { kind: i === 0 ? "merge" : "pre_review" }));
+      await s.d.pump();
+      expect(s.sent.filter((m) => m.command.type === "check.run")).toHaveLength(slots);
+
+      // Runner disconnects; first job is cancelled while disconnected, and a new check is queued.
+      s.setConnected(false);
+      await s.d.cancel(initial[0]!.id, "Cancelled while disconnected.");
+      const replacement = await s.req(`rs-${slots}-next`, { kind: "merge" });
+
+      // Server restarts partway through: fresh dispatcher takes over.
+      const afterRestart: Array<{ runnerId: string; command: any }> = [];
+      const d2 = checkDispatcher(s.db, {
+        drainPending: async () => false,
+        send: (runnerId, command) => (afterRestart.push({ runnerId, command }), true),
+        isConnected: () => true,
+        can: () => true,
+      });
+
+      const helloAt = new Date(Date.now() + 1_000);
+      await d2.onHello(
+        s.runner.id,
+        initial.map((j) => j.id),
+        slots,
+        helloAt,
+      );
+
+      expect(afterRestart.filter((m) => m.command.type === "check.cancel").map((m) => m.command.jobId)).toEqual([initial[0]!.id]);
+      expect(afterRestart.filter((m) => m.command.type === "check.run").map((m) => m.command.jobId)).toEqual([replacement.id]);
+      const rows = await s.db.select().from(checkJobs);
+      for (const kept of initial.slice(1)) {
+        expect(rows.find((r) => r.id === kept.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+      }
+      expect(rows.find((r) => r.id === replacement.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+    });
+  }
 });
