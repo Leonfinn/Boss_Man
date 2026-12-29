@@ -4,12 +4,37 @@ import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { SafetyCards } from "../src/pages/settings/Runner";
-import { launch } from "./real-page";
+import { API, launch, startVite, stubApi } from "./real-page";
 
 const css = readFileSync(fileURLToPath(new URL("../src/styles.css", import.meta.url)), "utf8");
 const browser = await launch();
+const server = browser ? await startVite() : null;
 afterAll(async () => {
   await browser?.close();
+  await server?.close();
+});
+
+describe.skipIf(!server)("BOS-5076 Permissions on a phone, agents stopped", () => {
+  it("gives the confirm button room to read, inside the screen", async () => {
+    const tab = await browser!.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    try {
+      await stubApi(tab, {
+        ...API,
+        "/api/policy-rules": { company: [], global: [], defaults: [] },
+        "/api/secrets": [],
+        "/api/companies/c1/runner": { registered: true, sandbox: { level: "unavailable", missing: [], probe: null }, safety: { fence: { proven: false, runWithout: false, keptStopped: true }, guard: { proven: true, runWithout: false, keptStopped: false } } },
+      });
+      await tab.goto(`${server!.resolvedUrls.local[0]}#settings/c1/permissions`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      const button = tab.locator('[data-testid="fence-choose-off"]');
+      await button.waitFor({ timeout: 30_000 });
+      const box = await button.boundingBox();
+      expect(box.width).toBeGreaterThanOrEqual(200);
+      expect(box.x + box.width).toBeLessThanOrEqual(390);
+      expect(await tab.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    } finally {
+      await tab.close();
+    }
+  }, 120_000);
 });
 
 const unchosen = { proven: false, runWithout: false, keptStopped: false };

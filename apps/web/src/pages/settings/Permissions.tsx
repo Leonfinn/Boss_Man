@@ -81,10 +81,11 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
       {held && mode === "off" && (
         <p style={{ fontSize: 14 }}>The list below shows Off, but agents stay stopped until you confirm it. To confirm, press <strong>Choose Off: run agents without the fence</strong>.</p>
       )}
-      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
         <label htmlFor="fence-mode">Fence</label>
         <select
           id="fence-mode"
+          style={{ maxWidth: "100%" }}
           value={mode}
           disabled={act.busy}
           onChange={(e) => {
