@@ -128,6 +128,9 @@ export const companies = pgTable("companies", {
   /** When the owner chose to run agents without the network guard, and on which runner platform; a different platform asks again (DR-049 point 1). */
   guardOffChosenAt: timestamp("guard_off_chosen_at", { withTimezone: true }),
   guardOffFingerprint: text("guard_off_fingerprint"),
+  /** BOS-5076: the owner answered "Keep agents stopped"; while set, nothing asks again. Cleared once the lock works or the owner chooses to run without it. */
+  fenceKeptStoppedAt: timestamp("fence_kept_stopped_at", { withTimezone: true }),
+  guardKeptStoppedAt: timestamp("guard_kept_stopped_at", { withTimezone: true }),
   /** The Scrum Master watchdog's switch and limits (BOS-58), edited by the owner. */
   watchdog: jsonb("watchdog").$type<WatchdogSettings>().notNull().default(DEFAULT_WATCHDOG),
   /** Set when the watchdog hit its hourly cap and switched itself off; cleared when the owner switches it back on. */
@@ -737,13 +740,14 @@ export const decisions = pgTable("decisions", {
   context: jsonb("context").notNull().default({}),
   createdAt: createdAt(),
   answeredAt: timestamp("answered_at", { withTimezone: true }),
+  /** BOS-5038: since when an open card's linked tickets differ from when it was raised, and how, in plain words; null while nothing changed (card-facts.ts). */
+  staleAt: timestamp("stale_at", { withTimezone: true }),
+  staleReason: text("stale_reason"),
   /**
-   * Retired by BOS-3984: these eight columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
+   * Retired by BOS-3984: these six columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
    * writes them. They stay because the release before this one still selects them, and an update can switch back to it
    * (docs/10-migrations.md, expand/contract); a later migration can drop them.
    */
-  staleAt: timestamp("stale_at", { withTimezone: true }),
-  staleReason: text("stale_reason"),
   recheckStage: text("recheck_stage"),
   recheckStageAt: timestamp("recheck_stage_at", { withTimezone: true }),
   recheckedAt: timestamp("rechecked_at", { withTimezone: true }),
@@ -1001,6 +1005,13 @@ export const runs = pgTable("runs", {
    * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
    */
   changeKind: text("change_kind"),
+  /**
+   * BOS-4735: whether the run's ticket was held when the run started, and by which kind of hold (merge-held-wakes.ts HoldKind):
+   * "none", "before_review" (behind a same-files merge) or "waiting_to_merge" (approved). Null: no ticket, or started before this was kept.
+   */
+  holdAtStart: text("hold_at_start"),
+  /** The hold in plain words ("waits on BOS-12"); null when it wasn't held. */
+  holdDetail: text("hold_detail"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
@@ -1241,6 +1252,8 @@ export const providerQuotaReadings = pgTable(
   {
     id: id(),
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The secret it was read with, so another account's reading is never shown (BOS-4715). Null when that key isn't known or was deleted: the row stays, so the next read sees the account changed and ends its hold. */
+    secretId: uuid("secret_id").references(() => secrets.id, { onDelete: "set null" }),
     used: integer("used").notNull(),
     limit: integer("limit_limit").notNull(),
     renewsAt: timestamp("renews_at", { withTimezone: true }),

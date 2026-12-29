@@ -388,10 +388,12 @@ Check it worked: the agent appears on the **Agents** page. Each row has a **Paus
 Either use the wizard's **First task** step, or do it from the project.
 
 From the wizard:
-1. Type a **Title**, for example "Read the repo and propose a roadmap".
+1. Type a **Title**, for example "Read the repo and propose a roadmap". The task goes on the Board, in the project named at the top of the step.
 2. Add a **Description** if you like.
-3. Tick **Give it to <CEO name> now (it starts straight away)**.
-4. Choose **Add the task to <project>**, then **Next: Before you go**. That last step lists what is ready and what still stops agents starting. Choose **Leave setup for now** to close the wizard.
+3. Tick **Give it to the CEO now**. If you renamed your CEO, the box shows that name. They start within a minute or so, if they are free. If something is stopping them, the words beside the box say so instead. If you leave the box unticked, the task waits on the Board until you give it to someone.
+4. Choose **Add this task**. The step then says the task was added. Choose **Next: Before you go**. That last step lists what is ready and what still stops agents starting. Choose **Leave setup for now** to close the wizard.
+
+If you don't want a first task yet, leave the form empty and choose **Skip for now**.
 
 From the board: open **Projects**, open your project, choose **Add task**, fill in **Title** and **Description**, pick an agent under **Assign to**, and choose **Add and start**. **Add to backlog** adds it without starting it.
 

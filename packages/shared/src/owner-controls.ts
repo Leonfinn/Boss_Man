@@ -56,14 +56,14 @@ export const OWNER_CONTROLS = {
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [
-    "Create the company", "Add the project", "Check the token against …", "Add the task to …", "Continue", "Dismiss", "Saving",
+    "Create the company", "Add the project", "Add this task", "Next without adding it", "Go to that step", "Skip for now", "Adding", "Continue", "Dismiss", "Saving",
     "Back", "Next", "Skip this step", "Leave setup for now", "Skip setup for now", "Fix this",
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
     // the credentials, funding and project panels Setup shares with Settings and Projects.
     "You only need a browser", "You run one command on your computer", "Not available yet", "Save and connect", "Connect an account",
-    // The git-token step's box and Check button (BOS-2823).
-    "Save the token",
+    // BOS-5087: the wizard tests a saved Claude plan or git token itself, and offers a retry or a test.
+    "Save and test", "Test again", "Test the token",
     "Start the runner",
     // A second account's button: connects it without moving the CEO (BOS-3587).
     "Set up",
@@ -241,7 +241,7 @@ export const OWNER_CONTROLS = {
     // The server-wide hold (BOS-836); Resume is on the banner every screen shows while it is on.
     "Stop all work",
     // The safety cards under the runner (BOS-938).
-    "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence",
+    "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence", "Stop agents",
     // Ask every running agent to stop cleanly before an update (BOS-929).
     "Ask agents to wrap up", "Cancel wrap-up", "Stop this run",
     // Updates (BOS-647): a fresh copy of the version that runs, through the host deployer.

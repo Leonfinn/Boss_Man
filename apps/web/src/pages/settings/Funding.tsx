@@ -211,7 +211,7 @@ export function Funding({ company, onChanged, inSettings }: { company: Company; 
             </p>
             <ul style={{ margin: 0, paddingLeft: 18 }}>
               <li>Monthly plan + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
-              <li>Monthly plan + OpenAI: a ChatGPT plan. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets. Agents can't use this plan yet.</li>
+              <li>Monthly plan + OpenAI: a ChatGPT plan, used by Codex agents. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets.</li>
               <li>Monthly plan + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
               <li>Monthly plan + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
               <li>API key kinds: a key from that provider (Anthropic, OpenAI).</li>

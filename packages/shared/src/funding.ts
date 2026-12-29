@@ -1,3 +1,4 @@
+import { CHATGPT_PLAN_ENV_NAME } from "./chatgpt-signin.js";
 import { SECRET_KINDS, type SecretKind } from "./secrets.js";
 
 /** Who a funding source pays: the provider labels cost and quota, and picks which API lists models for API-key sources. */
@@ -117,7 +118,7 @@ export const harnessProviders = (harness: string): readonly string[] => HARNESS_
 /** The env variables each program reads as its model login (BOS-4794), matching the runner's command-env lists. */
 export const HARNESS_LOGINS: Record<string, readonly string[]> = {
   claude: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"],
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY", CHATGPT_PLAN_ENV_NAME],
   opencode: ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"],
   antigravity: [],
 };
@@ -298,7 +299,7 @@ export type ConnectOption = {
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
-  signIn: { tool: string; installUrl: string; site: string; url: string; checked: string; note: string } | null;
+  signIn: { tool: string; installUrl: string; noInstall?: boolean; needsFence?: boolean; site: string; url: string; checked: string | null; note: string } | null;
   /** Where the website explains it. */
   guide: string;
 };
@@ -356,7 +357,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     model: null,
     valueStarts: "sk-ant-oat01-",
     steps: null,
-    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
+    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "28 December 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
     signIn: null,
     guide: "connect-a-claude-account",
   },
@@ -386,23 +387,24 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     id: "chatgpt-plan",
     name: "ChatGPT plan",
     cost: "Fixed monthly",
-    needs: "command",
+    needs: "browser",
     kind: "subscription",
     provider: "openai",
     secret: null,
     harness: "codex",
     model: null,
-    notAvailable: "Signing in to Codex on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
     signIn: {
-      tool: "Codex",
-      installUrl: "https://github.com/openai/codex",
-      site: "OpenAI's Codex page: install Codex, then run codex login and sign in with the ChatGPT account your plan is on",
-      url: "https://chatgpt.com/codex",
-      checked: "not yet confirmed",
-      note: "Codex's install and login are set up on the computer the runner runs on; nothing is pasted into this page.",
+      tool: "ChatGPT",
+      installUrl: "https://chatgpt.com/",
+      noInstall: true,
+      needsFence: true,
+      site: "tick \"Agents may use my ChatGPT plan when I'm not here\", press Continue with ChatGPT, approve in your browser, and paste back the address of the page that didn't load",
+      url: "https://chatgpt.com/",
+      checked: null,
+      note: "Boss Man keeps and renews your sign-in only on the runner; nothing is pasted into Secrets.",
     },
     guide: "agents-and-models",
   },

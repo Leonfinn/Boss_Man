@@ -104,6 +104,21 @@ describe("wake classes: the table", () => {
     "released: the runner update waited past its deadline and is waiting for the owner's answer; new runs are not held for it",
     // The setup start-block reason shown to people (services/setup.ts, BOS-4794), not a wake reason.
     "the company has no working account to run on yet",
+    // BOS-5087: the result reasons of the setup token tests (routes/projects.ts, services/git-hosts.ts), not wake reasons.
+    "no_host",
+    "no_token",
+    "rate_limited",
+    "host_fault",
+    "unreachable",
+    "runner_offline",
+    "other",
+    "restarted",
+    "timeout",
+    "runner_old",
+    "unauthorized",
+    "forbidden",
+    "read_only",
+    "actions_refused",
   ]);
 
   it("classifies every reason the server uses to wake an agent", () => {
