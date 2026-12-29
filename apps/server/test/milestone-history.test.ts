@@ -206,16 +206,18 @@ describe("existing milestone history backfill (BOS-4925)", () => {
 
   it("does not lose the old date of a dated milestone that the backfill skipped when its date is moved", async () => {
     const c = await setup();
-    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Empty dated one", targetDate: "2031-01-10" }).returning();
+    const oldDate = daysFromToday(40);
+    const newDate = daysFromToday(80);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Empty dated one", targetDate: oldDate }).returning();
     await backfillMilestoneHistory(c.db);
     // No tickets and no review-log mention, so the backfill wrote nothing for it.
     expect(await c.history(ms!.id)).toHaveLength(0);
 
-    const res = await c.req("PATCH", `/api/milestones/${ms!.id}`, { targetDate: "2031-02-20", reason: "Waiting on a supplier" });
+    const res = await c.req("PATCH", `/api/milestones/${ms!.id}`, { targetDate: newDate, reason: "Waiting on a supplier" });
     expect(res.statusCode).toBe(200);
     const events = await c.history(ms!.id);
     expect(events.some((e) => e.kind === "date_set")).toBe(false);
-    expect(events.filter((e) => e.kind === "date_change")).toMatchObject([{ oldDate: "2031-01-10", newDate: "2031-02-20", actorKind: "owner", reason: "Waiting on a supplier", estimated: false }]);
+    expect(events.filter((e) => e.kind === "date_change")).toMatchObject([{ oldDate, newDate, actorKind: "owner", reason: "Waiting on a supplier", estimated: false }]);
   });
 
   it("records a ticket added after backfill to an empty milestone as fact, not an estimate", async () => {
