@@ -88,7 +88,9 @@ describe("the branch head for sweeps (BOS-3150)", () => {
       { ticketId: s.ticketId, kind: "security", reviewerAgentId: other.id, round: 1, status: "pending" },
     ]);
     await s.review.submit(s.ticketId, { verdict: "approved", reviewer: "Sec", reviewerAgentId: other.id, kind: "security" });
-    expect(s.asked).toEqual(["workspace.head"]);
+    // BOS-4503 reads the head first (workspace.head). BOS-4147 then reads the branch diff (workspace.diff) to tell whether the
+    // ticket changes apps/site/ and needs the per-engine screenshots opened; it must stay after the head read, never replace it.
+    expect(s.asked).toEqual(["workspace.head", "workspace.diff"]);
     const [row] = await s.db.select().from(reviewRequests).where(eq(reviewRequests.reviewerAgentId, other.id));
     expect(row).toMatchObject({ status: "approved", head: sha("e"), readHead: sha("e") });
   });

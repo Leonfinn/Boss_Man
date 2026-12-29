@@ -283,9 +283,6 @@ export async function submit(
     // BOS-3283: a word the branch itself adds to owner-terms.ts is not in the live list yet: read the branch's copy before refusing.
     if (problem) problem = newWordsProblem(input.summary, await termsOnBranch(this, ticketId));
     if (problem) throw new ReviewError(422, problem);
-    // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
-    const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
-    if (siteProblem) throw new ReviewError(422, siteProblem);
   }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
@@ -379,6 +376,12 @@ export async function submit(
       // BOS-4503: never record an unstamped approval on a code branch when both submit-time head lookup and readHead are missing;
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
+    }
+    // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+    // Runs only after the branch head has been read and refused above, so the diff read cannot use up BOS-4503's retries.
+    if (ownRepo) {
+      const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+      if (siteProblem) throw new ReviewError(422, siteProblem);
     }
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
