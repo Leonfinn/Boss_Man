@@ -86,10 +86,13 @@ export type AlertCause = {
   /**
    * The funding source the alert is about, for account outages (one card per account, DR-017 B).
    * `auth` is set for a credential/credit failure, which closes only on a clean run (not on "room again").
+   * BOS-5088: `notAccountAuth` is set for an auth-type failure that is not a refused AI account (a git or
+   * workspace failure, or a failed check whose output says 401), so it gets its own card key and can never
+   * hide or replace the account's refusal card.
    * `resetsAt` is when the account's quota window resets, as the raises that fold into the card report it
    * last (BOS-1425), so the folded card always names the current reset time.
    */
-  account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; resetsAt?: string | null };
+  account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; notAccountAuth?: boolean; resetsAt?: string | null };
   /** BOS-3701: when the account's used-up period began; one card per account and period. */
   usedUpSince?: string;
   /** The agent ids the card names, for a grouped card's text and its clean-run closer. */
@@ -260,7 +263,10 @@ export const ALERT_KINDS = {
     topRung: "owner",
     // The key names the company too (BOS-498): the dedupe key is unique across companies, so without it one
     // company's open card on a shared funding source would swallow another company's raise.
-    groupBy: (c) => (c.companyId && c.account ? `account:${c.companyId}:${c.account.fundingSourceId}:account_limit` : null),
+    groupBy: (c) =>
+      c.companyId && c.account
+        ? `account:${c.companyId}:${c.account.fundingSourceId}:${c.account.notAccountAuth ? "other-auth" : "account_limit"}`
+        : null,
     title: (c, n) => {
       // BOS-5088: an auth or credit card keeps its first full question, with the steps to fix it, when the same
       // failure comes back; only a usage-limit card rewrites its heading with the count. alert-ladder's append

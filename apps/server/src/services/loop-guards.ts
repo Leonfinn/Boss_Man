@@ -251,7 +251,18 @@ export function loopGuards(
       const [t] = input.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, input.ticketId)) : [];
       // An auth or credit failure closes only on a clean run on the account; a revoked key leaves the quota
       // windows empty, so "room again" would close it at once (BOS-469, security review).
-      const outage = named && source ? { fundingSourceId: source.id, name: source.name, ...(named.window ? { window: named.window } : {}), ...(named.auth ? { auth: true } : {}) } : null;
+      // BOS-5088: an auth-type failure that is not a refused AI account (!runFailure: git/workspace text or a failed
+      // check) gets its own card key, so it can neither hide nor replace the account's refusal card.
+      const outage =
+        named && source
+          ? {
+              fundingSourceId: source.id,
+              name: source.name,
+              ...(named.window ? { window: named.window } : {}),
+              ...(named.auth ? { auth: true } : {}),
+              ...(named.auth && !runFailure ? { notAccountAuth: true } : {}),
+            }
+          : null;
       // BOS-3701: a usage limit on an account that is used up already has its one card for the period (account-used-up.ts),
       // and its runs are held until the reset: a second card per account would only repeat it.
       // A run with no account used the company's default login, which has its own hold and card (BOS-3730).
@@ -274,7 +285,7 @@ export function loopGuards(
         } else {
           await db
             .insert(decisions)
-            .values({ companyId: input.companyId, kind: "question", question, options: ["Got it"], recommendedOption: "Got it", tier: "owner", dedupeKey: `account:${input.companyId}:${outage.fundingSourceId}:account_limit`, context: { type: "question", decisionsKind: "alert:account_limit", clearWhen: [{ kind: "limitReset", fundingSourceId: outage.fundingSourceId }], items: [{ question, at: now().toISOString() }] } })
+            .values({ companyId: input.companyId, kind: "question", question, options: ["Got it"], recommendedOption: "Got it", tier: "owner", dedupeKey: `account:${input.companyId}:${outage.fundingSourceId}:${outage.notAccountAuth ? "other-auth" : "account_limit"}`, context: { type: "question", decisionsKind: "alert:account_limit", clearWhen: [{ kind: "limitReset", fundingSourceId: outage.fundingSourceId }], items: [{ question, at: now().toISOString() }] } })
             .onConflictDoNothing();
         }
         return { count: n, circular: true };
