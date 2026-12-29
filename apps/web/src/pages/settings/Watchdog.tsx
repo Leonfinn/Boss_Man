@@ -165,7 +165,7 @@ export function Watchdog({ company }: { company: Company }) {
   return (
     <Section id="watchdog-h" title="Watchdog">
       <p className="muted" style={{ fontSize: 14 }}>
-        Every few minutes Boss Man checks the board with simple rules (no AI, no cost) and wakes the Scrum Master only when something looks stuck. The Scrum Master can only nudge, assign unassigned work, re-wake, chase a review, snooze, escalate to the CEO or ask you; every action is logged and can be undone.
+        Every few minutes Boss Man checks the board with simple rules (no AI, no cost) and wakes the Scrum Master only when something looks stuck. The Scrum Master can only nudge, assign unassigned work, re-wake, chase a review, snooze, escalate to the CEO or ask you; every action is logged and can be undone. With nobody picked as Scrum Master, Boss Man takes the simple steps itself (waking or nudging whoever has the ticket) and puts the rest on one card per kind of problem for the CEO.
       </p>
       <p role="status" style={{ fontSize: 14 }}>
         {status.pausedUntil
@@ -238,7 +238,7 @@ export function Watchdog({ company }: { company: Company }) {
       </Advanced>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
         <SaveButton dirty={dirty} saved={savedOk} busy={act.busy} onClick={() => void save({})} />
-        <button type="button" className="btn" disabled={act.busy || (!on && !sm)} onClick={() => void save({ enabled: !on })}>
+        <button type="button" className="btn" disabled={act.busy} onClick={() => void save({ enabled: !on })}>
           {on ? "Switch off" : status.trippedAt ? "Switch back on" : "Switch on"}
         </button>
       </div>

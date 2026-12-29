@@ -7,7 +7,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, reviewRequests, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, reviewRequests, runnerEvents, runners, runs, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { recordFaultPlan } from "../src/services/stuck-ledger.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { APPROVE_MERGE } from "../src/services/decisions.js";
 
@@ -159,6 +160,139 @@ describe("review-no-verdict (criterion 1)", () => {
     ctx.advance(100);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(1);
+  });
+});
+
+// BOS-3677: the delivery receipt proves only that the fixer's wake started a run. A fault that run did not close goes to the CEO
+// in the next pass, with what the fixer said last. review-no-verdict is the kind here because a run alone never closes it.
+describe("a fixer's run ends with the fault still open (BOS-3677)", () => {
+  /** The fault on the reviewer's card, its wake launched into a run on the ticket that started a minute later. */
+  async function fixerRunning() {
+    const t = await ctx.ticket("Under review", "review");
+    await ctx.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: ctx.rev.id, round: 1, status: "pending", createdAt: clock });
+    await ctx.built.ledger.pass();
+    ctx.advance(120);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    ctx.advance(1);
+    const run = await startRun(t.id);
+    await ctx.db.update(wakes).set({ status: "launched", runId: run.id }).where(eq(wakes.reason, "fault"));
+    return { t, card: card!, run };
+  }
+  const startRun = async (ticketId: string) => (await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.rev.id, ticketId, startedAt: clock }).returning())[0]!;
+  const endRun = (id: string, outcome = "end_turn") => ctx.db.update(runs).set({ endedAt: clock, outcome }).where(eq(runs.id, id));
+  const say = (ticketId: string, runId: string, text: string, at = clock) => ctx.db.insert(ticketMessages).values({ companyId: ctx.companyId, ticketId, author: "agent", agentId: ctx.rev.id, runId, text, delivery: "end_of_run", createdAt: at });
+  const cardOf = async (id: string) => (await ctx.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
+  const ceoNote = async () => (await ctx.db.select().from(wakes).where(and(eq(wakes.reason, "fault"), eq(wakes.agentId, ctx.ceo.id))))[0]?.note ?? "";
+
+  it("climbs to the CEO in the next pass with the fixer's last reply on the card and in the CEO's wake", async () => {
+    const { t, card, run } = await fixerRunning();
+    await ctx.built.ledger.pass();
+    // The run is still going: it has its time.
+    expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    ctx.advance(5);
+    await say(t.id, run.id, "Reading the diff now.", new Date(clock.getTime() - 60_000));
+    await say(t.id, run.id, "The review copy would not build, so I stopped.");
+    await endRun(run.id);
+    await ctx.built.ledger.pass();
+    const l = await ctx.ladderOf(card.id);
+    expect(l.rung).toBe("ceo");
+    expect(l.hops.at(-1)!.why).toBe("Reviewer's run ended at 16:06 UTC and the fault is still open");
+    expect(JSON.stringify((await cardOf(card.id)).context)).toContain("The review copy would not build, so I stopped.");
+    expect(await ceoNote()).toContain("The review copy would not build, so I stopped.");
+    expect(await ceoNote()).not.toContain("Reading the diff now.");
+  });
+
+  /** One pass after the change under test, then the card's rung. */
+  const rungAfterPass = async (id: string) => {
+    await ctx.built.ledger.pass();
+    return (await ctx.ladderOf(id)).rung;
+  };
+  const queueWake = async (reason: string, ticketId: string, more: Partial<typeof wakes.$inferInsert> = {}) =>
+    (await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.rev.id, ticketId, reason, createdAt: clock, ...more }).returning())[0]!;
+
+  it("stays with the fixer when they filed a plan", async () => {
+    const { card, run } = await fixerRunning();
+    ctx.advance(5);
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, agentId: ctx.rev.id, decisionId: card.id, plan: "Verdict after the build is fixed", by: new Date(clock.getTime() + 60 * 60_000), now: clock })).toBeNull();
+    await endRun(run.id);
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+  });
+
+  it("says so plainly when the run left no reply", async () => {
+    const { card, run } = await fixerRunning();
+    ctx.advance(5);
+    await endRun(run.id);
+    expect(await rungAfterPass(card.id)).toBe("ceo");
+    expect(await ceoNote()).toContain("with the fault still open, and it left no reply.");
+  });
+
+  it("a run that left nothing on the ticket is quoted by its own last message", async () => {
+    const { card, run } = await fixerRunning();
+    const [runner] = await ctx.db.insert(runners).values({ companyId: ctx.companyId, tokenHash: "h" }).returning();
+    const event = (seq: number, update: object) => ({ runnerId: runner!.id, seq, type: "run.update", payload: { runId: run.id, update }, occurredAt: clock });
+    await ctx.db.insert(runnerEvents).values([event(1, { kind: "agent_message", text: "Starting." }), event(2, { kind: "agent_message", text: "The branch has no build." }), event(3, { kind: "tool_call", title: "ls" })]);
+    ctx.advance(5);
+    await endRun(run.id);
+    expect(await rungAfterPass(card.id)).toBe("ceo");
+    expect(await ceoNote()).toContain("Its last reply: The branch has no build.");
+  });
+
+  it("closes the card and wakes no CEO when the run gave the verdict", async () => {
+    const { t, card, run } = await fixerRunning();
+    ctx.advance(5);
+    await ctx.db.update(reviewRequests).set({ status: "approved", decidedAt: clock }).where(eq(reviewRequests.ticketId, t.id));
+    await endRun(run.id);
+    await ctx.built.ledger.pass();
+    const after = await cardOf(card.id);
+    expect(after.status).toBe("withdrawn");
+    expect((after.context as { ladder: Ladder }).ladder.rung).toBe("fixer");
+    expect(await ceoNote()).toBe("");
+  });
+
+  it("a cut-off run waits for its resume, and climbs when none comes", async () => {
+    const { t, card, run } = await fixerRunning();
+    ctx.advance(5);
+    await endRun(run.id, "interrupted");
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    const resume = await queueWake("resume", t.id, { resumeRunId: run.id });
+    ctx.advance(3);
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    // The resumed run is the fixer still at work, until it too ends.
+    const second = await startRun(t.id);
+    await ctx.db.update(wakes).set({ status: "launched", runId: second.id }).where(eq(wakes.id, resume.id));
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    ctx.advance(2);
+    await endRun(second.id, "interrupted");
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    ctx.advance(2);
+    expect(await rungAfterPass(card.id)).toBe("ceo");
+  });
+
+  it("any wake queued for the same agent on the same ticket keeps it with the fixer; one on another ticket does not", async () => {
+    const { t, card, run } = await fixerRunning();
+    ctx.advance(5);
+    await endRun(run.id);
+    const reply = await queueWake("message", t.id);
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    const other = await ctx.ticket("Something else", "in_progress");
+    await ctx.db.update(wakes).set({ ticketId: other.id }).where(eq(wakes.id, reply.id));
+    expect(await rungAfterPass(card.id)).toBe("ceo");
+  });
+
+  it("a wake read inside a run already going climbs when that run ends, not while its reading is unsettled", async () => {
+    const { t, card, run } = await fixerRunning();
+    // As the scheduler leaves it: the note went into a run that began before the fault, so only the wake names that run.
+    await ctx.db.update(runs).set({ startedAt: new Date(clock.getTime() - 30 * 60_000) }).where(eq(runs.id, run.id));
+    const wakeId = (await ctx.ladderOf(card.id)).delivery!.wakeId;
+    await ctx.db.update(wakes).set({ status: "steered", runId: null, statusReason: `delivered into run ${run.id}` }).where(eq(wakes.id, wakeId));
+    ctx.advance(5);
+    await say(t.id, run.id, "Read it; the build is broken.");
+    await endRun(run.id);
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    await ctx.db.update(wakes).set({ statusReason: `read by run ${run.id}` }).where(eq(wakes.id, wakeId));
+    expect(await rungAfterPass(card.id)).toBe("ceo");
+    expect(await ceoNote()).toContain("Read it; the build is broken.");
   });
 });
 

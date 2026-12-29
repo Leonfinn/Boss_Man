@@ -29,13 +29,17 @@
 # images.env), BOSSMAN_INSTALL_REPO (the GitHub repository to read releases from), BOSSMAN_INSTALL_WAIT (seconds to wait for the server).
 # Test hooks: BOSSMAN_INSTALL_HOST (lxc, truenas or plain, instead of looking), BOSSMAN_INSTALL_POOLS (the folder that holds the
 # TrueNAS pools, default /mnt), BOSSMAN_INSTALL_FILES (a folder holding docker-compose.images.yml and images.env, used instead of a download),
-# BOSSMAN_INSTALL_TTY (the file the question is read from, default /dev/tty), BOSSMAN_INSTALL_COSIGN (the cosign command, default cosign).
+# BOSSMAN_INSTALL_TTY (the file the question is read from, default /dev/tty), BOSSMAN_INSTALL_COSIGN (the cosign command, default cosign),
+# BOSSMAN_INSTALL_MEMINFO (the memory file to read, default /proc/meminfo), BOSSMAN_INSTALL_CGROUP (the cgroup folder to read a container
+# memory limit from, default /sys/fs/cgroup).
 set -euo pipefail
 
 repo="${BOSSMAN_INSTALL_REPO:-Leonfinn/Boss_Man}"
 sock="${BOSSMAN_DOCKER_SOCK:-/var/run/docker.sock}"
 tty_file="${BOSSMAN_INSTALL_TTY:-/dev/tty}"
 cosign="${BOSSMAN_INSTALL_COSIGN:-cosign}"
+meminfo="${BOSSMAN_INSTALL_MEMINFO:-/proc/meminfo}"
+cgroup_dir="${BOSSMAN_INSTALL_CGROUP:-/sys/fs/cgroup}"
 host="" port="" dir="" version="" yes=0
 kept=() made=()
 
@@ -94,6 +98,56 @@ case "$hostkind" in lxc|truenas|plain) ;; *) die "BOSSMAN_INSTALL_HOST should be
 # The default folder is in the home folder, except on TrueNAS, where it is asked for (below, after the Docker checks).
 if [ -z "$dir" ] && [ "$hostkind" != truenas ]; then dir="${HOME:?HOME is not set; use --dir <folder>}/boss-man"; fi
 
+# BOS-4989: the machine's memory, as /proc/meminfo gives it, unless its own cgroup is held to a smaller limit (an LXC without lxcfs).
+mem_total_kb() {
+  local key val _rest
+  { while read -r key val _rest || [ -n "$key" ]; do
+      if [ "$key" = "MemTotal:" ] && [[ $val =~ ^[0-9]+$ ]]; then printf '%s' "$val"; return 0; fi
+    done <"$meminfo"; } 2>/dev/null || true
+}
+cgroup_memory_max_bytes() {
+  local f v
+  for f in "$cgroup_dir/memory.max" "$cgroup_dir/memory/memory.limit_in_bytes"; do
+    [ -r "$f" ] || continue
+    v=""
+    IFS= read -r v <"$f" 2>/dev/null || true
+    v="${v//[[:space:]]/}"
+    if [[ $v =~ ^[0-9]+$ ]]; then printf '%s' "$v"; return 0; fi
+  done
+  return 0
+}
+machine_memory_kb() {
+  local kb limit
+  kb="$(mem_total_kb)"
+  [ -n "$kb" ] && [ "$kb" -gt 0 ] || return 0
+  limit="$(cgroup_memory_max_bytes)"
+  if [ -n "$limit" ] && [ "$limit" -gt 0 ] && [ "$limit" -lt $((kb * 1024)) ]; then kb=$((limit / 1024)); fi
+  printf '%s' "$kb"
+}
+format_gb() { # kB to a short figure in GB, e.g. 3.8, 8, 0.5 or "less than 0.1"
+  local tenths=$(($1 * 10 / 1048576))
+  if [ "$tenths" -le 0 ]; then printf 'less than 0.1'
+  elif [ $((tenths % 10)) -eq 0 ]; then printf '%s' $((tenths / 10))
+  else printf '%s.%s' $((tenths / 10)) $((tenths % 10)); fi
+}
+warn_low_memory() {
+  local kb="$1" gb
+  [ -n "$kb" ] && [ "$kb" -gt 0 ] || return 0
+  # Warn under 7.5 GB, not the 8 GB minimum: a machine sold as 8 GB reports a little less. BOS-5081 and BOS-4399 may change the figures.
+  [ "$kb" -lt $((15 * 1048576 / 2)) ] || return 0
+  gb="$(format_gb "$kb")"
+  local size="What size to choose: https://bossman.website/guides/install-boss-man#what-machine-do-i-need"
+  # Under 2 GB there is no room for even one agent beside the runner's own share.
+  if [ "$kb" -lt $((2 * 1048576)) ]; then
+    say "WARNING: this machine has ${gb} GB of memory, and we recommend at least 8 GB. Boss Man may be very slow or not start at all. The install carries on, but a bigger machine is the better choice. $size"
+  else
+    say "WARNING: this machine has ${gb} GB of memory, and we recommend at least 8 GB. An agent may be slow or stop part-way. The install carries on, and you can try one small task. $size"
+  fi
+}
+warn_no_memory_limits() {
+  say "NOTE: this machine's Docker can't limit how much memory Boss Man uses. If memory runs out, an agent or Boss Man itself may stop. You don't need to do anything now. Docker may print messages below that start \"Your kernel does not support memory\": they mean the same thing."
+}
+
 # Preflight: everything that is missing, at once, with what to do.
 missing=()
 for t in docker curl; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
@@ -102,7 +156,7 @@ if [ "${#missing[@]}" -gt 0 ] && [ "$hostkind" = truenas ] && [[ " ${missing[*]}
 fi
 [ "${#missing[@]}" -eq 0 ] || die "missing on this machine: ${missing[*]}. Install Docker first (https://github.com/$repo/blob/main/docs/35-install-from-images.md, \"Install Docker\"), then run this again."
 docker compose version >/dev/null 2>&1 || die "'docker compose' (Compose v2) does not work. Install the Docker Compose plugin and run this again."
-if ! docker info >/dev/null 2>&1; then
+if ! docker_info="$(docker info 2>&1)"; then
   case "$hostkind" in
     truenas) die "Docker does not answer. On TrueNAS, Docker starts only after a storage pool is chosen for apps: open Apps → Configuration → Choose Pool, pick a pool, wait until Apps says it is deployed, then run this again. If it says 'permission denied' instead, run this as root (System → Shell is root) or with sudo." ;;
     lxc) die "Docker does not answer. In an LXC container Docker needs Nesting: in the Proxmox web page select this container, open Options → Features, tick Nesting and keyctl, then stop and start the container. Also check that Docker is running (systemctl status docker). If it says 'permission denied', add yourself to the docker group or run this with sudo." ;;
@@ -110,6 +164,8 @@ if ! docker info >/dev/null 2>&1; then
   esac
 fi
 [ -e "$sock" ] || die "no Docker socket at $sock. If Docker keeps it elsewhere, run this again with BOSSMAN_DOCKER_SOCK=<path>."
+warn_low_memory "$(machine_memory_kb)"
+if grep -qi 'No memory limit support' <<<"$docker_info"; then warn_no_memory_limits; fi
 
 # TrueNAS: the folder is on a storage pool (/mnt/<pool>/...), never the home folder or the boot disk, and never the apps' own hidden
 # folder. Asked for like the address; with no terminal and no --dir it stops before it makes anything.

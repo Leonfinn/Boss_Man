@@ -80,7 +80,7 @@ How much your checks need depends on your project: a small website's tests may n
 
 **Memory** is the working space a program uses while it runs. When it runs out, programs are stopped.
 
-- **What Boss Man plans for:** when it sizes the [runner](/guides/the-runner) (the container where your agents and checks run), Boss Man allows 2 GB for the runner itself, 1 GB for each agent and 5 GB for each check at once (the real peak below, rounded up). This is a ceiling the runner may use, not memory set aside. The memory line in **Settings → Server and runner → Limits and checks** works it out for you, for example "This machine can run 8 agents at once, or 3 agents plus 1 check."
+- **What Boss Man plans for:** when it sizes the [runner](/guides/the-runner) (the container where your agents and checks run), Boss Man allows 2 GB for the runner itself, 1 GB for each agent and 5 GB for each check at once (the real peak below, rounded up). This is a ceiling the runner may use, not memory set aside. **Settings → Server and runner → Limits and checks** says how much memory the runner can use, and tells you if your settings need more than that.
 - **Real example:** a full check of Boss Man's own project peaks at 3.8 to 4.7 GB, measured on a real machine. One such check needs about as much memory as four agents.
 - **A safety stop, for Boss Man's own check script only:** the **Checks** section names a per-check limit, for example "each single check is stopped with a clear message if it uses more than 6.8 GB". That stop is built into the check script Boss Man uses for its own project. A check command you choose for your project is not stopped at that figure: it can keep using memory until the runner's whole memory ceiling is reached. If your tests are memory-hungry, keep **Checks at once** low, or give them their own machine with a [check worker](#check-workers-another-machine-for-checks), where **Memory limit per check** caps each check.
 
@@ -121,7 +121,7 @@ With no other check running beside it, a quick check took a median of about 7 mi
 Pick whichever suits you. Each one works on its own:
 
 1. **Fewer checks at once.** Lower **Checks at once**. Checks wait a little longer in line, but each one runs faster.
-2. **Fewer agents at once.** If the memory line suggests lowering **Agents at once**, do it, so agents and checks fit together.
+2. **Fewer agents at once.** If **Limits and checks** suggests lowering **Agents at once**, do it, so agents and checks fit together.
 3. **A lighter check command.** Run only the fast tests in **Before merging, Boss Man will**, and move the slow ones to **For high-risk work, also**.
 4. **More machine.** Give the machine or virtual machine more memory or cores.
 5. **A check worker.** Run checks on a second machine, so they do not compete with your agents. See below.
@@ -133,7 +133,7 @@ A check worker is a second machine that runs checks for you, so they do not wait
 **When it helps:**
 
 - checks often wait in line on the **Merge queue** page
-- the memory line says there is "no room for a check" beside your agents
+- **Limits and checks** says the runner needs more memory than it can use
 - you have a spare computer, such as a NAS (a network storage box), with memory to share
 
 **What it needs:**
