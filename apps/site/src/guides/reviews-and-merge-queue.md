@@ -55,7 +55,7 @@ The top of the page says what needs attention, as coloured labels you can choose
 - **Main is red: 3 checks on hold**: main, the project's main version of the code, really is failing its check, so new checks wait (see [Quick checks](#quick-checks))
 - **Merges are held: 2 approved tickets are held behind FERN-8**: a fix for main is marked and on its way, so approved tickets wait until it is merged and live. The label names the fix. Main is not shown as red in this case.
 - **1 with a failed check**: a merge check failed and Boss Man is trying again
-- **1 not moved for over an hour**: work that has not moved for over an hour
+- **1 not moved for over an hour**: work that has not moved for over an hour. A wait for a check or for its turn does not count while merges are still being checked or pushed, or while every slot a merge check could use is taken.
 
 If none of these apply, it says "Nothing needs you. Everything here is moving by itself."
 
@@ -66,7 +66,7 @@ Each tab shows a count: **Merges** counts the approved work in the merge line, a
 The **Merges** tab shows:
 
 - **Needs you**: only when something waits on you. Each item has a button straight to its card, such as **Open the sign-off** or **Open the stopped check**.
-- **Running now**: the merges being checked, and how many are running at once, for example "1 of 2 merge slots busy" (the app calls each place for a merge a slot). A check running for over an hour is marked **over an hour**.
+- **Running now**: the merges being checked, and how many are running at once, for example "1 of 2 merge slots busy" (the app calls each place for a merge a slot). A check that looks stuck is marked with the reason: **no output** (it has written nothing for 20 minutes), **taking too long** (it has run for more than one and a half times the usual time for a full check on that machine) or **push not finishing** (sending the change to main has taken over an hour). A long check that is still writing is not marked for running over an hour. Until a machine has a record of full checks, none of its checks is marked **taking too long**.
 - **Waiting to merge**: in the order they will go, Priority 1 work first, then the longest wait. Choose **Move to front** to put a waiting merge next in line.
 - **Recently finished**: the last three, each marked **merged** or **check failed**. Choose **Show 2 more** (or however many there are) to see the rest.
 
@@ -76,7 +76,7 @@ Each row in Waiting to merge has one state word:
 |---|---|
 | **Needs you** | It waits on your answer, usually your sign-off. |
 | **Check failed** | Its merge check failed and Boss Man is trying again. |
-| **Stuck** | It has not moved for over an hour. |
+| **Stuck** | It has not moved for over an hour. A wait for a check or for its turn does not count while merges are still being checked or pushed, or while every slot a merge check could use is taken. |
 | **Checking** | Its check is running. |
 | **Held** | It waits on something else, such as another ticket, a card or the host. |
 | **Waiting** | It waits for its turn. |
@@ -128,7 +128,7 @@ When the merge line needs your attention, a banner shows at the top of the **Das
 
 | Banner | What it means | What to do |
 |---|---|---|
-| **Merges are stuck:** and a cause | Nothing is moving and someone has to act. The banner is red. | Do what its **Fix:** line says. |
+| **Merges are stuck:** and a cause | Something is wrong and someone has to act: for example a check looks hung, merge places are left empty, a check slot has stayed free for 10 minutes while a merge waits for it (a slot kept free for quick checks does not count), or main is failing and nobody is fixing it. A long line, or a long check that is still working, does not show it. The banner is red. | Do what its **Fix:** line says. |
 | **Merging, but slowly:** | Merges land, but the line is long, so the wait is long. The banner is calm, not red. It says how many are waiting, about when the last one should land, and when the last one landed, for example "17 for Boss Man to merge, the last one expected by about 22:40, last landed 19:03". | Nothing. The line clears by itself. |
 | **Paused for a server update** | New checks wait for an update (see above). | Nothing. |
 
