@@ -12,8 +12,8 @@
 //    goes by itself once the runner can fence again or the owner chooses Off in Settings. (Until BOS-373 an
 //    unchosen Watch was set to Off here, which let agents run unfenced with nobody choosing it.)
 // The sweep runs with the others (about once a minute), so it covers a boot as well as each runner report.
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, platformFingerprint, type SandboxReport } from "@boss-man/shared";
+import { and, eq, inArray, isNotNull, isNull, notLike, or, sql } from "drizzle-orm";
+import { FENCE_OFF_CONSEQUENCE, hasChatgptLogin, platformFingerprint, SAFETY_KEEP_STOPPED, SAFETY_WORDS, safetyCardQuestion, type SandboxReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, notifications, runners } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -21,13 +21,17 @@ import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 
 export const FENCE_TO_WATCH = "Switch to Watch";
 export const FENCE_KEEP_OFF = "Keep Off";
-export const FENCE_RUN_UNFENCED = "Run agents without the fence";
-export const FENCE_KEEP_STOPPED = "Keep agents stopped";
+export const FENCE_RUN_UNFENCED = SAFETY_WORDS.fence.runLabel;
+export const FENCE_KEEP_STOPPED = SAFETY_KEEP_STOPPED;
 
 /** One card per company, ever: an answered or withdrawn card keeps its key, so it is never raised again. */
 export const fenceCardKey = (companyId: string) => `fence-default:${companyId}`;
 /** One card per episode of a runner that can't fence: the key is let go once the episode ends, so a later one asks again. */
 export const fenceUnavailableKey = (companyId: string) => `fence-unavailable:${companyId}`;
+
+/** A card left open from before BOS-5076 is one long paragraph, which its layout would show as a heading. */
+const rewordOpenCard = (db: Db, key: string, question: string) =>
+  db.update(decisions).set({ question }).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"), notLike(decisions.question, "Agents can't start:%")));
 
 /** A wake's waiting status while the fence holds its company's agent work (BOS-373). Not a wake reason. */
 export const FENCE_HELD = "held: this runner can't fence agents, and the owner hasn't chosen to run them without the fence";
@@ -84,10 +88,10 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
   // A runner that reported it can't fence, in a company that didn't choose Off: its agent work is held, so the owner
   // gets one card with the two ways out. A runner that hasn't reported yet gets no card (its runs wait, and the board says why).
   const held = await db
-    .select({ id: companies.id, name: companies.name, fenceMode: companies.fenceMode })
+    .select({ id: companies.id, name: companies.name, chatgpt: runners.chatgptSignin })
     .from(companies)
     .innerJoin(runners, eq(runners.companyId, companies.id))
-    .where(and(sql`${runners.sandbox}->>'level' = 'unavailable'`, sql`not (${chosenOff})`));
+    .where(and(sql`${runners.sandbox}->>'level' = 'unavailable'`, sql`not (${chosenOff})`, isNull(companies.fenceKeptStoppedAt)));
   let heldCards = 0;
   for (const c of held) {
     const rows = await db
@@ -96,10 +100,7 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
         companyId: c.id,
         kind: "question",
         tier: "owner",
-        question:
-          `${c.name}'s agent work is held: its fence setting is ${c.fenceMode === "off" ? "Off by Boss Man's old default, which nobody chose" : "on"}, but its runner can't fence agents (the host's kernel has no usable Landlock, or the container blocks it). ${CHAT_OUTSIDE_FENCE}` +
-          ` Either fix the host (Settings → Permissions → Agent fence → Setting up a host) and restart the runner; work starts again by itself once the runner can fence, and this card goes.` +
-          ` Or run agents without the fence. ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys. ${CHATGPT_FENCE_OFF_WARNING}`,
+        question: safetyCardQuestion("fence", { company: c.name, chatgpt: hasChatgptLogin(c.chatgpt) }),
         options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED],
         recommendedOption: FENCE_KEEP_STOPPED,
         dedupeKey: fenceUnavailableKey(c.id),
@@ -109,15 +110,23 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
       .onConflictDoNothing()
       .returning({ id: decisions.id });
     heldCards += rows.length;
+    if (!rows.length) await rewordOpenCard(db, fenceUnavailableKey(c.id), safetyCardQuestion("fence", { company: c.name, chatgpt: hasChatgptLogin(c.chatgpt) }));
   }
   // The episode is over once the runner can fence again or the owner chose Off: an open card goes, and the key is let go.
   const over = await db
     .select({ id: companies.id })
     .from(companies)
     .leftJoin(runners, eq(runners.companyId, companies.id))
-    .where(and(sql`(${canFence}) or (${chosenOff})`, sql`exists (select 1 from ${decisions} where ${decisions.dedupeKey} = 'fence-unavailable:' || ${companies.id}::text)`));
+    .where(and(or(canFence, chosenOff), or(isNotNull(companies.fenceKeptStoppedAt), sql`exists (select 1 from ${decisions} where ${decisions.dedupeKey} = 'fence-unavailable:' || ${companies.id}::text)`)));
   let released = 0;
   for (const c of over) released += await closeFenceUnavailableCard(db, c.id, now, "The runner can fence agents again, or the owner chose Off.");
+
+  // A card left open after the owner chose to keep agents stopped: before BOS-5076 a Settings choice didn't close it.
+  const chosen = await db
+    .select({ id: companies.id })
+    .from(companies)
+    .where(and(isNotNull(companies.fenceKeptStoppedAt), sql`exists (select 1 from ${decisions} where ${decisions.dedupeKey} = 'fence-unavailable:' || ${companies.id}::text and ${decisions.status} = 'open')`));
+  for (const c of chosen) released += await withdrawSafetyCard(db, c.id, fenceUnavailableKey(c.id), now, "The owner chose to keep agents stopped.");
 
   const due = await db
     .select({ id: companies.id, name: companies.name })
@@ -149,12 +158,8 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
   return { raised, heldCards, released };
 }
 
-/**
- * Ends a fence-unavailable episode: withdraws its open card and lets the key go, so a later episode asks again.
- * Returns how many open cards it withdrew.
- */
-export async function closeFenceUnavailableCard(db: Db, companyId: string, now: Date, note: string): Promise<number> {
-  const key = fenceUnavailableKey(companyId);
+/** Withdraws a safety card's open row and lets its key go. What the owner chose is left as it is. */
+async function withdrawSafetyCard(db: Db, companyId: string, key: string, now: Date, note: string): Promise<number> {
   const withdrawn = { by: "system", note, at: now.toISOString() };
   const open = await db
     .update(decisions)
@@ -167,8 +172,18 @@ export async function closeFenceUnavailableCard(db: Db, companyId: string, now: 
   return open.length;
 }
 
+/**
+ * Ends a fence-unavailable episode: withdraws its open card, forgets "keep agents stopped" and lets the key go, so a
+ * later episode asks again. Returns how many open cards it withdrew.
+ */
+export async function closeFenceUnavailableCard(db: Db, companyId: string, now: Date, note: string): Promise<number> {
+  await db.update(companies).set({ fenceKeptStoppedAt: null }).where(and(eq(companies.id, companyId), isNotNull(companies.fenceKeptStoppedAt)));
+  return withdrawSafetyCard(db, companyId, fenceUnavailableKey(companyId), now, note);
+}
+
 /** The owner's answer on a fence-unavailable card: running without the fence is their choice of Off, recorded as such. */
 export async function applyFenceUnavailableAnswer(db: Db, companyId: string, answer: string, now: Date) {
+  if (answer === FENCE_KEEP_STOPPED) return chooseFence(db, companyId, false, now);
   if (answer !== FENCE_RUN_UNFENCED) return;
   await db.update(companies).set({ fenceMode: "off", fenceModeChosenAt: now, fenceOffFingerprint: await currentFingerprint(db, companyId) }).where(eq(companies.id, companyId));
   await record(db, { companyId, kind: "settings", summary: "Owner chose to run agents without the fence: this company's runner can't fence agents", detail: { fenceMode: "off", from: "fence-unavailable card" }, at: now });
@@ -181,7 +196,7 @@ export async function applyFenceUnavailableAnswer(db: Db, companyId: string, ans
 export async function checkFenceAnswer(db: Db, companyId: string, answer: string): Promise<string | null> {
   if (answer !== FENCE_TO_WATCH) return null;
   const [r] = await db.select({ level: sql<string | null>`${runners.sandbox}->>'level'` }).from(runners).where(eq(runners.companyId, companyId));
-  return r?.level === "full" || r?.level === "partial" ? null : "This company's runner can't fence agents right now, so Watch would do nothing. Keep Off for now, or fix the host (Settings → Permissions → Agent fence → Setting up a host) and answer again.";
+  return r?.level === "full" || r?.level === "partial" ? null : "The agent fence isn't working on this machine right now, so Watch would do nothing. Keep Off for now, or answer again once the fence works.";
 }
 
 /** Applies the owner's answer. Either answer is a choice, so the card's company is never asked or changed again. */
@@ -211,8 +226,8 @@ export async function closeFenceCard(db: Db, companyId: string, now: Date) {
 
 // ---------- The network guard and the owner's choices (DR-049 point 1, BOS-938) ----------
 
-export const GUARD_RUN_WITHOUT = "Run agents without the network guard";
-export const GUARD_KEEP_STOPPED = "Keep agents stopped";
+export const GUARD_RUN_WITHOUT = SAFETY_WORDS.guard.runLabel;
+export const GUARD_KEEP_STOPPED = SAFETY_KEEP_STOPPED;
 /** One card per episode of a runner whose network guard isn't proven on; the key is let go when the episode ends. */
 export const guardUnavailableKey = (companyId: string) => `guard-unavailable:${companyId}`;
 
@@ -222,8 +237,8 @@ export async function currentFingerprint(db: Db, companyId: string): Promise<str
   return platformFingerprint(r?.sandbox?.platform);
 }
 
-/** What Settings shows for each safety feature: whether it is proven, and whether the owner chose to run without it here. */
-export function featureStates(c: HoldCompany, sandbox: SandboxReport | null) {
+/** What Settings shows for each safety feature: whether it is proven, and what the owner chose while it isn't. */
+export function featureStates(c: HoldCompany & { fenceKeptStoppedAt: Date | null; guardKeptStoppedAt: Date | null }, sandbox: SandboxReport | null) {
   const fingerprint = platformFingerprint(sandbox?.platform);
   const fenceProven = sandbox?.level === "full" || sandbox?.level === "partial";
   const fenceOff = c.fenceMode === "off" && !!c.fenceModeChosenAt && (c.fenceOffFingerprint == null || c.fenceOffFingerprint === fingerprint);
@@ -231,47 +246,42 @@ export function featureStates(c: HoldCompany, sandbox: SandboxReport | null) {
   const guardOff = !!c.guardOffChosenAt && c.guardOffFingerprint === fingerprint;
   return {
     fingerprint,
-    fence: { proven: fenceProven, runWithout: !fenceProven && fenceOff },
-    guard: { proven: guardProven, runWithout: !guardProven && guardOff, reason: sandbox?.guard?.reason ?? null },
+    fence: { proven: fenceProven, runWithout: !fenceProven && fenceOff, keptStopped: !fenceProven && !!c.fenceKeptStoppedAt },
+    guard: { proven: guardProven, runWithout: !guardProven && guardOff, keptStopped: !guardProven && !!c.guardKeptStoppedAt, reason: sandbox?.guard?.reason ?? null },
   };
 }
 
 /** The owner's choice about running without the network guard: it is kept with this runner's platform, so a different host or kernel asks again. */
 export async function chooseGuard(db: Db, companyId: string, runWithout: boolean, now: Date) {
   const fingerprint = await currentFingerprint(db, companyId);
-  await db.update(companies).set(runWithout ? { guardOffChosenAt: now, guardOffFingerprint: fingerprint } : { guardOffChosenAt: null, guardOffFingerprint: null }).where(eq(companies.id, companyId));
+  // Either choice answers the card; closing it first forgets an earlier "keep stopped", which is then saved again below.
+  await closeGuardCard(db, companyId, now, runWithout ? "The owner chose to run agents without the network guard." : "The owner chose to keep agents stopped.");
+  await db.update(companies).set(runWithout ? { guardOffChosenAt: now, guardOffFingerprint: fingerprint } : { guardOffChosenAt: null, guardOffFingerprint: null, guardKeptStoppedAt: now }).where(eq(companies.id, companyId));
   await record(db, { companyId, kind: "settings", summary: runWithout ? "Owner chose to run agents without the network guard on this runner" : "Owner chose to keep agents stopped until the network guard is proven", detail: { feature: "guard", runWithout }, at: now });
-  if (runWithout) await closeGuardCard(db, companyId, now, "The owner chose to run agents without the network guard.");
 }
 
-/** Settings' two buttons for the fence. Keeping agents stopped puts the mode back to Watch, which the gate holds while the runner can't fence. */
+/** The owner's two choices for the fence. Keeping agents stopped puts the mode back to Watch, which the gate holds while the runner can't fence. */
 export async function chooseFence(db: Db, companyId: string, runWithout: boolean, now: Date) {
   if (runWithout) {
     await applyFenceUnavailableAnswer(db, companyId, FENCE_RUN_UNFENCED, now);
     await closeFenceUnavailableCard(db, companyId, now, "The owner chose to run agents without the fence in Settings.");
     return;
   }
-  await db.update(companies).set({ fenceMode: "watch", fenceModeChosenAt: now, fenceOffFingerprint: null }).where(eq(companies.id, companyId));
-  await record(db, { companyId, kind: "settings", summary: "Owner chose to keep agents stopped until the fence works", detail: { fenceMode: "watch", from: "settings card" }, at: now });
+  await closeFenceUnavailableCard(db, companyId, now, "The owner chose to keep agents stopped.");
+  await db.update(companies).set({ fenceMode: "watch", fenceModeChosenAt: now, fenceOffFingerprint: null, fenceKeptStoppedAt: now }).where(eq(companies.id, companyId));
+  await record(db, { companyId, kind: "settings", summary: "Owner chose to keep agents stopped until the fence works", detail: { fenceMode: "watch" }, at: now });
+  await closeFenceCard(db, companyId, now);
 }
 
 export async function applyGuardAnswer(db: Db, companyId: string, answer: string, now: Date) {
   if (answer === GUARD_RUN_WITHOUT) await chooseGuard(db, companyId, true, now);
+  else if (answer === GUARD_KEEP_STOPPED) await chooseGuard(db, companyId, false, now);
 }
 
 /** Ends a guard episode: withdraws its open card and lets the key go. Returns how many open cards it withdrew. */
 export async function closeGuardCard(db: Db, companyId: string, now: Date, note: string): Promise<number> {
-  const key = guardUnavailableKey(companyId);
-  const withdrawn = { by: "system", note, at: now.toISOString() };
-  const open = await db
-    .update(decisions)
-    .set({ status: "withdrawn", answeredAt: now, dedupeKey: null, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn })}::jsonb` })
-    .where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open")))
-    .returning({ id: decisions.id });
-  for (const r of open) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
-  await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
-  for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
-  return open.length;
+  await db.update(companies).set({ guardKeptStoppedAt: null }).where(and(eq(companies.id, companyId), isNotNull(companies.guardKeptStoppedAt)));
+  return withdrawSafetyCard(db, companyId, guardUnavailableKey(companyId), now, note);
 }
 
 /**
@@ -281,7 +291,7 @@ export async function closeGuardCard(db: Db, companyId: string, now: Date, note:
  */
 export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: number; released: number }> {
   const rows = await db
-    .select({ id: companies.id, name: companies.name, guardOffChosenAt: companies.guardOffChosenAt, guardOffFingerprint: companies.guardOffFingerprint, sandbox: runners.sandbox })
+    .select({ id: companies.id, name: companies.name, guardOffChosenAt: companies.guardOffChosenAt, guardOffFingerprint: companies.guardOffFingerprint, guardKeptStoppedAt: companies.guardKeptStoppedAt, sandbox: runners.sandbox })
     .from(companies)
     .innerJoin(runners, eq(runners.companyId, companies.id));
   let raised = 0;
@@ -290,17 +300,14 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
     const state = c.sandbox?.guard?.state;
     const fingerprint = platformFingerprint(c.sandbox?.platform);
     const chosen = !!c.guardOffChosenAt && c.guardOffFingerprint === fingerprint;
-    if (state === "absent" && !chosen) {
+    if (state === "absent" && !chosen && !c.guardKeptStoppedAt) {
       const r = await db
         .insert(decisions)
         .values({
           companyId: c.id,
           kind: "question",
           tier: "owner",
-          question:
-            `${c.name}'s agent work is held: its runner can't keep agents off your home network (the network guard isn't on: ${c.sandbox?.guard?.reason ?? "no reason given"}). Chat with the CEO still works.` +
-            ` Either fix the host (Settings → Server and runner) and restart the runner; work starts again by itself once the guard is proven, and this card goes.` +
-            ` Or run agents without the network guard: they could then reach other devices on your network. The choice is kept for this host and kernel only; a new one asks again.`,
+          question: safetyCardQuestion("guard", { company: c.name, reason: c.sandbox?.guard?.reason }),
           options: [GUARD_KEEP_STOPPED, GUARD_RUN_WITHOUT],
           recommendedOption: GUARD_KEEP_STOPPED,
           dedupeKey: guardUnavailableKey(c.id),
@@ -310,8 +317,12 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       raised += r.length;
+      if (!r.length) await rewordOpenCard(db, guardUnavailableKey(c.id), safetyCardQuestion("guard", { company: c.name, reason: c.sandbox?.guard?.reason }));
     } else if (state === "on" || chosen) {
       released += await closeGuardCard(db, c.id, now, "The network guard is proven on, or the owner chose to run without it.");
+    } else if (c.guardKeptStoppedAt) {
+      // As for the fence: an earlier choice can have left its card open.
+      released += await withdrawSafetyCard(db, c.id, guardUnavailableKey(c.id), now, "The owner chose to keep agents stopped.");
     }
   }
   return { raised, released };

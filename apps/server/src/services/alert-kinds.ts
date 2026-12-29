@@ -45,6 +45,8 @@ export type ClearWhen =
   | { kind: "sweepStepOk"; step: string }
   /** A host warning's alert (BOS-2674): the host no longer reports that failing check or stopped add-on. */
   | { kind: "hostWarningGone"; key: string }
+  /** A release-result watch alert (BOS-4769): the GitHub releases list was read successfully again. */
+  | { kind: "releaseResultWatchOk"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
   /**
@@ -165,6 +167,12 @@ export const ALERT_KINDS = {
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
   github_watch: {
+    topRung: "owner",
+  },
+  // release-result-watch.ts (BOS-4769): the GitHub releases list couldn't be read for a day, so releases' install results
+  // are not being woken for. The CEO can find out what is wrong and ask the owner for a token if needed; one card per
+  // repository, closes by itself (releaseResultWatchOk) on the next good read.
+  release_result_watch_unreadable: {
     topRung: "owner",
   },
   // github-calls.ts (BOS-4245): more than 5 GitHub calls refused in one UTC hour. CEO checks token access/suspension.

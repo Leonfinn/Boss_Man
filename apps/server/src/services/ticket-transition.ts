@@ -22,6 +22,7 @@ export async function systemMoveTicket(
     ticketId: string;
     from?: SystemState[];
     to: SystemState;
+    outcome?: "completed" | "cancelled";
     reason: string;
     now: Date;
     /** Replaces the ticket's state note in the same write (a release says what freed it). */
@@ -35,7 +36,7 @@ export async function systemMoveTicket(
   try {
     const fields = input.stateNote ? { stateNote: input.stateNote, stateNoteAt: input.now } : undefined;
     const hooks = input.onFeature ? { onFeature: input.onFeature } : undefined;
-    const { ticket } = await moveTicket(db, input.ticketId, input.to, { from: input.from, note: input.reason, detail: input.detail, overLimit: true, internal: true, now: input.now, fields, hooks });
+    const { ticket } = await moveTicket(db, input.ticketId, input.to, { from: input.from, outcome: input.outcome, note: input.reason, detail: input.detail, overLimit: true, internal: true, now: input.now, fields, hooks });
     return ticket;
   } catch (e) {
     if (e instanceof WorkError && (e.status === 409 || e.status === 404)) return null;

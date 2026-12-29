@@ -1,5 +1,5 @@
 {
-  "id": "d033ee47-b501-4663-8b03-5c57be29f275",
+  "id": "c5eba509-e58a-4828-8467-1e87810ad250",
   "prevId": "c45d6bdb-8063-4d68-8ca1-96ef1f515c9b",
   "version": "7",
   "dialect": "postgresql",
@@ -2763,6 +2763,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "fence_kept_stopped_at": {
+          "name": "fence_kept_stopped_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "guard_kept_stopped_at": {
+          "name": "guard_kept_stopped_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "watchdog": {
           "name": "watchdog",
           "type": "jsonb",
@@ -5080,12 +5092,6 @@
         },
         "released_at": {
           "name": "released_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "status_set_at": {
-          "name": "status_set_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
