@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -16,7 +16,7 @@ import { useStartBlock } from "../components/StartBlock";
 import { GuideLink, type GuideSlug } from "../guide-links";
 
 type Progress = { dismissed: boolean; left?: boolean; step: number; companyId: string | null; firstMerge?: { ref: string; minutes: number } | null; work?: "docs" | "code" };
-export type ChecklistItem = { id: string; label: string; done: boolean };
+export type ChecklistItem = { id: string; label: string; done: boolean; test?: TokenCheckView; tests?: Record<string, TokenCheckView> };
 
 /** The connect step's title (BOS-2815), also used as the wizard's heading so it reads the same in both places. */
 export const CONNECT_TITLE = "How do you want to connect your first agent?";
@@ -535,11 +535,14 @@ function ChecksStep({ company, onChanged }: { company: Company; onChanged: () =>
   );
 }
 
-function TokenHelp({ projects }: { projects: Project[] }) {
+function TokenHelp({ projects, savedName }: { projects: Project[]; savedName?: string }) {
   const hosts = new Set(projects.map((p) => p.gitHost ?? (p.repoUrl ? (/^https?:\/\/(www\.)?github\.com\//i.test(p.repoUrl) ? "github" : "gitea") : null)));
   hosts.delete(null);
   const repo = projects.find((p) => p.repoUrl)?.name ?? "the project";
   const both = hosts.size !== 1;
+  const lastStep = savedName
+    ? `Generate the token and copy it straight away, because it is shown only once. Go to Settings → Secrets, open ${savedName} under All stored secrets, paste the token into "Rotate: new value" and press Rotate. Then come back here and test it again.`
+    : "Generate the token and copy it straight away, because it is shown only once. Paste it here and press Save and test.";
   return (
     <details className="token-help" style={{ fontSize: 14 }} open>
       <summary style={{ cursor: "pointer", color: "var(--link)" }}>How do I get a token?</summary>
@@ -552,7 +555,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
             <li>Name it (e.g. boss-man) and pick an expiry. 90 days is a sensible default.</li>
             <li>Repository access: Only select repositories, then pick {repo}'s repo.</li>
             <li>Repository permissions: Contents read and write; Pull requests read and write; Workflows read and write (so agents can change the repo's CI files); Actions read and write (so Boss Man can read CI runs, and run again a job that failed by chance); Metadata read-only (added automatically).</li>
-            <li>Generate, copy it once, paste it here, then use "Check the token against {repo}".</li>
+            <li>{lastStep}</li>
           </ol>
           <p style={{ margin: "4px 0" }}>
             <a href="https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens" target="_blank" rel="noreferrer">GitHub's own guide</a>
@@ -565,7 +568,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
           <ol style={{ margin: 0, paddingLeft: 20 }}>
             <li>Gitea → Settings → Applications → Generate New Token.</li>
             <li>Name it and set the repository scope to Read and Write (<span className="mono">write:repository</span>).</li>
-            <li>Generate, copy it once, paste it here, then use "Check the token against {repo}".</li>
+            <li>{lastStep}</li>
           </ol>
         </section>
       )}
@@ -573,16 +576,62 @@ function TokenHelp({ projects }: { projects: Project[] }) {
   );
 }
 
-function GitStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
+/** The owner and repo from a repo address, as Soo's copy names it: example/shop. */
+function repoLabelOf(p: Project): string {
+  const path = (p.repoUrl ?? "").replace(/^[a-z]+:\/\/[^/]+\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+  return path || p.name;
+}
+
+function gitResultText(v: TokenCheckView, p: Project): string {
+  const host = v.host === "github" ? "GitHub" : v.host === "gitea" ? "Gitea" : "The git site";
+  if (v.reason === "rate_limited" && v.retryAt) {
+    const time = new Date(v.retryAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    return `Not tested yet. ${host} is limiting how often Boss Man can ask it things. Test it again after ${time}.`;
+  }
+  return v.message || (v.status === "passed" ? `The token works: Boss Man can read ${v.repo ?? repoLabelOf(p)} and save to it.` : "Not tested yet.");
+}
+
+function GitStep({ company, onChanged, checklist }: { company: Company; onChanged: () => void; checklist?: ChecklistItem[] }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-git-${company.id}`);
   const grants = usePoll((signal) => api<{ id: string; envName: string; secretName: string }[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-git-grants-${company.id}`);
-  const [result, setResult] = useState<{ ok: boolean; canPush: boolean; message: string } | null>(null);
+  const [results, setResults] = useState<Record<string, TokenCheckView>>({});
+  const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [value, setValue] = useState("");
   const act = useAction();
   // What a half-finished save already made, so a retry doesn't make a second secret.
   const made = useRef<{ secretId?: string }>({});
   const withRepo = (projects.data ?? []).filter((p) => p.repoUrl);
   const connected = grants.data?.find((g) => g.envName === "GIT_TOKEN");
+  const stored = checklist?.find((i) => i.id === "git")?.tests ?? {};
+  const anyTesting = withRepo.some((p) => testing[p.id]);
+  // BOS-5087: the step ticks only when every repo's test passes; a test that couldn't run is not tested yet, not a bad token.
+  const check = async (p: Project) => {
+    setTesting((t) => ({ ...t, [p.id]: true }));
+    try {
+      const r = await api<{ ok: boolean; canPush: boolean; defaultBranch?: string; message?: string; status?: TokenCheckStatus; reason?: TokenCheckView["reason"]; detail?: string; host?: "github" | "gitea"; repo?: string; retryAt?: string; actionsRefused?: boolean }>(`/api/projects/${p.id}/check-git-token`, { method: "POST" });
+      const status: TokenCheckStatus = r.status ?? (r.ok ? (r.canPush ? "passed" : "read_only") : "not_tested");
+      const view: TokenCheckView = {
+        status,
+        message: r.message ?? (status === "passed" ? `The token works: Boss Man can read ${r.repo ?? repoLabelOf(p)} and save to it.` : "Not tested yet."),
+        ...(r.reason ? { reason: r.reason } : {}),
+        ...(r.detail ? { detail: r.detail } : {}),
+        ...(r.host ? { host: r.host } : {}),
+        ...(r.repo ? { repo: r.repo } : {}),
+        ...(r.retryAt ? { retryAt: r.retryAt } : {}),
+        ...(r.actionsRefused ? { actionsRefused: true } : {}),
+      };
+      setResults((m) => ({ ...m, [p.id]: view }));
+      // Ask the repo once what its main branch is called, so the owner doesn't have to know.
+      if (r.ok && r.defaultBranch && r.defaultBranch !== p.defaultBranch) {
+        await api(`/api/projects/${p.id}`, { method: "PATCH", body: { defaultBranch: r.defaultBranch } });
+        projects.reload();
+      }
+    } catch (err) {
+      setResults((m) => ({ ...m, [p.id]: { status: "not_tested", reason: "no_answer", host: p.gitHost === "github" ? "github" : p.gitHost === "gitea" ? "gitea" : undefined, repo: repoLabelOf(p), message: "Not tested yet. The test didn't finish. Wait a minute, then test it again.", detail: (err as Error).message } }));
+    } finally {
+      setTesting((t) => ({ ...t, [p.id]: false }));
+    }
+  };
   const save = (e: FormEvent) => {
     e.preventDefault();
     void act.run(async () => {
@@ -593,26 +642,29 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
       setValue("");
       grants.reload();
       onChanged();
-      return "Saved. The token is stored encrypted and is not shown again. Now use \"Check the token\".";
+      if (withRepo.length) {
+        await Promise.all(withRepo.map((p) => check(p)));
+        onChanged();
+      }
+      return undefined;
     });
   };
-  const check = (p: Project) =>
+  const retry = (p: Project) =>
     void act.run(async () => {
-      const r = await api<{ ok: boolean; canPush: boolean; defaultBranch?: string; message: string }>(`/api/projects/${p.id}/check-git-token`, { method: "POST" });
-      setResult(r);
-      // Ask the repo once what its main branch is called, so the owner doesn't have to know.
-      if (r.ok && r.defaultBranch && r.defaultBranch !== p.defaultBranch) {
-        await api(`/api/projects/${p.id}`, { method: "PATCH", body: { defaultBranch: r.defaultBranch } });
-        projects.reload();
-      }
+      await check(p);
       onChanged();
     });
+  const shownOf = (p: Project) => results[p.id] ?? stored[p.id];
+  const multi = withRepo.length > 1;
+  const withProject = (p: Project, text: string) => (multi ? `${p.name}: ${text}` : text);
+  const passedCount = withRepo.filter((p) => shownOf(p)?.status === "passed").length;
+  const anyResult = withRepo.some((p) => !!shownOf(p));
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
       <p style={{ margin: 0 }}>Lets your agents save their work to your GitHub repository.</p>
       {connected ? (
         <p role="status">
-          <span className="tag green">Saved</span> The git token is saved as <strong>{connected.secretName}</strong>. To change it, use Settings → Secrets.
+          <span className="tag green">Saved</span> A git token is saved. To replace it, go to <a href={`#/settings/${company.id}/secrets`}>Settings → Secrets</a>.
         </p>
       ) : (
         <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -624,27 +676,57 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
             }} />
           </div>
           <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
-            Save the token
+            Save and test
           </button>
           <small className="muted" style={{ fontSize: 13 }}>
-            It is saved for {company.name}. No agent is handed this token: Boss Man keeps it and uses it to save their work.
+            The token is stored encrypted and won't be shown again. Agents never see it: Boss Man uses it to save their work.
           </small>
         </form>
       )}
-      {projects.data && <TokenHelp projects={withRepo} />}
+      {projects.data && <TokenHelp projects={withRepo} savedName={connected?.secretName} />}
+      {connected && withRepo.length === 0 && (
+        <p role="status" className="muted" style={{ margin: 0 }}>
+          There is no repo to test the token on yet. Add your project's repo address in step 2, then come back and test it. If you don't have a repo, press Skip this step.
+        </p>
+      )}
       {connected &&
-        withRepo.map((p) => (
-          <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
-            <button type="button" className="btn" disabled={act.busy} onClick={() => check(p)}>
-              Check the token against {p.name}
-            </button>
-            {result && (
-              <span role="status" className={result.ok && result.canPush ? "" : "error"}>
-                {result.message}
-              </span>
-            )}
-          </p>
-        ))}
+        withRepo.map((p) => {
+          const shown = shownOf(p);
+          const isTesting = !!testing[p.id];
+          const busy = act.busy || isTesting;
+          const repo = shown?.repo ?? repoLabelOf(p);
+          const needsButton = !isTesting && (!shown || shown.status !== "passed" || shown.actionsRefused === true);
+          const showDetail = !!shown && !!shown.detail && (shown.reason === "forbidden" || shown.reason === "unreachable" || shown.reason === "host_fault" || shown.reason === "no_answer" || shown.reason === "other");
+          return (
+            <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
+              {(isTesting || shown) && (
+                <span role="status" className={isTesting ? "muted" : shown!.status === "passed" && !shown!.actionsRefused ? "" : shown!.status === "not_tested" ? "muted" : "error"}>
+                  {isTesting
+                    ? withProject(p, `Testing the token on ${repo}…`)
+                    : withProject(p, gitResultText(shown!, p))}
+                  {!isTesting && showDetail && (
+                    <span style={{ display: "block" }}>Technical detail: {shown!.detail}</span>
+                  )}
+                </span>
+              )}
+              {!isTesting && !shown && (
+                <span role="status" className="muted">{withProject(p, "Not tested yet.")}</span>
+              )}
+              {needsButton && (
+                <button type="button" className="btn" disabled={busy} aria-label={withRepo.length > 1 ? `${shown ? "Test again" : "Test the token"}: ${p.name}` : undefined} onClick={() => retry(p)}>
+                  {shown ? "Test again" : "Test the token"}
+                </button>
+              )}
+            </p>
+          );
+        })}
+      {connected && withRepo.length > 1 && !anyTesting && anyResult && passedCount < withRepo.length && (
+        <p style={{ margin: 0 }}>
+          {passedCount === 0
+            ? `This step is ticked once the token works on all ${withRepo.length} repos.`
+            : `So far the token works on ${passedCount} of ${withRepo.length} repos. This step is ticked once it works on all of them.`}
+        </p>
+      )}
       {act.view}
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         Three words you will see: the <strong>default branch</strong> is the main copy of your code that approved work is added to. To <strong>merge</strong> is to add approved work into that copy. A <strong>pull request</strong> is a proposal to merge that you read and accept on GitHub first. Other kinds of key and the full form are in Settings → Secrets.
@@ -1055,9 +1137,9 @@ export function Setup({ companies, go, onChanged, onSetupChanged }: { companies:
           />
         )}
         {step === 1 && company && <ProjectStep company={company} work={work} onWork={setWork} onChanged={refresh} />}
-        {step === 2 && company && <ClaudeStep company={company} onChanged={refresh} onSaved={() => setConnected(true)} />}
+        {step === 2 && company && <ClaudeStep company={company} onChanged={refresh} onSaved={() => setConnected(true)} checklist={list.data ?? []} />}
         {step === 3 && company && <RunnerStep company={company} onChanged={refresh} />}
-        {step === 4 && company && <GitStep company={company} onChanged={refresh} />}
+        {step === 4 && company && <GitStep company={company} onChanged={refresh} checklist={list.data ?? []} />}
         {step === 5 && company && <ChecksStep company={company} onChanged={refresh} />}
         {step === 6 && company && <FundingStep company={company} onChanged={refresh} goTo={move} saved={connected} />}
         {step === 7 && company && (
