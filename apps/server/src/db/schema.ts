@@ -128,6 +128,9 @@ export const companies = pgTable("companies", {
   /** When the owner chose to run agents without the network guard, and on which runner platform; a different platform asks again (DR-049 point 1). */
   guardOffChosenAt: timestamp("guard_off_chosen_at", { withTimezone: true }),
   guardOffFingerprint: text("guard_off_fingerprint"),
+  /** BOS-5076: the owner answered "Keep agents stopped"; while set, nothing asks again. Cleared once the lock works or the owner chooses to run without it. */
+  fenceKeptStoppedAt: timestamp("fence_kept_stopped_at", { withTimezone: true }),
+  guardKeptStoppedAt: timestamp("guard_kept_stopped_at", { withTimezone: true }),
   /** The Scrum Master watchdog's switch and limits (BOS-58), edited by the owner. */
   watchdog: jsonb("watchdog").$type<WatchdogSettings>().notNull().default(DEFAULT_WATCHDOG),
   /** Set when the watchdog hit its hourly cap and switched itself off; cleared when the owner switches it back on. */

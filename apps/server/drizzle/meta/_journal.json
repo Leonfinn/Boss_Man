@@ -1870,6 +1870,13 @@
       "when": 1798383935450,
       "tag": "0285_company_delete",
       "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798526813024,
+      "tag": "0286_safety_kept_stopped",
+      "breakpoints": true
     }
   ]
 }

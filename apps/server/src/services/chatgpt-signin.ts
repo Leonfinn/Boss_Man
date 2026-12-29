@@ -5,7 +5,7 @@
 // Each company has its own runner, so each has its own sign-in, tied to the account the owner signed in from.
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { CHATGPT_BLOCKED_WORDS, CHATGPT_ERRORS, CHATGPT_LOST, CHATGPT_REASON_WORDS, CHATGPT_SIGNIN_FEATURE, ChatgptReading, type ChatgptBlocked, type ChatgptRunner, type ChatgptSaved, type RunnerCommand } from "@boss-man/shared";
+import { CHATGPT_BLOCKED_WORDS, CHATGPT_ERRORS, CHATGPT_LOST, CHATGPT_REASON_WORDS, CHATGPT_SIGNIN_FEATURE, ChatgptReading, hasChatgptLogin as hasLogin, type ChatgptBlocked, type ChatgptRunner, type ChatgptSaved, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, fundingSources, runners as runnersTable } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -27,8 +27,6 @@ const SignedOut = z.object({ told: z.boolean().nullable(), reading: ChatgptReadi
 /** The runner's own sentences the page may show as they are; anything else becomes one of ours. */
 const SAYABLE = new Set<string>(Object.values(CHATGPT_ERRORS));
 const TRY_AGAIN = "The runner couldn't do that. Try again.";
-
-const hasLogin = (s: ChatgptSaved | null) => s?.state === "signed_in" || s?.state === "sign_in_again";
 
 /** What the owner reads about a saved state, or null when it says everything by itself. */
 export function chatgptWords(s: ChatgptSaved | null): string | null {
