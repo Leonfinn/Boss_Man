@@ -27,7 +27,7 @@ export const OWNER_CONTROLS = {
     // BOS-3365: the update banner's fold button on a phone.
     "More", "Less",
     "Switch company", "Create company", "Creating", "New company", "No purpose for now", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
-    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "OK", "Cancel",
+    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "Trying", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
     "Retry",
     // The owner's message box (Ticket, Board, Chat, Decisions and Run show it).
@@ -232,7 +232,7 @@ export const OWNER_CONTROLS = {
     "Working",
   ],
   "Server and runner": [
-    "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner",
+    "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner", "Try again",
     "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
     // The update wait (BOS-420): the same button reads by phase.
     "Stop making room", "Lift the hold now",
@@ -251,7 +251,7 @@ export const OWNER_CONTROLS = {
     // This host (BOS-924): the reported facts fold away behind a one-line header; the arrow opens them.
     "Reported facts",
     // Your devices (BOS-641): measure this browser and keep or drop its screen profile.
-    "Measuring", "Record this device", "Rename", "Forget",
+    "Measuring", "Trying", "Record this device", "Rename", "Forget",
     // Outgoing email (BOS-1387).
     "Turn off", "Send test email",
     // Checks → Check workers (BOS-1435): add one (its token is shown once), change, turn on or off, remove.
