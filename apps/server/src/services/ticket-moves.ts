@@ -2,14 +2,15 @@
 // set_ticket_state, the owner's move and updateTicket all come through here, so the rules (the column,
 // the WIP limit, the field rules, the history line, the merge line's "left" event and the steps that follow
 // a real change) can't drift apart again. Wakes stay with the callers: they differ by cause.
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { SystemState } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, tickets, workflowColumns } from "../db/schema.js";
+import { activity, agents, ticketMessages, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
-import { agentWipHold, cantMoveSql, countWip } from "./agent-wip.js";
+import { agentWipHold, cantMoveSql, countWip, inHandHold, wasStarted } from "./agent-wip.js";
 import { lineEvent } from "./merge-line.js";
 import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
+import { tellOnce } from "./tell-once.js";
 import { WorkError } from "./ticket-links.js";
 import { milestoneIdsOfTicket, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
 // A cycle (watching-state → ticket-transition → here), used only inside functions, so it is safe at load time.
@@ -19,6 +20,86 @@ export type TicketRow = typeof tickets.$inferSelect;
 
 /** Moving a merged no-code ticket back into one of these clears the stale mark (BOS-532). Review is left to review.ts: only a commit there is real code work. */
 const REOPEN_STATES = new Set<SystemState>(["ready", "in_progress"]);
+
+/** BOS-4900: refused when an agent or Boss Man tries to hand in a plan-first ticket whose plan is not approved. */
+export const PLAN_APPROVAL_REFUSAL = "This ticket is plan-first and its plan is not approved. Submit the plan and wait for the answer before handing the work in.";
+/** BOS-4900: activity kind written once when Boss Man's own move into review is refused for missing plan approval. */
+export const PLAN_APPROVAL_REFUSED_KIND = "plan_approval_refused";
+/** BOS-4900: wake reason when Boss Man tells an assignee its automatic move into review was refused for missing plan approval. */
+export const PLAN_APPROVAL_WAKE_REASON = "plan approval needed";
+const PLAN_HAND_IN_FROM = new Set<SystemState>(["backlog", "ready", "in_progress", "blocked"]);
+
+/**
+ * BOS-4900: true when a move into review or done must be refused because the ticket is plan-first and its plan
+ * is not approved. Applies from backlog, ready, in_progress, blocked, or done with outcome cancelled (tickets
+ * already in review or watching, or already completed, can still finish), only for an agent's move (`opts.by`)
+ * or Boss Man's own (`opts.internal`), and never for a cancel (to done with cancelled outcome, or a note-only
+ * edit on a cancelled ticket).
+ */
+export function needsPlanApproval(
+  t: { planFirst: boolean; planApprovedAt: Date | null; systemState: SystemState; outcome?: string | null },
+  target: SystemState,
+  opts: { by?: string | null; internal?: boolean; outcome?: "completed" | "cancelled" },
+): boolean {
+  if (!t.planFirst || t.planApprovedAt || (!opts.by && !opts.internal)) return false;
+  const fromHandIn = PLAN_HAND_IN_FROM.has(t.systemState) || (t.systemState === "done" && t.outcome === "cancelled");
+  if (!fromHandIn) return false;
+  if (target === "review") return true;
+  if (target === "done") {
+    const nextOutcome = opts.outcome ?? (t.systemState === "done" ? t.outcome : null) ?? "completed";
+    return nextOutcome !== "cancelled";
+  }
+  return false;
+}
+
+/** BOS-4900: true when an error from moveTicket is the plan-approval refusal. */
+export function isPlanApprovalError(err: unknown): err is WorkError {
+  return err instanceof WorkError && err.status === 409 && err.field === "planFirst";
+}
+
+export type PlanMoveWake = (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
+
+/**
+ * BOS-4900: ticket ids (from `ticketIds`) where Boss Man already recorded a refused internal move into review
+ * for missing plan approval, so a sweep skips them on later passes instead of repeating work.
+ */
+export async function planMoveRefusedIds(db: Db, ticketIds: string[]): Promise<Set<string>> {
+  if (!ticketIds.length) return new Set();
+  const rows = await db
+    .select({ ticketId: activity.ticketId })
+    .from(activity)
+    .where(and(inArray(activity.ticketId, ticketIds), eq(activity.kind, PLAN_APPROVAL_REFUSED_KIND)));
+  return new Set(rows.map((r) => r.ticketId).filter((id): id is string => !!id));
+}
+
+/**
+ * BOS-4900: when Boss Man's own move into review is refused because the ticket is plan-first with no approved plan,
+ * tell the ticket (activity, system message, state note) and its assignee (one wake) why, once per ticket.
+ */
+export async function notePlanMoveRefused(
+  db: Db,
+  ticket: { id: string; companyId: string; assigneeAgentId: string | null },
+  opts: { source: string; at?: Date; wake?: PlanMoveWake; log?: (message: string) => void },
+): Promise<boolean> {
+  if ((await planMoveRefusedIds(db, [ticket.id])).has(ticket.id)) return false;
+  const at = opts.at ?? new Date();
+  const summary = `Boss Man could not move this ticket into review: ${PLAN_APPROVAL_REFUSAL}`;
+  await record(db, { companyId: ticket.companyId, ticketId: ticket.id, kind: PLAN_APPROVAL_REFUSED_KIND, summary, detail: { source: opts.source }, at });
+  await db.insert(ticketMessages).values({ companyId: ticket.companyId, ticketId: ticket.id, author: "system", text: summary, createdAt: at });
+  await db
+    .update(tickets)
+    .set({ stateNote: `Waiting for plan approval: ${PLAN_APPROVAL_REFUSAL}`, stateNoteAt: at, stateNoteStaleAt: null })
+    .where(and(eq(tickets.id, ticket.id), eq(tickets.planFirst, true), isNull(tickets.planApprovedAt)));
+  if (ticket.assigneeAgentId && opts.wake) {
+    const agentId = ticket.assigneeAgentId;
+    await tellOnce(
+      `plan approval refused ${opts.source} ${ticket.id}`,
+      () => opts.wake!(agentId, { ticketId: ticket.id, reason: PLAN_APPROVAL_WAKE_REASON, priority: 2, note: `Boss Man tried to move this ticket into review, but refused it. ${PLAN_APPROVAL_REFUSAL}` }),
+      opts.log,
+    );
+  }
+  return true;
+}
 
 /**
  * The one refusal for a stale expected_version (R81, BOS-897), shared by set_ticket_state, assign_ticket,
@@ -88,6 +169,51 @@ export type MoveResult = { ticket: TicketRow; before: TicketRow; changed: boolea
  * changed, the done steps, the review round and the feature sync.
  */
 export async function moveTicket(db: Db, ticketId: string, to: SystemState | null, opts: MoveOpts = {}): Promise<MoveResult> {
+  const write = () => writeMove(db, ticketId, to, opts);
+  // From the limit checks to the write, one start of a company at a time: two starts must not both take the last place.
+  // Only a move that may start work waits. A held review's release moves to Ready inside a transaction, which the start in front may itself be waiting for.
+  const mayStart = to === "in_progress" || to === "review" || opts.columnId !== undefined;
+  const [ref] = mayStart ? await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+  const { t, updated, target, changed, held, urgentOver, at } = await (ref ? inTurn(ref.companyId, write) : write());
+  if (changed) {
+    const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
+    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (kept place: started over the usual work limit)" : ""}`, detail: opts.detail ?? null, at });
+    // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
+    // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
+    if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);
+    if (target === "done") {
+      await clearCeoCheckWatch(db, t.id).catch(() => undefined);
+      await clearLiveFixTrusted(db, t.id).catch(() => undefined);
+      await opts.hooks?.onDone?.(updated);
+    }
+    if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
+  }
+  // BOS-4925: record the day a milestone is marked done (or a cancelled ticket leaves its scope) when its last
+  // ticket finishes or leaves. Also covers moves that don't come through work.updateTicket (the merge path).
+  if (changed && (target === "done" || t.systemState === "done")) {
+    const ids = [...new Set([...(await milestoneIdsOfTicket(db, t)), ...(await milestoneIdsOfTicket(db, updated))])];
+    if (ids.length) {
+      const actor: MilestoneActor = { kind: opts.by ? "agent" : opts.internal ? "system" : "owner", agentId: opts.by ?? null };
+      await syncMilestoneMembership(db, ids, at, actor);
+      await syncMilestoneDone(db, ids, at);
+    }
+  }
+  // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
+  if (opts.hooks?.onFeature) for (const fid of new Set([t.featureId, updated.featureId])) if (fid) await opts.hooks.onFeature(fid);
+  return { ticket: updated, before: t, changed, held, urgentOver };
+}
+
+// lost on restart, harmless because a restart ends every waiting move too; only one server writes (a standby refuses writes).
+const turns = new Map<string, Promise<unknown>>();
+
+function inTurn<T>(companyId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = turns.get(companyId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  turns.set(companyId, run.catch(() => undefined));
+  return run;
+}
+
+async function writeMove(db: Db, ticketId: string, to: SystemState | null, opts: MoveOpts) {
   const at = opts.now ?? new Date();
   const [t] = await db.select().from(tickets).where(opts.companyId ? and(eq(tickets.id, ticketId), eq(tickets.companyId, opts.companyId)) : eq(tickets.id, ticketId));
   if (!t) throw new WorkError(404, opts.companyId ? "No ticket with that ID in your company." : "No such ticket.");
@@ -112,14 +238,27 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     if (!col) throw new WorkError(422, "That column isn't on this project's board.");
     columnId = col.id;
   }
+  // BOS-4900: an agent or Boss Man cannot hand in a plan-first ticket whose plan is not approved.
+  if (needsPlanApproval(t, target, opts)) throw new WorkError(409, PLAN_APPROVAL_REFUSAL, "planFirst");
   // The agent's own limit (BOS-1029): a new start (backlog or ready -> in progress) of an agent at its limit waits in Ready,
   // assigned, with a note saying why. Boss Man's own moves are held too; only the owner's override (overLimit, not internal) skips it.
   let held: string | null = null;
   let urgentOver = false;
   let nextUp = false;
-  if (target === "in_progress" && (t.systemState === "backlog" || t.systemState === "ready") && !(opts.overLimit && !opts.internal) && !opts.projectId) {
-    const r = await agentWipHold(db, t, { by: opts.by });
+  // BOS-4466: a ticket never started is a new start whichever column it comes from, and going straight to Review starts it too.
+  const fromQueue = t.systemState === "backlog" || t.systemState === "ready";
+  const unstarted = target !== t.systemState && (target === "in_progress" || target === "review") && !(await wasStarted(db, t.id));
+  const gated = !(opts.overLimit && !opts.internal) && !opts.projectId;
+  let keptPlace = false;
+  if (gated && target === "review" && unstarted) {
+    const r = await inHandHold(db, t);
+    if (r.hold) throw new WorkError(409, r.hold.reason);
+    keptPlace = r.keptPlace;
+  }
+  if (gated && target === "in_progress" && (fromQueue || unstarted)) {
+    const r = await agentWipHold(db, t, { by: opts.by, starting: true });
     urgentOver = r.urgentOver;
+    keptPlace = r.keptPlace;
     if (r.hold) {
       nextUp = r.hold.scope === "next_up" && !r.hold.second;
       const ready = t.systemState === "ready" ? { id: t.columnId } : (await db.select().from(workflowColumns).where(and(eq(workflowColumns.projectId, boardId), eq(workflowColumns.systemState, "ready"))).orderBy(asc(workflowColumns.position)))[0];
@@ -141,6 +280,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   // The field rules.
   const changed = target !== t.systemState;
   const fields: Partial<typeof tickets.$inferInsert> = { ...opts.fields };
+  if (keptPlace) fields.keptPlace = true;
   if (held) Object.assign(fields, { stateNote: held, stateNoteAt: at, stateNoteStaleAt: null });
   else if (target === "in_progress" && fields.stateNote === undefined && t.wipHeldAt) fields.stateNote = null;
   // The hold is a field, so a later state note can't erase it (BOS-1180): set when held, kept while the ticket stays in Ready, cleared on leaving it.
@@ -179,31 +319,5 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     if (opts.expectedVersion !== undefined) throw new WorkError(409, await staleVersionMessage(db, t.companyId, ticketId, opts.expectedVersion));
     throw new WorkError(409, "The ticket changed while it was being moved. Read it again, then decide.");
   }
-
-  if (changed) {
-    const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
-    await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (urgent: started over the WIP limit)" : ""}`, detail: opts.detail ?? null, at });
-    // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
-    // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.
-    if (t.systemState === "review") await lineEvent(db, t, { event: "left", to: target }, at);
-    if (target === "done") {
-      await clearCeoCheckWatch(db, t.id).catch(() => undefined);
-      await clearLiveFixTrusted(db, t.id).catch(() => undefined);
-      await opts.hooks?.onDone?.(updated);
-    }
-    if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
-  }
-  // BOS-4925: record the day a milestone is marked done (or a cancelled ticket leaves its scope) when its last
-  // ticket finishes or leaves. Also covers moves that don't come through work.updateTicket (the merge path).
-  if (changed && (target === "done" || t.systemState === "done")) {
-    const ids = [...new Set([...(await milestoneIdsOfTicket(db, t)), ...(await milestoneIdsOfTicket(db, updated))])];
-    if (ids.length) {
-      const actor: MilestoneActor = { kind: opts.by ? "agent" : opts.internal ? "system" : "owner", agentId: opts.by ?? null };
-      await syncMilestoneMembership(db, ids, at, actor);
-      await syncMilestoneDone(db, ids, at);
-    }
-  }
-  // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
-  if (opts.hooks?.onFeature) for (const fid of new Set([t.featureId, updated.featureId])) if (fid) await opts.hooks.onFeature(fid);
-  return { ticket: updated, before: t, changed, held, urgentOver };
+  return { t, updated, target, changed, held, urgentOver, at };
 }

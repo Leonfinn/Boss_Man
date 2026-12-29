@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { standingFilesReviewed } from "../src/canary.js";
 import { opencodeAddOnRefusal, unloadedSettingsNote } from "../src/project-config.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 
 // A kernel file (/proc/self/pagemap) reports size 0 and keeps giving bytes. Reading a real one in a test could take the
@@ -32,10 +33,10 @@ let root: string;
 beforeAll(() => {
   root = realpathSync(mkdtempSync(path.join(tmpdir(), "opencode-project-config-")));
 });
-afterAll(() => {
+afterAll(async () => {
   // The runner closes OpenCode's config folder against writes; open it again to remove it.
   execFileSync("chmod", ["-R", "u+w", root]);
-  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  await retryRemoveFolder(root);
 });
 
 const put = (file: string, text: string) => {

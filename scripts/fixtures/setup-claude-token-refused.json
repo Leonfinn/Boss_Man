@@ -1,0 +1,46 @@
+{
+  "/api/companies": [
+    {
+      "id": "c1",
+      "name": "App Co",
+      "mission": "Ship the shop",
+      "paused": false,
+      "ticketPrefix": "APP",
+      "agents": [
+        { "id": "ceo1", "name": "CEO", "role": "ceo", "agentKind": "claude", "status": "idle", "companyId": "c1", "model": null, "fundingSourceId": "f1", "paused": false, "starred": false, "duty": null }
+      ]
+    }
+  ],
+  "/api/setup-progress": { "dismissed": false, "step": 3, "companyId": "c1", "work": "code" },
+  "/api/companies/c1/projects": [
+    { "id": "p1", "companyId": "c1", "name": "Site", "repoUrl": "https://github.com/example/site.git", "defaultBranch": "main", "verifyCommand": "pnpm test", "deepVerifyCommand": null, "landing": "merge", "gitHost": "github", "gitApiBase": "https://api.github.com", "starred": false, "ticketCostCapMicros": null, "monthlyCapMicros": null, "archivedAt": null }
+  ],
+  "/api/companies/c1/grants": [
+    { "id": "g1", "envName": "CLAUDE_CODE_OAUTH_TOKEN", "secretId": "s1", "secretName": "App Co Claude plan", "hint": null, "deployTargetId": null, "agentIds": [] }
+  ],
+  "/api/secrets": [
+    { "id": "s1", "name": "App Co Claude plan", "kind": "claude_oauth_token", "hint": null, "expiresAt": null }
+  ],
+  "/api/funding-sources": [
+    { "id": "f1", "name": "App Co Claude", "kind": "subscription", "provider": "anthropic", "secretId": "s1" }
+  ],
+  "/api/companies/c1/setup-checklist": [
+    { "id": "company", "label": "Say what the company is for", "done": true },
+    { "id": "project", "label": "Add a project with its repo", "done": true },
+    { "id": "runner", "label": "Start the runner", "done": true },
+    { "id": "credential", "label": "Replace your Claude setup token", "done": false, "test": { "status": "refused", "reason": "refused", "message": "Claude didn't accept this token. It may have expired, or part of it may be missing." } },
+    { "id": "git", "label": "Add a git token", "done": true },
+    { "id": "checks", "label": "Choose the check before merging", "done": true },
+    { "id": "funding", "label": "Choose what pays for the CEO", "done": true },
+    { "id": "ticket", "label": "Write a first ticket", "done": false },
+    { "id": "merged", "label": "First ticket merged", "done": false }
+  ],
+  "/api/companies/c1/runner": { "registered": true, "connected": true },
+  "/api/companies/c1/start-block": { "items": [], "noFunding": [], "someCanStart": true },
+  "/api/runs": [],
+  "/api/decisions": [],
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/notifications": { "items": [], "unread": 0 }
+}
