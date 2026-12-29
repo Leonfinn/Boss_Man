@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { EXECUTE_ONLY, PackInstallError, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, packDirFor, packEnv, packFaultLine, packPaths, parseClaudeVersion, readPack, sourceLockHash, watchClaudePack } from "../src/claude-pack.js";
+import { EXECUTE_ONLY, PackInstallError, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, npmCiError, packDirFor,packEnv, packFaultLine, packPaths, parseClaudeVersion, readPack, sourceLockHash, watchClaudePack } from "../src/claude-pack.js";
 import { defaultBin } from "../src/session-manager.js";
 
 const roots: string[] = [];
@@ -400,6 +400,21 @@ describe("BOS-5077: install failure kinds and watching for a pack that arrives l
     expect(classifyInstallError({ message: "the pack installed Claude Code 0.0.1, but 2.1.316 is pinned" })).toBe("version");
     expect(classifyInstallError({ message: "something odd" }, "executeOnly")).toBe("error");
     expect(packFaultLine("network", "npm error code ENOTFOUND   lots   of space")).toBe('PACK_FAULT {"kind":"network","detail":"npm error code ENOTFOUND lots of space"}');
+  });
+
+  it("names no internet when npm dies with 'Exit handler never called!' and only its log has the network code", () => {
+    // What a real offline `npm ci` of the pack printed and logged (npm 10.9.9, BOS-5077).
+    const crash = { code: 1, message: "Command failed: npm ci", stderr: "npm error Exit handler never called!\n" };
+    const detail = `${crash.message} ${crash.stderr}`;
+    const logs = mkdtempSync(path.join(tmpdir(), "bm-npm-logs-"));
+    expect(npmCiError(crash, logs, detail).kind).toBe("error");
+    writeFileSync(path.join(logs, "2026-12-29T00_00_00_000Z-debug-0.log"), "5 silly fetch manifest zod@4.6.7\n6 http fetch GET https://registry.npmjs.org/npm attempt 1 failed with EAI_AGAIN\n");
+    const failed = npmCiError(crash, logs, detail);
+    expect(failed.kind).toBe("network");
+    expect(failed.message).toContain("EAI_AGAIN");
+    // A failure that names its own cause is not re-read from the log.
+    expect(npmCiError({ message: "npm error code EINTEGRITY" }, logs, "npm error code EINTEGRITY").kind).toBe("error");
+    expect(npmCiError(crash, path.join(logs, "gone"), detail).kind).toBe("error");
   });
 
   it("calls onReady once when a pack that was missing becomes ready, and stops watching", () => {

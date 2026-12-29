@@ -107,8 +107,11 @@ export function packNextRetry(attempt: number, now: Date): Date | null {
   return gap === undefined ? null : new Date(now.getTime() + gap);
 }
 
-/** Per-stack retry state, kept under the launcher's data folder so a launcher restart resumes where it was. */
-export const PACK_RETRY_FILE = "claude-pack-retry.json";
+/**
+ * Per-stack retry state, kept so a launcher restart resumes where it was. It and the installed marker live in `companies/`:
+ * on a compose install that is the only part of the data folder the launcher can write. The leading dot can't be a company.
+ */
+export const PACK_RETRY_FILE = path.join("companies", ".claude-pack-retry.json");
 export type PackRetryState = { attempt: number; nextTryAt: string; gaveUp?: boolean };
 
 export function readPackRetryState(dataRoot: string): PackRetryState | null {
@@ -136,7 +139,7 @@ export function clearPackRetryState(dataRoot: string): void {
  * BOS-5077 (review): the last install on this stack succeeded, so the pack volume has a ready pack. Kept beside the retry
  * state so the server can tell an older runner (which doesn't notice a new pack while running) that it needs a restart.
  */
-export const PACK_INSTALLED_FILE = "claude-pack-installed.json";
+export const PACK_INSTALLED_FILE = path.join("companies", ".claude-pack-installed.json");
 export function markPackInstalled(dataRoot: string, now: Date = new Date()): void {
   const file = path.join(dataRoot, PACK_INSTALLED_FILE);
   writeFileSync(`${file}.tmp`, JSON.stringify({ at: now.toISOString() }), { mode: 0o600 });

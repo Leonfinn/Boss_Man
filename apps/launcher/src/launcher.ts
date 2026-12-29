@@ -381,27 +381,31 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   function recordPackOutcome(slug: string, pack: PackResult, opts: { reset?: boolean } = {}) {
     if (recordedPackResults.has(pack)) return;
     recordedPackResults.add(pack);
-    try {
-      const slugs = [...new Set([slug, ...packCompanySlugs()])].filter((s) => SLUG.test(s) && existsSync(tokenFile(cfg, s)));
-      if (pack.ok) {
-        for (const s of slugs) clearPackFault(companyDir(cfg, s));
-        clearPackRetryState(cfg.dataRoot);
-        markPackInstalled(cfg.dataRoot);
-        return;
+    // Each save stands alone: one that fails must not lose the others (the reason the owner sees comes first).
+    const save = (write: () => void) => {
+      try {
+        write();
+      } catch (err) {
+        console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
       }
-      clearPackInstalled(cfg.dataRoot);
-      const now = new Date();
-      const prev = opts.reset ? null : readPackRetryState(cfg.dataRoot);
-      const attempt = (prev?.attempt ?? 0) + 1;
-      // "The installer couldn't start" is what an image Docker doesn't have looks like (BOS-5082); trying the same
-      // command again cannot change it, so it counts as given up at once. A working install or Try again clears it.
-      const next = pack.kind === "installer" ? null : packNextRetry(attempt, now);
-      const fault = { reason: pack.reason, kind: pack.kind, attempt, ...(next ? { nextTryAt: next.toISOString() } : { gaveUp: true }) };
-      writePackRetryState(cfg.dataRoot, { attempt, nextTryAt: (next ?? now).toISOString(), ...(next ? {} : { gaveUp: true }) });
-      for (const s of slugs) writePackFault(companyDir(cfg, s), fault, now);
-    } catch (err) {
-      console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
+    };
+    const slugs = [...new Set([slug, ...packCompanySlugs()])].filter((s) => SLUG.test(s) && existsSync(tokenFile(cfg, s)));
+    if (pack.ok) {
+      for (const s of slugs) save(() => clearPackFault(companyDir(cfg, s)));
+      save(() => clearPackRetryState(cfg.dataRoot));
+      save(() => markPackInstalled(cfg.dataRoot));
+      return;
     }
+    const now = new Date();
+    const prev = opts.reset ? null : readPackRetryState(cfg.dataRoot);
+    const attempt = (prev?.attempt ?? 0) + 1;
+    // "The installer couldn't start" is what an image Docker doesn't have looks like (BOS-5082); trying the same
+    // command again cannot change it, so it counts as given up at once. A working install or Try again clears it.
+    const next = pack.kind === "installer" ? null : packNextRetry(attempt, now);
+    const fault = { reason: pack.reason, kind: pack.kind, attempt, ...(next ? { nextTryAt: next.toISOString() } : { gaveUp: true }) };
+    for (const s of slugs) save(() => writePackFault(companyDir(cfg, s), fault, now));
+    save(() => writePackRetryState(cfg.dataRoot, { attempt, nextTryAt: (next ?? now).toISOString(), ...(next ? {} : { gaveUp: true }) }));
+    save(() => clearPackInstalled(cfg.dataRoot));
   }
   let packRetrying = false;
 

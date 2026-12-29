@@ -352,6 +352,24 @@ export function classifyInstallError(err: unknown, stage?: "copy" | "npm" | "ver
 }
 
 /**
+ * BOS-5077: with no internet, npm 10 can die saying only "Exit handler never called!" and leave the network code in its
+ * debug log, so that log is read for it. Any other npm failure names its own cause and is classified from that.
+ */
+export function npmCiError(err: unknown, logsDir: string, detail: string): PackInstallError {
+  const kind = classifyInstallError(err, "npm");
+  if (kind !== "error" || !/Exit handler never called/.test(detail)) return new PackInstallError(kind, detail);
+  try {
+    for (const name of readdirSync(logsDir)) {
+      const code = /failed with (ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH)\b/.exec(readFileSync(path.join(logsDir, name), "utf8"))?.[1];
+      if (code) return new PackInstallError("network", `npm's log: ${code}. ${detail}`);
+    }
+  } catch {
+    /* no log to read: the cause stays unknown */
+  }
+  return new PackInstallError(kind, detail);
+}
+
+/**
  * BOS-5077: watches a pack that wasn't ready at runner start; calls `onReady` once when it becomes ready, then stops.
  * The launcher's background retry installs a failed pack into the shared volume without restarting the runner, and
  * this lets the running runner pick it up for the next Claude run. Returns a stop function (tests drive the timer).

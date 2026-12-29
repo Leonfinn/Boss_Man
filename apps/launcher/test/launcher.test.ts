@@ -472,6 +472,40 @@ describe("the runner launcher (R55)", () => {
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
   });
 
+  it("BOS-5077: on a compose install (only companies/ writable) a failure is shown, retried and then marked installed", async () => {
+    const cfg = config();
+    mkdirSync(path.join(cfg.dataRoot, "companies"));
+    chmodSync(cfg.dataRoot, 0o500);
+    try {
+      const fake = fakeDocker();
+      fake.fail.pack = true;
+      const api = launcher(cfg, fake.docker);
+      await api.put("app-co", TOKEN);
+      const faultOf = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+      expect(faultOf()).toMatchObject({ reason: "the install stopped with an error", attempt: 1 });
+      expect(readPackRetryState(cfg.dataRoot)).toMatchObject({ attempt: 1 });
+      expect((await api.list())[0]).not.toHaveProperty("packInstalled");
+      // A restarted launcher carries on from the saved state.
+      const restarted = launcher(cfg, fake.docker);
+      fake.fail.pack = false;
+      expect(await restarted.retryPackInstalls(Date.parse(faultOf()!.nextTryAt!) + 1)).toBe(true);
+      expect(faultOf()).toBeNull();
+      expect(readPackRetryState(cfg.dataRoot)).toBeNull();
+      expect((await restarted.list())[0]).toMatchObject({ packInstalled: true });
+    } finally {
+      chmodSync(cfg.dataRoot, 0o700);
+    }
+  });
+
+  it("BOS-5077: when the retry state can't be saved, the failure reason is still saved", async () => {
+    const cfg = config();
+    mkdirSync(path.join(cfg.dataRoot, "companies/.claude-pack-retry.json"), { recursive: true });
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    await launcher(cfg, fake.docker).put("app-co", TOKEN);
+    expect(readPackFault(path.join(cfg.dataRoot, "companies/app-co"))).toMatchObject({ attempt: 1 });
+  });
+
   it("BOS-5077: a failed Claude Code install is retried by itself with a gap, cleared on success, without recreating the runner", async () => {
     const cfg = config();
     const fake = fakeDocker();

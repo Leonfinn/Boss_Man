@@ -6,11 +6,12 @@
 // there afterwards, non-zero otherwise, so the launcher knows whether to mount the volume read-only.
 // Idempotent: a ready folder is left alone, and an update installs beside the old one.
 import "./sigusr1.js";
-import { copyFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { PackInstallError, PACK_ROOT, PACK_SOURCE, PINNED_CLAUDE_CODE, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, installPack, packFaultLine, sourceLockHash, type Exec } from "./claude-pack.js";
+import { PackInstallError, PACK_ROOT, PACK_SOURCE, PINNED_CLAUDE_CODE, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, installPack, npmCiError, packFaultLine,sourceLockHash, type Exec } from "./claude-pack.js";
 import { runCanary } from "./canary.js";
 
 const run = promisify(execFile);
@@ -34,10 +35,11 @@ function copySource(dir: string) {
 
 /** `npm ci` in the folder: every package's bytes must match the lockfile's integrity hash. */
 async function npmCi(dir: string) {
+  const logs = mkdtempSync(path.join(tmpdir(), "npm-logs-"));
   try {
-    await run("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], { cwd: dir, timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 });
+    await run("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund", `--logs-dir=${logs}`], { cwd: dir, timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 });
   } catch (err) {
-    throw new PackInstallError(classifyInstallError(err, "npm"), detailOf(err));
+    throw npmCiError(err, logs, detailOf(err));
   }
 }
 
