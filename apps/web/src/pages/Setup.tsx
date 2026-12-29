@@ -722,7 +722,7 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
   );
 }
 
-function TicketStep({ company }: { company: Company }) {
+function TicketStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
   // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
@@ -744,6 +744,7 @@ function TicketStep({ company }: { company: Company }) {
       setForm({ title: "", body: "", toCeo: false });
       clearDraft(bodyKey);
       setNote({ ok: true, text: "Added.", taskId: t.id });
+      onChanged();
     } catch (err) {
       setNote({ ok: false, text: (err as Error).message });
     }
@@ -846,7 +847,7 @@ export function SetupChecklist({ companyId, go, folded = false }: { companyId: s
   );
 }
 
-export function Setup({ companies, go, onChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void }) {
+export function Setup({ companies, go, onChanged, onSetupChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void; /** BOS-4987: the sidebar's setup count reloads when a step is saved. */ onSetupChanged?: () => void }) {
   const progress = usePoll((signal) => api<Progress>("/api/setup-progress", { signal }), 0x7fffffff, "setup-progress-page");
   const [step, setStep] = useState<number | null>(null);
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -886,7 +887,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const CODE_ONLY = ["git", "checks"];
   const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
-  const refresh = () => (list.reload(), onChanged());
+  const refresh = () => (list.reload(), onChanged(), onSetupChanged?.());
   const save = (patch: Partial<Progress>) => void api("/api/setup-progress", { method: "PUT", body: patch }).catch(() => {});
   const move = (to: number) => {
     setStep(to);
@@ -938,6 +939,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
               setCompanyId(id);
               save({ companyId: id, step: 0 });
               onChanged();
+              onSetupChanged?.();
               list.reload();
             }}
           />
@@ -948,7 +950,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
         {step === 4 && company && <GitStep company={company} onChanged={refresh} />}
         {step === 5 && company && <ChecksStep company={company} onChanged={refresh} />}
         {step === 6 && company && <FundingStep company={company} onChanged={refresh} goTo={move} saved={connected} />}
-        {step === 7 && company && <TicketStep company={company} />}
+        {step === 7 && company && <TicketStep company={company} onChanged={refresh} />}
         {step === 8 && company && <BeforeStep items={list.data ?? []} onFix={(id) => move(STEPS.findIndex((x) => x.id === id))} />}
         <div className="setup-nav">
           {step > 0 && (
