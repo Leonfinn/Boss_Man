@@ -793,7 +793,7 @@ If you run the phone notifications or public portal add-on, stop it first: run t
 
 If the first or second command prints a name, remove that container with `docker rm -f -v` followed by the name. Then repeat steps 3 to 5, which also remove leftover volumes and networks. If Docker says a volume or network is still in use, `docker ps -a` lists every container, so you can find the one using it. Stop it if it is an add-on; remove it only if it belongs to this install.
 
-Confirmed on an x86 Linux machine with Docker on 29 December 2026 (0.1.0-beta.8 with a company runner and network guard, and 0.1.0-beta.7 whose backup container had no install label; not yet confirmed on arm64, Proxmox or TrueNAS, or with add-ons running). The release install test runs these same steps after each real install (scripts/install-images.test.sh).
+Confirmed on an x86 Debian machine on 29 December 2026: these steps removed everything from a new install of 0.1.0-beta.7 and a new install of 0.1.0-beta.8. Not yet confirmed: any other kind of machine, including arm64 ones such as a Raspberry Pi; an install that has since been updated; stopping an add-on first; and removing unlabelled runners or guards by hand (step 2). The release install test runs these same steps after each real install (scripts/install-images.test.sh).
 
 ## What the install changes on your machine
 
