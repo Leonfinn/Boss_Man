@@ -1413,7 +1413,7 @@ function NotCovered({ s }: { s: FundingStatus }) {
       ))}
       {!c.canChoose && (
         <span className="muted share-uncovered-first">
-          {plan} can't be chosen for {c.name} yet. First open <a href={`#/settings/${c.companyId}/secrets`}>{c.name}'s variables</a>. If CLAUDE_CODE_OAUTH_TOKEN is listed, press <strong>Remove</strong> beside it. Then under <strong>Add</strong> choose <strong>Claude setup-token</strong>, under <strong>Value</strong> choose the saved login this plan uses, choose who gets it and press <strong>Save</strong>.
+          {plan} can't be chosen for {c.name} yet. To allow it, give {c.name} the login {plan} uses. {c.name}'s agents then use {plan} in place of the Claude login they have now. Open <a href={`#/settings/${c.companyId}/secrets`}>{c.name}'s variables</a>. If CLAUDE_CODE_OAUTH_TOKEN is listed, press <strong>Remove</strong> beside it. Under <strong>Add</strong> choose <strong>Claude setup-token</strong>, under <strong>Value</strong> choose the saved login {plan} uses, choose <strong>Every agent in this company</strong>, then press <strong>Save</strong>.
         </span>
       )}
     </li>

@@ -251,7 +251,10 @@ describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677,
         "/api/companies/c2/agents": [ada],
         "/api/companies/c2/funding-sources": [source],
         "/api/funding-sources/f1/status": { ...status, outside: [{ companyId: "c2", name: "Acme", canChoose: true, agents: [{ id: "x1", name: "Ada" }] }] },
-        "/api/agents/x1/history": [{ c: { id: "h1", field: "funding_linked", before: null, after: "f1", createdAt: iso(-1), undoneAt: null }, by: null }],
+        "/api/agents/x1/history": [
+          { c: { id: "h2", field: "funding_linked", before: "f1", after: null, createdAt: iso(-1), undoneAt: null }, by: null },
+          { c: { id: "h1", field: "funding_linked", before: null, after: "f1", createdAt: iso(-2), undoneAt: null }, by: null },
+        ],
         "/api/agent-templates": { templates: [] },
       });
       await page.goto(`${base}#settings/c1/funding`, { waitUntil: "networkidle" });
@@ -263,9 +266,13 @@ describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677,
       expect(await panel.locator("#funding-x1").innerText()).toBe("Claude Max");
       await panel.getByRole("button", { name: "Save", exact: true }).waitFor();
       expect(await panel.getByRole("button", { name: "Save", exact: true }).isEnabled()).toBe(true);
-      const history = await panel.locator("ol.history").innerText();
-      expect(history).toContain("Paid from by Boss Man");
-      expect(history).toContain("none → Claude Max");
+      const [off, on] = await panel.locator("ol.history > li").allInnerTexts();
+      expect(on).toContain("Paid from by Boss Man");
+      expect(on).toContain("none → Claude Max");
+      expect(on).toContain("This agent's work already ran on this plan's login, so Boss Man chose the plan for it. Shares now count and hold its work.");
+      expect(off).toContain("Claude Max → none");
+      expect(off).toContain("Boss Man can no longer be sure this agent runs on this plan's login, so it took the plan off. Shares no longer count or hold its work. To put it back, choose the plan under Paid from and press Save.");
+      if (process.env.BOSSMAN_SCRATCH) await panel.locator("ol.history").screenshot({ path: path.join(process.env.BOSSMAN_SCRATCH, "history-4727.png") });
       // The address names Ada, so switching company has to leave it, or the page would stay on Acme.
       await page.locator(".switcher-button").click();
       await page.locator("#company-menu").getByRole("button", { name: /Boss Man Co/ }).click();

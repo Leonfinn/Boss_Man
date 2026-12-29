@@ -862,6 +862,17 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
                   </span>
                 )
               )}
+              {c.field === "funding_linked" && (
+                <div className="muted">
+                  {c.after ? (
+                    "This agent's work already ran on this plan's login, so Boss Man chose the plan for it. Shares now count and hold its work."
+                  ) : (
+                    <>
+                      Boss Man can no longer be sure this agent runs on this plan's login, so it took the plan off. Shares no longer count or hold its work. To put it back, choose the plan under <strong>Paid from</strong> and press <strong>Save</strong>.
+                    </>
+                  )}
+                </div>
+              )}
             </li>
           ))}
         </ol>

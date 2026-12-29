@@ -549,7 +549,9 @@ describe("agents the shares don't cover (BOS-4727)", () => {
   it("says what to do first when a company can't use the plan yet, with a link to that company's secrets", () => {
     block(status({ outside: [uncovered("a", "Acme", ["Ada"], false), uncovered("b", "Birch", ["Bo"])] }));
     const [acme, birch] = [...part()!.querySelectorAll("li")];
-    expect(acme!.textContent).toContain("Claude Max can't be chosen for Acme yet. First open Acme's variables.");
+    expect(acme!.textContent).toContain(
+      "Claude Max can't be chosen for Acme yet. To allow it, give Acme the login Claude Max uses. Acme's agents then use Claude Max in place of the Claude login they have now. Open Acme's variables. If CLAUDE_CODE_OAUTH_TOKEN is listed, press Remove beside it. Under Add choose Claude setup-token, under Value choose the saved login Claude Max uses, choose Every agent in this company, then press Save.",
+    );
     expect(birch!.textContent).toBe("Birch: Bo");
     expect(screen.getByRole("link", { name: "Acme's variables" }).getAttribute("href")).toBe("#/settings/a/secrets");
   });
