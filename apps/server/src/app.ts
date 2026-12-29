@@ -1801,6 +1801,7 @@ export async function buildApp(opts: AppOptions) {
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
+    alert: (input) => alerts.raise(input),
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
@@ -1855,6 +1856,7 @@ export async function buildApp(opts: AppOptions) {
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
+    mergeRoom: (companyId, now, withinMs) => checks.mergeRoom(companyId, now, withinMs),
     endedMergePlaces: (companyId, ticketIds) => endedMergePlaces(db, companyId, ticketIds),
     serverHost: () => hostFacts.serverHost(),
     // BOS-1942: which machine holds how many of the check slots (the server, then each ready worker), so the page can say what the total is made of.

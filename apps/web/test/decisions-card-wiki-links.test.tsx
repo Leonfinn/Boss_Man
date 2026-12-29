@@ -43,9 +43,26 @@ describe("the shared linker: a page name and a ticket number (BOS-4167)", () => 
     expect(softened).toEqual([{ kind: "link", text: "Notes (unfinished", href: `#/wiki/${COMPANY}/reports/odd` }]);
   });
 
-  it("leaves an old card's plain '(page <slug>)' slug alone: no ticket link inside it", () => {
-    const text = `The report: "Where the 253 GB goes" (page engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes).`;
-    expect(linkPieces(text, ctx).filter((p) => p.kind === "link")).toHaveLength(0);
+  it("links an old card's plain '(page <slug>)' to its wiki page and never turns the slug's number into a ticket (BOS-4494)", () => {
+    const slug = "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
+    const text = `BOS-3455 "Where the 253 GB goes" is done. The report: "Where the 253 GB goes" (page ${slug}).`;
+    const links = linkPieces(text, ctx).filter((p) => p.kind === "link");
+    expect(links).toEqual([
+      { kind: "link", text: "BOS-3455", href: "#/tickets/t3455" },
+      { kind: "link", text: `(page ${slug})`, href: `#/wiki/${COMPANY}/${slug}` },
+    ]);
+  });
+
+  it("leaves ordinary prose that is not a legacy page address plain, and still links a standalone ticket", () => {
+    const none = (text: string) => linkPieces(text, ctx).filter((p) => p.kind === "link");
+    expect(none("See the notes (page 12) and (page two of three).")).toEqual([]);
+    expect(none("We discussed (page foo) yesterday.")).toEqual([]);
+    expect(none("The report: (page notes).")).toEqual([]);
+    expect(none("A path like (page Reports/My Page) is not a slug.")).toEqual([]);
+    expect(linkPieces("Done in BOS-3455, on (page engineering/bos-3455-x).", ctx).filter((p) => p.kind === "link")).toEqual([
+      { kind: "link", text: "BOS-3455", href: "#/tickets/t3455" },
+      { kind: "link", text: "(page engineering/bos-3455-x)", href: `#/wiki/${COMPANY}/engineering/bos-3455-x` },
+    ]);
   });
 
   it("a card shown as plain text reads the page title, not the Markdown address", () => {
@@ -138,10 +155,19 @@ describe("a decision card's renderer (BOS-4167)", () => {
     expect(screen.getByRole("link", { name: "engineering/architecture/plans" }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/engineering/architecture/plans`);
   });
 
-  it("an old card's plain '(page <slug>)' is still left plain: links are made at render, never guessed into a slug", () => {
-    show(decision({ about: [], question: "The report: (page engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)." }));
-    // No link is made from inside the old plain slug, and no ticket is linked to it either.
-    expect(screen.queryAllByRole("link", { name: /bos-3455/i })).toEqual([]);
+  it("an old card's plain '(page <slug>)' opens its wiki page in one click, with no ticket link from inside the slug (BOS-4494)", () => {
+    show(
+      decision({
+        about: [],
+        question: `BOS-3455 "Where the 253 GB goes" is done. The report: "Where the 253 GB goes" (page engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes).`,
+        refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB goes" } },
+      }),
+    );
+    const slug = "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
+    const page = screen.getByRole("link", { name: `(page ${slug})` });
+    expect(page.getAttribute("href")).toBe(`#/wiki/${COMPANY}/${slug}`);
+    // The one ticket link is the standalone BOS-3455 reference; none comes from inside the slug.
+    expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
   });
 });
 
@@ -201,6 +227,31 @@ describe("the Board's Your review card keeps the card's links (BOS-4167)", () =>
     expect(screen.getByText(/Waiting on your decision:/).closest("a")).toBeNull();
     expect(container.querySelectorAll("a a")).toHaveLength(0);
   });
+
+  it("an old report card's plain '(page <slug>)' opens its wiki page, with the standalone ticket still linked (BOS-4494)", () => {
+    const { container } = render(
+      <TicketCard
+        t={boardCard({
+          ownerQuestion: `BOS-3455 "Where the 253 GB goes" is done. The report: "Where the 253 GB goes" (page ${SLUG}).`,
+        })}
+        mine
+        merging={false}
+        who={undefined}
+        name="Boss Man"
+        prefix="BOS"
+        companyId={COMPANY}
+        tickets={[{ id: "t3455", number: 3455, prefix: "BOS" }]}
+        tiers={[]}
+        numberOf={() => null}
+        onRunNow={() => {}}
+      />,
+    );
+    const page = screen.getByRole("link", { name: `(page ${SLUG})` });
+    expect(page.getAttribute("href")).toBe(`#/wiki/${COMPANY}/${SLUG}`);
+    expect(page.closest("a")).toBe(page);
+    expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
+    expect(container.querySelectorAll("a a")).toHaveLength(0);
+  });
 });
 
 describe("the ticket page's open-card box keeps the card's links (BOS-4167)", () => {
@@ -218,6 +269,16 @@ describe("the ticket page's open-card box keeps the card's links (BOS-4167)", ()
         refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB goes" } },
       },
       { dependencyId: "d3", kind: "decision", id: "c3", title: `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`, state: "open", open: true, link: "#/decisions/c3" },
+      {
+        dependencyId: "d4",
+        kind: "decision",
+        id: "c4",
+        title: `BOS-3455 "Where the 253 GB goes" is done. The report: "Where the 253 GB goes" (page ${SLUG}).`,
+        state: "open",
+        open: true,
+        link: "#/decisions/c4",
+        refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB goes" } },
+      },
     ];
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ waitsOn, blocks: [] }), { status: 200 })));
     const { container } = render(<TicketOpenCards ticketId="t4167" companyId={COMPANY} prefix="BOS" />);
@@ -225,9 +286,10 @@ describe("the ticket page's open-card box keeps the card's links (BOS-4167)", ()
     expect(pages.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`]);
     const titled = screen.getAllByRole("link", { name: "Where the 253 GB goes" });
     expect(titled.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`, `#/wiki/${COMPANY}/${SLUG}`]);
+    expect(screen.getByRole("link", { name: `(page ${SLUG})` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${SLUG}`);
     expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
-    // Standalone BOS-3455 links its own ticket, and no ticket link comes from inside the slug.
-    expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
+    // Standalone BOS-3455 links its own ticket (once on each report card), and no ticket link comes from inside a slug.
+    expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455", "#/tickets/t3455"]);
     expect(container.querySelectorAll("a a")).toHaveLength(0);
   });
 });
