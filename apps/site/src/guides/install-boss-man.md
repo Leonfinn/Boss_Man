@@ -5,7 +5,7 @@ description: Install Boss Man from ready-made Docker images. Pick your machine (
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
-time: {{install-time}}About 5 minutes of your own time once Docker is installed. The first page can take a few minutes to answer, which is normal. You need a 64-bit Linux machine and a web browser on the same network.
+time: About 5 minutes of your own time once Docker is installed. The first page can take a few minutes to answer, which is normal. You need a 64-bit Linux machine and a web browser on the same network.
 ---
 
 {{> install/known-fault}}

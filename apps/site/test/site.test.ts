@@ -419,7 +419,7 @@ describe("What's new page", () => {
     expect(html).toContain(`<h2 id="${first.toLowerCase().replace(/ /g, "-")}">${first}</h2>`);
     expect(html).toContain(`<meta name="description" content="Release notes for Boss Man, newest first: new features, fixes and changes to how it installs and updates.">`);
     expect(html).not.toContain("# What's new in Boss Man");
-    expect(html).not.toMatch(/release step|<!--/i);
+    expect(html).not.toMatch(/release step|<!--(?!\/?email_off-->)/i); // the page's own two markers (BOS-4990) are the only comments
     expect(html).toContain('href="/guides/updates-and-backups"');
   });
 

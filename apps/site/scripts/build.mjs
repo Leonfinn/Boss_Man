@@ -245,10 +245,10 @@ function document({ config, vars, siteUrl, umami, meta, content, wrapMain = true
 ${headTags(config, meta, siteUrl, umami)}
 </head>
 <body${meta.body ? ` class="${escapeHtml(meta.body)}"` : ""}>
-<a class="skip" href="#main">Skip to the content</a>
+${keepAddresses(`<a class="skip" href="#main">Skip to the content</a>
 ${header(config, vars, meta.nav)}
 ${body}
-${footer(vars)}
+${footer(vars)}`)}
 </body>
 </html>
 `;
@@ -547,12 +547,14 @@ ${ctx.feed ? `<p class="g-meta"><a href="/whats-new.xml">Follow by feed</a></p>\
 }
 
 /**
- * The install guide's "last tested" sentence and the measured time, from the newest release's install-result.json (written
+ * The install guide's "last tested" sentences with the measured time, from the newest release's install-result.json (written
  * by the Install test workflow, BOS-1488; scripts/publish-site.sh saves it next to the build). Only a pass reads as a pass:
  * a failed result says so, and no result (file missing or unreadable) says the install has not been measured, never a guess.
+ * The time comes from GitHub's machines, so the text says so: the same install took nearly 5 times as long on a Raspberry Pi 4
+ * on a home connection (BOS-4990).
  */
 export function installTestText(file) {
-  const none = { line: "Not yet tested on a fresh machine: the install test runs on each release and its result will show here.", time: "" };
+  const none = "Not yet tested on a fresh machine: the install test runs on each release and its result will show here.";
   let r;
   try {
     r = file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
@@ -563,17 +565,22 @@ export function installTestText(file) {
   if (!d || !/^[0-9A-Za-z.+-]{1,40}$/.test(String(r.version ?? ""))) return none;
   const date = `${+d[3]} ${MONTHS[+d[2] - 1]} ${d[1]}`;
   if (r.result === "fail") {
-    return { line: `The install test of release ${r.version} failed on ${date}, so that release may not install. Its last result is on the releases page of the repository.`, time: "" };
+    return `The install test of release ${r.version} failed on ${date}, so that release may not install. Its last result is on the releases page of the repository.`;
   }
   const minutes = Number(r.minutes);
   if (r.result !== "pass" || !Number.isFinite(minutes) || minutes <= 0) return none;
   const n = Math.max(1, Math.round(minutes));
   const plural = n === 1 ? "minute" : "minutes";
-  return {
-    line: `Last tested on ${date} with ${r.version}, took ${n} ${plural}. The test installs from the ready-made images on a clean x86 and a clean arm64 machine, from the first command to the server answering.`,
-    time: `Measured at about ${n} ${plural} on a clean machine, from the ready-made images. `,
-  };
+  return `Last tested on ${date} with ${r.version}: the install took about ${n} ${plural}, from the first command to the server answering. That was measured on two fresh cloud machines at GitHub, one x86 and one arm64, with Docker already installed. On a small machine such as a Raspberry Pi, or on a slower internet connection, allow several times longer.`;
 }
+
+/**
+ * Cloudflare, which serves the site, replaces every text shaped like an email address with "[email protected]" and a script
+ * that puts it back, so without scripts `ssh alex@192.168.1.20` could not be read (BOS-4990). These two comments are its
+ * documented way to leave text alone. They go around the whole page, never inside a command, because every address on the
+ * site is a made-up example: a real one added later would be readable by address collectors.
+ */
+const keepAddresses = (html) => `<!--email_off-->\n${html}\n<!--/email_off-->`;
 
 export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), factsFile = path.join(root, "..", "..", "docs", "promo", "facts.json"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID, releasedVersions = process.env.RELEASED_VERSIONS ?? "" } = {}) {
   const umami = checkUmami(umamiScriptUrl, umamiWebsiteId);
@@ -622,8 +629,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
   const guides = readGuides(path.join(srcDir, "guides"));
   const tested = installTestText(installResultFile);
   for (const g of guides) {
-    g.source = g.source.replaceAll("{{install-test}}", tested.line);
-    g.meta.time = g.meta.time?.replaceAll("{{install-time}}", tested.time);
+    g.source = g.source.replaceAll("{{install-test}}", tested);
     if (!g.meta.path) g.meta.path = `/guides/${g.slug}`;
     g.meta.nav = "guides";
   }
