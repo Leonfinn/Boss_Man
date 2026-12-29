@@ -33,6 +33,30 @@ export const PROVIDER_LABELS: Record<FundingProvider, string> = {
 };
 export const providerLabel = (value: string) => PROVIDER_LABELS[value as FundingProvider] ?? value;
 
+/** Plain words for a funding source's kind (BOS-3590): how the account charges, never a raw enum value like "api_payg". */
+export function fundingKindLabel(kind: string): string {
+  switch (kind) {
+    case "subscription":
+      return "Fixed monthly plan";
+    case "api_payg":
+      return "Pay as you go";
+    case "api_credit":
+      return "Monthly credit (pay as you go)";
+    case "usage_credits":
+      return "Usage credits (pay as you go)";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
+
+/** How the chosen account charges, in plain words for the form and the agent's row (BOS-3590). */
+export const fundingChargeText = (kind: string | null | undefined): string | null =>
+  !kind ? null : kind === "subscription" ? "Fixed monthly plan (nothing extra per run)." : "Pay as you go (each run is charged to this account).";
+
+/** The same beside the account's name on an agent's row: "Claude Max · fixed monthly plan (nothing extra per run)". */
+export const fundingChargeBeside = (kind: string | null | undefined): string | null =>
+  !kind ? null : kind === "subscription" ? "fixed monthly plan (nothing extra per run)" : "pay as you go (each run is charged to this account)";
+
 /**
  * The daily readback (BOS-3545, generalising BOS-3392): what outside figure Boss Man compares each provider's use with once a
  * day. Every provider has a mark, so a new provider fails the typecheck (and `funding-readback.test.ts`) until someone says
@@ -294,7 +318,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     model: null,
     valueStarts: "sk-ant-oat01-",
     steps: null,
-    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
+    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "28 December 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
     signIn: null,
     guide: "connect-a-claude-account",
   },

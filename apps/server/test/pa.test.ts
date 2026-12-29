@@ -115,6 +115,21 @@ describe("the CEO's PA (R87)", () => {
     expect(row?.why).toContain("Why: It is the cheaper of the two.");
   });
 
+  it("its decisions list says when a card may be out of date and what changed, marked untrusted (BOS-5038)", async () => {
+    const c = await setup();
+    const card = { companyId: c.company.id, kind: "question" as const, options: ["Yes", "No"], recommendedOption: "Yes", tier: "owner" as const };
+    const [changed, same] = await c.db
+      .insert(decisions)
+      .values([{ ...card, question: "Should the footer be blue?", staleReason: '"Fix the footer" is now in review.', staleAt: new Date() }, { ...card, question: "Should the header be blue?" }])
+      .returning();
+    const { client } = await c.ask("What decisions are waiting?");
+    const rows = JSON.parse(textOf(await client.callTool({ name: "decisions", arguments: { action: "list" } }))) as Array<{ id: string; mayBeOutOfDate?: string }>;
+    const mark = rows.find((r) => r.id === changed!.id)?.mayBeOutOfDate;
+    expect(mark).toContain('<untrusted source="decision card facts">');
+    expect(mark).toContain('"Fix the footer" is now in review.');
+    expect(rows.find((r) => r.id === same!.id)).not.toHaveProperty("mayBeOutOfDate");
+  });
+
   it("posts a reply that cites what it read, with a label", async () => {
     const c = await setup();
     const id = await c.ticket("Add checkout");

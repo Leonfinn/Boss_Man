@@ -45,6 +45,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
+import { markSystemTicket } from "./system-tickets.js";
 
 export { WorkError };
 
@@ -103,6 +104,8 @@ type TicketPatch = {
   projectId?: string;
   /** The agent that created it, so a repeated call after a resume returns the same task. */
   createdByAgentId?: string | null;
+  /** BOS-4987: Boss Man opened it by itself (brief upkeep, a scanner, CI), not the owner or an agent. Create only. */
+  createdBySystem?: boolean;
   /** Start in plan mode until a plan is approved (R40). */
   planFirst?: boolean;
   /** Acceptance criteria: 1 to 10 non-empty ones; empty means none. A plain string is checked before merge, `{ text, after: "merge" }` after it. */
@@ -215,6 +218,8 @@ export function editConflicts(t: typeof tickets.$inferSelect, patch: TicketPatch
 
 export type WorkHooks = {
   onAssigned?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
+  /** BOS-3890: the last open "waits on" link came off a ticket that was waiting, so it may be free to start. */
+  onUnlinked?: (ticketId: string) => Promise<unknown>;
   onDone?: (ticket: typeof tickets.$inferSelect, opts?: { deferDependents?: boolean }) => Promise<unknown>;
   /** A move into review that asks for a round (the owner's): request the reviews and wake the reviewers. */
   onReview?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
@@ -733,7 +738,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       };
     },
 
-    async createTicket(projectId: string, input: TicketPatch & { title: string }) {
+    /** `holdAssignWake`: the caller adds the waits-on links next, then calls `assigned`, so the wake sees them (BOS-3890). */
+    async createTicket(projectId: string, input: TicketPatch & { title: string }, opts: { holdAssignWake?: boolean } = {}) {
       const p = await project(projectId);
       if (p.archivedAt) throw new WorkError(409, `${p.name} is archived. Unarchive it on the Projects page to add tasks to it.`);
       if (input.assigneeAgentId) await assertAgentInCompany(input.assigneeAgentId, p.companyId);
@@ -785,6 +791,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           createdByAgentId: input.createdByAgentId ?? null,
         })
         .returning();
+      if (input.createdBySystem) await markSystemTicket(db, p.companyId, t!.id);
       if (t!.fixesLive && t!.systemState !== "done") {
         // work.createTicket is called by owner routes (or managers via admin tools); mark trusted for queue priority.
         await setLiveFixTrusted(db, t!.id, input.createdByAgentId ? "manager" : "owner", now());
@@ -795,8 +802,19 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
       if (featureId) await hooks.onFeature?.(featureId);
-      if (t!.assigneeAgentId && t!.systemState !== "done") await hooks.onAssigned?.(t!);
+      if (t!.assigneeAgentId && t!.systemState !== "done" && !opts.holdAssignWake) await hooks.onAssigned?.(t!);
       return t!;
+    },
+
+    /** The assignment wake that `holdAssignWake` held back, judged on the ticket as it is now. */
+    async assigned(ticketId: string) {
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      if (t?.assigneeAgentId && t.systemState !== "done") await hooks.onAssigned?.(t);
+    },
+
+    /** Call after taking links off a ticket that had an open one (BOS-3890). */
+    async releaseUnlinked(ticketId: string) {
+      await hooks.onUnlinked?.(ticketId);
     },
 
     /** The parent waits on its new sub-task; the existing unblocked note hands it back when the sub-task is done. */
@@ -940,7 +958,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return true;
     },
 
-    async updateTicket(ticketId: string, patch: TicketPatch, doneOpts?: { deferDependents?: boolean }) {
+    async updateTicket(ticketId: string, patch: TicketPatch, opts: { holdAssignWake?: boolean; deferDependents?: boolean } = {}) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       const expected = patch.expectedVersion;
@@ -1057,7 +1075,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         columnId: patch.columnId,
         projectId: dest?.id,
         fields: { ...fields, ...(patch.stateNote ? { stateNoteAt: at, stateNoteStaleAt: null } : {}) },
-        hooks: doneOpts ? { ...hooks, onDone: (u) => hooks.onDone?.(u, doneOpts) } : hooks,
+        hooks: opts.deferDependents ? { ...hooks, onDone: (u) => hooks.onDone?.(u, { deferDependents: true }) } : hooks,
         now: at,
       });
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
@@ -1081,7 +1099,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       }
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
-        if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
+        // BOS-3890: taking this sub-task's wait off a parent can leave unstarted work with nothing to wait on.
+        const dropWait = async (parentId: string) => {
+          const wasWaiting = (await openBlockers(db, parentId)).length > 0;
+          const gone = await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, parentId), eq(ticketDependencies.blockerTicketId, t.id))).returning({ id: ticketDependencies.id });
+          return wasWaiting && gone.length > 0;
+        };
+        if (t.parentTicketId && (await dropWait(t.parentTicketId))) await this.releaseUnlinked(t.parentTicketId);
         if (parent && updated!.systemState !== "done") {
           // BOS-4565: reparenting a check ticket under its own unmerged build must not block the build before merge;
           // replace any build -> check wait with check -> build (until merged). Only for a build that will get a merge
@@ -1111,7 +1135,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "monitor", summary: "Cleared the scheduled check: the ticket was reassigned", at: now() });
         }
       }
-      if (updated!.assigneeAgentId && updated!.assigneeAgentId !== t.assigneeAgentId && updated!.systemState !== "done") await hooks.onAssigned?.(updated!);
+      if (updated!.assigneeAgentId && updated!.assigneeAgentId !== t.assigneeAgentId && updated!.systemState !== "done" && !opts.holdAssignWake) await hooks.onAssigned?.(updated!);
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "reorganised", agentId: patch.byAgentId ?? undefined, summary: `${patch.byAgentId ? ((await db.select({ name: agents.name }).from(agents).where(eq(agents.id, patch.byAgentId)))[0]?.name ?? "An agent") : "The owner"} changed the owner's setup steps`, at: now() });
       return updated;

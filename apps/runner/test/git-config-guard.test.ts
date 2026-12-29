@@ -602,4 +602,30 @@ describe("the guard's section fallback (BOS-797)", () => {
     expect(log.join("\n")).toContain("won't remove its whole [core] section");
     expect(agent(x.r, "rev-parse", "--show-object-format")).toBe("sha256");
   });
+
+  // BOS-5044: `git config --file <target> --no-includes --list` still discovers any ambient git repo from cwd and
+  // reads its config (following `includeIf`) via `check_pager_config` / `read_early_config` unless `--no-pager` and a
+  // non-repo cwd are used. On CI, `actions/checkout@v7` adds `includeIf.gitdir:<workspace>/.git.path` pointing into
+  // `$RUNNER_TEMP`, which hits Landlock EACCES inside the fenced clean-up child and caused `.git/config` to be deleted.
+  it("ignores an ambient repo in process.cwd() whose config has an includeIf to a broken or unreadable file (BOS-5044)", async () => {
+    const ambient = tmp("bm5044-ambient-");
+    agent(ambient, "init", "-q", "-b", "main");
+    const brokenInc = path.join(tmp("bm5044-inc-"), "git-credentials.config");
+    writeFileSync(brokenInc, "[[[ not valid git config\n");
+    agent(ambient, "config", `includeIf.gitdir:${path.join(ambient, ".git")}.path`, brokenInc);
+
+    const target = tmp("bm5044-target-");
+    agent(target, "init", "-q", "-b", "main");
+    agent(target, "remote", "add", "origin", "https://example.com/repo.git");
+    const targetConfig = path.join(target, ".git", "config");
+
+    const prevCwd = process.cwd();
+    process.chdir(ambient);
+    try {
+      await new GitConfigGuard({ PATH: process.env.PATH }, () => undefined).check(targetConfig);
+    } finally {
+      process.chdir(prevCwd);
+    }
+    expect(agent(target, "remote", "-v")).toContain("https://example.com/repo.git");
+  });
 });

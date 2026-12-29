@@ -393,7 +393,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     try {
       const prep = await ctx.prepare();
       if (prep.status === "conflicts") {
-        text = `Your branch doesn't merge cleanly with main (${prep.files.join(", ") || "conflicts"}), so GitHub's CI can't be run on it. Merge origin/main into your branch, fix the clash, commit, and ask again.`;
+        text = `Your branch doesn't merge cleanly with main (${prep.files.join(", ") || "conflicts"}), so GitHub's CI can't be run on it.${prep.why ? ` The gate can't renumber the migration itself: ${prep.why}.` : ""} Merge origin/main into your branch, fix the clash, commit, and ask again.`;
       } else if (prep.status !== "prepared") {
         text = `GitHub's CI could not be run: the merge with main answered "${prep.status}". Commit everything, then ask again.`;
       } else {
