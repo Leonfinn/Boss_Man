@@ -374,8 +374,8 @@ export class Workspaces {
   /**
    * BOS-4472: makes the kept scratch of a run that has no checkout (a ticket in a project with no repo, or a run with
    * no ticket, named by its agent's id) and marks it. A repo ticket's scratch goes a few hours after its checkout is
-   * released; this one has no checkout to release, so the mark keeps it to the week after its last write, which this
-   * also resets: a run starting in it keeps it alive. Returns the folder.
+   * released; this one has no checkout to release, so the mark keeps it until the server releases its finished ticket,
+   * or else to the week after its last write, which this also resets: a run starting in it keeps it alive. Returns the folder.
    */
   openNoCheckoutScratch(id: string): string {
     if (!UUID.test(id)) throw new Error("the scratch name isn't an id");

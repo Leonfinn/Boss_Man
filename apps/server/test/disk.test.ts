@@ -190,6 +190,15 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(kept()).toEqual([false, true, true, true]);
   });
 
+  it("leaves a finished no-code ticket's folder to the week rule when releaseMerged is off", async () => {
+    const c = (ctx = await setup({ releaseMerged: false }));
+    const done = await c.ticket("Done");
+    await c.db.update(tickets).set({ systemState: "done", lastActivityAt: new Date("2026-10-16T09:00:00Z") }).where(eq(tickets.id, done.id));
+    c.advance(7 * 3_600_000);
+    await c.hourly({ usedBytes: 0, tickets: [], repos: [], removed: [], scratch: [{ ticketId: done.id, bytes: 1000, noCheckout: true }] });
+    expect(c.sent).toEqual([]);
+  });
+
   // BOS-4774: markers already written, acted on by the runner's real release and clean-up.
   it("drops a done ticket's keep marker so its folder goes after 6 quiet hours, keeping watching and open tickets' folders", async () => {
     const c = (ctx = await setup());
@@ -302,7 +311,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const alerts = await c.db.select().from(decisions).where(eq(decisions.kind, "question"));
     expect(alerts).toHaveLength(1);
     expect(alerts[0]!.question).toBe(
-      `App Co's workspaces use 10.5 GB, over its 10.0 GB disk cap. The biggest ticket workspaces are "Video pipeline" (9.0 GB), "Typo fix" (0.5 GB). This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current 10.0 GB; it takes effect at the next hourly clean-up. Otherwise, finish or cancel tickets; the working files of tickets done more than 7 days ago, and of tickets whose work has merged and gone quiet, are removed automatically.`,
+      `App Co's workspaces use 10.5 GB, over its 10.0 GB disk cap. The biggest ticket workspaces are "Video pipeline" (9.0 GB), "Typo fix" (0.5 GB). This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current 10.0 GB; it takes effect at the next hourly clean-up. Otherwise, finish or cancel tickets: their working files are then cleared automatically, usually within a day and sometimes after about a week.`,
     );
 
     c.advance(DAY);
@@ -455,6 +464,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(cards[0]!.question).toContain("take 30.0 GB, and should stay under 30.0 GB");
     expect(cards[0]!.question).toContain('"OpenCode soak" (23.0 GB) and "Long proof run" (7.0 GB)');
     expect(cards[0]!.question).not.toContain("Small job");
+    expect(cards[0]!.question).toContain("A finished or cancelled ticket's files are cleared automatically, usually within a day, and any ticket's kept files are cleared after a week without a change. To free space sooner, finish or cancel tickets.");
     // Once a day at most.
     await c.report([{ ticketId: soak.id, bytes: 100 }], 0, { freeBytes: 0, totalBytes: 0 }, undefined, undefined, undefined, scratch);
     expect(await scratchCards()).toHaveLength(1);

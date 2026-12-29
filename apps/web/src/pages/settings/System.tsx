@@ -48,7 +48,7 @@ export function WorkspaceDisk({ company, onChanged }: { company: Company; onChan
   return (
     <Section id="workspace-disk-h" title="Workspace disk">
       <p className="muted" style={{ fontSize: 14 }}>
-        Each ticket keeps its working files on the runner's disk until it has been done for a while. When the company's workspaces grow past this amount, Boss Man tells you once a day with the biggest ones named. It is a warning only: it never stops runs or refuses new workspaces. The working files of tickets done more than 7 days ago are cleared automatically.
+        Each ticket keeps its working files on the runner's disk while it is being worked on. Once it is finished or cancelled, they are cleared automatically, usually within a day and sometimes after about a week. When the company's workspaces grow past the amount below, Boss Man tells you once a day and names the biggest ones. It is a warning only: it never stops runs or refuses new workspaces.
       </p>
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
         <label htmlFor="disk-cap">
