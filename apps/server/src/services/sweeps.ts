@@ -19,7 +19,7 @@ import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, decisions, engagementMessages, engagements, keyResults, milestones, notifications, objectives, reviewHolds, reviewHoldWaits, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../db/schema.js";
-import { CANCEL_RUN, ceoFirstMergeNote, CHASE, DROP, KEEP_WAITING, LEAVE_IT, raiseMergeStuck, REASSIGN, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
+import { CANCEL_RUN, ceoFirstMergeNote, CHASE, DROP, KEEP_WAITING, LEAVE_IT, raiseMergeStuck, REASSIGN, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, TAKE_REVIEW, unblockedNote, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import type { AlertInput, Ladder } from "./alert-ladder.js";
 import { accountUsedUp, heldWords } from "./account-used-up.js";
 import type { alertClearing } from "./alert-clearing.js";
@@ -1626,7 +1626,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const moved = await systemMoveTicket(db, { ticketId: r.id, from: ["blocked"], to: "ready", reason: "Boss Man: nothing holds it any more", now: t, stateNote: r.assigneeAgentId ? `Ready: nothing is holding it any more. Starts when ${name?.name ?? "its assignee"} has a free slot.` : "Ready: nothing is holding it any more. It has no assignee yet." });
       if (!moved) continue;
       released++;
-      if (moved.assigneeAgentId) await opts.wake({ agentId: moved.assigneeAgentId, ticketId: moved.id, reason: "unblocked" });
+      if (moved.assigneeAgentId)
+        await opts.wake({
+          agentId: moved.assigneeAgentId,
+          ticketId: moved.id,
+          reason: "unblocked",
+          note: await unblockedNote(db, moved.id, undefined, async () => (opts.branchHead ? opts.branchHead(moved.id).catch(() => null) : undefined)),
+        });
     }
     return released;
   }

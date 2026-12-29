@@ -49,22 +49,25 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
-  built.runners.connect(
-    reg.runnerId,
-    (c) => {
-      sent.push(c);
-      const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
-      if (c.type === "workspace.diff") ok({ ...DIFF, head: branchHead, commits: [{ sha: branchHead, subject: "Work" }] });
-      if (c.type === "workspace.head") ok({ head: branchHead });
-      if (c.type === "workspace.file") ok({ path: c.path, content: "#!/bin/sh\n", truncated: false });
-      if (c.type === "workspace.covers") ok({ covers: false, reason: "", newCommits: 0, handMerges: 0 });
-      if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
-      if (c.type === "workspace.merge") ok({ status: "merged", commit: "c".repeat(40) });
-      if (c.type === "workspace.migrations") ok({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
-      return true;
-    },
-    ["signoff-covers", "branch-head"],
-  );
+  const connectRunner = (target: typeof built) => {
+    target.runners.connect(
+      reg.runnerId,
+      (c) => {
+        sent.push(c);
+        const ok = (data: unknown) => queueMicrotask(() => target.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
+        if (c.type === "workspace.diff") ok({ ...DIFF, head: branchHead, commits: [{ sha: branchHead, subject: "Work" }] });
+        if (c.type === "workspace.head") ok({ head: branchHead });
+        if (c.type === "workspace.file") ok({ path: c.path, content: "#!/bin/sh\n", truncated: false });
+        if (c.type === "workspace.covers") ok({ covers: false, reason: "", newCommits: 0, handMerges: 0 });
+        if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
+        if (c.type === "workspace.merge") ok({ status: "merged", commit: "c".repeat(40) });
+        if (c.type === "workspace.migrations") ok({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
+        return true;
+      },
+      ["signoff-covers", "branch-head"],
+    );
+  };
+  connectRunner(built);
   const clients: Client[] = [];
   const mcp = async (agentId: string) => {
     const token = await issueRunToken(db, { companyId: company.id, agentId, runId: randomUUID() });
@@ -92,7 +95,7 @@ async function setup() {
     expect((await row(t.id)).systemState).toBe("in_progress");
     return t;
   };
-  return { ...built, db, close, req, mcp, worker, senior: senior!, runnerRow, sent, row, mkTicket, changesRequested, clients };
+  return { ...built, db, close, req, mcp, worker, senior: senior!, runnerRow, sent, row, mkTicket, changesRequested, clients, connectRunner };
 }
 beforeEach(async () => {
   T0 = Date.now();
@@ -144,7 +147,8 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     expect(woke[0]!.note ?? "").toContain("Escape the filter.");
     const declined = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
     expect(declined.map((r) => (r.detail as { why: string }).why)).toEqual(["open_change_requests"]);
-    expect(declined[0]!.summary).toContain("Escape the filter.");
+    expect(declined[0]!.summary).toContain("A reviewer asked for changes on head");
+    expect((declined[0]!.detail as { notes?: string }).notes).toContain("Escape the filter.");
     // A second pass does no runner work and sends no second wake.
     const sentBefore = c.sent.length;
     expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(false);
@@ -166,20 +170,50 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     expect(note).not.toContain("Escape the filter.");
   });
 
-  it("keeps a queued unblocked wake that carries a card answer when changes are requested", async () => {
+  it("joins a queued card-answer wake into the review wake, so one run opens with both the answer and the requested changes", async () => {
     const c = ctx!;
     const t = await c.changesRequested();
     await c.db.delete(wakes);
+    now = new Date(T0 + 12 * MIN);
     await c.scheduler.notify(c.worker.id, { ticketId: t.id, reason: "unblocked", note: 'What you were waiting on:\n- You asked "Which colour?"; the answer was: Blue' });
-    // A second changes request (same round review reopened) triggers the drop path.
+    // A second changes request (same round review reopened) triggers the drop/join path.
     const [req] = await c.db.select().from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "changes_requested")));
     await c.db.update(reviewRequests).set({ status: "pending" }).where(eq(reviewRequests.id, req!.id));
     await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+    now = new Date(T0 + 13 * MIN);
     await c.review.submit(t.id, { verdict: "changes_requested", summary: "Escape the filter.", reviewer: "Sam", reviewerAgentId: c.senior.id });
-    const kept = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
-    expect(kept).toHaveLength(1);
-    expect(kept[0]!.status).toBe("queued");
-    expect(kept[0]!.note).toContain("the answer was: Blue");
+    const dropped = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
+    expect(dropped.map((w) => w.status)).toEqual(["dropped"]);
+    now = new Date(T0 + 164 * MIN);
+    await c.scheduler.tick();
+    const starts = c.sent.filter((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start");
+    expect(starts).toHaveLength(1);
+    const [run] = await c.db.select().from(runs).where(eq(runs.id, starts[0]!.runId));
+    expect(run).toMatchObject({ agentId: c.worker.id, ticketId: t.id, origin: "review" });
+    const [wake] = await c.db.select().from(wakes).where(eq(wakes.runId, starts[0]!.runId));
+    expect(wake!.reason).toBe("review");
+    expect(wake!.note).toContain("Escape the filter.");
+    expect(wake!.note).toContain("the answer was: Blue");
+  });
+
+  it("still declines and wakes with the request after the app is rebuilt on the same database", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    await c.db.update(tickets).set({ systemState: "review", reviewHeldAt: now, stateNote: "Held before review: waits for BOS-1 to merge (same files)." }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+    await c.app.close();
+    const rebuilt = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => now });
+    c.connectRunner(rebuilt);
+    ctx = { ...c, ...rebuilt };
+    expect(await rebuilt.scheduler.releaseIfUnblocked(t.id)).toBe(true);
+    const after = await c.row(t.id);
+    expect(after.systemState).toBe("ready");
+    const woke = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
+    expect(woke).toHaveLength(1);
+    expect(woke[0]!.note ?? "").toContain("Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:");
+    expect(woke[0]!.note ?? "").toContain("Escape the filter.");
+    const declined = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
+    expect(declined.map((r) => (r.detail as { why: string }).why)).toEqual(["open_change_requests"]);
   });
 
   it("opens the release wake with the unanswered request so the author fixes or answers it, not the old 'do nothing' note", async () => {

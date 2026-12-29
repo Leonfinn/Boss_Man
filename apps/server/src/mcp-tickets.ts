@@ -1070,7 +1070,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (state === "review" && !sameState && (await hasUnansweredChangeRequests(db, ticketId))) {
         const head = await review.head(ticketId).catch(() => null);
         if (!head && noCodeChangeReason?.trim()) {
-          return fail("Could not read the branch's current commit, so noCodeChangeReason could not be recorded. Retry the move once the runner can report the head; nothing was changed.");
+          return fail(
+            withCriteria.noCode
+              ? "This ticket has no code branch, so noCodeChangeReason is not needed: move it to review again without it; nothing was changed."
+              : "Could not read the branch's current commit, so noCodeChangeReason could not be recorded. Retry the move once the runner can report the head; nothing was changed.",
+          );
         }
         if (head) {
           const open = await openChangeRequestsOnHead(db, ticketId, head);

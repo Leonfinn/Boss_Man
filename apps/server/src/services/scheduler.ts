@@ -3515,7 +3515,7 @@ export function schedulerService(
         const key = `unblocked-parked:${ticketId}:${newest?.at ? newest.at.toISOString() : "none"}`;
         const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, cur.companyId), eq(activity.kind, "watchdog"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
         if (told) return false;
-        const note = await unblockedNote(db, cur.id, undefined, await noteHead(cur.id));
+        const note = await unblockedNote(db, cur.id, undefined, () => noteHead(cur.id));
         await this.notify(cur.assigneeAgentId, {
           ticketId: cur.id,
           reason: "unblocked",
@@ -3566,7 +3566,7 @@ export function schedulerService(
       }
       const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: freedReason, now: now() });
       if (!t?.assigneeAgentId) return false;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, await noteHead(t.id, releaseHead)) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id, releaseHead)) });
       return true;
     },
 
@@ -3602,7 +3602,7 @@ export function schedulerService(
       // to end the hold and send the ticket to Ready with a wake whose note opens with that request; reviews stay shut.
       const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
       if (!t?.assigneeAgentId) return !!t;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, await noteHead(t.id, releaseHead)) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id, releaseHead)) });
       return true;
     },
 

@@ -96,23 +96,29 @@ function carriesAuthorAnswer(note: string | null): boolean {
 
 /**
  * Drops queued or deferred unblocked wakes for the author on this ticket that are stale release notes, so an old release
- * note cannot overtake a review request. Wakes carrying a card answer or the one-time "until done" question stay queued
- * (BOS-4580).
+ * note cannot overtake a review request. A wake carrying a card answer or the one-time "until done" question stays queued
+ * unless `carryAnswers` is set: then it is dropped too and its note returned, so the review wake can carry it (BOS-4580).
  */
-export async function dropQueuedUnblockedWakes(db: Db, agentId: string | null, ticketId: string): Promise<number> {
-  if (!agentId) return 0;
+export async function dropQueuedUnblockedWakes(
+  db: Db,
+  agentId: string | null,
+  ticketId: string,
+  opts: { carryAnswers?: boolean } = {},
+): Promise<{ dropped: number; carried: string[] }> {
+  if (!agentId) return { dropped: 0, carried: [] };
   const rows = await db
     .select({ id: wakes.id, note: wakes.note })
     .from(wakes)
     .where(and(eq(wakes.agentId, agentId), eq(wakes.ticketId, ticketId), eq(wakes.reason, "unblocked"), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)));
-  const drop = rows.filter((r) => !carriesAuthorAnswer(r.note)).map((r) => r.id);
-  if (!drop.length) return 0;
+  const answers = rows.filter((r) => carriesAuthorAnswer(r.note));
+  const drop = (opts.carryAnswers ? rows : rows.filter((r) => !carriesAuthorAnswer(r.note))).map((r) => r.id);
+  if (!drop.length) return { dropped: 0, carried: [] };
   const updated = await db
     .update(wakes)
-    .set({ status: "dropped", statusReason: "a reviewer asked for changes; the review wake says what to do" })
+    .set({ status: "dropped", statusReason: "the ticket was sent back for changes; the newer wake says what to do" })
     .where(inArray(wakes.id, drop))
     .returning({ id: wakes.id });
-  return updated.length;
+  return { dropped: updated.length, carried: opts.carryAnswers ? answers.flatMap((r) => (r.note ? [r.note] : [])) : [] };
 }
 
 /** The open requests as lines for a refusal or note. */

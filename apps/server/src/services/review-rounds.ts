@@ -384,9 +384,9 @@ export async function submit(
     // BOS-1958: keep the head this verdict was given on, so a later move to review can tell whether the code changed since.
     const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
-    // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note; drop it
-    // now that a reviewer has asked for changes, so the review wake is what starts the next run.
-    await dropQueuedUnblockedWakes(db, t.assigneeAgentId, t.id).catch(() => 0);
+    // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note; drop
+    // stale ones now. Wakes carrying a card answer wait for send-back, which carries the answer into the review wake.
+    await dropQueuedUnblockedWakes(db, t.assigneeAgentId, t.id).catch(() => ({ dropped: 0, carried: [] }));
   }
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
   await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
@@ -733,11 +733,13 @@ export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
   });
   // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note and
-  // could overtake this review wake. Drop it so the next run opens with the changes asked for.
-  await dropQueuedUnblockedWakes(db, t.assigneeAgentId, ticketId).catch(() => 0);
+  // could overtake this review wake. Drop it so the next run opens with the changes asked for; a card answer it was
+  // carrying is kept and joined into the review wake's note, uncut, so nothing the author was told is lost.
+  const carried = (await dropQueuedUnblockedWakes(db, t.assigneeAgentId, ticketId, { carryAnswers: true }).catch(() => ({ dropped: 0, carried: [] as string[] }))).carried;
   // BOS-4575: a card for this ticket (owner sign-off or "no agent can review") is stale the moment it leaves review.
   await supersedeSignoffs(db, ticketId, { by: "system", note: "The ticket went back to its assignee for changes.", at: new Date().toISOString() });
-  return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
+  const fullText = carried.length ? `${text}\n\n${carried.join("\n\n")}` : text;
+  return tellAgent({ ...t, systemState: "in_progress" }, fullText, "review", causedByRunId);
 }
 
 /**

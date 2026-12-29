@@ -144,10 +144,10 @@ describe("BOS-4580: a hold release does not reopen reviews over an unanswered re
     expect(rows).toHaveLength(1);
     expect(rows[0]!.summary).toContain("request for changes");
     expect(rows[0]!.summary).toContain(HEAD.slice(0, 8));
-    expect(rows[0]!.summary).toContain("Escape the filter.");
-    const detail = rows[0]!.detail as { why?: string; head?: string; requestIds?: string[] };
+    const detail = rows[0]!.detail as { why?: string; head?: string; requestIds?: string[]; notes?: string };
     expect(detail).toMatchObject({ why: "open_change_requests", head: HEAD });
     expect(detail.requestIds).toHaveLength(1);
+    expect(detail.notes).toContain("Escape the filter.");
   });
 
   it("still returns once the request was answered in words, overruled, or the head moved on", async () => {

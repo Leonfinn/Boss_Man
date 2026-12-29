@@ -1403,7 +1403,9 @@ async function latestMigrationRenamed(db: Db, ticketId: string): Promise<Array<{
  * decision's dependency row is already gone by then, so its question and answer come in as `answered`.
  * The question is cut, never the answer: the answer is what the agent has to act on (BOS-951).
  */
-export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }, currentHead?: string | null) {
+export type UnblockedHead = string | null | undefined | (() => Promise<string | null | undefined>);
+
+export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }, currentHead?: UnblockedHead) {
   const blockers = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
@@ -1411,7 +1413,7 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
     .where(eq(ticketDependencies.blockedTicketId, ticketId));
   // BOS-2291: a card the assignee did not raise is said so at the top, with who raised it and when they need to act.
-  const [own] = await db.select({ assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId));
+  const [own] = await db.select({ assignee: tickets.assigneeAgentId, noCode: tickets.noCode }).from(tickets).where(eq(tickets.id, ticketId));
   const raisers = [...blockers.flatMap((b) => (b.question ? [b.raisedBy ?? null] : [])), ...(answered ? [answered.raisedByAgentId ?? null] : [])];
   const others = [...new Set(raisers.filter((r) => r !== (own?.assignee ?? null) || r === null))];
   const names = others.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, others.filter((r): r is string => !!r))) : [];
@@ -1443,13 +1445,21 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   // BOS-4580: when a reviewer asked for changes and the request is still unanswered on the branch's current head, the wake
   // opens with it, so a release note cannot send the author to the same head again without mentioning what the reviewer
   // asked for. When the head cannot be read, say the request may still be open instead of claiming it is unanswered.
+  // The branch head is read only when there is an open request, so ordinary unblocked wakes do not wait for the runner.
   const allOpenChanges = await openChangeRequestsOnLatestRound(db, ticketId).catch(() => []);
-  const openChanges = typeof currentHead === "string" ? allOpenChanges.filter((r) => r.head === currentHead) : allOpenChanges;
+  let head: string | null | undefined;
+  if (typeof currentHead === "string") head = currentHead;
+  else if (typeof currentHead === "function") head = allOpenChanges.length ? await currentHead().catch(() => null) : undefined;
+  else head = currentHead ?? undefined;
+  const openChanges = typeof head === "string" ? allOpenChanges.filter((r) => r.head === head) : allOpenChanges;
   const wantedHeads = [...new Set(openChanges.flatMap((r) => (r.head ? [r.head.slice(0, 8)] : [])))];
+  const answerText = own?.noCode
+    ? "Answer them in words: when you move the ticket to review again, say in the summary why no code change is needed."
+    : "Fix them in the code and commit, or answer them in words: when moving to review with no code change needed, pass noCodeChangeReason saying why.";
   const changeText = openChanges.length
-    ? typeof currentHead === "string"
-      ? `Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:\n${openChangeRequestsNote(openChanges)}\nFix them in the code and commit, or answer them in words: when moving to review with no code change needed, pass noCodeChangeReason saying why.\n\n`
-      : `Before anything else, a reviewer asked for changes on this ticket${wantedHeads.length ? ` (on head ${wantedHeads.join(", ")})` : ""}. Boss Man could not read the branch head to check whether the code has changed since: if the branch still points at that head, the request may still be open:\n${openChangeRequestsNote(openChanges)}\nIf you have already committed a fix on a new head, carry on; otherwise fix them in the code and commit, or answer them in words: when moving to review with no code change needed, pass noCodeChangeReason saying why.\n\n`
+    ? typeof head === "string"
+      ? `Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:\n${openChangeRequestsNote(openChanges)}\n${answerText}\n\n`
+      : `Before anything else, a reviewer asked for changes on this ticket${wantedHeads.length ? ` (on head ${wantedHeads.join(", ")})` : ""}. Boss Man could not read the branch head to check whether the code has changed since: if the branch still points at that head, the request may still be open:\n${openChangeRequestsNote(openChanges)}\nIf you have already committed a fix on a new head, carry on; otherwise ${answerText.replace(/^./, (c) => c.toLowerCase())}\n\n`
     : "";
   if (!lines.length) return changeText ? changeText.trimEnd() : undefined;
   const foreign = blockers.some((b) => b.question && b.answer && byOther(b.raisedBy)) || (!!answered && byOther(answered.raisedByAgentId));
@@ -1688,7 +1698,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     // DR-061 Q2a: the same "held in Blocked" rule Blocked is accepted by (a date ahead, an open blocker, another open card, unreported after-merge checks, a go-live wait).
     if ((await blockedHolds(db, ticketId, { now: now() })).length) return null;
     const t = await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now(), stateNote: await releasedNote(db, ticketId, answered) });
-    if (wakeAssignee && t?.assigneeAgentId && wake) await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, await noteHead(t.id)) });
+    if (wakeAssignee && t?.assigneeAgentId && wake) await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id)) });
     return t ?? null;
   }
 
@@ -4229,7 +4239,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
         for (const t of releasedTickets) {
           if (t.assigneeAgentId && !(t.assigneeAgentId === d.raisedByAgentId && t.id === onTicketId)) {
-            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id) });
+            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id)) });
           }
         }
       }
@@ -5044,7 +5054,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       for (const t of unblocked) {
-        if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }, await noteHead(t.id)) });
+        if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }, () => noteHead(t.id)) });
       }
       // BOS-3000: a plan card (ExitPlanMode) answered after its run ended reached nobody, and it is no "question" card, so
       // nothing above woke anyone. The ticket's assignee is woken on that ticket, as the owner-answer wake the question cards get.

@@ -289,7 +289,7 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
       return declined(
         "open_change_requests",
         { head, requestIds, notes: openChangeRequestsNote(openChanges) },
-        `A reviewer asked for changes on head ${head.slice(0, 8)} and the request is unanswered:\n${openChangeRequestsNote(openChanges)}`,
+        `A reviewer asked for changes on head ${head.slice(0, 8)} and the request is unanswered.`,
       );
     }
     const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);
