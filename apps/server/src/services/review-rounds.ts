@@ -30,6 +30,7 @@ import { termsOnBranch } from "./branch-owner-terms.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 import { OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND } from "./overlap-return.js";
+import { needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./ticket-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
 
@@ -663,13 +664,15 @@ export async function overrule(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const row = rows.find((r) => r.kind === input.kind && r.status === "changes_requested");
   if (!row) throw new ReviewError(409, `There's no ${input.kind} review asking for changes on that ticket.`);
   if (!input.reason.trim()) throw new ReviewError(422, "Give the reason you're overruling it.");
+  // BOS-4900: overruling a changes-requested review cannot move an unapproved plan-first ticket back into review.
+  if (t.systemState !== "review" && needsPlanApproval(t, "review", { by: input.byAgentId })) throw new ReviewError(409, PLAN_APPROVAL_REFUSAL);
   const before = activeRows(rows);
   await decide(db, row.id, { status: "overruled", overruledByAgentId: input.byAgentId, overruleReason: input.reason.trim() });
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "review_overruled", summary: `The CEO overruled the ${input.kind} review's changes requested: ${input.reason.trim()}` });
   await reviveSkipped(db, rows);
   const after = await latestRows(db, ticketId);
   // Reviews that never ran now have to: the ticket goes back into review for them.
-  if (evaluate(after) === "waiting" && t.systemState !== "review") await deps.work.updateTicket(ticketId, { state: "review", overLimit: true });
+  if (evaluate(after) === "waiting" && t.systemState !== "review") await deps.work.updateTicket(ticketId, { state: "review", overLimit: true, byAgentId: input.byAgentId });
   return this.settle(t, { verdict: "approved", reviewer: "the CEO", reviewerAgentId: input.byAgentId, background: input.background, causedByRunId: input.causedByRunId, before });
 }
 

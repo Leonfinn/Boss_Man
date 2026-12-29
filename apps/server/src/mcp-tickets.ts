@@ -36,7 +36,7 @@ import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
 import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
-import { moveTicket } from "./services/ticket-moves.js";
+import { moveTicket, needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./services/ticket-moves.js";
 import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
@@ -173,13 +173,13 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
     },
     async ({ ticketId, risk, reason }) => {
       if (!(await isManager())) return fail(TOOL_AUDIENCE.set_ticket_risk!.refusal);
-      const [t] = await db.select({ risk: tickets.risk }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+      const [t] = await db.select({ risk: tickets.risk, planFirst: tickets.planFirst }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (t.risk && RISK_TIERS.indexOf(risk) < RISK_TIERS.indexOf(t.risk)) return fail(`Nothing changed: it is already rated ${t.risk}, and only the owner can lower a rating. Keep ${t.risk} or raise it.`);
       if (t.risk === risk) return text(`Ticket ${ticketId} is already rated ${risk}.`);
       try {
-        // updateTicket also sets planFirst for tasks that haven't started.
-        const u = await work.updateTicket(ticketId, { risk });
+        // updateTicket also sets planFirst for tasks that haven't started; BOS-4900 keeps planning on when it is already on.
+        const u = await work.updateTicket(ticketId, { risk, byAgentId: scope.agentId, ...(t.planFirst ? { planFirst: true } : {}) });
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
         await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId, kind: "risk", summary: `${me?.name ?? "An agent"} rated it ${risk}: ${reason.trim()}` });
         return text(`Ticket ${ticketId} is now rated ${risk} (version ${u.version}).`);
@@ -555,7 +555,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         try {
           const r = await review.markLive(ticketId, scope.companyId, { evidence: markLive, by: me.name });
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId, kind: "reorganised", summary: `${me.name} marked it live: ${reason}` });
-          return text(`Marked live. ${r.woken ? "The wait for go-live ended and the assignee was woken to report the after-merge checks." : r.wasWaiting ? "The wait for go-live ended; the assignee had nothing left to report." : "It wasn't waiting for go-live; the evidence is recorded on the ticket."}`);
+          return text(`Marked live. ${r.woken ? "The wait for go-live ended and the assignee was woken to report the after-merge checks." : r.waitingFor ? (r.unchecked ? "The merge is marked live, but the runner couldn't be asked yet whether its branch has later unmerged commits, so the wait for go-live continues and the assignee is not woken until it can be checked. Boss Man tries again by itself." : "The merge is marked live, but this ticket is only partly live: later commits on its branch aren't merged yet, so the wait for go-live continues and the assignee is not woken until then.") : r.wasWaiting ? "The wait for go-live ended; the assignee had nothing left to report." : "It wasn't waiting for go-live; the evidence is recorded on the ticket."}`);
         } catch (err) {
           if (err instanceof ReviewError) return fail(err.message);
           throw err;
@@ -741,6 +741,14 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (reviewWrite) return fail(reviewWrite);
       const notMine = await moveRefusal(db, scope, ticketId, state === "done" && outcome === "cancelled");
       if (notMine) return fail(notMine);
+      // BOS-4900: refuse handing in an unapproved plan-first ticket before running repo/diff checks, pre-writes, or queueing a quick check/CI push.
+      if (state === "review" || (state === "done" && outcome !== "cancelled")) {
+        const [plan] = await db
+          .select({ planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, systemState: tickets.systemState, outcome: tickets.outcome })
+          .from(tickets)
+          .where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+        if (plan && needsPlanApproval(plan, state, { by: scope.agentId, outcome })) return fail(PLAN_APPROVAL_REFUSAL);
+      }
       // In a project with a repo, a ticket is done when its branch is merged after review (R46, R47).
       if (state === "done") {
         const [t] = await db

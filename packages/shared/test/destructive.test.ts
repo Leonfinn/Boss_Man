@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { charactersReread, commandReadWork, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
+import { unreadableCommandRefusal } from "../src/unreadable-command.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
 const destroys = (c: string | string[]) => commandRisks(c).some((r) => r.kind === "destroys");
@@ -2704,6 +2705,268 @@ describe("names built from joined strings, extra escapes or a variable index go 
       const cpuMs = (used.user + used.system) / 1000;
       expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(LIMIT_MS);
     }
+  });
+});
+
+describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses (BOS-4875)", () => {
+  // Criterion 1: Jane's exact Node and Python forms (26 Dec 2026), judged as text only and never run.
+  it.each([
+    // Point 1 (Node): allowed on main before BOS-4875.
+    `node -e 'const g=globalThis; let k="pro"; k+="cess"; console.log(typeof g[k])'`,
+    `node -e 'let k="pro"; k+="cess"; const {[k]:p}=globalThis; console.log(typeof p)'`,
+    `node -e 'const {[k]:p}=globalThis; console.log(p)'`,
+    // Point 1 (Node): already carded on main, kept as regression rows per Jane's reply.
+    `node -e 'let k="pro"; k+="cess"; console.log(typeof globalThis[k])'`,
+    `node -e 'const k="pro"+"cess"; const {[k]:p}=globalThis; console.log(typeof p)'`,
+    // Point 2 (Python): allowed on main before BOS-4875.
+    `python3 -c 'import os,operator; print(type(operator.attrgetter("\\N{LATIN SMALL LETTER E}nviron")(os)))'`,
+    // Related global-alias, computed-destructuring and Python \N{...} forms.
+    `node -e 'const a=globalThis, b=a; let k="pro"; k+="cess"; console.log(typeof b[k])'`,
+    `node -e 'let g; g=globalThis; console.log(g[k])'`,
+    `node -e 'let g; g||=globalThis; console.log(g[k])'`,
+    `node -e 'let g; g??=globalThis; console.log(g[k])'`,
+    `node -e 'const g=(globalThis); console.log(g[k])'`,
+    `node -e 'const g=global.global; console.log(g[k])'`,
+    `node -e 'const g=globalThis; console.log(g.global[k])'`,
+    `node -e 'const g=globalThis; const {[k]:p}=g; console.log(p)'`,
+    `node -e 'const {globalThis:g}=globalThis; console.log(g[k])'`,
+    `node -e 'const [g]=[globalThis]; console.log(g[k])'`,
+    `node -e 'let p; ({[k]:p}=globalThis); console.log(p)'`,
+    `node -e 'const {a, [k]:p}=globalThis; console.log(p)'`,
+    `node -e 'const {global: {[k]:p}}=globalThis; console.log(p)'`,
+    `node -e 'function f(g=globalThis){ return g[k]; }'`,
+    `node -e 'const a=b=globalThis; console.log(a[k])'`,
+    `node -e 'const g=globalThis || {}; console.log(g[k])'`,
+    `node -e 'const r=/"/; const g=globalThis; console.log(g[k])'`,
+    `node -e '(globalThis)[k]'`,
+    `tsx -e 'const g=globalThis; console.log(g[k])'`,
+    `deno eval 'const {[k]:p}=globalThis; console.log(p)'`,
+    `python3 -c 'import os,operator; print(type(operator.attrgetter("\\N{latin small letter e}nviron")(os)))'`,
+    `python3 -c 'print(open("\\N{SOLIDUS}run\\N{SOLIDUS}secrets\\N{SOLIDUS}db").read())'`,
+    `python3 -c 'print(open("\\N{FULL STOP}env").read())'`,
+  ])("routes Node/Python secret-read form %j to the owner (Criterion 1)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every((r) => r.kind === "destroys"), c).toBe(true);
+    expect(risks.some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 2: inline code that pushes and also reads a secret file is labelled as the secret read only,
+  // suggests Deny, and is not settled by a company rule that sends pushes to the CEO, while a company rule
+  // that denies pushes still denies it (round-1 security review Finding 2).
+  const pushesToCeo = [{ name: "Pushes go to the CEO", match: { pushing: true }, outcome: "ceo" as const }];
+  const allowPushes = [{ name: "Allow pushes", match: { pushing: true }, outcome: "allow" as const }];
+  const allowAll = [{ name: "Allow all commands", match: { kinds: ["execute"] }, outcome: "allow" as const }];
+  const denyPushes = [{ name: "Deny pushes", match: { pushing: true }, outcome: "deny" as const }];
+  it.each([
+    `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "push", "origin", "HEAD"])'`,
+    `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "pu"+"sh", "origin", "HEAD"])'`,
+    `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "pu" "sh", "origin", "HEAD"])'`,
+    `python3 -c 'import os; open("/run/secrets/db").read(); os.system("git push origin feat")'`,
+    `python3 -c 'import os; open("/run/secrets/db").read(); os.system("git pu" "sh origin feat")'`,
+    `python3 -c 'import os, subprocess; print(os.environ); subprocess.run(["git", "push"])'`,
+    `python3 -c 'import subprocess; open("/run/sec"+"rets/db").read(); subprocess.run(["git", "pu"+"sh"])'`,
+    `node -e 'require("fs").readFileSync("/run/secrets/db"); require("child_process").execSync("git push origin feat")'`,
+    `node -e 'require("fs").readFileSync("/run/secrets/db"); require("child_process").execSync("git pu"+"sh origin feat")'`,
+    `node -e 'console.log(process.env); require("child_process").execSync("npm publish")'`,
+  ])("labels push+secret inline command %j as secret read only, suggests Deny, and keeps it with owner (Criterion 2)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks, c).toEqual([
+      expect.objectContaining({ kind: "destroys", why: expect.stringMatching(/reads secrets or environment values/) }),
+    ]);
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), pushesToCeo), c).toMatchObject({
+      outcome: "owner",
+      rule: "Destructive commands go to the owner",
+    });
+    expect(evaluatePermission(exec(c), allowPushes).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), allowAll).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), denyPushes), c).toMatchObject({
+      outcome: "deny",
+      rule: "Deny pushes",
+    });
+  });
+
+  // Round-1 security review Finding 2: a company push-deny rule still denies pushes paired with unrelated deletes.
+  it.each([
+    `rm -rf /srv/a; X=1 foo git push origin main`,
+    `rm -rf /srv/a; bash -c "$(echo git push origin main)"`,
+    `rm -rf /srv/a && ssh host git push origin main`,
+    `rm -rf /srv/a; make -C x "git push"`,
+    `git push -f origin x && rm -rf /srv/a`,
+    `npm publish; rm -rf /srv/a`,
+  ])("keeps company push-deny rule denying %j alongside unrelated destructive parts", (c) => {
+    expect(evaluatePermission(exec(c), denyPushes), c).toMatchObject({
+      outcome: "deny",
+      rule: "Deny pushes",
+    });
+  });
+
+  // Criterion 3: ordinary pushes keep today's label and suggested answer; BOS-4560 harmless rows still get no card.
+  it.each([
+    [`python3 -c 'import subprocess; subprocess.run(["git", "push", "origin", "feat"])'`, "runs python3 code that pushes or publishes"],
+    [`python3 -c 'import subprocess; subprocess.run(["git", "pu"+"sh", "origin", "feat"])'`, "runs python3 code that pushes or publishes"],
+    [`node -e 'const c = "git push origin main"'`, "runs node code that pushes or publishes"],
+    [`node -e 'require("child_process").execSync("git push origin feat")'`, "runs node code that pushes or publishes"],
+    [`node -e 'console.log(process.env.BOSSMAN_SCRATCH); require("child_process").execSync("git push origin feat")'`, "runs node code that pushes or publishes"],
+    [`git push origin feat`, "pushes to a remote (git push)"],
+  ] as const)("keeps push label, Allow suggestion and CEO push-routing for ordinary push %j (Criterion 3)", (c, why) => {
+    expect(commandRisks(c), c).toEqual([expect.objectContaining({ kind: "pushes", why })]);
+    expect(recommendedVerdict(exec(c)), c).toBe("allow");
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), pushesToCeo), c).toMatchObject({ outcome: "ceo", rule: "Pushes go to the CEO" });
+  });
+
+  it("keeps BOS-4875 hidden secret reads on the owner route when mixed with a shell variable (BOS-5036 interaction)", () => {
+    const c = `node -e "const g=globalThis; let k='pro'; k+='cess'; console.log(typeof g[k], '$D')"`;
+    const risks = commandRisks(c);
+    expect(risks).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
+    ]);
+    expect(risks[0]?.unreadable).toBeUndefined();
+    expect(unreadableCommandRefusal(c)).toBeNull();
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+    expect(recommendedVerdict(exec(c))).toBe("deny");
+  });
+
+  it.each([
+    `node -e 'console.log("a"+"b")'`,
+    `node -e 'const rows=[1], i=0; console.log(rows[i])'`,
+    `node -e 'const obj={a:1}, key="a"; console.log(obj[key])'`,
+    `node -e 'console.log("one\\ntwo\\tthree", "\\d", "\\0")'`,
+    `python3 -c 'print("\\N{CHECK MARK}", "\\N{LATIN SMALL LETTER A}bc")'`,
+  ])("gives no card for harmless BOS-4560 and ordinary escape form %j (Criterion 3)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Criterion 4: harmless uses of global or self as a property or ordinary function get no card,
+  // while the same index on the real global object still goes to the owner.
+  it.each([
+    `node -e 'console.log(c.global[k])'`,
+    `node -e 'console.log(c\n.global[k])'`,
+    `node -e 'console.log(c.self[i])'`,
+    `node -e 'console.log(self([1,2]))'`,
+    `node -e 'console.log(c?.global[k], c?.self[i], (c).global[k], foo().self[i], a.b.global[k])'`,
+    `node -e 'const self = (a) => a[0]; console.log(self([1,2]))'`,
+    `node -e 'const x = c.global; console.log(x[k])'`,
+    `node -e 'const x = globalThis.foo; console.log(x[k])'`,
+    `node -e 'const {[k]:p} = c.global; console.log(p)'`,
+    `node -e 'const {[k]:p} = obj; console.log(p)'`,
+    `node -e 'const {["foo"]:p} = globalThis; console.log(p)'`,
+    `node -e 'const s = this + "x"; console.log(s[i])'`,
+    `node -e 'const x = self([1,2]); console.log(x[i])'`,
+    `node -e 'console.log(Object.values(globalThis))'`,
+  ])("gives no card when global/self is a property or function call in %j (Criterion 4)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each([
+    `node -e 'console.log(global[k])'`,
+    `node -e 'console.log(self[i])'`,
+    `node -e 'console.log(globalThis[k])'`,
+    `node -e 'console.log(this[i])'`,
+    `node -e 'console.log(global.global[k])'`,
+    `node -e 'console.log(globalThis.self[i])'`,
+    `node -e 'console.log((globalThis).global[k])'`,
+    `node -e 'console.log(globalThis?.global[k])'`,
+    // Round-1 code & security review regressions (Rex Must Fix 1, Jane Finding 1a/1b/1c):
+    // forms carded on main plus Object() alias and destructuring forms.
+    `node -e 'let k="pro"; k+="cess"; Object(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; new Object(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (x=>x)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.assign(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.create(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.freeze(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.values(globalThis)[i]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.values(globalThis)[i][k]'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const g=Object(globalThis); g[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const {[k]:p}=Object(globalThis)'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); console.log(typeof globalThis[k]); ""'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test("");\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[/*]/.test("");\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[/*]/.test(""); console.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[//]/.test(""); console.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/\`/.test(""); console.log(typeof globalThis[k]); \`\`'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- \`\nconsole.log(typeof globalThis[k])//\`'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- /*\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; const a={function:1}; a.function\nglobalThis[k]'`,
+    // Tokeniser resilience for aliases after control-header regexes and HTML comments.
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); const g=globalThis; g[k]; ""'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- /*\nconst g=globalThis; g[k]'`,
+    // Round-2 code & security review regressions (Rex Must Fix 1, Jane Finding A/B/C):
+    // Finding A: function call returning the global object (`(` after `)` is skipped again).
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)()?.[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>(globalThis))()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>(await (async()=>globalThis)())[k])()'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>this)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>global)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>self)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>1&&globalThis)()[k]'`,
+    // Finding B & Rex Must Fix 1: comment or line ending in `.` does not suppress the next line's global check,
+    // and tokeniser handles regexes after debugger / break / continue label / for await (...).
+    `node -e 'let k="pro"; k+="cess"; //.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x++ /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x-- /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const y={a:1} /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x++ /2//. see\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- .\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let a=5.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; /* . */globalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; c.\nglobal[k]'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n// see the docs.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;){break\n/[/*]/.test("")\n//.\nglobalThis[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; a: for(;;){continue a\n/[/*]/.test("")\n//.\nglobalThis[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>{for await(const x of [])/[/*]/.test("")\n//.\nglobalThis[k]\n})'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n//.\nconst g=globalThis; g[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;){break\n/[/*]/.test("")\nconst g=globalThis; g[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; a: for(;;){continue a\n/[/*]/.test("")\nconst g=globalThis; g[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>{for await(const x of [])/[/*]/.test("")\nconst g=globalThis; g[k]\n})'`,
+    // Finding C: .global/.self/.globalThis after a disguised global object when a bare global name is present.
+    `node -e 'let k="pro"; k+="cess"; (x=>x)(globalThis).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)().global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; [globalThis][0].global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const c={g:globalThis}; c.g.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const c={global:globalThis}; c.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const g=1?globalThis:0; g.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (1?globalThis:0).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; globalThis["global"].self[k]'`,
+    `node -e 'let k="pro"; k+="cess"; globalThis.valueOf().global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const x=globalThis.valueOf(); x.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; [global][0].globalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (x?globalThis:0).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; ((a)=>a)(globalThis).global[k]'`,
+  ])("still routes computed index on real global object %j to the owner (Criterion 4)", (c) => {
+    expect(commandRisks(c), c).toEqual([
+      expect.objectContaining({ kind: "destroys", why: expect.stringMatching(/reads secrets or environment values/) }),
+    ]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // One case per shape so each gets vitest's own timeout; CPU time stays well below 1 s at 100,000 chars.
+  it.each([
+    ["global alias chain", `node -e 'a0=globalThis;${Array.from({ length: 12_000 }, (_, i) => `a${i + 1}=a${i};`).join("")}'`],
+    ["repeated destructuring braces", `node -e 'globalThis;${"{[k]:p}".repeat(14_000)}'`],
+    ["repeated unclosed python \\N{", `python3 -c '"${"\\N{".repeat(33_000)}"'`],
+    ["repeated python \\N{LATIN SMALL LETTER A}", `python3 -c '"${"\\N{LATIN SMALL LETTER A}".repeat(4_000)}"'`],
+    ["repeated c.global[k]", `node -e '${"c.global[k];".repeat(8_300)}'`],
+    ["repeated if(1)/ unclosed regex", `node -e 'globalThis;${"if(1)/".repeat(16_000)}'`],
+    ["repeated debugger/ unclosed regex", `node -e 'globalThis;${"debugger\n/".repeat(10_000)}'`],
+  ] as const)("keeps BOS-4875 scanners linear on 100,000-character input (%s)", (label, cmd) => {
+    const start = process.cpuUsage();
+    commandRisks(cmd);
+    const used = process.cpuUsage(start);
+    const cpuMs = (used.user + used.system) / 1000;
+    expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
   });
 });
 

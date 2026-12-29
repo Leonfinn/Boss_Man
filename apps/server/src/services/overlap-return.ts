@@ -11,7 +11,7 @@ import { record } from "./activity.js";
 import { openChangeRequestsNote, openChangeRequestsOnHead, type OpenChangeRequest } from "./review-change-requests.js";
 import { endHoldIfSame, heldBeforeReviewBy, holdStamp, onMain, OVERLAP_HOLD_KIND, overlapHoldBlockers, sameHold, type HoldStamp } from "./overlap-hold.js";
 import { openBlockers } from "./ticket-links.js";
-import { moveTicket } from "./ticket-moves.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused } from "./ticket-moves.js";
 
 export const OVERLAP_RETURN_KIND = "overlap_hold_returned";
 /** BOS-3327: a marker carried from the release pass to the wake that follows it, so a slow wake still names the renumber. */
@@ -48,6 +48,7 @@ export const DECLINED_WHY = {
   try_failed: "the clean-with-main try failed or gave no verdict (about this ticket only)",
   no_runner: "no runner or project was found to try the merge with main",
   held_again: "it was held again behind another ticket while this release was still working, so the newer hold stands",
+  plan_not_approved: "the ticket is plan-first and its plan is not approved",
   move_lost: "the move to review was refused or lost (the ticket changed meanwhile)",
   open_change_requests: "a reviewer asked for changes and they have not been answered yet",
   error: "an error stopped the return",
@@ -298,11 +299,22 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
     if (!verdict.clean) return declined(verdict.why, { head: head.slice(0, 8), ...(verdict.detail ? { detail: verdict.detail.slice(0, 200) } : {}) });
     const at = d.now?.() ?? new Date();
     const why = await liftedBecause(db, ticketId);
-    const moved = heldInReview
-      ? // Already in Review: the mark becomes "Being checked" (its check passed, so check-hold's settle opens the reviews). Only the
-        // hold this release began under is ended, so two passes never return it twice and a newer hold stands (BOS-4573).
-        !!began && !!(await endHoldIfSame(db, ticketId, began, async (tx) => tx.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at, why), lastActivityAt: at }).where(eq(tickets.id, ticketId)).returning({ id: tickets.id })))
-      : await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at, why) }, now: at }).then((r) => r.changed, () => false);
+    let moved = false;
+    if (heldInReview) {
+      // Already in Review: the mark becomes "Being checked" (its check passed, so check-hold's settle opens the reviews). Only the
+      // hold this release began under is ended, so two passes never return it twice and a newer hold stands (BOS-4573).
+      moved = !!began && !!(await endHoldIfSame(db, ticketId, began, async (tx) => tx.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at, why), lastActivityAt: at }).where(eq(tickets.id, ticketId)).returning({ id: tickets.id })));
+    } else {
+      try {
+        moved = (await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at, why) }, now: at })).changed;
+      } catch (err) {
+        if (isPlanApprovalError(err)) {
+          await notePlanMoveRefused(db, t, { source: "overlap_return", at });
+          return declined("plan_not_approved", { head: head.slice(0, 8) });
+        }
+        moved = false;
+      }
+    }
     // A second release that ran alongside this one may already have returned it: that is success, not a lost move.
     if (!moved) return await lost({ head: head.slice(0, 8) });
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `${why[0]!.toUpperCase()}${why.slice(1)}. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
