@@ -253,6 +253,52 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(other[0]!.question).toBe(OTHER_ACCOUNT_PROBLEM("The CEO", "your AI account", "identity verification required"));
   });
 
+  it("a run with no saved account says 'your AI account' instead of taking a name from the error text", async () => {
+    const text = "API Error: 403 identity verification required";
+    const runId = await failureRun(ctx.ceo.id, null);
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId, text, what: "An agent run" });
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(OTHER_ACCOUNT_PROBLEM("The CEO", "your AI account", text));
+    expect(open[0]!.question).toContain("Sign in to your AI account on its provider's website");
+    expect(open[0]!.question).not.toContain("Sign in to API Error");
+  });
+
+  it("a run with no saved account does not take a long error prefix as the account name", async () => {
+    const text = "Failed to authenticate. API Error: 401 authentication_error";
+    const runId = await failureRun(ctx.ceo.id, null);
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId, text, what: "An agent run" });
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(OTHER_ACCOUNT_PROBLEM("The CEO", "your AI account", text));
+    expect(open[0]!.question).not.toContain("Sign in to Failed to authenticate");
+  });
+
+  it("a run on a saved account still names that account", async () => {
+    const [source] = await ctx.db.insert(fundingSources).values({ name: "Gateway Pro", kind: "api_payg", provider: "gateway" }).returning({ id: fundingSources.id });
+    await ctx.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, ctx.ceo.id));
+    const text = "Gateway Pro: identity verification required";
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source!.id), text, what: "An agent run" });
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(OTHER_ACCOUNT_PROBLEM("The CEO", "Gateway Pro", text));
+  });
+
+  it("a failed check with Unauthorized keeps the older same-failure words and does not open on the first failure", async () => {
+    const text = "expected 401 Unauthorized to be 200";
+    const fail = () => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, text, what: "The check" });
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    await fail();
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("The check has hit the same failure 3 times in 2 hours");
+    expect(open[0]!.question).not.toContain("problem with its AI account");
+    expect(open[0]!.question).not.toContain("Sign in to");
+  });
+
   it("the card comes back after a clean run closes it while the CEO keeps failing", async () => {
     const source = await workingFunding();
     const text = "Claude Max: invalid api key: authentication failed";

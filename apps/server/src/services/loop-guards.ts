@@ -188,6 +188,9 @@ export function loopGuards(
       // (DR-015 D, DR-017 B, BOS-469 point 3): the same failure for three agents on one plan is one problem,
       // not three cards and three CEO runs.
       const named = accountOutage(input.text);
+      // BOS-5088: only a run's own failure gets the account cards and the CEO first-failure rule; a failed check
+      // keeps the older "same failure" words. A check has no runId, so its error text can't name an account either.
+      const runFailure = !!input.runId;
       const served = named ? await servingSource(input.runId) : null;
       const source: FailureSource | null = !named ? null : served ? { ...served, name: served.name || named.name } : { id: DEFAULT_LOGIN_ID, name: named.name };
       // BOS-5088: a refused login on the company's own login is named by the granted token or key, not left as raw text.
@@ -201,9 +204,10 @@ export function loopGuards(
       const planToken = !!source && (source.provider ? source.kind === "subscription" : /claude/i.test(source.name));
       const keyProvider = !!source && !!source.provider && KEY_PROVIDERS.has(source.provider) && !(source.provider === "openai" && source.kind === "subscription");
       const provider = source?.provider ? providerLabel(source.provider) : null;
-      const accountName = source?.name && source.name !== "The owner's account" ? source.name : "your AI account";
+      // BOS-5088: name only the account saved on the run; without one, the error's own words are not an account name.
+      const accountName = served?.name && served.name !== "The owner's account" ? served.name : "your AI account";
       const ownWords: ((who?: string) => string) | null =
-        named?.auth && source
+        runFailure && named?.auth && source
           ? CREDIT_EMPTY.test(input.text)
             ? anthropicAccount
               ? planToken
@@ -229,7 +233,7 @@ export function loopGuards(
       // one open card and the 24-hour key lets it come back after "Got it".
       let ceoRefusal = false;
       let authWho = "The CEO";
-      if (named?.auth && input.agentId) {
+      if (runFailure && named?.auth && input.agentId) {
         const [who] = await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, input.agentId));
         ceoRefusal = who?.role === "ceo";
         if (who) authWho = who.role === "ceo" && (!who.name || who.name === "CEO") ? "The CEO" : who.name || "An agent";
