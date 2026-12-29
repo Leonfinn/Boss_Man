@@ -18,7 +18,7 @@ const noKey = {
   ...base,
   source: { id: "f1", name: "Synthetic", kind: "subscription", provider: "synthetic", monthlyGrantMicros: null, cycleAnchor: null },
   // The server's longest real reason: apps/server/test/synthetic-company-keys.test.ts holds the server to these words' shape.
-  providerQuota: { ...unread, noKey: "no company using this source has a Synthetic API key (add it as SYNTHETIC_API_KEY in Settings → Secrets)" },
+  providerQuota: { ...unread, noKey: "no company using this source or set to pay from it has a Synthetic API key (add it as SYNTHETIC_API_KEY in Settings → Secrets)" },
   readback: { against: null, none: "No outside figure to check against: there is no key to read the plan with.", last: null },
 };
 const outage = { ...base, source: { ...noKey.source, id: "f2", name: "Second plan" }, providerQuota: unread };
@@ -112,7 +112,7 @@ describe.skipIf(!browser)("Funding card: a Synthetic source with no key to read 
         const [warning, reason, how] = card.lines as [(typeof card.lines)[0], (typeof card.lines)[0], (typeof card.lines)[0]];
         expect(warning.warning).toBe(true);
         expect(warning.text).toContain("The 95% hold and the usage warnings are off until you pick a key.");
-        expect(reason.text).toContain("Quota unknown: no company using this source has a Synthetic API key");
+        expect(reason.text).toContain("Quota unknown: no company using this source or set to pay from it has a Synthetic API key");
         expect(how.text).toContain("press Edit beside Synthetic");
         expect(card.cardText).not.toContain("couldn't be reached");
         expect(reason.top).toBeGreaterThanOrEqual(warning.bottom);

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { desc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { notifications, providerQuotaReadings, quotaSamples, runs, wakes } from "../src/db/schema.js";
+import { notifications, providerQuotaReadings, quotaSamples, runs, secrets, wakes } from "../src/db/schema.js";
 
 const QUOTA_URL = "https://api.synthetic.new/v2/quotas";
 const MODEL = "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017";
@@ -106,7 +106,7 @@ describe("a Synthetic source with no key picked, two companies with a key each (
     await ctx.ranOn(a.id, mine.id, s.id);
     const q = await ctx.quota(s.id);
     expect(q).toMatchObject({ used: null, limit: null, ageSeconds: null, history: [], warned: [] });
-    expect(q.noKey).toBe("no company using this source has a Synthetic API key (add it as SYNTHETIC_API_KEY in Settings → Secrets)");
+    expect(q.noKey).toBe("no company using this source or set to pay from it has a Synthetic API key (add it as SYNTHETIC_API_KEY in Settings → Secrets)");
     await ctx.refreshSyntheticQuota();
     expect(ctx.asked).toEqual([]);
     expect(await ctx.db.select().from(quotaSamples)).toHaveLength(0);
@@ -150,7 +150,7 @@ describe("a Synthetic source with no key picked, two companies with a key each (
     await ctx.ranOn(b.id, theirs.id, s.id);
     const q = await ctx.quota(s.id);
     expect(q).toMatchObject({ used: null, limit: null });
-    expect(q.noKey).toBe("the companies using this source have different Synthetic API keys, so no one account's usage covers it");
+    expect(q.noKey).toBe("the companies using this source or set to pay from it have different Synthetic API keys, so no one account's usage covers it");
     // Every company's CEO reads this reason, so it names no company.
     expect(JSON.stringify(await ctx.funding.syntheticUsage(a.id))).not.toContain("Other Co");
     await ctx.refreshSyntheticQuota();
@@ -162,6 +162,66 @@ describe("a Synthetic source with no key picked, two companies with a key each (
     expect(await ctx.quota(s.id)).toMatchObject({ used: 9700 });
     expect((await ctx.quota(s.id)).noKey).toBeUndefined();
     expect(await ctx.wake(theirs.id)).toBe("deferred");
+  });
+
+  // Held on A's account, B would never run, so it could never count as a company that has run: it counts from being set to pay.
+  it.each([
+    { a: 97, b: 5 },
+    { a: 5, b: 97 },
+  ])("A has run at $a%, B at $b% is only set to pay: no key is guessed, and B is not held on or shown A's account", async ({ a: usedByA, b: usedByB }) => {
+    ctx.used["key-a"] = usedByA;
+    ctx.used["key-b"] = usedByB;
+    const a = await ctx.company("App Co", "key-a");
+    const b = await ctx.company("Other Co", "key-b");
+    const s = await ctx.source();
+    const mine = await ctx.agent(a.id, "Engineer", s.id);
+    await ctx.ranOn(a.id, mine.id, s.id);
+    // Only A pays from it: read with A's key.
+    await ctx.refreshSyntheticQuota();
+    expect(ctx.asked).toEqual(["key-a"]);
+
+    // B's agent is set to it: from here A's reading is neither shown nor held on, and nobody is asked.
+    const theirs = await ctx.agent(b.id, "Builder", s.id);
+    ctx.advance(6 * MINUTE);
+    await ctx.refreshSyntheticQuota();
+    expect(await ctx.wake(theirs.id)).toBe("launched");
+    const q = await ctx.quota(s.id);
+    expect(q).toMatchObject({ used: null, limit: null, history: [] });
+    expect(q.noKey).toBe("the companies using this source or set to pay from it have different Synthetic API keys, so no one account's usage covers it");
+    expect(ctx.asked).toEqual(["key-a"]);
+  });
+
+  it("A has run, B is only set to pay and shares A's key: still read and held", async () => {
+    ctx.used["key-a"] = 97;
+    const a = await ctx.company("App Co", "key-a");
+    const b = await ctx.company("Other Co", null);
+    await ctx.req("POST", `/api/secrets/${a.secretId}/grants`, { companyId: b.id, envName: "SYNTHETIC_API_KEY" });
+    const s = await ctx.source();
+    const mine = await ctx.agent(a.id, "Engineer", s.id);
+    const theirs = await ctx.agent(b.id, "Builder", s.id);
+    await ctx.ranOn(a.id, mine.id, s.id);
+    await ctx.refreshSyntheticQuota();
+    expect(await ctx.quota(s.id)).toMatchObject({ used: 9700 });
+    expect(await ctx.wake(theirs.id)).toBe("deferred");
+  });
+
+  it("a company with no key makes the key unclear once it has run, not while it is only set to pay", async () => {
+    ctx.used["key-a"] = 97;
+    const a = await ctx.company("App Co", "key-a");
+    const b = await ctx.company("Other Co", null);
+    const s = await ctx.source();
+    const mine = await ctx.agent(a.id, "Engineer", s.id);
+    const theirs = await ctx.agent(b.id, "Builder", s.id);
+    await ctx.ranOn(a.id, mine.id, s.id);
+    await ctx.refreshSyntheticQuota();
+    // B can't spend on the plan without a key, so A's hold stays.
+    expect(await ctx.quota(s.id)).toMatchObject({ used: 9700 });
+    expect(await ctx.wake(mine.id)).toBe("deferred");
+
+    await ctx.ranOn(b.id, theirs.id, s.id);
+    const q = await ctx.quota(s.id);
+    expect(q).toMatchObject({ used: null });
+    expect(q.noKey).toBe("not every company using this source has a Synthetic API key (add it as SYNTHETIC_API_KEY in Settings → Secrets)");
   });
 });
 
@@ -186,6 +246,22 @@ describe("a reading taken with another account's key (BOS-4715)", () => {
     const q = await ctx.quota(s.id);
     expect(q.used).toBe(2000);
     expect(q.history).toHaveLength(1);
+  });
+
+  it("a key deleted under Secrets and replaced: the old account's hold ends even while Synthetic is down", async () => {
+    const a = await ctx.company("App Co", "key-b");
+    const s = await ctx.source();
+    const mine = await ctx.agent(a.id, "Engineer", s.id);
+    await ctx.refreshSyntheticQuota();
+    expect(await ctx.wake(mine.id)).toBe("deferred");
+
+    ctx.synthetic.down = true;
+    await ctx.db.delete(secrets).where(eq(secrets.id, a.secretId!));
+    const next = (await ctx.req("POST", "/api/secrets", { name: "New key", kind: "generic", value: "key-a" })).secret.id as string;
+    await ctx.req("POST", `/api/secrets/${next}/grants`, { companyId: a.id, envName: "SYNTHETIC_API_KEY" });
+    await ctx.refreshSyntheticQuota();
+    expect(await ctx.wakeState(mine.id)).toBe("launched");
+    expect(await ctx.quota(s.id)).toMatchObject({ used: null, history: [], warned: [] });
   });
 
   it("is not shown and no longer holds work when there is no key at all", async () => {

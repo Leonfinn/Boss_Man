@@ -310,6 +310,29 @@ describe("deleting a company (BOS-3869)", () => {
     expect(after?.usedUpUntil?.getTime()).toBe(holdUntil.getTime());
   });
 
+  it("starts a shared Synthetic source afresh when the deleted company was only set to pay from it, with a different key (BOS-4715)", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    const [source] = await c.db.insert(fundingSources).values({ name: "Synthetic plan", kind: "subscription", provider: "synthetic" }).returning();
+    const [mainKey] = await c.db.insert(secrets).values({ name: "Main Synthetic key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    const [trialKey] = await c.db.insert(secrets).values({ name: "Trial Synthetic key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    await c.db.insert(secretGrants).values([
+      { secretId: mainKey!.id, companyId: b.company.id, envName: "SYNTHETIC_API_KEY" },
+      { secretId: trialKey!.id, companyId: a.company.id, envName: "SYNTHETIC_API_KEY" },
+    ]);
+    // Main Co ran on it and Trial Co's agent was set to it, so no single key could be chosen; after the delete Main Co's is.
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, b.runId));
+    await c.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, a.ceo.id));
+    await c.db.insert(providerQuotaReadings).values({ fundingSourceId: source!.id, used: 10, limit: 100 });
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source!.id, window: "synthetic_weekly", utilization: 0.97 });
+
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+
+    expect(await c.db.select().from(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source!.id))).toEqual([]);
+  });
+
   it("clears a shared Ollama source's hold and history when the deleted company used it and its key goes", async () => {
     const c = (ctx = await setup());
     const a = await c.seed("Trial Co");

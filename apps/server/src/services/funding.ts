@@ -394,8 +394,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * provider's env name (Settings → Secrets) to the companies whose runs used this source in the last 7 days, which is the
    * key those runs were given. Never another company's (BOS-3545): its account is not this source's. With no such key, or
    * when the companies hold different ones, there is no single account to read, and `why` says so for the card.
-   * Synthetic's quota also feeds the hold on new runs, so a source no run has used lately is read with the key of the
-   * companies whose agents are set to pay from it: the hold works before the first run and after a quiet week (BOS-4715).
+   * Synthetic's quota also feeds the hold on new runs, so for it the companies whose agents are set to pay from the source
+   * always count too: the hold works before the first run and after a quiet week, and a company that hasn't run yet is
+   * never held on another's account, which would keep it from ever running (BOS-4715).
    */
   async function providerSecret(source: FundingRow, at: Date): Promise<{ secretId: string } | { why: string }> {
     if (source.secretId) return { secretId: source.secretId };
@@ -406,17 +407,19 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, since)));
     const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(and(eq(runs.fundingSourceId, source.id), gte(runs.endedAt, since)));
     // A deleted company's cost rows are kept with no company (BOS-3869): it has no key left to read with.
-    let users = [...new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null))];
-    const setOnly = !users.length && source.provider === "synthetic";
-    if (setOnly) users = await companiesSetToPay(source.id);
-    if (!users.length && setOnly) return { why: `no agent is set to pay from this source and no run used it in the last 7 days, so there is no ${label} key to read it with` };
-    if (!users.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
-    const grants = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, users), isNull(secretGrants.deployTargetId)));
+    const users = new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null));
+    const synthetic = source.provider === "synthetic";
+    const payers = [...new Set([...users, ...(await companiesSetToPay(source))])];
+    if (!payers.length && synthetic) return { why: `no agent is set to pay from this source and no run used it in the last 7 days, so there is no ${label} key to read it with` };
+    if (!payers.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
+    const grants = await db.select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, payers), isNull(secretGrants.deployTargetId)));
     const aKey = `${/^[aeiou]/i.test(label) ? "an" : "a"} ${label} API key (add it as ${envName} in Settings → Secrets)`;
-    if (!grants.length) return { why: `no company using this source has ${aKey}` };
+    const using = synthetic ? "using this source or set to pay from it" : "using this source";
+    if (!grants.length) return { why: `no company ${using} has ${aKey}` };
     // A company that has only been set to pay from it and has no key can't spend on it, so it doesn't make the key unclear.
-    if (!setOnly && grants.length < users.length) return { why: `not every company using this source has ${aKey}` };
-    if (new Set(grants.map((g) => g.secretId)).size > 1) return { why: `the companies using this source have different ${label} API keys, so no one account's usage covers it` };
+    const keyed = new Set(grants.map((g) => g.companyId));
+    if ([...users].some((id) => !keyed.has(id))) return { why: `not every company using this source has ${aKey}` };
+    if (new Set(grants.map((g) => g.secretId)).size > 1) return { why: `the companies ${using} have different ${label} API keys, so no one account's usage covers it` };
     return { secretId: grants[0]!.secretId };
   }
 
@@ -426,9 +429,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     return "secretId" in found ? deps.reveal(found.secretId) : null;
   }
 
-  /** The companies with an agent set to pay from this source now. */
-  async function companiesSetToPay(sourceId: string): Promise<string[]> {
-    const rows = await db.selectDistinct({ id: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, sourceId), isNull(agents.retiredAt)));
+  /** The companies that count for a source's key by being set to pay from it now: only Synthetic's, whose reading feeds the hold (BOS-4715). */
+  async function companiesSetToPay(source: FundingRow): Promise<string[]> {
+    if (source.provider !== "synthetic") return [];
+    const rows = await db.selectDistinct({ id: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
     return rows.map((r) => r.id);
   }
 
@@ -666,7 +670,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       await tx.delete(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, id));
       await tx.delete(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, id));
     });
-    refreshing.delete(id);
+    for (const key of refreshing.keys()) if (key.startsWith(`${id}:`)) refreshing.delete(key);
     lastFailed.delete(id);
     lastFailed.delete(usageFailedKey(id));
     lastFailed.delete(accountFailedKey(id));
@@ -1152,8 +1156,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * source that read its provider key from those grants must forget the old account's readings and hold whenever
      * the set of keys it can read changes. The deleted company counts as a user before the delete only for the sources
      * it really used (recorded before the delete removed its runs and cleared its cost rows' company), and kept cost
-     * rows with no company are ignored. Synthetic is read before any run has used it, with the key of the companies whose
-     * agents are set to pay from it (`providerSecret`, BOS-4715), so those count for it while no company has used it.
+     * rows with no company are ignored. For Synthetic the companies whose agents are set to pay from the source count
+     * too, as they do when its key is chosen (`providerSecret`, BOS-4715).
      */
     async companyGrantsRemoved(change: {
       companyId: string;
@@ -1176,12 +1180,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         const before = [...current, ...gone];
         const rows = await db.select().from(fundingSources).where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
         for (const source of rows) {
-          let afterUsers = await companiesThatUsed(source.id);
-          let beforeUsers = new Set([...afterUsers, ...(usedSources.has(source.id) ? [change.companyId] : [])]);
-          if (source.provider === "synthetic" && !afterUsers.size) {
-            afterUsers = new Set(await companiesSetToPay(source.id));
-            if (!beforeUsers.size) beforeUsers = new Set([...afterUsers, ...(change.setSourceIds.includes(source.id) ? [change.companyId] : [])]);
-          }
+          const afterUsers = new Set([...(await companiesThatUsed(source.id)), ...(await companiesSetToPay(source))]);
+          const counted = usedSources.has(source.id) || (source.provider === "synthetic" && change.setSourceIds.includes(source.id));
+          const beforeUsers = new Set([...afterUsers, ...(counted ? [change.companyId] : [])]);
           const beforeKeys = resolvedKeyIds(source, before, beforeUsers);
           const afterKeys = resolvedKeyIds(source, current, afterUsers);
           if (sameKeyIds(beforeKeys, afterKeys)) continue;

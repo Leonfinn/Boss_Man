@@ -170,9 +170,9 @@ describe("Synthetic quota", () => {
   });
 
   it("says the hold and warnings are off and a key must be picked when no single key can be chosen, not that Synthetic is down (BOS-4715)", async () => {
-    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", noKey: "the companies using this source have different Synthetic API keys, so no one account's usage covers it" });
+    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", noKey: "the companies using this source or set to pay from it have different Synthetic API keys, so no one account's usage covers it" });
     expect(await screen.findByText("The 95% hold and the usage warnings are off until you pick a key.")).toBeTruthy();
-    expect(screen.getByText(/Quota unknown: the companies using this source have different Synthetic API keys/)).toBeTruthy();
+    expect(screen.getByText(/Quota unknown: the companies using this source or set to pay from it have different Synthetic API keys/)).toBeTruthy();
     expect(screen.getByText(/press Edit beside Synthetic, choose its Synthetic account key and save/)).toBeTruthy();
     expect(screen.queryByText(/couldn't be reached/)).toBeNull();
     expect(screen.queryByText(/Held at 95%/)).toBeNull();
