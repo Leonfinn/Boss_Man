@@ -7,8 +7,6 @@ order: 2
 lead: This page takes you from TrueNAS SCALE to the Boss Man web page in your browser, from ready-made images, as an app on TrueNAS's Apps screen. You copy one file and paste it; no shell is needed. Nothing is built on your machine.
 ---
 
-{{> install/known-fault}}
-
 Not yet confirmed on a real TrueNAS machine. The screen names below come from TrueNAS's own documentation for 25.10 (read on 13 December 2026), and nobody has yet followed these steps on a real TrueNAS screen. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
 **Why an app on the Apps screen.** TrueNAS's own guidelines put an app you bring yourself on the Apps screen (**Install via YAML**, which takes a Docker Compose file), not in a shell. TrueNAS then lists the app, shows its logs and starts it with the machine. Each Boss Man release carries one file made for this screen, `docker-compose.truenas.yml`, with every setting already filled in and the step that makes Boss Man's two keys built in. So the whole install is one copy and one paste.
