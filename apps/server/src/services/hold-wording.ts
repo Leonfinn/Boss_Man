@@ -143,6 +143,18 @@ const HOLD_TERMS: Array<{ key: string; test: RegExp }> = [
   { key: "waiting", test: /\b(?:waiting|wait)\b/i },
 ];
 const BOUND_WORD = /\b(?:until|till|pending|awaiting|before|after|once|when|while|waiting\s+(?:for|on))\b/i;
+const NEGATED_BEFORE = /(?:\bnot|\bnever|\bno|\bwithout|\bdon'?t|\bdoesn'?t|\bdidn'?t|\bwon'?t|\bwouldn'?t|\bshouldn'?t|\bmustn'?t|\bcan'?t|\bcannot)\s+(?:[a-z]+\s+){0,2}$/i;
+const ENDED_PROGRESSIVE_BEFORE = /\b(?:was|were|had been|has been|is no longer|are no longer|no longer)\s+(?:still\s+)?$/i;
+const ENDED_AFTER = /\b(?:has|have|had)\s+(?:now\s+)?(?:merged|ended|lifted|cleared|resolved|closed|finished|completed)\b/i;
+// Without a date, a hold must wait on something a person or ticket ends: its owner, sign-off, approval, a ticket
+// reference or a named phase. Ordinary technical wording ("waiting for checks", "waiting via X when Y") does not.
+const HOLD_ENDER_PATTERNS: RegExp[] = [
+  /\b(?:owner|owners|ceo|manager|reviewer|signer|human|founder|director)\b/i,
+  /\bsign[\s-]?off\b|\bsigns?\s+off\b/i,
+  /\bapprov(?:al|e|es|ed|ing)\b/i,
+  /\b[A-Z][A-Z0-9]*-\d+\b/,
+  /\b(?:phase|stage|milestone)\b/i,
+];
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const flat = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -151,7 +163,7 @@ const tokenize = (s: string) =>
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
-    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+    .filter((t) => (t.length >= 2 || /^\d+$/.test(t)) && !STOP_WORDS.has(t));
 
 const HEADING_PREFIX = /^\s*#{1,6}\s+/;
 const LIST_PREFIX = /^\s*(?:[*•\-–—]\s+|\d+[.)]\s+)/;
@@ -233,7 +245,7 @@ export function parseHoldDate(text: string): HoldDate | null {
     const d = makeDate(Number(m[1]), MONTHS[m[2]!.toLowerCase()] ?? 0, m[3] ? Number(m[3]) : undefined, m[0]);
     if (d) return d;
   }
-  m = new RegExp(`\\b(${MONTH_ALT})\\b\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:\\s*,?\\s*(\\d{4}))?`, "i").exec(text);
+  m = new RegExp(`\\b(${MONTH_ALT})\\b\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!\\s*:\\d)(?:\\s*,?\\s*(\\d{4}))?`, "i").exec(text);
   if (m) {
     const d = makeDate(Number(m[2]), MONTHS[m[1]!.toLowerCase()] ?? 0, m[3] ? Number(m[3]) : undefined, m[0]);
     if (d) return d;
@@ -258,30 +270,71 @@ function datePatterns(d: HoldDate): RegExp[] {
   return [
     new RegExp(`\\b${y}-0?${d.month}-0?${d.day}\\b`, "i"),
     new RegExp(`\\b0?${d.day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${month}\\b\\.?${ySuffix}`, "i"),
-    new RegExp(`\\b${month}\\b\\.?\\s+0?${d.day}(?:st|nd|rd|th)?\\b${ySuffix}`, "i"),
+    new RegExp(`\\b${month}\\b\\.?\\s+0?${d.day}(?:st|nd|rd|th)?\\b(?!\\s*:\\d)${ySuffix}`, "i"),
     new RegExp(`\\b0?${d.day}/0?${d.month}(?:/${y})?\\b`, "i"),
     new RegExp(`\\b0?${d.month}/0?${d.day}(?:/${y})?\\b`, "i"),
   ];
+}
+
+function termMatches(term: { test: RegExp }, segment: string): Array<{ index: number; end: number }> {
+  const re = new RegExp(term.test.source, `${term.test.flags.replace(/g/g, "")}g`);
+  const out: Array<{ index: number; end: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment))) {
+    out.push({ index: m.index, end: m.index + m[0].length });
+    if (!m[0].length) re.lastIndex++;
+  }
+  return out;
 }
 
 /** Hold wording a text names: a hold phrase with a date and a bound ("until …", "pending …"). */
 export function findHolds(text: string): Hold[] {
   const out = new Map<string, Hold>(); // not state: local to this call and returned
   for (const segment of splitSegments(text)) {
-    const term = HOLD_TERMS.find((t) => t.test.test(segment));
-    if (!term) continue;
     const date = parseHoldDate(segment);
-    const bound = BOUND_WORD.exec(segment);
-    if (!bound) continue;
-    const boundText = !date ? segment.slice(bound.index + bound[0].length).slice(0, 160) : "";
-    const boundTokens = boundText ? [...new Set(tokenize(boundText))] : [];
-    // Without a date, an ordinary "blocked on X" or "waiting before X" is not a named hold: require at least
-    // three distinct content words after the bound word.
-    if (!date && boundTokens.length < 3) continue;
-    const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
-    const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
-    if (out.has(key)) continue;
-    out.set(key, { key, phrase, date, termPatterns: [term.test], boundTokens });
+    const candidates: Array<{ term: (typeof HOLD_TERMS)[number]; index: number; end: number }> = [];
+    for (const term of HOLD_TERMS) {
+      for (const m of termMatches(term, segment)) candidates.push({ term, ...m });
+    }
+    for (const candidate of candidates) {
+      const term = candidate.term;
+      const prefix = segment.slice(0, candidate.index);
+      if (NEGATED_BEFORE.test(prefix)) continue;
+      if (ENDED_AFTER.test(segment)) continue;
+      if ((term.key === "waiting" || term.key === "pending") && ENDED_PROGRESSIVE_BEFORE.test(prefix)) continue;
+      // The bound word must follow the hold word closely (it may overlap it, as in "pending the owner's sign-off").
+      const boundRe = new RegExp(BOUND_WORD.source, "gi");
+      let bound: RegExpExecArray | null = null;
+      let bm: RegExpExecArray | null;
+      while ((bm = boundRe.exec(segment))) {
+        const overlaps = bm.index >= candidate.index && bm.index <= candidate.end && bm.index + bm[0].length >= candidate.end;
+        const after = bm.index >= candidate.end;
+        // A dated hold may also open with its bound ("Until 18 Dec, the server is read-only").
+        const beforeDateBound = !!date && bm.index < candidate.index && /^(?:until|till|pending|awaiting)$/i.test(bm[0].trim());
+        if (!overlaps && !after && !beforeDateBound) continue;
+        const gap = after || overlaps ? segment.slice(candidate.end, bm.index) : segment.slice(bm.index + bm[0].length, candidate.index);
+        const gapWords = gap.trim() ? gap.trim().split(/\s+/).length : 0;
+        if (gapWords <= (beforeDateBound ? 8 : 4)) {
+          bound = bm;
+          break;
+        }
+        if (bm.index >= candidate.end) break;
+      }
+      if (!bound) continue;
+      const target = segment.slice(bound.index + bound[0].length);
+      const boundText = !date ? target.slice(0, 160) : "";
+      const boundTokens = boundText ? [...new Set(tokenize(boundText))] : [];
+      if (!date) {
+        if (boundTokens.length < 2) continue;
+        // Without a date, an ordinary technical sentence ("waiting for checks", "waiting via X when Y") is not a
+        // named hold: what follows the bound word must be something a person or ticket ends.
+        if (!HOLD_ENDER_PATTERNS.some((re) => re.test(target))) continue;
+      }
+      const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
+      const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
+      if (!out.has(key)) out.set(key, { key, phrase, date, termPatterns: [term.test], boundTokens });
+      break;
+    }
   }
   return [...out.values()];
 }

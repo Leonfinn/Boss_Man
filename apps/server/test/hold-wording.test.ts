@@ -60,6 +60,7 @@ describe("hold wording detection", () => {
     const holds = findHolds("Setup phase: the server stays read-only until 18 Dec. Normal work follows.");
     expect(holds).toHaveLength(1);
     expect(holds[0]!.phrase).toContain("read-only until 18 Dec");
+    expect(findHolds("Until 18 Dec, the server is read-only.")).toHaveLength(1);
     expect(matchesHold("The wiki says read only until 18 December.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki says read-only until December 18th.", holds[0]!)).toBe(true);
     expect(matchesHold("The wiki says read-only until 2026-12-18.", holds[0]!)).toBe(true); // test-clock-ok: spelling text, not a clock input
@@ -129,6 +130,46 @@ describe("hold wording detection", () => {
     expect(findHolds("Waiting for review before merge.")).toHaveLength(0);
     expect(findHolds("Blocked on the runner when it restarts.")).toHaveLength(0);
     expect(findHolds("Blocked until the check passes.")).toHaveLength(0);
+  });
+
+  it("does not read technical wording from approved plans as a hold (BOS-4873)", () => {
+    const technicalLines = [
+      "I could be woken before watch end: read the watch date, change nothing and keep waiting.",
+      "When this works, the owner sees approved changes clear the merge queue noticeably faster because tickets that do not touch the server or web app no longer repeat related server or web test suites for tickets ahead of them, while every ticket's own changes ... still run their full required test coverage",
+      "**Only when `wait > 0`**, query `settings` for `owner_password_reset_at`; if its timestamp is newer than `lastResetClearedAt`, update `lastResetClearedAt`, call `logins.clearBefore(resetMs)`, and re-check `wait`.",
+      "After each `up -d`, wait for `converge()` to return the updater to `--to`'s digest and assert: exit 0 with no name clash",
+      "Removing `<project>-updater-old` too early could interrupt its post-reply `attachSelfNetwork`. Mitigated by waiting via `waitForOldUpdaterExit` and removing `-old` strictly only when `State.Running === false`",
+      "`down --remove-orphans` on TrueNAS exits non-zero because active server/launcher/runner containers hold project networks open. The spare-box TrueNAS run will measure the exact Compose exit code and network output before we change the TrueNAS guide's wording",
+      'Settings → Server and runner → Updates: a new "Waiting for checks" state, with the list and the button beside Cancel the update, and the confirm in place below.',
+    ];
+    for (const line of technicalLines) expect(findHolds(line), line).toHaveLength(0);
+  });
+
+  it("does not read requests, negated waits or ended waits as a hold (BOS-4873)", () => {
+    const notHolds = [
+      "**Owner's decision, 26 December 2026 (chat):** build ChatGPT plan support now, without waiting for OpenAI's reply (BOS-4798).",
+      "Build it now anyway, do not wait for me to get the approval you asked for",
+      "so it does not wait for those answers",
+      'Owner\'s request (11 Dec): "stop checks & merges when a release is waiting - this could be manually triggered by me via a button or by you if I ask you to."',
+      "BOS-4886 was waiting on BOS-4798 → has merged.",
+    ];
+    for (const line of notHolds) expect(findHolds(line), line).toHaveLength(0);
+  });
+
+  it("does not match a clock time as a date", () => {
+    const hold = findHolds("Setup: read-only until 11 Dec.")[0]!;
+    expect(matchesHold("Release log 7 Dec 11:30: the server is read-only.", hold)).toBe(false);
+    expect(matchesHold("Release log 3 Dec 11:30: the server is read-only.", hold)).toBe(false);
+    expect(matchesHold("The server is read-only until 11 Dec 11:30.", hold)).toBe(true);
+  });
+
+  it("recognises an undated hold that waits on a ticket reference or a named phase", () => {
+    const ticketHold = findHolds("The release waits pending BOS-123.");
+    expect(ticketHold).toHaveLength(1);
+    expect(matchesHold("Still pending BOS-123.", ticketHold[0]!)).toBe(true);
+    const phaseHold = findHolds("The server stays read-only until the setup phase.");
+    expect(phaseHold).toHaveLength(1);
+    expect(matchesHold("Still read-only until the setup phase.", phaseHold[0]!)).toBe(true);
   });
 });
 
