@@ -3099,6 +3099,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // (or the range changes nothing that deploys), no card is raised; Settings -> Updates says what is waiting.
       const ruleRepo = await repoCompany();
       let freshKey: string | undefined;
+      let remembered: DeployLeaveMemory | null = null;
       if (ruleRepo) {
         const gate = await deployRangeRule({ companyId: ruleRepo, commit: a.tip, fromCommit: from, a });
         if (gate.nothingToDeploy) {
@@ -3110,13 +3111,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
           deps.log?.(`self-deploy: no card for ${short(a.tip)}: ${gate.rule.why}`);
           return woken;
         }
-        const remembered = await getSetting<DeployLeaveMemory>(DEPLOY_LEAVE_KEY);
+        remembered = await getSetting<DeployLeaveMemory>(DEPLOY_LEAVE_KEY);
         if (remembered && !shouldAskAgain(gate.rule, gate.facts, remembered)) {
           deps.log?.(`self-deploy: no card for ${short(a.tip)}: the owner chose Leave it for now`);
           return woken;
         }
         if (remembered) {
-          await putSetting(DEPLOY_LEAVE_KEY, null);
           // Stamped with the moment the owner pressed Leave: two passes with the same memory use one key, and a later
           // Leave press stamps a new one, so the answered card's old dedupe key can never drop the fresh card.
           freshKey = `leave-${remembered.at}`;
@@ -3128,9 +3128,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
         if (!phoneHeld) await raise("server", a.phoneTip, from, phoneOffer, false, false, { phone: true }, freshKey);
         await raise("server", a.tip, from, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip }, freshKey);
+        // Clear only after the raise calls: a failed raise or a restart in between must keep the memory so the next
+        // pass still uses the fresh key instead of dropping the card on the answered card's old key.
+        if (remembered) await putSetting(DEPLOY_LEAVE_KEY, null);
         return woken;
       }
       await raise("server", a.tip, from, a, false, false, {}, freshKey);
+      if (remembered) await putSetting(DEPLOY_LEAVE_KEY, null);
       return woken;
     },
 

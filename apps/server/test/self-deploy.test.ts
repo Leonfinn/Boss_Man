@@ -5397,6 +5397,44 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     expect(again!.recommendedWhy).toContain("waited since");
   });
 
+  it("keeps the remembered Leave it for now when the first re-raise fails, then raises on the next pass", async () => {
+    let line = 3;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    await c.available();
+    await svc.sync();
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [card] = await c.open();
+    expect(card!.recommendedOption).toBe("Leave it for now");
+    await svc.press(card!.context as Parameters<typeof svc.press>[0], card!.id, "Leave it for now");
+    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", answeredAt: new Date() }).where(eq(decisions.id, card!.id));
+    const memory = async () => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_leave_for_now")))[0]?.value;
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+
+    line = 3;
+    const originalInsert = c.db.insert.bind(c.db);
+    const spy = vi.spyOn(c.db, "insert").mockImplementation(((table: unknown, ...rest: unknown[]) => {
+      if (table === decisions) throw new Error("first raise failed");
+      return (originalInsert as unknown as (t: unknown, ...r: unknown[]) => unknown)(table, ...rest);
+    }) as typeof c.db.insert);
+    try {
+      await expect(svc.syncPass(await svc.status(), await svc.available())).rejects.toThrow("first raise failed");
+    } finally {
+      spy.mockRestore();
+    }
+    // The failed raise left no card and kept the memory, so the next pass still has the fresh key.
+    expect(await c.open()).toHaveLength(0);
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [again] = await c.open();
+    expect(again).toBeTruthy();
+    expect((again!.context as { commit?: string }).commit).toBe(B);
+    expect(again!.recommendedOption).toBe("Deploy");
+    expect(await memory()).toBeUndefined();
+  });
+
   it("the same open card changes from Leave it for now at 9 in the line to Deploy at 2, and notifies only when the answer changes", async () => {
     let line = 3;
     const refreshed: string[] = [];
