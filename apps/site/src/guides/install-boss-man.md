@@ -8,6 +8,8 @@ lead: Pick the machine you are installing on. Each choice opens one page with on
 time: {{install-time}}About 5 minutes of your own time once Docker is installed. The first page can take a few minutes to answer, which is normal. You need a 64-bit Linux machine and a web browser on the same network.
 ---
 
+{{> install/known-fault}}
+
 {{install-test}}
 
 Known problems in the beta, and what to do about them, are listed on [Known issues](/known-issues).
@@ -50,10 +52,11 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 
 | | Platform |
 |---|---|
-| Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
+| Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer with [Landlock](/guides/what-keeps-agents-fenced-in#check-a-machine-before-you-install). Kernel 6.12 or newer gives the full agent fence. |
+| Installs, but protections are missing | 64-bit Raspberry Pi OS, seen on a Raspberry Pi 4 on 26 December 2026: no agent fence, so agent work waits for your choice, and no memory limits. [What you get](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os). |
 | Preview | Docker Desktop 4.60 or newer on macOS and Windows. Not yet proven on a real machine. Docker Desktop's enhanced container isolation must be off, or the Boss Man images allowed. |
 | Preview | A Proxmox LXC container, with Nesting and keyctl turned on: agents run only if the network guard loads (a virtual machine is the better choice). Not yet proven on a real machine. |
-| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM (use a 64-bit OS). |
+| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM. |
 
 Boss Man needs the Linux kernel for two safety features: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. On a platform outside the first row, Boss Man refuses to run agents unless both are proven on that machine, or you choose otherwise in **Settings → Server and runner**. **Settings → Permissions → Agent fence** shows whether each one is working. What each one blocks, platform by platform, is in [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
 
@@ -66,7 +69,7 @@ The second option: build every image on your own machine from the code. Use it i
 - a 64-bit Linux machine with Docker Engine and Docker Compose v2 (check with `docker compose version`)
 - `git`, `openssl` and `curl` on that machine
 - only if your agents will work on code: a GitHub or Gitea account, for the repositories they work in. A team that works on documents and research does not need one.
-- an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it. You pay for this account. Boss Man itself is free. To choose between a Claude plan and a key, see [Connect a Claude account](/guides/connect-a-claude-account).
+- an AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it. You pay for this account. Boss Man itself is free. See [which accounts work](/guides/agents-and-models#agent-programs-and-accounts), or [how to choose between a Claude plan and a key](/guides/connect-a-claude-account).
 - a computer with a web browser on the same network
 
 Boss Man needs Linux because two safety features use the Linux kernel: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. **Settings → Permissions → Agent fence** shows whether each one is working on your machine. See [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).

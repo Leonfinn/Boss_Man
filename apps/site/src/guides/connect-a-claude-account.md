@@ -7,13 +7,15 @@ order: 3
 lead: Your agents run on a Claude account unless you pick another AI account. That account is what you pay for their work. There are two kinds of Claude account. This page helps you pick one and connect it.
 ---
 
+You don't need a Claude account to start. A Google AI plan, or an API key from OpenAI, OpenRouter, Ollama Cloud or Synthetic, works too: see [which accounts work](/guides/agents-and-models#agent-programs-and-accounts).
+
 ## Which one to choose
 
 | | Claude plan (Pro, Max or Ultra) | API key (pay as you go) |
 |---|---|---|
 | What you pay | A fixed monthly price. Pro is $20 a month, billed monthly. Max and Ultra cost more and give more use. | Only what your agents use. You buy credit in advance. |
 | Limits | A usage allowance that resets every 5 hours and every week. When it runs low, Boss Man pauses routine work until it resets. | No allowance. Work runs until your credit or your monthly spend limit runs out. |
-| Setting it up | Install Claude Code on your own computer and type one command. You do this once a year. | Everything happens in your web browser. |
+| Setting it up | Install Claude Code on any computer and type one command. You do this once a year. | Everything happens in your web browser. |
 | Suits | Steady, everyday use, where a fixed bill matters more than speed. | Trying Boss Man out, light use, or when you would rather not use a terminal. |
 
 Prices are from [claude.com/pricing](https://claude.com/pricing), confirmed on 27 November 2026. They can change, so check there before you buy.
@@ -68,7 +70,7 @@ The step shows **Connected** and "Your agents can run on Anthropic API key". Und
 
 ## Connect a Claude plan with a setup token
 
-A setup token is a code that links your Claude plan to Boss Man. You make it on your own computer, a Mac or a Windows PC, not on the machine that runs Boss Man. It works with a Pro, Max, Ultra, Team or Enterprise plan, and it lasts one year.
+A setup token is a code that links your Claude plan to Boss Man. You make it on any computer with a web browser, a Mac or a Windows PC. It doesn't have to be the one running Boss Man. It works with a Pro, Max, Ultra, Team or Enterprise plan, and it lasts one year.
 
 You type two commands into a terminal. A terminal is a window where you type a command and press Enter. Claude Code needs macOS 13 or newer, or Windows 10 (version 1809) or newer.
 
@@ -99,9 +101,11 @@ Close the terminal window and open a new one, as in step 1. Then type:
 claude setup-token
 ```
 
-Your web browser opens. Sign in with the claude.ai account that has your plan, and approve access. Go back to the terminal: it now shows a long token that starts with `sk-ant-oat01-`. Copy all of it. The terminal shows it only once and does not save it.
+Your web browser opens. Sign in with the claude.ai account that has your plan, and approve access. If the browser shows you a code, paste it into the terminal window that is waiting. That code is not the setup token, and do not paste it into Boss Man.
 
-This is how Anthropic's [authentication page](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token) describes the command, as of 27 November 2026. Not yet confirmed by running it for this guide: what the terminal shows may look slightly different.
+Go back to the terminal: it now prints the setup token, a long line starting with `sk-ant-oat01-`. Copy all of it. The terminal shows it only once and does not save it.
+
+This is how Anthropic's [authentication page](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token) describes the command, as of 28 December 2026. Not yet confirmed by running it for this guide: what the terminal shows may look slightly different.
 
 ### 4. Paste it into Boss Man
 

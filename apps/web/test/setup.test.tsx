@@ -301,7 +301,7 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
       }),
     );
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
-    expect((await screen.findByTestId("setup-runner-memory")).textContent).toBe(`Memory: ${line}`);
+    expect((await screen.findByTestId("setup-runner-memory")).textContent).toBe(line);
   });
 
   const runnerWith = async (runner: object) => {
@@ -623,13 +623,24 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     stub();
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Claude Pro or Max plan"));
-    const steps = screen.getByText("Save and connect").closest(".connect-detail")!.querySelector("ol")!;
+    const detail = screen.getByText("Save and connect").closest(".connect-detail")!;
+    const steps = detail.querySelector("ol")!;
     const items = Array.from(steps.querySelectorAll("li")).map((li) => li.textContent!);
-    expect(items[0]).toContain("Install Claude Code on your own computer");
+    expect(items).toHaveLength(5);
+    expect(steps.querySelector("li.muted")).toBeNull();
+    expect(items[0]).toContain("any computer with a web browser");
+    expect(items[0]).toContain("doesn't have to be the one running Boss Man");
+    expect(items[1]).toContain("Install Claude Code");
     expect(steps.querySelector("li a")!.getAttribute("href")).toBe("https://code.claude.com/docs/en/setup");
     expect(items.some((t) => t.includes("claude setup-token"))).toBe(true);
+    // BOS-5068: a code shown in the browser goes back into the waiting terminal, not into Boss Man.
+    expect(items.some((t) => t.includes("paste it into the terminal window that is waiting, not into Boss Man"))).toBe(true);
+    expect(items.some((t) => t.includes("That code is not the setup token"))).toBe(true);
+    expect(items.some((t) => t.includes("sk-ant-oat01-"))).toBe(true);
     expect(items.some((t) => t.includes("shown once"))).toBe(true);
-    expect(items.at(-1)).toMatch(/checked 27 November 2026/);
+    const source = detail.querySelector("p.muted")!;
+    expect(source.querySelector("a")!.getAttribute("href")).toBe("https://code.claude.com/docs/en/authentication#generate-a-long-lived-token");
+    expect(source.textContent).toBe("These steps come from Claude Code's authentication page, checked 28 December 2026. We haven't run the command ourselves yet, so what your terminal shows may look slightly different.");
     expect(screen.getByText(/starts with "sk-ant-oat01"/)).toBeTruthy();
   });
 
@@ -836,7 +847,8 @@ describe("Before you go, leaving and the checklist count (BOS-2818)", () => {
     expect(await screen.findByText(/Start the runner/, { selector: "span" })).toBeTruthy();
     expect(screen.getByText(/Add a Claude sign-in code/, { selector: "span" })).toBeTruthy();
     expect(screen.queryByText(/Write a first ticket/, { selector: "span" })).toBeNull();
-    expect(screen.getByText(/treated as No/)).toBeTruthy();
+    // BOS-4818: an unanswered plan on a ticket stays open; the other requests still lapse.
+    expect(screen.getByText(/treated as No/).textContent).toContain("A plan on a ticket waits until you answer it. A request to run something, or a plan from a chat, is treated as No");
     expect(screen.getByText("Get a push on your phone when agents need you").getAttribute("href")).toBe("#/settings/notifications");
     fireEvent.click(screen.getByText("Fix this"));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("How do you want to connect your first agent?");

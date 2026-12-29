@@ -4,7 +4,7 @@
 // never their instructions) and skills (by name and description, this company's library only). Plain case-insensitive matching (ILIKE), no index or embeddings: a
 // company's few thousand rows scan in milliseconds, and meaning search is BOS-2116's.
 // Every query filters on the company in the address, so no other company's rows can come back.
-import { ticketRef } from "@boss-man/shared";
+import { linkWords, ticketRef } from "@boss-man/shared";
 import { and, desc, eq, gte, isNotNull, isNull, ne, or, sql, type AnyColumn } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -62,7 +62,7 @@ export function runResultWord(outcome: string | null): string {
 
 /** The first non-empty line of a card's question, cut short: the card's face, not its detail. */
 export function decisionTitle(question: string): string {
-  const line = question.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  const line = linkWords(question).split("\n").map((l) => l.trim()).find(Boolean) ?? "";
   return line.length > DECISION_TITLE_MAX ? `${line.slice(0, DECISION_TITLE_MAX - 1)}…` : line;
 }
 

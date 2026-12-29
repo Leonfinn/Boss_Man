@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -86,7 +86,7 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
         <p className="muted">Nothing. Your agents can start.</p>
       )}
       <h2 style={{ fontSize: 16, fontWeight: 600 }}>When an agent needs your OK</h2>
-      <p style={{ margin: 0 }}>When an agent needs your OK it asks in Decisions. If nobody answers in 10 minutes it is treated as No.</p>
+      <p style={{ margin: 0 }}>When an agent needs your OK it asks in Decisions. A plan on a ticket waits until you answer it. A request to run something, or a plan from a chat, is treated as No if nobody answers in 10 minutes.</p>
       <p style={{ margin: 0 }}>
         Optional: <a href="#/settings/notifications">Get a push on your phone when agents need you</a>.
       </p>
@@ -722,12 +722,12 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
   );
 }
 
-function TicketStep({ company }: { company: Company }) {
+function TicketStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
+  // BOS-2814 / BOS-5074: the tick says what will really happen, from the shared start holds (account, runner, fence choice, pauses).
   const block = useStartBlock(company.id);
-  const ready = block !== null && block.items.length === 0;
+  const promise = ceo ? startPromise({ block, assigneeId: ceo.id, assigneeName: ceo.name, companyName: company.name, companyId: company.id, mode: "wizard" }) : null;
   const [form, setForm] = useState({ title: "", body: "", toCeo: false });
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
   const bodyKey = `setup-ticket-body/${company.id}`;
@@ -744,6 +744,7 @@ function TicketStep({ company }: { company: Company }) {
       setForm({ title: "", body: "", toCeo: false });
       clearDraft(bodyKey);
       setNote({ ok: true, text: "Added.", taskId: t.id });
+      onChanged();
     } catch (err) {
       setNote({ ok: false, text: (err as Error).message });
     }
@@ -760,10 +761,19 @@ function TicketStep({ company }: { company: Company }) {
         <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={form.body} onChange={(text) => setForm({ ...form, body: text })} />
       </div>
       {ceo && (
-        <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
-          <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once an account is connected and the runner is running.`}
-        </label>
+        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+          <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2 }} checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+            <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
+              {promise?.text ?? `Give it to ${ceo.name === "CEO" ? "the CEO" : ceo.name}.`}
+            </label>
+            {promise?.link && (
+              <a className="linkish setup-ticket-choose" href={promise.link.href}>
+                {promise.link.label}
+              </a>
+            )}
+          </div>
+        </div>
       )}
       <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>
         Add the task to {project.name}
@@ -846,7 +856,7 @@ export function SetupChecklist({ companyId, go, folded = false }: { companyId: s
   );
 }
 
-export function Setup({ companies, go, onChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void }) {
+export function Setup({ companies, go, onChanged, onSetupChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void; /** BOS-4987: the sidebar's setup count reloads when a step is saved. */ onSetupChanged?: () => void }) {
   const progress = usePoll((signal) => api<Progress>("/api/setup-progress", { signal }), 0x7fffffff, "setup-progress-page");
   const [step, setStep] = useState<number | null>(null);
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -886,7 +896,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const CODE_ONLY = ["git", "checks"];
   const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
-  const refresh = () => (list.reload(), onChanged());
+  const refresh = () => (list.reload(), onChanged(), onSetupChanged?.());
   const save = (patch: Partial<Progress>) => void api("/api/setup-progress", { method: "PUT", body: patch }).catch(() => {});
   const move = (to: number) => {
     setStep(to);
@@ -938,6 +948,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
               setCompanyId(id);
               save({ companyId: id, step: 0 });
               onChanged();
+              onSetupChanged?.();
               list.reload();
             }}
           />
@@ -948,7 +959,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
         {step === 4 && company && <GitStep company={company} onChanged={refresh} />}
         {step === 5 && company && <ChecksStep company={company} onChanged={refresh} />}
         {step === 6 && company && <FundingStep company={company} onChanged={refresh} goTo={move} saved={connected} />}
-        {step === 7 && company && <TicketStep company={company} />}
+        {step === 7 && company && <TicketStep company={company} onChanged={refresh} />}
         {step === 8 && company && <BeforeStep items={list.data ?? []} onFix={(id) => move(STEPS.findIndex((x) => x.id === id))} />}
         <div className="setup-nav">
           {step > 0 && (

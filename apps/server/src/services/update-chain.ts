@@ -14,9 +14,9 @@ import { WAIT_RULES, type WaitKind } from "./update-waits.js";
 /** The server step as the records show it now. `decisionId` null: a trial is running with no deploy wait behind it. */
 export type ChainServer = { decisionId: string | null; approvedAt: string | null; stage: WrapServerStage; trialEndsAt: string | null };
 /** The runner step as the records show it now: queued by the owner's press, or with the host (sent or building). */
-export type ChainRunner = { queuedAt: string | null; stage: "queued" | "building"; startsAt: string | null; why: string | null };
-/** The host's last report (outbox/status.json). */
-export type ChainReport = { id: string; target: string; result: string; ended: string };
+export type ChainRunner = { queuedAt: string | null; stage: "queued" | "building"; startsAt: string | null; why: string | null; blocker: string | null };
+/** The host's last report (outbox/status.json). alreadyLive: a "nothing new" whose commit the server already runs (BOS-5101). */
+export type ChainReport = { id: string; target: string; result: string; ended: string; alreadyLive?: boolean };
 
 export type UpdateChain = {
   server: ChainServer | null;
@@ -35,7 +35,7 @@ export type ChainInput = {
   /** The standby trial's end (self-deploy's runner-due row), when one is running. */
   trialEndsAt: string | null;
   /** The owner's queued runner press, or the combined button's wish before its deploy lands. */
-  runnerQueued: { pressedAt: string | null; startsAt: string | null; why: string | null } | null;
+  runnerQueued: { pressedAt: string | null; startsAt: string | null; why: string | null; blocker?: string | null } | null;
   /** A runner request waiting in the host's inbox or running on the host. */
   runnerUnderWay: boolean;
   last: ChainReport | null;
@@ -53,11 +53,11 @@ export function chainFrom(i: ChainInput): UpdateChain {
       ? { decisionId: null, approvedAt: null, stage: "live-trial", trialEndsAt: i.trialEndsAt }
       : null;
   const runner: ChainRunner | null = i.runnerUnderWay
-    ? { queuedAt: i.runnerQueued?.pressedAt ?? null, stage: "building", startsAt: null, why: null }
+    ? { queuedAt: i.runnerQueued?.pressedAt ?? null, stage: "building", startsAt: null, why: null, blocker: null }
     : i.runnerQueued
-      ? { queuedAt: i.runnerQueued.pressedAt, stage: "queued", startsAt: i.runnerQueued.startsAt, why: i.runnerQueued.why }
+      ? { queuedAt: i.runnerQueued.pressedAt, stage: "queued", startsAt: i.runnerQueued.startsAt, why: i.runnerQueued.why, blocker: i.runnerQueued.blocker ?? null }
       : w?.thenRunners
-        ? { queuedAt: w.approvedAt, stage: "queued", startsAt: w.windowUntil ?? null, why: "the server update to go in and finish its trial" }
+        ? { queuedAt: w.approvedAt, stage: "queued", startsAt: w.windowUntil ?? null, why: "the server update to go in and finish its trial", blocker: null }
         : null;
   return { server, runner, last: i.last, queueCancelled: i.queueCancelled, tiedServerEnd: i.tiedServerEnd };
 }
@@ -84,13 +84,16 @@ export async function readUpdateChain(db: Db, src: ChainSources, tiedDecisionId:
 /** The server step a wrap-up is tied to. `joinedLive`: tied once it was already live, so it is in when its trial ends. */
 export type TieServer = { decisionId: string | null; approvedAt: string | null; stage: WrapServerStage; trialEndsAt: string | null; joinedAt: string; joinedLive: boolean; liveAt?: string; doneAt?: string };
 /** The runner step a wrap-up is tied to. `goneSince`: a queued press that has vanished, waiting out RUNNER_GONE_GRACE_MS. */
-export type TieRunner = { queuedAt: string | null; stage: "queued" | "building"; startsAt: string | null; why: string | null; joinedAt: string; buildingSince?: string; goneSince?: string };
+export type TieRunner = { queuedAt: string | null; stage: "queued" | "building"; startsAt: string | null; why: string | null; blocker?: string | null; joinedAt: string; buildingSince?: string; goneSince?: string };
 export type WrapTie = { server?: TieServer; runner?: TieRunner };
 
 /** A queued runner press that is no longer queued nor with the host after this long was cancelled (one pass can fall between the two). */
 export const RUNNER_GONE_GRACE_MS = 60_000;
 const BROKE = new Set(["failed", "partial", "rolled_back", "rejected", "nothing_new"]);
 const after = (iso: string, since: string) => Date.parse(iso) >= Date.parse(since);
+/** BOS-5101: "nothing new" because the live server already has the commit means the step went in, not broke. */
+const wentIn = (r: ChainReport) => r.result === "deployed" || (r.result === "nothing_new" && !!r.alreadyLive);
+const brokeReport = (r: ChainReport) => BROKE.has(r.result) && !(r.result === "nothing_new" && !!r.alreadyLive);
 
 /** Which update the tie is for, in the old three words (update-waits.ts and the chat screen read them). */
 export const forUpdateOf = (tie: WrapTie | undefined): "server" | "runner" | "none" => (tie?.runner ? "runner" : tie?.server ? "server" : "none");
@@ -123,11 +126,11 @@ export function stepTie(tie: WrapTie, chain: UpdateChain, now: Date, opts: { bui
   if (server && !server.doneAt) {
     // The host reported this request broke (failed, switched back in its trial, refused, nothing new).
     const ours = report && server.decisionId && report.id === server.decisionId ? report : null;
-    if (ours && BROKE.has(ours.result)) return done({ how: "failed", step: "server", switchedBack: ours.result === "rolled_back" });
+    if (ours && brokeReport(ours)) return done({ how: "failed", step: "server", switchedBack: ours.result === "rolled_back" });
     if (!cs) {
       // The server step is over: it went in, or it ended without going live.
       if (!server.decisionId && report?.target === "server" && report.result === "rolled_back" && after(report.ended, server.joinedAt)) return done({ how: "failed", step: "server", switchedBack: true });
-      if (ours?.result === "deployed" || server.liveAt || !server.decisionId) server = { ...server, doneAt: t };
+      if ((ours && wentIn(ours)) || server.liveAt || !server.decisionId) server = { ...server, doneAt: t };
       else if (chain.tiedServerEnd === "cancelled") return done({ how: "cancelled", step: "server" });
       else if (chain.tiedServerEnd === "not_sent") return done({ how: "gave-up", step: "server", didNot: "go in: the machine stayed short of memory" });
       else return done({ how: "gave-up", step: "server", didNot: "go in" });
@@ -143,14 +146,15 @@ export function stepTie(tie: WrapTie, chain: UpdateChain, now: Date, opts: { bui
       stage: building ? "building" : "queued",
       startsAt: cr?.startsAt ?? runner?.startsAt ?? null,
       why: cr?.why ?? runner?.why ?? null,
+      blocker: cr?.blocker ?? null,
       joinedAt: runner?.joinedAt ?? t,
       ...(building ? { buildingSince: runner?.buildingSince ?? t } : {}),
     };
   }
   if (runner) {
     if (report?.target === "runner" && after(report.ended, runner.joinedAt)) {
-      if (BROKE.has(report.result)) return done({ how: "failed", step: "runner", switchedBack: report.result === "rolled_back" });
-      if (report.result === "deployed") return done({ how: "in", server: !!server, runner: true });
+      if (brokeReport(report)) return done({ how: "failed", step: "runner", switchedBack: report.result === "rolled_back" });
+      if (wentIn(report)) return done({ how: "in", server: !!server, runner: true });
     }
     if (runner.buildingSince) {
       if (now.getTime() - Date.parse(runner.buildingSince) > opts.buildMaxMin * 60_000) return done({ how: "gave-up", step: "runner", didNot: "start", minutes: opts.buildMaxMin });
@@ -167,7 +171,7 @@ export function stepTie(tie: WrapTie, chain: UpdateChain, now: Date, opts: { bui
         runner = rest;
       }
       const endMin = WAIT_RULES["runner-queued"].endMin;
-      if (now.getTime() - Date.parse(runner.joinedAt) > endMin * 60_000) return done({ how: "gave-up", step: "runner", didNot: "start", minutes: endMin });
+      if (now.getTime() - Date.parse(runner.joinedAt) > endMin * 60_000) return done({ how: "gave-up", step: "runner", didNot: "start", minutes: endMin, why: runner.blocker ?? null });
     }
     // With a runner step, the wrap-up waits for it: its drain takes the wrap-up over and ends it.
     return { tie: { ...(server ? { server } : {}), runner }, end: null };
@@ -189,7 +193,9 @@ export type AutoWrap = { queuedAt: string | null; startsAt: string; tellAt: stri
  */
 export function autoWrapDue(chain: UpdateChain, now: Date, opts: { offFor: string | null; leadMin: number }): AutoWrap | null {
   const r = chain.runner;
-  if (!r || r.stage !== "queued") return null;
+  // BOS-4751: a queued runner update that something lasting blocks cannot start after the trial, so do not hold work
+  // or ask agents to finish for it.
+  if (!r || r.stage !== "queued" || r.blocker) return null;
   // The press's own start time, else the end of the trial running now (the deploy wait's window, or the host's trial).
   const trialEnd = chain.server?.stage === "live-trial" ? chain.server.trialEndsAt : null;
   const startsAt = r.startsAt ?? trialEnd;

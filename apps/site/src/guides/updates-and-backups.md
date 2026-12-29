@@ -89,7 +89,7 @@ An image install makes two kinds of database backup. Both go into the same Docke
 - **Before every update**, the updater backs up the database. It keeps the newest 3, named `bossman-YYYYMMDD-HHMMSS.sql.gz`.
 - **Every day**, a service called `backup` (it is in `docker-compose.images.yml`, and you set nothing up) makes a new backup when the newest one is more than 24 hours old. It keeps the newest 14, named `daily-YYYY-MM-DD-HHMM.sql.gz`. Settings shows when the last one was made. To stop the service, run `docker compose --env-file images.env -f docker-compose.images.yml stop backup`.
 
-These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. The file is readable only by you. Not yet confirmed on a real image install.
+These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. The file is readable only by you. Confirmed on an x86 Debian 12 machine with Docker 29.1.2 on 28 December 2026.
 
 ```sh Run in the folder with images.env
 (umask 077 && docker run --rm -v boss-man_backups:/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-backups.tgz)
@@ -119,7 +119,7 @@ To go back to an earlier version after that, restore a database backup into a fr
 
 **The backup holds the database only.** Agents' working files, and any work not yet merged or pushed to your git host, are not in it, whatever their age, so merge or push what you want to keep first. A restore also loses everything Boss Man recorded after the backup. Clearing the machine with "Start again from nothing" deletes the working files for good; using a new machine keeps the old copy until you are happy. Follow the steps in docs/35 to copy the keys and backups off the machine first.
 
-The restore steps were confirmed on a Debian 12 machine with Docker on 20 December 2026. Going back to an older release this way is not yet confirmed.
+The restore steps were confirmed on an x86 Debian 12 machine with Docker on 20 December 2026, and stopping an old 0.1.0-beta.7 install with the four commands in docs/35 was confirmed on that same machine on 28 December 2026. Going back to an older release (restoring a pre-update 0.1.0-beta.6 backup into 0.1.0-beta.6) was confirmed on 28 December 2026 inside a throwaway Debian 12 container with its own Docker, not on a second real machine: the server started healthy with its data, and HTTP sign-in worked after setting a new password in the restored copy. Not yet confirmed: restoring onto a second real machine, signing in through a browser or with the old owner password (not tried), the fourth stop command on 0.1.0-beta.8 or newer, and arm64, Proxmox or TrueNAS.
 
 ### Build from source
 
@@ -197,6 +197,8 @@ Backups go in the install folder, next to `src`, unless you set `BOSSMAN_BACKUP_
 The `bossman-`, `rebuild-` and `daily-` files together stay under 35 GiB: when they are over, the older ones are removed. This runs at each update, and also once a day if you use the host deployer. The newest of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old.
 
 To change the numbers, set `BOSSMAN_BACKUP_KEEP` (14) or `BOSSMAN_BACKUP_MAX_GB` (35, or `off`) in `.env`. If you keep more files, raise the size too. With the host deployer you get an alert if the backups go over the size you set, or if they take over half of it and grow by more than 20% in 7 days.
+
+If you signed in with ChatGPT on a card in **Settings → Funding**, that sign-in is in none of these files. It is kept only on the runner, in the `chatgpt` folder of each company's `runner-data`. A backup you make of the whole machine does include it: leave that folder out if your tool can, and encrypt a copy that leaves the machine. On a new machine, sign in again on the card.
 
 ## Check a backup restores
 

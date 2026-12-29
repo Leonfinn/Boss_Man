@@ -76,6 +76,7 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
     const devices = [
       { width: 1550, height: 1000, touch: false, ratio: 1 },
       { width: 1667, height: 724, touch: true, ratio: 1 },
+      { width: 1440, height: 900, touch: false, ratio: 1 },
       { width: 390, height: 844, touch: true, ratio: 2 },
     ];
     for (const state of states) {
