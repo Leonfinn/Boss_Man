@@ -977,7 +977,7 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
         if (url === "/api/setup-progress") return json({ dismissed: false, step: 3, companyId: "c1" });
         if (url.endsWith("/grants")) return json([{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }]);
         if (url.endsWith("/setup-checklist"))
-          return json(items({ credential: { done: reply.status === "passed", test: { status: reply.status, ...(reply.reason ? { reason: reply.reason } : {}), message: reply.message } } }));
+          return json(items({ runner: { done: false }, credential: { done: reply.status === "passed", test: { status: reply.status, ...(reply.reason ? { reason: reply.reason } : {}), message: reply.message } } }));
         if (url.endsWith("/check-claude")) return json(reply);
         return json([]);
       }),
@@ -992,6 +992,35 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test again" }));
     expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
     await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("a Claude test that couldn't run while the workspace was offline offers Test the token once the workspace is connected", async () => {
+    let passed = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/setup-progress") return json({ dismissed: false, step: 3, companyId: "c1" });
+        if (url.endsWith("/grants")) return json([{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }]);
+        if (url.endsWith("/setup-checklist"))
+          return json(
+            items({
+              credential: {
+                done: passed,
+                test: { status: passed ? "passed" : "not_tested", reason: passed ? undefined : "runner_offline", message: passed ? "Claude answered, so your token works." : "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." },
+              },
+            }),
+          );
+        if (url.endsWith("/check-claude")) {
+          passed = true;
+          return json({ ok: true, status: "passed", message: "Claude answered, so your token works." });
+        }
+        return json([]);
+      }),
+    );
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText(/Your agents' workspace is connected now, so you can test it\./)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Test the token" }));
+    expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
   });
 
   it("a Claude test that stopped shows its technical detail last", async () => {
@@ -1019,7 +1048,7 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
 
   type GitReply = { ok: boolean; canPush: boolean; status: string; message: string; reason?: string; detail?: string; host?: string; repo?: string; actionsRefused?: boolean };
   type GitProject = { id: string; name: string; repoUrl: string | null; gitHost?: string | null };
-  type GitState = { saved: boolean; checks: string[]; reply: (id: string) => GitReply; projects?: GitProject[]; defaultBranch?: string };
+  type GitState = { saved: boolean; checks: string[]; reply: (id: string) => GitReply; projects?: GitProject[]; defaultBranch?: string; failCheck?: boolean };
   const stubGit = (state: GitState) =>
     vi.stubGlobal(
       "fetch",
@@ -1037,6 +1066,7 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
           return json({});
         }
         if (url.endsWith("/check-git-token")) {
+          if (state.failCheck) throw new Error("Failed to fetch");
           const id = url.split("/").at(-2)!;
           state.checks.push(id);
           return json({ ...state.reply(id), ...(state.defaultBranch ? { defaultBranch: state.defaultBranch } : {}) });
@@ -1065,7 +1095,7 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
         reason: "unauthorized",
         host: "github",
         repo: "a/b",
-        message: "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one, replace the old one in Settings → Secrets, then come back and test it again.",
+        message: "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under \"How do I get a token?\" above.",
       },
       shows: /GitHub didn't accept this token\. It may have expired/,
     },
@@ -1156,7 +1186,7 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
     expect(await screen.findByText("Site: The token works: Boss Man can read a/b and save to it.")).toBeTruthy();
     expect(screen.getByText(/Shop: GitHub couldn't find a\/shop with this token/)).toBeTruthy();
-    expect(screen.getByText("The token works on 1 of 2 repos. This step is ticked once it works on all of them.")).toBeTruthy();
+    expect(screen.getByText("So far the token works on 1 of 2 repos. This step is ticked once it works on all of them.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Test again: Shop" })).toBeTruthy();
     expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
     state.reply = (id) => works(id);
@@ -1192,5 +1222,48 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
     expect(state.checks).toEqual([]);
     fireEvent.click(screen.getByText("Skip this step"));
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Checks before merging"));
+  });
+
+  it("a saved git token's help points to Settings → Secrets and Rotate", async () => {
+    const state: GitState = { saved: true, checks: [], reply: () => works("p1") };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(
+      await screen.findByText(/Go to Settings → Secrets, open App Co git token under All stored secrets, paste the token into "Rotate: new value" and press Rotate\. Then come back here and test it again\./),
+    ).toBeTruthy();
+  });
+
+  it("with two repos and none passing, says the step ticks once it works on all of them", async () => {
+    const notTested = (id: string): GitReply => ({
+      ok: false,
+      canPush: false,
+      status: "not_tested",
+      reason: "unreachable",
+      host: "github",
+      repo: id === "p1" ? "a/b" : "a/shop",
+      message: "Not tested yet. Boss Man couldn't reach GitHub. Check the repo address and your internet connection, then test it again.",
+    });
+    const state: GitState = {
+      saved: true,
+      checks: [],
+      projects: [project, { ...project, id: "p2", name: "Shop", repoUrl: "https://github.com/a/shop.git" }],
+      reply: notTested,
+    };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token: Site" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token: Shop" }));
+    expect(await screen.findByText("This step is ticked once the token works on all 2 repos.")).toBeTruthy();
+  });
+
+  it("when the page gets no answer from Boss Man, says the test didn't finish with Test again", async () => {
+    const state: GitState = { saved: true, checks: [], reply: () => works("p1"), failCheck: true };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token" }));
+    expect(await screen.findByText("Not tested yet. The test didn't finish. Wait a minute, then test it again.")).toBeTruthy();
+    expect(screen.getByText("Technical detail: Can't reach the Boss Man server.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Test again" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

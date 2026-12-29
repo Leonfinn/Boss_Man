@@ -24,6 +24,8 @@ async function setup(push = true, fetchImpl?: typeof globalThis.fetch) {
       const auth = new Headers(init?.headers).get("authorization");
       if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
       if (url === `${GITEA}/api/v1/repos/leon/site`) return auth === "token gitea-token" ? new Response(JSON.stringify({ full_name: "leon/site", permissions: { admin: false, push, pull: true } }), { status: 200 }) : new Response(JSON.stringify({ message: "token is required" }), { status: 401 });
+      // BOS-5087: the token itself must be allowed to push (the push probe changes nothing).
+      if (url === `${GITEA}/leon/site.git/info/refs?service=git-receive-pack`) return new Response(auth === `Basic ${Buffer.from("gitea-token:").toString("base64")}` ? "001e# service=git-receive-pack\n" : "no", { status: auth === `Basic ${Buffer.from("gitea-token:").toString("base64")}` ? 200 : 403 });
       return new Response("{}", { status: 404 });
     }) as typeof globalThis.fetch);
   const { db, close } = await openPglite();
@@ -664,10 +666,30 @@ describe("the setup wizard (R56)", () => {
     await ro.req("PATCH", `/api/projects/${roProject.id}`, { repoUrl: `${GITEA}/leon/site.git` });
     const { secret: roSecret } = (await ro.req("POST", "/api/secrets", { name: "RO git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
     await ro.req("POST", `/api/secrets/${roSecret.id}/grants`, { companyId: roCompany.id, envName: "GIT_TOKEN" });
-    expect((await ro.req("POST", `/api/projects/${roProject.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false, status: "read_only" });
+    expect((await ro.req("POST", `/api/projects/${roProject.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false, status: "read_only", message: "This token can read leon/site but not save to it, so agents couldn't deliver work. Make a new token with the steps under \"How do I get a token?\" above, using a Gitea account that can save to this repo." });
     type Item = { id: string; done: boolean; tests?: Record<string, { status: string; message: string }> };
     const roItem = ((await ro.req("GET", `/api/companies/${roCompany.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
     expect(roItem).toMatchObject({ done: false, tests: { [roProject.id]: { status: "read_only" } } });
+
+    // Soo's second reading: the repo answer can say the person may push while the token may only read. The push probe decides.
+    const tokenBasic = `Basic ${Buffer.from("gitea-token:").toString("base64")}`;
+    const limitedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      if (url === `${GITEA}/api/v1/repos/leon/site`) return new Response(JSON.stringify({ full_name: "leon/site", permissions: { admin: true, push: true, pull: true } }), { status: 200 });
+      if (url === `${GITEA}/leon/site.git/info/refs?service=git-receive-pack`) return new Response("no", { status: auth === tokenBasic ? 403 : 401 });
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const limited = (ctx = await setup(true, limitedFetch));
+    await limited.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company: limitedCompany } = (await limited.req("POST", "/api/companies", { name: "Limited Git Co" })).json() as { company: { id: string } };
+    const limitedProject = (await limited.req("POST", `/api/companies/${limitedCompany.id}/projects`, { name: "Site" })).json() as { id: string };
+    await limited.req("PATCH", `/api/projects/${limitedProject.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret: limitedSecret } = (await limited.req("POST", "/api/secrets", { name: "Limited git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await limited.req("POST", `/api/secrets/${limitedSecret.id}/grants`, { companyId: limitedCompany.id, envName: "GIT_TOKEN" });
+    expect((await limited.req("POST", `/api/projects/${limitedProject.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false, status: "read_only", reason: "read_only" });
+    expect(((await limited.req("GET", `/api/companies/${limitedCompany.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")).toMatchObject({ done: false, tests: { [limitedProject.id]: { status: "read_only" } } });
   });
 
   it("BOS-5087: a git host that can't be reached is not tested yet, and a company with no repo leaves git skippable", async () => {

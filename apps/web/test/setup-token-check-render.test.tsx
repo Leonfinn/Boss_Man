@@ -35,7 +35,7 @@ const checklist = (over: Record<string, object>) =>
     { id: "merged", label: "First ticket merged", done: false },
   ].map((i) => ({ ...i, ...(over[i.id] ?? {}) }));
 
-const claudeApi = (credential: Record<string, unknown>) => ({
+const claudeApi = (over: Record<string, object>) => ({
   ...API,
   "/api/companies": [company],
   "/api/setup-progress": { dismissed: false, step: 3, companyId: "c1", work: "code" },
@@ -43,7 +43,7 @@ const claudeApi = (credential: Record<string, unknown>) => ({
   "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan", hint: null, deployTargetId: null, agentIds: [] }],
   "/api/secrets": [{ id: "s1", name: "App Co Claude plan", kind: "claude_oauth_token", hint: null, expiresAt: null }],
   "/api/funding-sources": [{ id: "f1", name: "App Co Claude", kind: "subscription", provider: "anthropic", secretId: "s1" }],
-  "/api/companies/c1/setup-checklist": checklist({ credential }),
+  "/api/companies/c1/setup-checklist": checklist(over),
 });
 
 const gitApi = (git: Record<string, unknown>) => ({
@@ -103,7 +103,7 @@ describe.skipIf(skip)("setup token test results on the real wizard (BOS-5087)", 
   for (const width of [1440, 390]) {
     it(`${width}px: Claude refused says so, with the steps to replace it, inside the card`, async () => {
       expect(cssPresent).toBe(true);
-      const page = await openStep(claudeApi({ done: false, label: "Replace your Claude setup token", test: { status: "refused", reason: "refused", message: "Claude didn't accept this token. It may have expired, or part of it may be missing." } }), 3, width);
+      const page = await openStep(claudeApi({ credential: { done: false, label: "Replace your Claude setup token", test: { status: "refused", reason: "refused", message: "Claude didn't accept this token. It may have expired, or part of it may be missing." } } }), 3, width);
       try {
         await shot(page, `claude-refused-${width}`);
         const m = await measure(page, "Claude didn't accept this token");
@@ -120,7 +120,7 @@ describe.skipIf(skip)("setup token test results on the real wizard (BOS-5087)", 
     it(`${width}px: Claude not tested shows the wizard reason, carry on text and Test again inside the card`, async () => {
       expect(cssPresent).toBe(true);
       const page = await openStep(
-        claudeApi({ done: false, label: "Test your Claude setup token", test: { status: "not_tested", reason: "runner_offline", message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." } }),
+        claudeApi({ runner: { done: false }, credential: { done: false, label: "Test your Claude setup token", test: { status: "not_tested", reason: "runner_offline", message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." } } }),
         3,
         width,
       );
@@ -150,7 +150,7 @@ describe.skipIf(skip)("setup token test results on the real wizard (BOS-5087)", 
               reason: "unauthorized",
               host: "github",
               repo: "example/site",
-              message: "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one, replace the old one in Settings → Secrets, then come back and test it again.",
+              message: "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under \"How do I get a token?\" above.",
             },
           },
         }),
@@ -160,7 +160,39 @@ describe.skipIf(skip)("setup token test results on the real wizard (BOS-5087)", 
       try {
         await shot(page, `git-refused-${width}`);
         const m = await measure(page, "GitHub didn't accept this token", "Test again");
-        expect(m.text).toContain("Settings → Secrets");
+        expect(m.text).toContain("How do I get a token?");
+        expect(m.text).not.toContain("replace the old one in Settings → Secrets");
+        expect(m.inside).toBe(true);
+        expect(m.overlap).toBe(false);
+        expect(m.scrollW).toBeLessThanOrEqual(m.innerW + 1);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it(`${width}px: git token that can read but not save says so and offers Test again inside the card`, async () => {
+      expect(cssPresent).toBe(true);
+      const page = await openStep(
+        gitApi({
+          done: false,
+          label: "Fix your git token",
+          tests: {
+            p1: {
+              status: "read_only",
+              reason: "read_only",
+              host: "github",
+              repo: "example/site",
+              message: "This token can read example/site but not save to it, so agents couldn't deliver work. Open the token on GitHub and set Contents, Pull requests and Workflows to Read and write, then test it again.",
+            },
+          },
+        }),
+        4,
+        width,
+      );
+      try {
+        await shot(page, `git-read-only-${width}`);
+        const m = await measure(page, "This token can read example/site but not save to it", "Test again");
+        expect(m.text).not.toContain("The token works");
         expect(m.inside).toBe(true);
         expect(m.overlap).toBe(false);
         expect(m.scrollW).toBeLessThanOrEqual(m.innerW + 1);

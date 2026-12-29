@@ -535,11 +535,14 @@ function ChecksStep({ company, onChanged }: { company: Company; onChanged: () =>
   );
 }
 
-function TokenHelp({ projects }: { projects: Project[] }) {
+function TokenHelp({ projects, savedName }: { projects: Project[]; savedName?: string }) {
   const hosts = new Set(projects.map((p) => p.gitHost ?? (p.repoUrl ? (/^https?:\/\/(www\.)?github\.com\//i.test(p.repoUrl) ? "github" : "gitea") : null)));
   hosts.delete(null);
   const repo = projects.find((p) => p.repoUrl)?.name ?? "the project";
   const both = hosts.size !== 1;
+  const lastStep = savedName
+    ? `Generate the token and copy it straight away, because it is shown only once. Go to Settings → Secrets, open ${savedName} under All stored secrets, paste the token into "Rotate: new value" and press Rotate. Then come back here and test it again.`
+    : "Generate the token and copy it straight away, because it is shown only once. Paste it here and press Save and test.";
   return (
     <details className="token-help" style={{ fontSize: 14 }} open>
       <summary style={{ cursor: "pointer", color: "var(--link)" }}>How do I get a token?</summary>
@@ -552,7 +555,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
             <li>Name it (e.g. boss-man) and pick an expiry. 90 days is a sensible default.</li>
             <li>Repository access: Only select repositories, then pick {repo}'s repo.</li>
             <li>Repository permissions: Contents read and write; Pull requests read and write; Workflows read and write (so agents can change the repo's CI files); Actions read and write (so Boss Man can read CI runs, and run again a job that failed by chance); Metadata read-only (added automatically).</li>
-            <li>Generate the token and copy it straight away, because it is shown only once. Paste it here and press Save and test.</li>
+            <li>{lastStep}</li>
           </ol>
           <p style={{ margin: "4px 0" }}>
             <a href="https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens" target="_blank" rel="noreferrer">GitHub's own guide</a>
@@ -565,7 +568,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
           <ol style={{ margin: 0, paddingLeft: 20 }}>
             <li>Gitea → Settings → Applications → Generate New Token.</li>
             <li>Name it and set the repository scope to Read and Write (<span className="mono">write:repository</span>).</li>
-            <li>Generate the token and copy it straight away, because it is shown only once. Paste it here and press Save and test.</li>
+            <li>{lastStep}</li>
           </ol>
         </section>
       )}
@@ -624,7 +627,7 @@ function GitStep({ company, onChanged, checklist }: { company: Company; onChange
         projects.reload();
       }
     } catch (err) {
-      setResults((m) => ({ ...m, [p.id]: { status: "not_tested", reason: "unreachable", message: "Not tested yet. Boss Man couldn't reach the git site. Check the repo address and your internet connection, then test it again.", detail: (err as Error).message } }));
+      setResults((m) => ({ ...m, [p.id]: { status: "not_tested", reason: "no_answer", host: p.gitHost === "github" ? "github" : p.gitHost === "gitea" ? "gitea" : undefined, repo: repoLabelOf(p), message: "Not tested yet. The test didn't finish. Wait a minute, then test it again.", detail: (err as Error).message } }));
     } finally {
       setTesting((t) => ({ ...t, [p.id]: false }));
     }
@@ -680,7 +683,7 @@ function GitStep({ company, onChanged, checklist }: { company: Company; onChange
           </small>
         </form>
       )}
-      {projects.data && <TokenHelp projects={withRepo} />}
+      {projects.data && <TokenHelp projects={withRepo} savedName={connected?.secretName} />}
       {connected && withRepo.length === 0 && (
         <p role="status" className="muted" style={{ margin: 0 }}>
           There is no repo to test the token on yet. Add your project's repo address in step 2, then come back and test it. If you don't have a repo, press Skip this step.
@@ -693,7 +696,7 @@ function GitStep({ company, onChanged, checklist }: { company: Company; onChange
           const busy = act.busy || isTesting;
           const repo = shown?.repo ?? repoLabelOf(p);
           const needsButton = !isTesting && (!shown || shown.status !== "passed" || shown.actionsRefused === true);
-          const showDetail = !!shown && !!shown.detail && (shown.reason === "forbidden" || shown.reason === "unreachable" || shown.reason === "host_fault" || shown.reason === "other");
+          const showDetail = !!shown && !!shown.detail && (shown.reason === "forbidden" || shown.reason === "unreachable" || shown.reason === "host_fault" || shown.reason === "no_answer" || shown.reason === "other");
           return (
             <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
               {(isTesting || shown) && (
@@ -720,8 +723,8 @@ function GitStep({ company, onChanged, checklist }: { company: Company; onChange
       {connected && withRepo.length > 1 && !anyTesting && anyResult && passedCount < withRepo.length && (
         <p style={{ margin: 0 }}>
           {passedCount === 0
-            ? `The token doesn't work on any of your ${withRepo.length} repos yet. This step is ticked once it works on all of them.`
-            : `The token works on ${passedCount} of ${withRepo.length} repos. This step is ticked once it works on all of them.`}
+            ? `This step is ticked once the token works on all ${withRepo.length} repos.`
+            : `So far the token works on ${passedCount} of ${withRepo.length} repos. This step is ticked once it works on all of them.`}
         </p>
       )}
       {act.view}

@@ -27,7 +27,7 @@
     { "id": "project", "label": "Add a project with its repo", "done": true },
     { "id": "runner", "label": "Start the runner", "done": true },
     { "id": "credential", "label": "Connect an account to run on", "done": true },
-    { "id": "git", "label": "Fix your git token", "done": false, "tests": { "p1": { "status": "refused", "reason": "unauthorized", "host": "github", "repo": "example/site", "message": "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one, replace the old one in Settings → Secrets, then come back and test it again." } } },
+    { "id": "git", "label": "Fix your git token", "done": false, "tests": { "p1": { "status": "refused", "reason": "unauthorized", "host": "github", "repo": "example/site", "message": "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under \"How do I get a token?\" above." } } },
     { "id": "checks", "label": "Choose the check before merging", "done": true },
     { "id": "funding", "label": "Choose what pays for the CEO", "done": true },
     { "id": "ticket", "label": "Write a first ticket", "done": false },

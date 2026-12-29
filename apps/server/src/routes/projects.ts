@@ -458,7 +458,7 @@ export function projectRoutes(
       if (!token) result = { ok: false, canPush: false, status: "not_tested", reason: "no_token", host: kind, repo, message: "There is no git token saved yet. Add one first, then test it." };
       else
         try {
-          result = await gitHosts.checkAccess({ kind, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
+          result = await gitHosts.checkAccess({ kind, apiBase: p.gitApiBase, webBase: a.origin, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
         } catch (err) {
           // A rate-limit or host fault thrown as GitHostError is not a bad token; a network failure means the site couldn't be reached.
           if (err instanceof GitHostError && err.rateLimited)

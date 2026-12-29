@@ -30,8 +30,11 @@ export async function checkClaudeToken(companyId: string): Promise<TokenCheckVie
 }
 
 /** The Claude test reason in the wizard, where the workspace step comes next and the step can be skipped. */
-export function claudeReasonText(result: TokenCheckView): string {
-  if (result.reason === "runner_offline") return "The test runs in your agents' workspace, which isn't connected yet. That is the next step. Once it is connected, come back and test it again.";
+export function claudeReasonText(result: TokenCheckView, runnerConnected = false): string {
+  if (result.reason === "runner_offline")
+    return runnerConnected
+      ? "Your agents' workspace is connected now, so you can test it."
+      : "The test runs in your agents' workspace, which isn't connected yet. That is the next step. Once it is connected, come back and test it again.";
   return result.message;
 }
 
@@ -404,6 +407,7 @@ export function ClaudeStep({ company, onChanged, onSaved, checklist }: { company
   const ceoSourceId = company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   const ceoAccountInUse = theCeoAccountInUse(ceoSourceId, sourceList, secretIds);
   const credentialItem = checklist?.find((i) => i.id === "credential");
+  const runnerConnected = checklist?.find((i) => i.id === "runner")?.done === true;
   const savedGrant = saved?.secret ? grants.data.find((g) => g.envName === saved.secret!.envName) : undefined;
   const savedSourceId = savedGrant?.secretId ? known[savedGrant.secretId] : undefined;
   const testing = localTest === "testing";
@@ -449,12 +453,12 @@ export function ClaudeStep({ company, onChanged, onSaved, checklist }: { company
             ) : shown ? (
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                 <p role="status" style={{ margin: 0 }}>
-                  <span className="tag amber">Not tested yet</span> Your token is saved, but it hasn't been tested yet. {claudeReasonText(shown)}
+                  <span className="tag amber">Not tested yet</span> Your token is saved, but it hasn't been tested yet. {claudeReasonText(shown, runnerConnected)}
                   {shown.reason === "other" && shown.detail ? <span style={{ display: "block" }}>Technical detail: {shown.detail}</span> : null}
                   {carryOn}
                 </p>
                 <button type="button" className="btn" disabled={testing} onClick={() => void runTest()}>
-                  Test again
+                  {runnerConnected && shown.reason === "runner_offline" ? "Test the token" : "Test again"}
                 </button>
               </div>
             ) : credentialItem?.done === true ? (
