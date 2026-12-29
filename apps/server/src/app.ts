@@ -90,6 +90,7 @@ import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
+import { ceoStartCauseService, type CeoStartCause } from "./services/ceo-start-cause.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { markStaleCards } from "./services/card-facts.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
@@ -1273,6 +1274,8 @@ export async function buildApp(opts: AppOptions) {
   // connecting, a deploy finishing.
   // Built after the ladder below (it raises through it); the closer asks it whether a rule is calm.
   let health: ServerHealth | null = null;
+  // BOS-5088: filled once the setup service exists, below; the ladder and closer read it through this.
+  let ceoStartCauseOf: (companyId: string) => Promise<CeoStartCause | null> = async () => null;
   const clearing = alertClearing(db, {
     isConnected: (runnerId) => runners.isConnected(runnerId),
     hasRoom: (fundingSourceId) => scheduler.hasRoom(fundingSourceId),
@@ -1281,6 +1284,7 @@ export async function buildApp(opts: AppOptions) {
     serverCalm: (rule) => health?.calmReason(rule) ?? null,
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
     ceoCanAct: (companyId) => ceoCanAct(db, companyId, (id) => scheduler.ceoCanRun(id)),
+    ceoStartCause: (companyId) => ceoStartCauseOf(companyId),
     landingTurnHeld: async (companyId, ticketId) => (await review.landingTurnStatus(companyId)).some((s) => s.holder?.ticketId === ticketId),
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
     // DR-085: an overdue update wait's fault closes when that wait is over; `currentUpdateWaits` is defined further down.
@@ -1558,6 +1562,7 @@ export async function buildApp(opts: AppOptions) {
     watchdog,
     nudge: (input) => scheduler.nudge(input),
     ceoCanRun: (companyId) => scheduler.ceoCanRun(companyId),
+    ceoStartCause: (companyId) => ceoStartCauseOf(companyId),
     hosts: () => hostFacts.hosts(),
     serverHost: () => hostFacts.serverHost(),
     clearExpired: async () => {
@@ -1737,6 +1742,11 @@ export async function buildApp(opts: AppOptions) {
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
   const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts), requireRunnerProof: opts.requireRunnerProof, now: opts.now });
+  const ceoStartCauses = ceoStartCauseService(db, {
+    ceoRunBlock: (companyId) => scheduler.ceoRunBlock(companyId),
+    startBlock: (companyId) => setup.startBlock(companyId),
+  });
+  ceoStartCauseOf = (companyId) => ceoStartCauses.forCompany(companyId);
   const startHoldDeps = () => ({ isConnected: (id: string) => runners.isConnected(id), requireProof: !!opts.requireRunnerProof, now: opts.now?.() ?? new Date() });
   const review = reviewService(db, {
     runners,
@@ -3246,7 +3256,8 @@ export async function buildApp(opts: AppOptions) {
     owner.post("/api/projects/:id/tickets", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const body = TicketFields.partial().required({ title: true }).parse(req.body);
-      return reply.code(201).send(await work.createTicket(id, body));
+      // BOS-4466: the owner's own urgent or live-fix mark may take a kept place past the work-in-hand limit.
+      return reply.code(201).send(await work.createTicket(id, { ...body, markedByOwner: true }));
     });
 
     /** One ticket with its project and assignee, for the ticket page. */
@@ -3583,7 +3594,7 @@ export async function buildApp(opts: AppOptions) {
       if (costCapUsd !== undefined) await db.update(tickets).set({ costCapMicros: costCapUsd === null ? null : usdToMicros(costCapUsd) }).where(eq(tickets.id, id));
       // BOS-1516: the owner's urgent switch is "Priority 1": it records that the owner set it, and a ticket already waiting for a
       // merge train seat moves up now (the landing's wait loop would also notice within a poll).
-      const updated = await work.updateTicket(id, fields.urgent === undefined ? fields : { ...fields, urgentByOwner: fields.urgent });
+      const updated = await work.updateTicket(id, { ...(fields.urgent === undefined ? fields : { ...fields, urgentByOwner: fields.urgent }), markedByOwner: true });
       if (fields.urgent) retierWaiting(updated.projectId, id, 0);
       return updated;
     });
@@ -3598,7 +3609,7 @@ export async function buildApp(opts: AppOptions) {
       await db.update(featuresTable).set({ priorityOne: on }).where(eq(featuresTable.id, id));
       const open = and(eq(tickets.featureId, id), ne(tickets.systemState, "done"));
       const changed = on
-        ? await db.update(tickets).set({ urgent: true, urgentByOwner: true, version: sql`${tickets.version} + 1` }).where(and(open, or(eq(tickets.urgent, false), eq(tickets.urgentByOwner, false)))).returning({ id: tickets.id, projectId: tickets.projectId })
+        ? await db.update(tickets).set({ urgent: true, urgentByOwner: true, keptMarkBy: "owner", keptMarkAt: new Date(), version: sql`${tickets.version} + 1` }).where(and(open, or(eq(tickets.urgent, false), eq(tickets.urgentByOwner, false)))).returning({ id: tickets.id, projectId: tickets.projectId })
         : await db.update(tickets).set({ urgent: false, urgentByOwner: false, version: sql`${tickets.version} + 1` }).where(and(open, eq(tickets.urgentByOwner, true))).returning({ id: tickets.id, projectId: tickets.projectId });
       if (on) for (const c of changed) retierWaiting(c.projectId, c.id, 0);
       // BOS-2090: urgent tasks get past the usage hold, so each task the switch changed leaves a line saying when and why.
@@ -3665,7 +3676,7 @@ export async function buildApp(opts: AppOptions) {
           } else if (a.type === "assign") {
             await work.updateTicket(id, { assigneeAgentId: a.assigneeAgentId });
           } else {
-            const updated = await work.updateTicket(id, { urgent: a.on, urgentByOwner: a.on });
+            const updated = await work.updateTicket(id, { urgent: a.on, urgentByOwner: a.on, markedByOwner: true });
             if (a.on) retierWaiting(updated.projectId, id, 0);
           }
           done.push({ id, ref });

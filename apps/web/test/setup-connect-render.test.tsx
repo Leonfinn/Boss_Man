@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { CONNECT_OPTIONS } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { ConnectList } from "../src/pages/SetupClaude";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-2815: a rendering check of the setup wizard's connect step (BOS-2511). It draws the real ConnectList — every
 // row of the one equal list, and one row open with its steps — with the real styles.css, in a headless browser at the
@@ -69,6 +70,10 @@ const states = [
   { name: "chatgpt-plan-open", open: "chatgpt-plan" },
   { name: "signin-plan-open", open: "google-plan" },
   { name: "key-open", open: "anthropic-key" },
+  { name: "openai-key-open", open: "openai-key" },
+  { name: "ollama-key-open", open: "ollama-key" },
+  { name: "synthetic-open", open: "synthetic" },
+  { name: "openrouter-open", open: "openrouter" },
   { name: "other-open", open: "other" },
 ];
 
@@ -140,6 +145,8 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
             }
           }
           expect(m.scrolls, `a sideways scroll at ${d.width} (${state.name})`).toBe(false);
+          // The open row's words stay inside its padding at every width (BOS-3552).
+          if (state.open) expect(await p.evaluate(contentEdgeProblems, { boxSelector: ".connect-detail" })).toEqual([]);
           if (scratch) await p.screenshot({ path: (await import("node:path")).join(scratch, `connect-${state.name}-${d.width}.png`) });
         } finally {
           await p.close();

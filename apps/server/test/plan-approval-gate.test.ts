@@ -11,7 +11,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 vi.hoisted(() => { process.env.BOSSMAN_CHECK_JOB_POLL_MS = "20"; });
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, reviewRequests, runs, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { checkHoldService } from "../src/services/check-hold.js";
 import { OVERLAP_HOLD_KIND, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
@@ -448,7 +448,9 @@ describe("plan-first hand-in refusal (BOS-4900)", () => {
     for (const reopenTo of ["backlog", "ready", "in_progress"] as const) {
       const t = await c.ticket({ planFirst: true, risk: "high", state: "in_progress" });
       await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", outcome: "cancelled", summary: "Cancelled." } });
-      const reopened = await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: reopenTo, summary: `Reopened to ${reopenTo}.` } });
+      // A reopen is a new start (BOS-4466): with a run still open elsewhere it would wait in Ready as the worker's Next up.
+      await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.agentId, c.worker.id));
+      const reopened =await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: reopenTo, summary: `Reopened to ${reopenTo}.` } });
       expect(isError(reopened), textOf(reopened)).toBe(false);
       expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe(reopenTo);
     }

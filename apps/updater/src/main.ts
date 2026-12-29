@@ -1,5 +1,6 @@
 // The updater container's entry point: verifies a release, downloads it, installs the Claude pack and (with the install's swap
 // settings) swaps the server colours through the Docker API, then updates itself last (design sections 5 and 8).
+import { hostname } from "node:os";
 import { loadConfig, UpdaterError } from "./config.js";
 import { createContainerReadingsCache, inspectContainerReadings } from "./container-readings.js";
 import { dockerClient, socketTransport } from "./docker.js";
@@ -7,7 +8,7 @@ import { converge, firstStart, installPinned, reconcile, relinkServer } from "./
 import { createLogCapsCache, inspectComposeLogCaps } from "./log-caps.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
 import { createUpdaterCoordinator } from "./scheduler.js";
-import { callHandover, healEgress, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
+import { callHandover, hasOwnName, healComposeLabels, healEgress, healSelfNetwork, newGate, OLD_SUFFIX, removeStoppedOldUpdater } from "./selfupdate.js";
 import { createServer } from "./server.js";
 import { dropToUnprivileged, ensureTempFolder, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
@@ -30,6 +31,7 @@ async function main() {
     networks: sw ? [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork, ...(sw.egressNetwork ? [sw.egressNetwork] : [])] : [cfg.network],
     volumes: sw ? [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source) : [],
     socketBind: sw ? `${sw.socketHostPath}:/var/run/docker.sock` : undefined,
+    composeProject: sw?.composeProject,
     launcherVolumes: sw?.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
   });
   const state = stateStore(cfg.stateDir);
@@ -61,12 +63,14 @@ async function main() {
   // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
   // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
   const s = state.load();
-  const takingOver = !!(sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater);
+  const takingOver = !!(sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater) && !(await hasOwnName(deps, hostname()));
   if (takingOver) {
     await docker.arch();
     if (!(await callHandover({ ...cfg, swap: sw! }, key, s.nextUpdater!, (sw!.handoverCallSeconds - 10) * 1000))) throw new UpdaterError("handover_refused", "The old updater did not hand over, so this one stopped.");
     state.load();
     log("took over from the previous updater");
+    // At once, not after the first settle: until it is gone, `up -d` would remove this updater and keep the old one.
+    await removeStoppedOldUpdater(deps, { waitForOld: true });
   } else if (sw) {
     await docker.remove(`${sw.selfName}${OLD_SUFFIX}`).catch(() => undefined);
   }
@@ -97,6 +101,7 @@ async function main() {
   if (sw) {
     const relinkTried = { done: false };
     const pinnedTried = { done: false };
+    const relabelTried = { done: false };
     coordinator = createUpdaterCoordinator({
       watch,
       initialReady: false,
@@ -106,10 +111,14 @@ async function main() {
           if (atStart) {
             for (const n of await firstStart(deps)) log(n);
             markInitialReady();
-            if (takingOver) await healSelfNetwork(deps, { waitForOld: true });
+            if (takingOver) {
+              await healSelfNetwork(deps, { waitForOld: true });
+              await removeStoppedOldUpdater(deps);
+            }
           } else {
             await healSelfNetwork(deps);
             await healEgress(deps, egressNote);
+            await removeStoppedOldUpdater(deps);
           }
           for (const n of await reconcile(deps)) log(n);
           await converge(deps);
@@ -117,6 +126,8 @@ async function main() {
           for (const n of await installPinned(deps, pinnedTried)) log(n);
           // BOS-2717: a server made before the Install button existed is given its link by itself.
           for (const n of await relinkServer(deps, relinkTried)) log(n);
+          // Last: after a hand-over this process is about to exit.
+          await healComposeLabels(deps, relabelTried);
         } catch (e) {
           log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
         } finally {

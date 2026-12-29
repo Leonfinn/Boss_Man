@@ -49,7 +49,7 @@ describe("the setup wizard's connect rows (BOS-4794)", () => {
     if (connectSaves(o)) {
       it(`${o.id}: saving it sets the CEO's program, account and a model it serves`, async () => {
         const msg = await runConnect(o, company(null), "test-value", {}, {});
-        expect(msg).toContain("pays for the CEO");
+        expect(msg).toContain("Your CEO will run on");
         const patched = calls.filter((c) => c.method === "PATCH");
         expect(patched).toHaveLength(1);
         expect(patched[0]!.path).toBe("/api/agents/a1");
@@ -62,7 +62,7 @@ describe("the setup wizard's connect rows (BOS-4794)", () => {
     if (connectSetsUpElsewhere(o)) {
       it(`${o.id}: saving it sets the CEO's program, account and a model it serves`, async () => {
         const msg = await runPlan(o, company(null), {});
-        expect(msg).toContain("now pays for the CEO");
+        expect(msg).toContain(o.provider === "google" ? "is chosen for the CEO" : "now pays for the CEO");
         const patched = calls.filter((c) => c.method === "PATCH");
         expect(patched).toHaveLength(1);
         expect(patched[0]!.path).toBe("/api/agents/a1");

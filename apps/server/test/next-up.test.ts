@@ -8,7 +8,6 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { runs, settings, tickets, wakes } from "../src/db/schema.js";
-import { record } from "../src/services/activity.js";
 import { moveTicket } from "../src/services/ticket-moves.js";
 import { agentWipCount, countInProgress } from "../src/services/agent-wip.js";
 import { IDLE_AGENTS_REASON } from "../src/services/scheduler.js";
@@ -191,14 +190,13 @@ describe("tickets parked In progress keep starting as today (criterion 7)", () =
     expect(r.ticket.nextUpAt).toBeNull();
   });
 
-  it("a ticket that was in progress before goes straight back in, as does an urgent one and the agent's own move", async () => {
+  it("a ticket that was in progress before goes straight back in, as does one the owner marked urgent and the agent's own move", async () => {
     const c = (ctx = await setup());
     const running = await c.ticket("in_progress");
     await c.startRun(running.id);
-    const before = await c.ticket("ready");
-    await record(c.db, { companyId: c.company.id, ticketId: before.id, kind: "state", summary: "ready -> in_progress" });
+    const before = await c.ticket("ready", { firstStartedAt: new Date(Date.now() - 3_600_000) });
     expect((await moveTicket(c.db, before.id, "in_progress", {})).ticket.systemState).toBe("in_progress");
-    const urgent = await c.ticket("ready", { urgent: true });
+    const urgent = await c.ticket("ready", { urgent: true, keptMarkBy: "owner", keptMarkAt: new Date() });
     expect((await moveTicket(c.db, urgent.id, "in_progress", {})).ticket.systemState).toBe("in_progress");
     const own = await c.ticket("ready");
     expect((await moveTicket(c.db, own.id, "in_progress", { by: c.worker.id })).ticket.systemState).toBe("in_progress");

@@ -419,13 +419,22 @@ describe("landOnce: a check failure when the assignee is at the In progress limi
     expect(await wakesOf(t.id)).toBe(1);
   });
 
-  it("an urgent ticket goes to In progress even at the limit, as an urgent start may", async () => {
+  it("a ticket the CEO marked urgent goes to In progress even at the limit, as that urgent start may", async () => {
+    await atLimit();
+    gateFails();
+    const t = await ctx.ticket({ urgent: true, keptMarkBy: "ceo" });
+    await ctx.review.landOnce(t.id, "Reviewer");
+    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "in_progress", wipHeldAt: null });
+    expect(await ctx.wakeNote(t.id)).toContain("boom");
+  });
+
+  it("an urgent mark the owner or the CEO did not make waits in Ready at the limit like any other (BOS-4466)", async () => {
     await atLimit();
     gateFails();
     const t = await ctx.ticket({ urgent: true });
     await ctx.review.landOnce(t.id, "Reviewer");
-    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "in_progress", wipHeldAt: null });
-    expect(await ctx.wakeNote(t.id)).toContain("boom");
+    expect(await ctx.rowOf(t.id)).toMatchObject({ systemState: "ready" });
+    expect(await wakesOf(t.id)).toBe(0);
   });
 
   it("a send-back for any other reason (a clash with main) still goes to In progress at the limit", async () => {
