@@ -40,6 +40,23 @@ export type ReadbackStart = { companyId: string; kind: ReadbackKind; subject: st
 type ReadbackRef = { state: "blocked" | "watching" | "done"; what: string };
 type TrendRef = { pile: StuckPileKind; value: number; weekAgo: number };
 type FeatureRef = { featureId: string; lastClosedAt: string };
+
+/**
+ * A feature's delivery tickets: a follow-up created after the feature went live is not delivery work (BOS-2686).
+ * Shared by startForFeatures, the feature-all-done-not-released rule and its closer, so all three use one test (BOS-4750).
+ */
+export function deliveryTickets<T extends { stateChangedAt: Date | null }>(feature: { liveBaselineAt: Date | null }, tk: T[]): T[] {
+  const live = feature.liveBaselineAt;
+  return tk.filter((t) => !live || !t.stateChangedAt || t.stateChangedAt <= live);
+}
+
+/** Does the feature still have an open delivery ticket? (BOS-4750: the rule and its closer both ask this.) */
+export async function featureHasOpenDeliveryTickets(db: Db, featureId: string): Promise<boolean> {
+  const [f] = await db.select({ liveBaselineAt: features.liveBaselineAt }).from(features).where(eq(features.id, featureId));
+  if (!f) return false;
+  const tk = await db.select({ state: tickets.systemState, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.featureId, featureId));
+  return deliveryTickets(f, tk).some((t) => t.state !== "done");
+}
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const day = (d: Date) => d.toISOString().slice(0, 10);
 
@@ -134,7 +151,9 @@ export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {
       if (!featureId) return "no feature is named";
       const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, featureId));
       if (!f) return "the feature is gone";
-      return f.status === "released" ? "the feature is released" : null;
+      if (f.status === "released") return "the feature is released";
+      if (await featureHasOpenDeliveryTickets(db, featureId)) return "the feature has open delivery tickets";
+      return null;
     },
     async fixer(db, row) {
       return (await productManager(db, row.companyId))?.id ?? null;
@@ -203,8 +222,7 @@ export async function startForFeatures(db: Db, opts: { featureIds?: string[]; fi
     const tk = await db.select({ state: tickets.systemState, mergedAt: tickets.mergedAt, stateChangedAt: tickets.stateChangedAt, liveBaselineAt: features.liveBaselineAt }).from(tickets).innerJoin(features, eq(features.id, tickets.featureId)).where(eq(tickets.featureId, f.id));
     if (!tk.length) continue;
     // A follow-up created after the feature went live is not delivery work (BOS-2686): only count tickets that were part of it.
-    const live = tk[0]!.liveBaselineAt;
-    const delivery = tk.filter((t) => !live || !t.stateChangedAt || t.stateChangedAt <= live);
+    const delivery = deliveryTickets(tk[0]!, tk);
     const pending = delivery.filter((t) => t.state !== "done");
     if (pending.length) continue;
     const closes = delivery.map((t) => (t.state === "done" && t.mergedAt ? t.mergedAt : t.stateChangedAt)).filter((d): d is Date => !!d);

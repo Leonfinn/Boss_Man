@@ -26,6 +26,7 @@ import { hostWarningGoneReason } from "./host-warnings.js";
 import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
+import { featureHasOpenDeliveryTickets } from "./stuck-ledger-readback.js";
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
@@ -565,7 +566,9 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "featureReleased": {
         const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, c.featureId));
         if (!f) return "the feature is no longer on record";
-        return f.status === "released" ? "the feature is released" : null;
+        if (f.status === "released") return "the feature is released";
+        if (await featureHasOpenDeliveryTickets(db, c.featureId)) return "the feature has open tickets again";
+        return null;
       }
       case "stuckTrendCalm": {
         const up = await trendUpReason(db, card.companyId, c.pile, now());

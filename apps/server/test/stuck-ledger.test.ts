@@ -978,6 +978,49 @@ describe("feature-all-done-not-released (BOS-3249 criterion 3)", () => {
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
   });
+
+  it("a ticket added after the clock started stops the fault (BOS-4750)", async () => {
+    await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress" }).returning();
+    const [t1] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Design export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock }).returning();
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    // A build ticket is created from the design ticket after the clock started.
+    ctx.advance(7);
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "backlog", assigneeAgentId: ctx.dev.id, featureId: f!.id, stateChangedAt: clock });
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const [row] = await ctx.db.select().from(expectations).where(and(eq(expectations.subject, `${f!.id}:${t1!.stateChangedAt!.toISOString()}`), eq(expectations.kind, "feature-all-done-not-released")));
+    expect(row!.metAt).not.toBeNull();
+  });
+
+  it("an open ticket added after the alert was raised closes it by itself (BOS-4750)", async () => {
+    await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress" }).returning();
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Design export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock });
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    // New work is added for the feature: the alert's premise is no longer true.
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "backlog", assigneeAgentId: ctx.dev.id, featureId: f!.id, stateChangedAt: clock });
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  it("a follow-up created after the feature went live does not count as an open delivery ticket (BOS-2686/BOS-4750)", async () => {
+    await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress", liveBaselineAt: clock }).returning();
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock });
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    ctx.advance(1);
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Follow-up", systemState: "backlog", assigneeAgentId: ctx.dev.id, featureId: f!.id, stateChangedAt: clock });
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
 });
 
 describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)", () => {
