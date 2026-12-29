@@ -258,6 +258,42 @@ EOF
     || fail "the install step must tell the test when the release was made before the fix"
   a_step 'Press Update from the release before this one' | grep '^        if: ' | grep -F "env.BEFORE_UPDATER_FIX != 'yes'" >/dev/null \
     || fail "Update must not be pressed on a release made before the fix"
+
+  # BOS-4820: the step skips only when there is truly no earlier release with an updater; GitHub not answering fails it.
+  a_step 'Press Update from the release before this one' | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' > "$t/press.sh"
+  [ -s "$t/press.sh" ] || fail "no Press Update step script found"
+  mkdir -p "$t/press-repo/scripts" "$t/pressbin"
+  cat > "$t/pressbin/gh" <<'EOF'
+#!/usr/bin/env bash
+if [ "$2" = list ]; then
+  printf '[{"tagName":"v0.1.0-beta.7","publishedAt":"2000-01-02T00:00:00Z","isDraft":false}'
+  [ -z "$FAKE_EARLIER" ] || printf ',{"tagName":"v0.1.0-beta.6","publishedAt":"2000-01-01T00:00:00Z","isDraft":false}'
+  printf ']\n'
+  exit 0
+fi
+[ -z "$FAKE_VIEW_FAIL" ] || { echo "gh: HTTP 503" >&2; exit 1; }
+printf '%s\n' $FAKE_ASSETS
+EOF
+  cat > "$t/press-repo/scripts/updater-press.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$FAKE_PRESS_OUT"
+EOF
+  chmod +x "$t/pressbin/gh" "$t/press-repo/scripts/updater-press.sh"
+  run_press() { # <earlier release: 1 or empty> <its assets> <view fails: 1 or empty>
+    rm -f "$t/press.out"
+    (cd "$t/press-repo" && env -i PATH="$t/pressbin:$PATH" FAKE_EARLIER="$1" FAKE_ASSETS="$2" FAKE_VIEW_FAIL="$3" \
+      FAKE_PRESS_OUT="$t/press.out" GITHUB_REPOSITORY=o/r VERSION=0.1.0-beta.7 bash "$t/press.sh") > "$t/stdout" 2>&1
+  }
+  run_press "" "" "" || fail "no earlier release must skip, not fail: $(cat "$t/stdout")"
+  grep -q '^::notice::No release before' "$t/stdout" || fail "no earlier release must say so"
+  [ ! -e "$t/press.out" ] || fail "with no earlier release nothing is pressed"
+  run_press 1 "release.json images.env" "" || fail "an earlier release without an updater must skip: $(cat "$t/stdout")"
+  grep -q '^::notice::No release before' "$t/stdout" || fail "an earlier release without an updater must say so"
+  [ ! -e "$t/press.out" ] || fail "without an updater nothing is pressed"
+  run_press 1 "release.json install-images.sh install-images.sh.sigstore.json" "" || fail "the press step failed: $(cat "$t/stdout")"
+  grep -q -- '^--from 0.1.0-beta.6 --to 0.1.0-beta.7 ' "$t/press.out" || fail "Update must be pressed from the earlier release"
+  if run_press 1 "install-images.sh" 1; then fail "GitHub not answering must fail the step, not skip it: $(cat "$t/stdout")"; fi
+  if grep -q '^::notice::' "$t/stdout"; then fail "a failed lookup must not claim there is no earlier release"; fi
 fi
 
 # 7. BOS-4350: the install job (one run per architecture, from the matrix) routes Docker Hub pulls through the mirror before

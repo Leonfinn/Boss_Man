@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Setup, SetupChecklist } from "../src/pages/Setup";
-import { stubFetchByUrl } from "./stub-fetch";
+import { stubFetchByUrl, type Routes } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -63,14 +63,15 @@ describe("setup wizard checks", () => {
     expect(screen.getByRole("heading", { name: "GitHub (fine-grained personal access token)" }).tagName).toBe("H2");
   });
 
-  it("is one Git token box: first line, no Credentials form, a Check button only once saved (BOS-2823)", async () => {
+  it("is one Git token box: first line, no Credentials form, a test button only once saved (BOS-2823)", async () => {
     mock(4);
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
     expect(await screen.findByLabelText("Git token")).toBeTruthy();
     expect(screen.getByText("Lets your agents save their work to your GitHub repository.")).toBeTruthy();
     expect(screen.queryByLabelText("Variable name")).toBeNull();
-    expect(screen.queryByRole("button", { name: /Check the token against/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Test the token|Test again/ })).toBeNull();
     expect(screen.getByText(/pull request/, { selector: "strong" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save and test" })).toBeTruthy();
   });
 
   it("says who gets the git token, and sends that choice with it (BOS-4444)", async () => {
@@ -89,12 +90,12 @@ describe("setup wizard checks", () => {
     );
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
     fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "fake-git-token" } });
-    expect(screen.getByText(/No agent is handed this token/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Save the token" }));
+    expect(screen.getByText(/Agents never see it: Boss Man uses it to save their work/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
     await vi.waitFor(() => expect(writes.find((w) => w.url === "/api/secrets/s1/grants")?.body).toEqual({ companyId: "c1", envName: "GIT_TOKEN", everyAgent: true }));
   });
 
-  it("with a saved token, Check fills in the repo's default branch (BOS-2823)", async () => {
+  it("with a saved token, Test the token fills in the repo's default branch (BOS-2823)", async () => {
     const calls: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -104,14 +105,16 @@ describe("setup wizard checks", () => {
           url === "/api/setup-progress" ? { dismissed: false, step: 4, companyId: "c1" }
           : url.endsWith("/projects") ? [project]
           : url.endsWith("/grants") ? [{ id: "g1", envName: "GIT_TOKEN", secretName: "App Co git token" }]
-          : url.endsWith("/check-git-token") ? { ok: true, canPush: true, defaultBranch: "trunk", message: "The token can read and push to the repo." }
+          : url.endsWith("/check-git-token") ? { ok: true, canPush: true, defaultBranch: "trunk", status: "passed", host: "github", repo: "a/b", message: "The token works: Boss Man can read a/b and save to it." }
           : [];
         return new Response(JSON.stringify(body), { status: 200 });
       }),
     );
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
-    fireEvent.click(await screen.findByText("Check the token against Site"));
-    expect(await screen.findByText("The token can read and push to the repo.")).toBeTruthy();
+    // No test on record: say so and offer the test.
+    expect(await screen.findByText("Not tested yet.")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token" }));
+    expect(await screen.findByText("The token works: Boss Man can read a/b and save to it.")).toBeTruthy();
     await vi.waitFor(() => expect(calls).toContain("PATCH /api/projects/p1"));
   });
 });
@@ -192,6 +195,7 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
           (url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
           : url === "/api/secrets" && method === "POST" ? { secret: { id: "s1" }, warnings: [] }
           : url === "/api/funding-sources" && method === "POST" ? { id: "f1" }
+          : url.endsWith("/check-claude") ? { ok: true, status: "passed", message: "Claude Code answered using the setup-token." }
           : url.endsWith("/setup-checklist") || url.endsWith("/grants") || url === "/api/secrets" || url === "/api/funding-sources" ? []
           : {});
         return new Response(JSON.stringify(body), { status: 200 });
@@ -209,9 +213,12 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
     const box = await screen.findByLabelText("The setup token");
     fireEvent.change(box, { target: { value: "sk-ant-oat01-made-up" } });
     fireEvent.click(screen.getByText("Save and connect"));
-    await screen.findByText(/stored encrypted/);
+    // BOS-5087: saving the plan token runs the real check by itself, without a trip to Settings;
+    // its result is the one message shown, not the old "Saved..." line as well.
+    expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
+    expect(screen.queryByText(/stored encrypted/)).toBeNull();
     const mine = calls.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
-    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s1/grants", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s1/grants", "POST /api/funding-sources", "PATCH /api/agents/a1", "POST /api/companies/c1/check-claude"]);
     expect(mine[0]!.body).toMatchObject({ kind: "claude_oauth_token" });
     // BOS-4444: the model login goes to every agent as an explicit choice, so a new company's agents can all start in this pass; the step says so.
     expect(mine[1]!.body).toEqual({ companyId: "c1", envName: "CLAUDE_CODE_OAUTH_TOKEN", everyAgent: true });
@@ -253,6 +260,7 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
           url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
           : url === "/api/secrets" && method === "POST" ? { secret: { id: "s1" }, warnings: [] }
           : url === "/api/funding-sources" && method === "POST" ? { id: "f1" }
+          : url.endsWith("/check-claude") ? { ok: true, status: "passed", message: "Claude answered, so your token works." }
           : url.endsWith("/setup-checklist") ? allDone
           : url.endsWith("/projects") ? [project]
           : url.endsWith("/grants") || url === "/api/secrets" ? []
@@ -265,7 +273,7 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
     fireEvent.click(await screen.findByText("Claude Pro or Max plan"));
     fireEvent.change(await screen.findByLabelText("The setup token"), { target: { value: "sk-ant-oat01-made-up" } });
     fireEvent.click(screen.getByText("Save and connect"));
-    await screen.findByText(/stored encrypted/);
+    expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
     fireEvent.click(await screen.findByText(/^Next: /)); // connect -> the agents' workspace
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Your agents' workspace");
     fireEvent.click(await screen.findByText(/^Next: /)); // workspace -> git token
@@ -418,7 +426,8 @@ describe("setup wizard refresh", () => {
     const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
-    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Choose an account", "Our Claude"]));
+    expect(screen.getByText("Choose the account your CEO should run on.")).toBeTruthy();
     expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
   });
 
@@ -569,21 +578,21 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
   const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
   // The owner's list (the card's answer): plans and keys by provider, nothing favoured; the rows come from funding.ts.
   const TEST_SITE_STEPS = [
-    { name: "Claude Pro or Max plan", meta: "Fixed monthly · One command on a computer" },
-    { name: "Anthropic API key", meta: "Pay as you go · Browser only" },
-    // BOS-4886: ChatGPT plan is now switched on; only Ollama Cloud stays marked unavailable until its build lands.
-    { name: "ChatGPT plan", meta: "Fixed monthly · Browser only" },
-    { name: "OpenAI API key", meta: "Pay as you go · Browser only" },
+    { name: "Claude Pro or Max plan", meta: "Fixed monthly · You run one command on your computer" },
+    { name: "Anthropic API key", meta: "Pay as you go · You only need a browser" },
+    // BOS-4886: ChatGPT plan is switched on; only Ollama Cloud stays marked unavailable until its build lands.
+    { name: "ChatGPT plan", meta: "Fixed monthly · You only need a browser" },
+    { name: "OpenAI API key", meta: "Pay as you go · You only need a browser" },
     { name: "Ollama Cloud plan", meta: "Not available yet · Fixed monthly" },
-    { name: "Ollama Cloud API key", meta: "Pay as you go · Browser only" },
-    { name: "Synthetic", meta: "Pay as you go, or a fixed monthly plan · Browser only" },
-    { name: "OpenRouter", meta: "Pay as you go · Browser only" },
+    { name: "Ollama Cloud API key", meta: "Pay as you go · You only need a browser" },
+    { name: "Synthetic", meta: "Pay as you go, or a fixed monthly plan · You only need a browser" },
+    { name: "OpenRouter", meta: "Pay as you go · You only need a browser" },
     // BOS-3379: the sign-in runs in the browser (Google's page, then the code pasted on the Funding card).
-    { name: "Google AI plan", meta: "Fixed monthly · Browser only" },
-    { name: "Other API provider", meta: "Pay as you go · Browser only" },
+    { name: "Google AI plan", meta: "Fixed monthly · You only need a browser" },
+    { name: "Other API provider", meta: "Pay as you go · You only need a browser" },
   ];
 
-  const stub = (opts: { grants?: unknown; sources?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
+  const stub = (opts: { grants?: unknown; sources?: unknown; secrets?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -593,6 +602,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
           url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
           : url.endsWith("/grants") ? (opts.grants ?? [])
           : url === "/api/funding-sources" && method === "GET" ? (opts.sources ?? [])
+          : url === "/api/secrets" && method === "GET" ? (opts.secrets ?? [])
           : url === "/api/secrets" && method === "POST" ? { secret: { id: "s9" }, warnings: [] }
           : url === "/api/funding-sources" && method === "POST" ? { id: "f9" }
           : url.endsWith("/setup-checklist") ? [] : [];
@@ -649,11 +659,15 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     stub({ writes });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Anthropic API key"));
-    // Browser-only steps: the Console's pages, and a spending limit where the site has one.
+    // BOS-5078: one action per line, the sign-in first, and Anthropic's own Spend limits page in the steps.
     const detail = screen.getByText("Save and connect").closest(".connect-detail")!;
     expect(detail.textContent).toContain("platform.claude.com");
-    expect(detail.textContent).toContain("spending limit");
-    expect(detail.textContent).toMatch(/27 November 2026, checked against/);
+    expect(detail.textContent).toContain("Go to Billing and buy some credit.");
+    expect(detail.textContent).toContain("Go to Spend limits and set the most you want to spend in a month.");
+    expect(detail.textContent).toContain("Go to API keys and press Create key.");
+    expect(detail.textContent).not.toContain("If the site lets you set a spending limit");
+    expect(detail.querySelector("ol")!.textContent).not.toContain("Checked against Anthropic's help pages");
+    expect(detail.textContent).toContain("Checked against Anthropic's help pages on 27 November 2026, but not in a signed-in account. The page may look different.");
     fireEvent.change(screen.getByLabelText("Anthropic key"), { target: { value: "sk-ant-api03-made-up" } });
     fireEvent.click(screen.getByText("Save and connect"));
     await screen.findByText(/stored encrypted/);
@@ -663,6 +677,64 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[1]!.body).toMatchObject({ envName: "ANTHROPIC_API_KEY", companyId: "c1" });
     expect(mine[2]!.body).toMatchObject({ kind: "api_payg", provider: "anthropic", secretId: "s9" });
     expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: null });
+  });
+
+  it("OpenAI and OpenRouter key steps say to add credit, with the checked note outside the numbered steps (BOS-5078)", async () => {
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("OpenAI API key"));
+    const openAi = screen.getByTestId("setup-connect-row-openai-key").querySelector(".connect-detail")!;
+    expect(Array.from(openAi.querySelectorAll("ol li")).map((li) => li.textContent)).toEqual([
+      "Open platform.openai.com and sign in.",
+      "Go to Billing and add some credit.",
+      "Go to API keys and press Create new secret key.",
+      "If the site lets you set a spending limit, set one now. Agents can use this key without asking you each time.",
+      "Copy the whole key; the site shows it once. Paste it below.",
+    ]);
+    expect(openAi.querySelector("ol")!.textContent).not.toContain("We haven't walked through these steps");
+    expect(openAi.textContent).toContain("We haven't walked through these steps in a signed-in account yet, so OpenAI's page may look different. The key you need is the one it calls an API key.");
+    cleanup();
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("OpenRouter"));
+    const openRouter = screen.getByTestId("setup-connect-row-openrouter").querySelector(".connect-detail")!;
+    const items = Array.from(openRouter.querySelectorAll("ol li")).map((li) => li.textContent);
+    expect(items[1]).toBe("Go to Credits and add some credit.");
+    expect(items[2]).toBe("Go to Keys and press Create key.");
+    cleanup();
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud API key"));
+    const ollama = screen.getByTestId("setup-connect-row-ollama-key").querySelector(".connect-detail")!;
+    const ollamaItems = Array.from(ollama.querySelectorAll("ol li")).map((li) => li.textContent);
+    expect(ollamaItems[1]).toBe("On ollama.com, open Settings, then Keys, and press Create key.");
+  });
+
+  it("shows a saved account as Saved (not Connected) when it isn't chosen for the CEO, and names the step to choose it (BOS-5078)", async () => {
+    stub({
+      grants: [{ id: "g9", envName: "ANTHROPIC_API_KEY", secretId: "s5", secretName: "App Co Anthropic API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Anthropic", kind: "api_payg", provider: "anthropic", secretId: "s5" }],
+      secrets: [{ id: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/An account is saved, but it isn't chosen for your CEO yet/)).closest("p")!;
+    expect(line.textContent).toContain("Saved");
+    expect(line.textContent).not.toContain("Connected");
+    expect(line.textContent).toContain('An account is saved, but it isn\'t chosen for your CEO yet. Choose it on the "What pays for the CEO" step.');
+  });
+
+  it("when the CEO runs on a saved account, says to change it on the What pays for the CEO step (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f5" } as Company["agents"][number]] };
+    stub({
+      grants: [{ id: "g9", envName: "ANTHROPIC_API_KEY", secretId: "s5", secretName: "App Co Anthropic API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Anthropic", kind: "api_payg", provider: "anthropic", secretId: "s5" }],
+      secrets: [{ id: "s5" }],
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Your CEO runs on App Co Anthropic/)).closest("p")!;
+    expect(line.textContent).toContain("Connected");
+    expect(line.textContent).toBe('Connected Your CEO runs on App Co Anthropic. To change this, choose another account on the "What pays for the CEO" step.');
+    expect(line.textContent).not.toContain("Settings → Funding");
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {
@@ -738,9 +810,25 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     stub();
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Other API provider"));
-    expect(screen.getByText(/These need more than one value, so they are set under Settings → Secrets/)).toBeTruthy();
-    expect(screen.getByText(/The "What pays for the CEO" step then sets which funding source pays for the CEO/)).toBeTruthy();
-    expect(screen.getByText(/Amazon Bedrock needs an access key, a secret key and a region/)).toBeTruthy();
+    const otherDetail = screen.getByTestId("setup-connect-row-other").querySelector(".connect-detail")!;
+    const otherText = otherDetail.textContent!;
+    expect(otherText).toContain("These need more than one value, so you set them up in Settings instead of here.");
+    const otherSteps = Array.from(otherDetail.querySelectorAll("ol li")).map((li) => li.textContent!);
+    expect(otherSteps).toEqual([
+      "Go to Settings → Secrets, choose Other under Add, and add each value below under exactly this name.",
+      "Go to Settings → Funding and add a funding source for the provider.",
+      'Come back to the "What pays for the CEO" step and choose it.',
+    ]);
+    expect(otherText).toContain("CLAUDE_CODE_USE_BEDROCK");
+    expect(otherText).toContain("AWS_REGION");
+    expect(otherText).toContain("AWS_BEARER_TOKEN_BEDROCK");
+    expect(otherText).toContain("CLAUDE_CODE_USE_FOUNDRY");
+    expect(otherText).toContain("ANTHROPIC_FOUNDRY_RESOURCE");
+    expect(otherText).toContain("ANTHROPIC_FOUNDRY_API_KEY");
+    expect(otherText).toContain("ANTHROPIC_BASE_URL");
+    expect(otherText).toContain("ANTHROPIC_AUTH_TOKEN");
+    expect(otherText).toContain("It must serve Claude models.");
+    expect(otherText).not.toContain("Amazon Bedrock needs an access key");
     expect(screen.getByText("Open Settings → Secrets").getAttribute("href")).toBe("#/settings/c1/secrets");
     expect(screen.queryByText("Save and connect")).toBeNull();
   });
@@ -777,13 +865,26 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     fireEvent.click(await screen.findByText("Google AI plan"));
     const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
     const items = Array.from(detail.querySelectorAll("ol li")).map((li) => li.textContent!);
-    expect(items[0]).toContain("Install Antigravity (Google's agy) on the computer the runner runs on");
-    expect(detail.querySelector("ol li a")!.getAttribute("href")).toBe("https://antigravity.google/");
-    expect(items[1]).toContain("Google subscription");
-    expect(detail.textContent).toMatch(/not yet confirmed/);
+    expect(items[0]).toBe("Press Pay for the CEO with Google AI plan below.");
+    expect(items[1]).toBe("Go to Settings → Funding, find Google on the list and press Sign in to Google.");
+    expect(items[2]).toBe("Open the link it gives you on any device and sign in with your personal Google Account.");
+    expect(items[3]).toBe("Copy the code Google shows, paste it back on that page and save.");
+    expect(detail.textContent).not.toContain("Install");
+    expect(detail.textContent).toContain("You don't need to install anything. Your sign-in is kept on the runner and is never sent to the Boss Man server. Not yet confirmed in a real Google account.");
+    expect(detail.textContent).toContain("This chooses your Google AI plan for the CEO. You sign in next.");
     // The plan is paid for with one click on this row, not a value box that would fail, nor the full funding form.
     expect(screen.getByRole("button", { name: "Pay for the CEO with Google AI plan" })).toBeTruthy();
     expect(screen.queryByText("Save and connect")).toBeNull();
+  });
+
+  it("Google AI plan says it adds the plan and the CEO keeps its account when the CEO already runs on one (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f5" } as Company["agents"][number]] };
+    stub({ sources: [{ id: "f5", name: "App Co Claude", kind: "subscription", provider: "anthropic", secretId: null }] });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Google AI plan"));
+    const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
+    expect(detail.textContent).toContain("This adds your Google AI plan. You sign in next. Your CEO keeps running on the account it has now.");
+    expect(screen.getByRole("button", { name: "Set up Google AI plan" })).toBeTruthy();
   });
 
   it("pressing a plan row's one click makes its funding source and points the CEO at it, so step 7 is done", async () => {
@@ -792,7 +893,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Google AI plan"));
     fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with Google AI plan" }));
-    await screen.findByText(/Google AI plan now pays for the CEO/);
+    await screen.findByText(/Google AI plan is chosen for the CEO, but you still need to sign in. The CEO can't start until you do. Go to Settings → Funding and press Sign in to Google./);
     const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     // A subscription source for Google with no value pasted, then the CEO set to Antigravity and Gemini.
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/funding-sources", "PATCH /api/agents/a1"]);
@@ -806,7 +907,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Google AI plan"));
     fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with Google AI plan" }));
-    await screen.findByText(/Google AI plan now pays for the CEO/);
+    await screen.findByText(/Google AI plan is chosen for the CEO, but you still need to sign in/);
     expect(writes.filter((c) => c.method === "POST" && c.url === "/api/funding-sources")).toEqual([]);
     const patch = writes.filter((c) => c.method === "PATCH" && c.url === "/api/agents/a1").at(-1)!;
     expect(patch.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: null });
@@ -831,9 +932,33 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     );
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     const hint = await screen.findByTestId("setup-funding-hint");
-    expect(hint.textContent).toContain("Go back to the connect step; it sets this up for you.");
-    fireEvent.click(screen.getByText("Go back to the connect step"));
+    expect(hint.textContent).toContain("No account is connected yet, so your CEO has nothing to run on. Connect one and this step is done for you.");
+    fireEvent.click(screen.getByText("Connect an account"));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("How do you want to connect your first agent?");
+  });
+
+  it("step 7 asks to choose an existing account in the list below, with no connect button, when accounts exist (BOS-5078)", async () => {
+    const existing = { id: "f9", name: "Our Claude", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null, cycleAnchor: null };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
+            : url.endsWith("/setup-checklist") ? []
+            : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? [existing]
+            : url.endsWith("/projects") ? [project]
+            : url.includes("check-presets") ? { standard: [], none: { id: "none", label: "Nothing", command: "", needs: [] }, detected: [], tools: null, error: null }
+            : [],
+          ),
+          { status: 200 },
+        ),
+      ),
+    );
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const hint = await screen.findByTestId("setup-funding-hint");
+    await waitFor(() => expect(hint.textContent).toBe("An account is saved, but it isn't chosen for your CEO yet. Choose it in the list below."));
+    expect(screen.queryByText("Connect an account")).toBeNull();
   });
 });
 
@@ -914,5 +1039,391 @@ describe("Before you go, leaving and the checklist count (BOS-2818)", () => {
     stub(0);
     render(<SetupChecklist companyId="c1" go={() => {}} />);
     expect(await screen.findByText("Setup: 2 of 4 done")).toBeTruthy();
+  });
+});
+
+describe("setup wizard: real token tests (BOS-5087)", () => {
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+  const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
+  const items = (over: Record<string, { done: boolean; label?: string; test?: unknown; tests?: unknown }> = {}) =>
+    ["company", "project", "runner", "credential", "git", "checks", "funding", "ticket", "merged"].map((id) => ({ id, label: id, done: true, ...(over[id] ?? {}) }));
+  const common = (step: number, work?: string) => ({ dismissed: false, step, companyId: "c1", ...(work ? { work } : {}) });
+  const claudeRoutes = (over: Routes) =>
+    stubFetchByUrl({
+      "/api/setup-progress": common(3),
+      "/api/companies/c1/projects": [],
+      "/api/companies/c1/grants": [],
+      "/api/secrets": [],
+      "/api/funding-sources": [],
+      "/api/companies/c1/setup-checklist": items(),
+      ...over,
+    });
+
+  it("saving a Claude plan token runs the real test; refused stays unticked and a new working token ticks it", async () => {
+    let saved = false;
+    let checkCalls = 0;
+    let reply: { ok: boolean; status: string; message: string } | null = null;
+    let release: ((r: { ok: boolean; status: string; message: string }) => void) | null = null;
+    claudeRoutes({
+      "/api/companies/c1/grants": () => (saved ? [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }] : []),
+      "/api/secrets": (_url: string, init?: RequestInit) => (init?.method === "POST" ? json({ secret: { id: "s1" }, warnings: [] }) : []),
+      "/api/secrets/s1/value": () => json({}),
+      "/api/secrets/s1/grants": () => {
+        saved = true;
+        return json({});
+      },
+      "/api/funding-sources": (_url: string, init?: RequestInit) => (init?.method === "POST" ? json({ id: "f1" }) : []),
+      "/api/agents/a1": {},
+      "/api/companies/c1/check-claude": () => {
+        checkCalls++;
+        if (checkCalls === 1)
+          return new Promise<Response>((resolve) => {
+            release = (r) => {
+              reply = r;
+              resolve(json(r));
+            };
+          });
+        return json(reply);
+      },
+      "/api/companies/c1/setup-checklist": () => {
+        const passed = reply?.status === "passed";
+        return items({ credential: { done: passed, ...(reply ? { test: { status: reply.status, message: reply.message } } : {}) } });
+      },
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Claude Pro or Max plan"));
+    fireEvent.change(await screen.findByLabelText("The setup token"), { target: { value: "sk-ant-oat01-made-up" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    expect(await screen.findByText(/Boss Man is now asking Claude to answer with it/)).toBeTruthy();
+    await waitFor(() => expect(checkCalls).toBe(1));
+    release!({ ok: false, status: "refused", message: "Claude didn't accept this token. It may have expired, or part of it may be missing." });
+    expect(await screen.findByText(/Claude didn't accept this token\. It may have expired/)).toBeTruthy();
+    expect(screen.getByText("Not working")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Test again" })).toBeNull();
+    expect(screen.queryByText(/stored encrypted/)).toBeNull();
+    expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Replace the refused token with a working one: saving runs the test again and ticks the step on a pass.
+    reply = { ok: true, status: "passed", message: "Claude answered, so your token works." };
+    fireEvent.change(screen.getByLabelText("The setup token"), { target: { value: "sk-ant-oat01-made-up-2" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
+    expect(checkCalls).toBe(2);
+    await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("a passed Claude plan test names the CEO's account and points to the What pays for the CEO step (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f2" } as Company["agents"][number]] };
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/funding-sources": [{ id: "f2", name: "App Co OpenAI", kind: "api_payg", provider: "openai", secretId: null }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({ credential: { done: true, test: { status: "passed", message: "Claude answered, so your token works." } } }),
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Claude answered, so your token works/)).closest("p")!;
+    expect(line.textContent).toBe('Connected Claude answered, so your token works. Your CEO still runs on App Co OpenAI. To change this, choose another account on the "What pays for the CEO" step.');
+  });
+
+  it("a saved Claude plan token with no test on record says the token is saved before naming the CEO's account (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f2" } as Company["agents"][number]] };
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/funding-sources": [{ id: "f2", name: "App Co OpenAI", kind: "api_payg", provider: "openai", secretId: null }],
+      "/api/companies/c1/setup-checklist": () => items({ credential: { done: true } }),
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Your Claude token is saved/)).closest("p")!;
+    expect(line.textContent).toBe('Connected Your Claude token is saved. Your CEO still runs on App Co OpenAI. To change this, choose another account on the "What pays for the CEO" step.');
+    cleanup();
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () => items({ credential: { done: true } }),
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const none = (await screen.findByText(/Your Claude token is saved/)).closest("p")!;
+    expect(none.textContent).toBe('Connected Your Claude token is saved. Your CEO isn\'t using it yet, so the CEO can\'t start. Choose it on the "What pays for the CEO" step.');
+  });
+
+  it("a Claude setup-token test that couldn't run is not tested yet, with the wizard reason and Test again", async () => {
+    let reply: { ok: boolean; status: string; reason?: string; message: string } = {
+      ok: false,
+      status: "not_tested",
+      reason: "runner_offline",
+      message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again.",
+    };
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({ runner: { done: false }, credential: { done: reply.status === "passed", test: { status: reply.status, ...(reply.reason ? { reason: reply.reason } : {}), message: reply.message } } }),
+      "/api/companies/c1/check-claude": () => json(reply),
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("Not tested yet")).toBeTruthy();
+    expect(screen.getByText(/isn't connected yet\. That is the next step\. Once it is connected, come back and test it again\./)).toBeTruthy();
+    expect(screen.getByText(/You can press Skip this step and come back to this later\./)).toBeTruthy();
+    expect(screen.queryByText(/refused/i)).toBeNull();
+    expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
+    reply = { ok: true, status: "passed", message: "Claude answered, so your token works." };
+    fireEvent.click(screen.getByRole("button", { name: "Test again" }));
+    expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
+    await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("a Claude test that couldn't run while the workspace was offline offers Test the token once the workspace is connected", async () => {
+    let passed = false;
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({
+          credential: {
+            done: passed,
+            test: { status: passed ? "passed" : "not_tested", reason: passed ? undefined : "runner_offline", message: passed ? "Claude answered, so your token works." : "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." },
+          },
+        }),
+      "/api/companies/c1/check-claude": () => {
+        passed = true;
+        return json({ ok: true, status: "passed", message: "Claude answered, so your token works." });
+      },
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText(/Your agents' workspace is connected now, so you can test it\./)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Test the token" }));
+    expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
+  });
+
+  it("a Claude test that stopped shows its technical detail last", async () => {
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({
+          credential: {
+            done: false,
+            test: { status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", detail: "socket hang up" },
+          },
+        }),
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText(/The test stopped before Claude answered\./)).toBeTruthy();
+    expect(screen.getByText("Technical detail: socket hang up")).toBeTruthy();
+  });
+
+  type GitReply = { ok: boolean; canPush: boolean; status: string; message: string; reason?: string; detail?: string; host?: string; repo?: string; actionsRefused?: boolean };
+  type GitProject = { id: string; name: string; repoUrl: string | null; gitHost?: string | null };
+  type GitState = { saved: boolean; checks: string[]; reply: (id: string) => GitReply; projects?: GitProject[]; defaultBranch?: string; failCheck?: boolean };
+  const stubGit = (state: GitState) => {
+    const check = (id: string) => () => {
+      if (state.failCheck) throw new Error("Failed to fetch");
+      state.checks.push(id);
+      return json({ ...state.reply(id), ...(state.defaultBranch ? { defaultBranch: state.defaultBranch } : {}) });
+    };
+    return stubFetchByUrl({
+      "/api/setup-progress": common(4, "code"),
+      "/api/companies/c1/grants": () => (state.saved ? [{ id: "g1", envName: "GIT_TOKEN", secretId: "s1", secretName: "App Co git token" }] : []),
+      "/api/companies/c1/projects": (_url: string, init?: RequestInit) => ((init?.method ?? "GET") === "GET" ? (state.projects ?? [project]) : json({})),
+      "/api/projects/p1": () => json({}),
+      "/api/projects/p2": () => json({}),
+      "/api/projects/p1/check-git-token": check("p1"),
+      "/api/projects/p2/check-git-token": check("p2"),
+      "/api/secrets": (_url: string, init?: RequestInit) => (init?.method === "POST" ? json({ secret: { id: "s1" }, warnings: [] }) : []),
+      "/api/secrets/s1/value": () => json({}),
+      "/api/secrets/s1/grants": () => {
+        state.saved = true;
+        return json({});
+      },
+      "/api/companies/c1/setup-checklist": () => {
+        const projects = state.projects ?? [project];
+        const tests: Record<string, { status: string; message: string }> = {};
+        for (const p of projects) {
+          const r = state.reply(p.id);
+          if (state.checks.includes(p.id)) tests[p.id] = { status: r.status, message: r.message };
+        }
+        const allPassed = projects.length > 0 && projects.every((p) => tests[p.id]?.status === "passed");
+        return json(items({ git: { done: allPassed, tests } }));
+      },
+    });
+  };
+
+  const works = (id = "p1"): GitReply => ({ ok: true, canPush: true, status: "passed", host: "github", repo: id === "p1" ? "a/b" : "a/shop", message: `The token works: Boss Man can read ${id === "p1" ? "a/b" : "a/shop"} and save to it.` });
+  const outcomes = [
+    {
+      name: "refused",
+      reply: {
+        ok: false,
+        canPush: false,
+        status: "refused",
+        reason: "unauthorized",
+        host: "github",
+        repo: "a/b",
+        message: "GitHub didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under \"How do I get a token?\" above.",
+      },
+      shows: /GitHub didn't accept this token\. It may have expired/,
+    },
+    {
+      name: "read-only",
+      reply: {
+        ok: true,
+        canPush: false,
+        status: "read_only",
+        reason: "read_only",
+        host: "github",
+        repo: "a/b",
+        message: "This token can read a/b but not save to it, so agents couldn't deliver work. Open the token on GitHub and set Contents, Pull requests and Workflows to Read and write, then test it again.",
+      },
+      shows: /can read a\/b but not save to it/,
+    },
+    {
+      name: "not tested",
+      reply: {
+        ok: false,
+        canPush: false,
+        status: "not_tested",
+        reason: "unreachable",
+        host: "github",
+        repo: "a/b",
+        detail: "getaddrinfo ENOTFOUND",
+        message: "Not tested yet. Boss Man couldn't reach GitHub. Check the repo address and your internet connection, then test it again.",
+      },
+      shows: /Not tested yet\. Boss Man couldn't reach GitHub/,
+    },
+  ] as const;
+
+  for (const o of outcomes) {
+    it(`saving a git token that is ${o.name} stays unticked and Test again passes`, async () => {
+      const state: GitState = { saved: false, checks: [], reply: () => ({ ...o.reply }) };
+      stubGit(state);
+      render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+      expect(await screen.findByText("How do I get a token?")).toBeTruthy();
+      fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "made-up-token" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+      expect(await screen.findByText(o.shows)).toBeTruthy();
+      expect(state.checks).toEqual(["p1"]);
+      expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
+      // Not tested is never shown as a bad token, and its raw error is on its own line.
+      if (o.name === "not tested") {
+        expect(screen.queryByText(/refused/i)).toBeNull();
+        expect(screen.getByText("Technical detail: getaddrinfo ENOTFOUND")).toBeTruthy();
+      }
+      state.reply = () => works("p1");
+      fireEvent.click(screen.getByRole("button", { name: "Test again" }));
+      expect(await screen.findByText("The token works: Boss Man can read a/b and save to it.")).toBeTruthy();
+      await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+    });
+  }
+
+  it("a good git token saved against the repo ticks the step without pressing Test the token", async () => {
+    const state: GitState = { saved: false, checks: [], reply: () => works("p1"), defaultBranch: "trunk" };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("How do I get a token?")).toBeTruthy();
+    fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "made-up-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+    expect(await screen.findByText("The token works: Boss Man can read a/b and save to it.")).toBeTruthy();
+    expect(state.checks).toEqual(["p1"]);
+    await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("with two repos, names each result and ticks only when every repo passes", async () => {
+    const shop: GitReply = {
+      ok: false,
+      canPush: false,
+      status: "refused",
+      reason: "not_found",
+      host: "github",
+      repo: "a/shop",
+      message: "GitHub couldn't find a/shop with this token. Check the repo address in step 2. If it is right, the token has no access to that repo: give it access on GitHub, then test it again.",
+    };
+    const state: GitState = {
+      saved: false,
+      checks: [],
+      projects: [project, { ...project, id: "p2", name: "Shop", repoUrl: "https://github.com/a/shop.git" }],
+      reply: (id) => (id === "p1" ? works("p1") : shop),
+    };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("How do I get a token?")).toBeTruthy();
+    fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "made-up-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+    expect(await screen.findByText("Site: The token works: Boss Man can read a/b and save to it.")).toBeTruthy();
+    expect(screen.getByText(/Shop: GitHub couldn't find a\/shop with this token/)).toBeTruthy();
+    expect(screen.getByText("So far the token works on 1 of 2 repos. This step is ticked once it works on all of them.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Test again: Shop" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
+    state.reply = (id) => works(id);
+    fireEvent.click(screen.getByRole("button", { name: "Test again: Shop" }));
+    expect(await screen.findByText("Shop: The token works: Boss Man can read a/shop and save to it.")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText(/This step is ticked once it works on all of them/)).toBeNull());
+    await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("a pass that GitHub refused to show Actions for still offers Test again", async () => {
+    const actions = "The token works: Boss Man can read a/b and save to it. It can't see the tests GitHub runs on your repo (GitHub Actions). If you use them, open the token on GitHub and set Actions to Read and write, then test it again. If you don't, there is nothing to do.";
+    const state: GitState = { saved: true, checks: [], reply: () => ({ ...works("p1"), reason: "actions_refused", actionsRefused: true, message: actions }) };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token" }));
+    expect(await screen.findByText(actions)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Test again" })).toBeTruthy();
+    state.reply = () => works("p1");
+    fireEvent.click(screen.getByRole("button", { name: "Test again" }));
+    expect(await screen.findByText("The token works: Boss Man can read a/b and save to it.")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Test again" })).toBeNull());
+  });
+
+  it("with no repo, saving a git token tests nothing and the step can still be skipped", async () => {
+    const noRepo = { ...project, repoUrl: null, gitHost: null };
+    const state: GitState = { saved: false, checks: [], projects: [noRepo], reply: () => works("p1") };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("How do I get a token?")).toBeTruthy();
+    fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "made-up-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+    expect(await screen.findByText("There is no repo to test the token on yet. Add your project's repo address in step 2, then come back and test it. If you don't have a repo, press Skip this step.")).toBeTruthy();
+    expect(state.checks).toEqual([]);
+    fireEvent.click(screen.getByText("Skip this step"));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Checks before merging"));
+  });
+
+  it("a saved git token's help points to Settings → Secrets and Rotate", async () => {
+    const state: GitState = { saved: true, checks: [], reply: () => works("p1") };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(
+      await screen.findByText(/Go to Settings → Secrets, open App Co git token under All stored secrets, paste the token into "Rotate: new value" and press Rotate\. Then come back here and test it again\./),
+    ).toBeTruthy();
+  });
+
+  it("with two repos and none passing, says the step ticks once it works on all of them", async () => {
+    const notTested = (id: string): GitReply => ({
+      ok: false,
+      canPush: false,
+      status: "not_tested",
+      reason: "unreachable",
+      host: "github",
+      repo: id === "p1" ? "a/b" : "a/shop",
+      message: "Not tested yet. Boss Man couldn't reach GitHub. Check the repo address and your internet connection, then test it again.",
+    });
+    const state: GitState = {
+      saved: true,
+      checks: [],
+      projects: [project, { ...project, id: "p2", name: "Shop", repoUrl: "https://github.com/a/shop.git" }],
+      reply: notTested,
+    };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token: Site" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token: Shop" }));
+    expect(await screen.findByText("This step is ticked once the token works on all 2 repos.")).toBeTruthy();
+  });
+
+  it("when the page gets no answer from Boss Man, says the test didn't finish with Test again", async () => {
+    const state: GitState = { saved: true, checks: [], reply: () => works("p1"), failCheck: true };
+    stubGit(state);
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test the token" }));
+    expect(await screen.findByText("Not tested yet. The test didn't finish. Wait a minute, then test it again.")).toBeTruthy();
+    expect(screen.getByText("Technical detail: Can't reach the Boss Man server.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Test again" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

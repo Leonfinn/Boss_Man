@@ -368,7 +368,7 @@ export const OWNER_FAMILIES: readonly OwnerFamily[] = [
     allowed: [
       // The owner sets this limit on Anthropic's own website, not in Boss Man: it keeps Anthropic's word.
       { file: "apps/web/src/pages/Funding.tsx", text: "set a spending limit in your Claude account", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
-      { file: "apps/web/src/pages/SetupClaude.tsx", text: "Set a spending limit there if the site offers one", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
+      { file: "apps/web/src/pages/SetupClaude.tsx", text: "If the site lets you set a spending limit, set one now", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
     ],
     saysInstead: "Say \"cap\" for a money limit Boss Man sets, and keep \"spending limit\" only for the limit in the owner's Claude account.",
   },
