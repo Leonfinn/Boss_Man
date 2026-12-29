@@ -5244,12 +5244,15 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     const [forced] = await c.open();
     expect(forced).toMatchObject({ recommendedOption: "Leave it for now", recommendedWhy: expect.stringContaining("Nothing in it is urgent (1 change) and 4 tickets are in the merge queue") });
     expect((forced!.context as { ruleFacts?: { mergeLineCount?: number } }).ruleFacts?.mergeLineCount).toBe(4);
-    await c.db.delete(decisions);
 
+    // When the line drops to 3, the card the owner asked for stays open and its advice flips to Deploy (no copy).
     line = 3;
     await c.available();
     await svc.sync();
-    const [d] = await c.open();
+    const afterForced = await c.open();
+    expect(afterForced).toHaveLength(1);
+    expect(afterForced[0]!.id).toBe(forced!.id);
+    const [d] = afterForced;
     expect(d).toMatchObject({
       options: ["Deploy", "Leave it for now"],
       recommendedOption: "Deploy",
@@ -5335,6 +5338,82 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
       expect(await c.open()).toHaveLength(0);
       expect(await memory()).toMatchObject({ mergeLineCount: 6 });
     }
+  });
+
+  it("after Leave it for now, a fresh card for a changed tip stays the same card on the next pass", async () => {
+    let line = 3;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    await c.available();
+    await svc.sync();
+    expect((await c.open())[0]!.recommendedOption).toBe("Deploy");
+
+    // The line gets busy; the owner presses Leave it for now on the open card.
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [leaveCard] = await c.open();
+    expect(leaveCard!.recommendedOption).toBe("Leave it for now");
+    await svc.press(leaveCard!.context as Parameters<typeof svc.press>[0], leaveCard!.id, "Leave it for now");
+    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", answeredAt: new Date() }).where(eq(decisions.id, leaveCard!.id));
+    const memory = async () => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_leave_for_now")))[0]?.value;
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+
+    // New work merges and the queue drops to 3: the fresh card is raised for the new tip with a new key.
+    line = 3;
+    await c.available({ tip: C, commits: [{ sha: C, subject: "Add caching" }, { sha: B, subject: "Add rate limiting" }] });
+    await svc.sync();
+    const [fresh] = await c.open();
+    expect(fresh).toBeTruthy();
+    expect((fresh!.context as { commit?: string }).commit).toBe(C);
+    expect(fresh!.recommendedOption).toBe("Deploy");
+    expect(await memory()).toBeUndefined();
+
+    // The next pass sees the same tip and line: the card the owner is reading stays, not withdrawn and replaced.
+    await svc.syncPass(await svc.status(), await svc.available());
+    const after = await c.open();
+    expect(after).toHaveLength(1);
+    expect(after[0]!.id).toBe(fresh!.id);
+    expect(after[0]!.recommendedOption).toBe("Deploy");
+  });
+
+  it("after Leave it for now, a phone-and-by-hand pair raised with a fresh key stays the same two cards on the next pass", async () => {
+    let line = 3;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    const pair = {
+      tip: C,
+      commits: [{ sha: C, subject: "Compose change" }, { sha: B, subject: "Safe change" }],
+      paths: ["docker-compose.images.yml", "apps/server/src/x.ts"],
+      infraPaths: ["docker-compose.images.yml"],
+      phoneTip: B,
+      phonePaths: ["apps/server/src/x.ts"],
+      phoneRunnerChanged: false,
+    };
+    await c.available(pair);
+    await svc.sync();
+    expect(await c.open()).toHaveLength(2);
+
+    // The line gets busy; the owner presses Leave it for now on both cards.
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    for (const card of await c.open()) {
+      await svc.press(card.context as Parameters<typeof svc.press>[0], card.id, "Leave it for now");
+      await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", answeredAt: new Date() }).where(eq(decisions.id, card.id));
+    }
+    const memory = async () => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_leave_for_now")))[0]?.value;
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+
+    // The line is quiet again: the pair is raised with a fresh key for the same tip and phone tip.
+    line = 3;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const fresh = await c.open();
+    expect(fresh).toHaveLength(2);
+    expect(await memory()).toBeUndefined();
+
+    // The next pass keeps both cards the owner is reading, with no copy raised.
+    await svc.syncPass(await svc.status(), await svc.available());
+    const after = await c.open();
+    expect(after.map((d) => d.id).sort()).toEqual(fresh.map((d) => d.id).sort());
   });
 
   it("at 4 and 5 in the merge queue an open Deploy card keeps Deploy in Settings and at the press", async () => {
