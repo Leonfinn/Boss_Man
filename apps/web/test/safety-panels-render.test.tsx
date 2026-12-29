@@ -22,7 +22,7 @@ const states = {
 const page = (safety: (typeof states)[keyof typeof states]) =>
   `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<SafetyCards company={{ id: "c1", name: "A-company-with-a-very-long-unbroken-name-indeed-Ltd" }} safety={safety} connected onChanged={() => {}} />)}</main></body></html>`;
 
-type Measured = { overflow: number; panels: Array<{ spill: number; buttons: Array<{ inside: boolean; height: number }> }> };
+type Measured = { overflow: number; panels: Array<{ spill: number; gap: number; buttons: Array<{ inside: boolean; height: number }> }> };
 
 describe.skipIf(!browser)("BOS-5076 safety panels", () => {
   for (const [name, safety] of Object.entries(states)) {
@@ -35,8 +35,10 @@ describe.skipIf(!browser)("BOS-5076 safety panels", () => {
             overflow: document.documentElement.scrollWidth - window.innerWidth,
             panels: Array.from(document.querySelectorAll('[data-testid^="safety-card-"]'), (panel) => {
               const box = panel.getBoundingClientRect();
+              const blocks = Array.from(panel.children, (c) => c.getBoundingClientRect());
               return {
                 spill: panel.scrollWidth - panel.clientWidth,
+                gap: Math.min(...blocks.slice(1).map((r, i) => r.top - blocks[i]!.bottom)),
                 buttons: Array.from(panel.querySelectorAll("button"), (b) => {
                   const r = b.getBoundingClientRect();
                   return { inside: r.left >= box.left && r.right <= box.right && r.bottom <= box.bottom, height: r.height };
@@ -48,6 +50,7 @@ describe.skipIf(!browser)("BOS-5076 safety panels", () => {
           expect(got.panels.map((p) => p.buttons.length)).toEqual(name === "no choice" ? [2, 2] : [1, 1]);
           for (const p of got.panels) {
             expect(p.spill).toBeLessThanOrEqual(0);
+            expect(p.gap, "paragraphs don't run together").toBeGreaterThanOrEqual(8);
             for (const b of p.buttons) {
               expect(b.inside).toBe(true);
               if (width < 500) expect(b.height).toBeGreaterThanOrEqual(44);

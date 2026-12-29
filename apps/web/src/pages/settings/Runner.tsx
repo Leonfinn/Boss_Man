@@ -266,18 +266,18 @@ export function SafetyCards({ company, safety, connected, onChanged }: { company
   return (
     <div data-testid="safety-cards">
       {panels.map((p) => (
-        <div key={p.feature} className="card" role="group" aria-labelledby={`safety-${p.feature}`} data-testid={`safety-card-${p.feature}`} style={{ marginTop: 12 }}>
-          <p id={`safety-${p.feature}`}>
+        <div key={p.feature} className="card" role="group" aria-labelledby={`safety-${p.feature}`} data-testid={`safety-card-${p.feature}`} style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+          <p id={`safety-${p.feature}`} style={{ margin: 0 }}>
             <strong>{p.heading}</strong>
           </p>
           {p.paragraphs.map((line, i) => (
-            <p key={i} style={{ overflowWrap: "anywhere" }}>
+            <p key={i} style={{ margin: 0, overflowWrap: "anywhere" }}>
               {line.lead && <strong>{line.lead}</strong>}
               {line.lead && line.text ? " " : ""}
               {line.text}
             </p>
           ))}
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             {p.buttons.map((b) => (
               <button key={b.label} type="button" className={b.recommended ? "btn primary" : "btn"} disabled={act.busy} onClick={() => void choose(p.feature, b.run)}>
                 {b.label}

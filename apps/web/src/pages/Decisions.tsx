@@ -1321,6 +1321,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
                       </>
+                    ) : d.context?.type === "fence_unavailable" || d.context?.type === "guard_unavailable" ? (
+                      // BOS-5076: what each answer does is read before it is pressed, so none of it folds away.
+                      <>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}>{d.question.split("\n\n")[0]}</h2>
+                        <p style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} /></p>
+                      </>
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
