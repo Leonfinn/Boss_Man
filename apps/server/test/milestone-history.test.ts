@@ -48,7 +48,7 @@ describe("milestone history and scope (BOS-4925)", () => {
       dateSetAt: set.at.toISOString(),
       firstTargetDate: "2026-11-30",
       dateSetEstimated: false,
-      scope: { ticketCount: 0, points: 0, estimated: false },
+      scope: { kind: "date_set", ticketCount: 0, points: 0, estimated: false },
       addedSince: { count: 1, points: 3, tickets: [{ id: ticket.id, ref: expect.stringMatching(/^[A-Z]+-\d+$/), title: "Build the thing", points: 3 }] },
     });
 
@@ -60,9 +60,10 @@ describe("milestone history and scope (BOS-4925)", () => {
     expect(change).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", actorKind: "owner", reason: "Waiting on a real install", estimated: false });
     const scopes = await c.scopes(m.id);
     expect(scopes.at(-1)).toMatchObject({ kind: "date_change", ticketCount: 1, totalPoints: 3, estimated: false });
-    const road2 = (await c.req("GET", "/api/roadmap?today=2026-11-20")).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { dateChanges: Array<Record<string, unknown>>; addedSince: { count: number; points: number } } }> }> }>;
+    const road2 = (await c.req("GET", "/api/roadmap?today=2026-11-20")).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { dateChanges: Array<Record<string, unknown>>; scope: { kind: string }; addedSince: { count: number; points: number } } }> }> }>;
     const row2 = road2[0]!.objectives[0]!.milestones.find((x) => x.id === m.id)!;
     expect(row2.history.dateChanges.at(-1)).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", who: "Owner", reason: "Waiting on a real install", estimated: false });
+    expect(row2.history.scope).toMatchObject({ kind: "date_change" });
     expect(row2.history.addedSince).toMatchObject({ count: 0, points: 0 });
   });
 
@@ -166,7 +167,7 @@ describe("existing milestone history backfill (BOS-4925)", () => {
       firstTargetDate: "2026-12-14",
       dateSetEstimated: true,
       doneEstimated: true,
-      scope: { ticketCount: 1, points: 3, estimated: true },
+      scope: { kind: "date_set", ticketCount: 1, points: 3, estimated: true },
       addedSince: { count: 1, points: 5, tickets: [{ id: t2!.id, ref: expect.stringMatching(/^[A-Z]+-\d+$/), title: "New ticket", points: 5 }] },
     });
 

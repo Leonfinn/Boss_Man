@@ -25,7 +25,7 @@ const history: MilestoneHistory = {
   dateChanges: [{ at: "2026-11-29T21:00:00.000Z", oldDate: "2026-11-30", newDate: "2026-12-14", who: "Owner", reason: "Needs a real install", estimated: true }],
   doneAt: null,
   doneEstimated: false,
-  scope: { at: "2026-11-23T21:00:00.000Z", ticketCount: 3, points: 9, estimated: true },
+  scope: { at: "2026-11-23T21:00:00.000Z", kind: "date_set", ticketCount: 3, points: 9, estimated: true },
   addedSince: { count: 2, points: 8, tickets: [{ id: "t9", ref: "BOS-9", title: "Later work", points: 5 }, { id: "t10", ref: "BOS-10", title: "More later work", points: 3 }] },
 };
 
@@ -93,7 +93,7 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
       history: {
         ...history,
         dateSetEstimated: true,
-        scope: { at: "2026-12-01T00:00:00.000Z", ticketCount: 2, points: 4, estimated: false },
+        scope: { at: "2026-12-01T00:00:00.000Z", kind: "date_set", ticketCount: 2, points: 4, estimated: false },
         addedSince: { count: 8, points: 8, tickets: added },
       },
     });
@@ -103,5 +103,26 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     expect(line.textContent).toBe(
       `Since its date was set ${s("2026-12-01")}: 8 tickets added, 8 points: BOS-1 (1 point), BOS-2 (1 point), BOS-3 (1 point), BOS-4 (1 point), BOS-5 (1 point), BOS-6 (1 point) and 2 more`,
     );
+  });
+
+  it("says the date was last moved when the scope comes from a date change, and shows a reason ending in a full stop once", async () => {
+    const moved = ms("m1", "Launch", "on_track", {
+      history: {
+        ...history,
+        dateChanges: [{ at: "2026-11-29T21:00:00.000Z", oldDate: "2026-11-30", newDate: "2026-12-14", who: "Owner", reason: "Needs a real install.", estimated: false }],
+        scope: { at: "2026-11-29T21:00:00.000Z", kind: "date_change", ticketCount: 2, points: 5, estimated: false },
+        addedSince: { count: 1, points: 3, tickets: [{ id: "t11", ref: "BOS-11", title: "Later work", points: 3 }] },
+      },
+    });
+    stub([moved]);
+    render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
+    const line = await screen.findByTestId("rm-added");
+    expect(line.textContent).toBe(`Since its date was last moved ${s("2026-11-29")}: 1 ticket added, 3 points: BOS-11 (3 points)`);
+    const row = screen.getByText("Launch").closest("li")!;
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    const hist = within(row).getByTestId("rm-history");
+    expect(hist.textContent).toContain(`${s("2026-11-29")}: moved from ${s("2026-11-30")} to ${s("2026-12-14")} by Owner — Needs a real install.`);
+    expect(hist.textContent).not.toContain("..");
+    expect(hist.textContent).toContain(`Tickets and points when its date was last moved (${s("2026-11-29")}): 2 tickets, 5 points.`);
   });
 });

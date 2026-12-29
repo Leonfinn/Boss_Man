@@ -19,7 +19,7 @@ export type MilestoneChange = {
   estimated: boolean;
 };
 
-export type MilestoneScopeAtDate = { at: string; ticketCount: number; points: number; estimated: boolean };
+export type MilestoneScopeAtDate = { at: string; kind: string; ticketCount: number; points: number; estimated: boolean };
 
 export type AddedSinceDateSet = {
   count: number;
@@ -267,7 +267,7 @@ export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; ta
       dateChanges,
       doneAt: doneEvent?.at.toISOString() ?? null,
       doneEstimated: doneEvent?.estimated ?? false,
-      scope: latestScope ? { at: latestScope.at.toISOString(), ticketCount: latestScope.ticketCount, points: latestScope.totalPoints, estimated: latestScope.estimated } : null,
+      scope: latestScope ? { at: latestScope.at.toISOString(), kind: latestScope.kind, ticketCount: latestScope.ticketCount, points: latestScope.totalPoints, estimated: latestScope.estimated } : null,
       addedSince,
     });
   }

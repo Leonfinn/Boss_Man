@@ -245,12 +245,13 @@ export function addedSinceText(m: RoadmapMilestone): string | null {
   if (!h?.scope || !h.addedSince) return null;
   const when = shortDay(h.scope.at);
   const est = estimated(h.scope.estimated);
-  if (h.addedSince.count === 0) return `Since its date was set ${when}${est}: no tickets added`;
+  const since = h.scope.kind === "date_change" ? `Since its date was last moved ${when}${est}` : `Since its date was set ${when}${est}`;
+  if (h.addedSince.count === 0) return `${since}: no tickets added`;
   // A backfilled milestone can have many added tickets; cap the inline list so the collapsed row stays short.
   const shown = h.addedSince.tickets.slice(0, ADDED_TICKETS_SHOWN);
   const more = h.addedSince.count - shown.length;
   const list = shown.map((t) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`).join(", ") + (more > 0 ? ` and ${more} more` : "");
-  return `Since its date was set ${when}${est}: ${countOf(h.addedSince.count, "ticket", "tickets")} added, ${countOf(h.addedSince.points, "point", "points")}: ${list}`;
+  return `${since}: ${countOf(h.addedSince.count, "ticket", "tickets")} added, ${countOf(h.addedSince.points, "point", "points")}: ${list}`;
 }
 
 /** BOS-4925: the milestone's history as plain lines: date set, first date, every change and the done day. */
@@ -261,12 +262,13 @@ export function historyLines(m: RoadmapMilestone): string[] {
   if (h.dateSetAt) lines.push(`Date set ${shortDay(h.dateSetAt)}${estimated(h.dateSetEstimated)}; first target date ${h.firstTargetDate ? short(h.firstTargetDate) : "none"}.`);
   else lines.push(m.targetDate ? "Date set not recorded." : "No date has been set yet.");
   for (const c of h.dateChanges) {
+    const reason = c.reason?.trim().replace(/[.\s]+$/, "") ?? "";
     lines.push(
-      `${shortDay(c.at)}: moved from ${c.oldDate ? short(c.oldDate) : "no date"} to ${c.newDate ? short(c.newDate) : "no date"}${c.who ? ` by ${c.who}` : ""}${c.reason ? ` — ${c.reason}` : ""}${estimated(c.estimated)}.`,
+      `${shortDay(c.at)}: moved from ${c.oldDate ? short(c.oldDate) : "no date"} to ${c.newDate ? short(c.newDate) : "no date"}${c.who ? ` by ${c.who}` : ""}${reason ? ` — ${reason}` : ""}${estimated(c.estimated)}.`,
     );
   }
   if (h.doneAt) lines.push(`Marked done ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
-  if (h.scope) lines.push(`Tickets and points when its date was set (${shortDay(h.scope.at)}): ${countOf(h.scope.ticketCount, "ticket", "tickets")}, ${countOf(h.scope.points, "point", "points")}${estimated(h.scope.estimated)}.`);
+  if (h.scope) lines.push(`Tickets and points when its date was ${h.scope.kind === "date_change" ? "last moved" : "set"} (${shortDay(h.scope.at)}): ${countOf(h.scope.ticketCount, "ticket", "tickets")}, ${countOf(h.scope.points, "point", "points")}${estimated(h.scope.estimated)}.`);
   return lines;
 }
 

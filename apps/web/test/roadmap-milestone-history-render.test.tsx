@@ -17,7 +17,7 @@ const history = (extra: Record<string, unknown> = {}) => ({
   dateChanges: [{ at: hoursAgo(24 * 5), oldDate: day(-2), newDate: day(12), who: "Owner", reason: "Needs a real install on both machine kinds", estimated: true }],
   doneAt: null,
   doneEstimated: false,
-  scope: { at: hoursAgo(24 * 20), ticketCount: 12, points: 34, estimated: true },
+  scope: { at: hoursAgo(24 * 5), kind: "date_change", ticketCount: 12, points: 34, estimated: true },
   addedSince: { count: 3, points: 16, tickets: [{ id: "t1", ref: "BOS-101", title: "A long ticket title for the added list", points: 8 }, { id: "t2", ref: "BOS-102", title: "Another ticket", points: 5 }, { id: "t3", ref: "BOS-103", title: "Third ticket", points: 3 }] },
   ...extra,
 });
@@ -34,7 +34,7 @@ const openTwo = milestone("m2", "Your server stays up with the new history line"
   firstTargetDate: day(10),
   dateSetEstimated: false,
   dateChanges: [],
-  scope: { at: hoursAgo(24 * 3), ticketCount: 2, points: 5, estimated: false },
+  scope: { at: hoursAgo(24 * 3), kind: "date_set", ticketCount: 2, points: 5, estimated: false },
   addedSince: { count: 0, points: 0, tickets: [] },
 }), { reason: "Late: its date passed 2 days ago and 8 points are not built and live yet." });
 const doneOne = milestone("m3", "Finished milestone", "done", history({ doneAt: hoursAgo(24 * 7), doneEstimated: true, addedSince: { count: 0, points: 0, tickets: [] } }), { targetDate: day(-7), finishedAt: hoursAgo(24 * 7), total: 3, done: 3 });
@@ -102,11 +102,13 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         expect(got.sideways, "no sideways scroll").toBe(false);
         expect(got.outside, "nothing runs out of the card").toEqual([]);
         expect(overlap(got.boxes), "no history or added lines overlap").toEqual([]);
+        expect(got.added[0]).toContain("Since its date was last moved");
         expect(got.added[0]).toContain("3 tickets added, 16 points");
         expect(got.added[0]).toContain("BOS-101 (8 points)");
         expect(got.added[1]).toContain("no tickets added");
         expect(got.hist.join(" ")).toContain("first target date");
         expect(got.hist.join(" ")).toContain("moved from");
+        expect(got.hist.join(" ")).toContain("when its date was last moved");
         expect(got.hist.join(" ")).toContain("(estimated)");
         // Every line wraps inside its own width rather than overflowing.
         const clipped = await page.evaluate(() => [...document.querySelectorAll(".rm-added, .rm-history li, .rm-done-history")].filter((e) => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1).map((e) => (e.textContent ?? "").slice(0, 40)));
