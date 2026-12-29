@@ -573,8 +573,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             recommended === LEAVE_IT
               ? `the safe choice. "${shortWhyTitle(b.t.title)}" is with the owner, so nothing changes and the work behind it keeps waiting`
               : recommended === CHASE
-                ? `${b.assignee ?? "The assignee"} hasn't moved "${shortWhyTitle(b.t.title)}" for ${ago(idle)}; a nudge may restart it and changes nothing else`
-                : `nobody is assigned to "${b.t.title}", so reassigning gives it someone to act`,
+                ? `${b.assignee ?? "The assignee"} hasn't moved the blocking ticket for ${ago(idle)}; a nudge may restart it and changes nothing else`
+                : `nobody is assigned to the blocking ticket, so reassigning gives it someone to act`,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
@@ -1904,7 +1904,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `"${ticket.title}" looks stuck. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.${reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it."}`,
             options: reassign ? [REASSIGN, "Got it"] : ["Got it"],
             recommended: reassign ? REASSIGN : "Got it",
-            ...(reassign ? { recommendedWhy: `${agent} has run on "${shortWhyTitle(ticket.title)}" ${empty} times with no new commit or move, so reassigning gives it to someone else` } : {}),
+            ...(reassign ? { recommendedWhy: `${agent} has run on it ${empty} times with no new commit or move, so reassigning gives it to someone else` } : {}),
             dedupeKey: key,
             clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
           });

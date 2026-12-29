@@ -281,7 +281,7 @@ describe("deploy wait (BOS-420)", () => {
     const [card] = await cards();
     expect(card?.recommendedOption).toBe(KEEP_WAITING_MORE(30));
     expect(card?.question).not.toMatch(/recommended/);
-    expect(card?.recommendedWhy).toBe("the safe choice. Boss Man stays on the version it runs now, and updating while memory is short could fail");
+    expect(card?.recommendedWhy).toBe("the safe choice. Boss Man stays on the version it runs now, and updating while the machine is busy could fail");
   });
 
   it("a request the host holds for memory is asked about after 30 minutes, and update now swaps it for an override", async () => {

@@ -234,7 +234,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       ? hand
         ? "waiting won't free the memory. Cancelling only lifts the hold, so you can apply the update by hand"
         : "waiting won't free the memory, because the running server is what uses it; the update replaces it"
-      : "the safe choice. Boss Man stays on the version it runs now, and updating while memory is short could fail";
+      : "the safe choice. Boss Man stays on the version it runs now, and updating while the machine is busy could fail";
     await db
       .insert(decisions)
       .values({

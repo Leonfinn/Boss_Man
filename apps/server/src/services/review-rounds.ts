@@ -4,7 +4,7 @@
 // moved out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests
 // spy on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
 import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
-import { NEW_WORDS_REFUSAL, cleanRecommendedWhy, newWordsLine, newWordsProblem, shortWhyTitle, touchesOwnerScreen } from "@boss-man/shared";
+import { NEW_WORDS_REFUSAL, cleanRecommendedWhy, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
@@ -295,7 +295,7 @@ export async function submit(
         question,
         options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP],
         recommendedOption: LESSON_ADD,
-        recommendedWhy: cleanRecommendedWhy(`the reviewer suggested it after asking for changes on "${shortWhyTitle(t.title)}"; adding it writes it into ${projectName}'s brief`),
+        recommendedWhy: cleanRecommendedWhy(`the reviewer suggested it after asking for changes on this ticket; adding it writes it into ${projectName}'s brief`),
         tier: "ceo",
         raisedByAgentId: input.reviewerAgentId ?? null,
         dedupeKey: `lesson:${ticketId}:${lesson}`,

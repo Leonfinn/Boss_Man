@@ -536,7 +536,7 @@ describe("stale blockers (R21)", () => {
     const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(row!.question).toBe('"Buy domain" (assigned to CEO) has blocked "Set up TLS" with no activity for 25 hours.');
     expect(row!.recommendedOption).toBe("Chase");
-    expect(row!.recommendedWhy).toContain('CEO hasn\'t moved "Buy domain" for');
+    expect(row!.recommendedWhy).toContain("CEO hasn't moved the blocking ticket for");
     expect(row!.recommendedWhy).toContain("a nudge may restart it and changes nothing else");
 
     await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Chase" });
@@ -565,7 +565,7 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 0 });
     const [after] = await ctx.db.select({ recommendedOption: decisions.recommendedOption, recommendedWhy: decisions.recommendedWhy }).from(decisions).where(eq(decisions.id, card!.id));
     expect(after!.recommendedOption).toBe("Reassign");
-    expect(after!.recommendedWhy).toBe('nobody is assigned to "Buy domain", so reassigning gives it someone to act');
+    expect(after!.recommendedWhy).toBe("nobody is assigned to the blocking ticket, so reassigning gives it someone to act");
   });
 
   it("raises no card for an after-merge check waiting on the unmerged ticket it checks, and does once that ticket has merged (BOS-3862)", async () => {

@@ -143,9 +143,24 @@ describe("the files count on a sign-off card (BOS-1236)", () => {
       { name: "B", kind: "security", verdict: "overruled" as const },
     ];
     expect(signoffWhy({ reviews, quickCheck: null })).toBe("1 review passed (code) and 1 was overruled (security), and the work is checked before it merges");
+    expect(signoffWhy({ reviews, quickCheck: { result: "passed", sha: "a", at: "2026-01-01T00:00:00Z" } })).toBe(
+      "1 review passed (code) and 1 was overruled (security), and the quick check passed",
+    );
     expect(signoffWhy({ reviews, quickCheck: { result: "failed", sha: "a", at: "2026-01-01T00:00:00Z" } })).toBe(
       "1 review passed (code) and 1 was overruled (security). The last quick check failed, but the work is checked again before it merges",
     );
+    expect(signoffWhy({ reviews: [{ name: "A", kind: "security", verdict: "overruled" }], quickCheck: { result: "passed", sha: "a", at: "2026-01-01T00:00:00Z" } })).toBe(
+      "1 review was overruled (security), and the quick check passed",
+    );
+    expect(
+      signoffWhy({
+        reviews: [
+          { name: "A", kind: "code", verdict: "overruled" },
+          { name: "B", kind: "security", verdict: "overruled" },
+        ],
+        quickCheck: { result: "passed", sha: "a", at: "2026-01-01T00:00:00Z" },
+      }),
+    ).toBe("2 reviews were overruled (code, security), and the quick check passed");
     expect(signoffWhy({ reviews: [], quickCheck: null })).toBe("the reviewer approved it, and the work is checked before it merges");
     expect(signoffWhy({ reviews: [{ name: "A", kind: "code", verdict: "passed" }], quickCheck: null }, { noRepo: true })).toBe("1 review passed (code)");
   });

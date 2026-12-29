@@ -30,11 +30,11 @@ export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">, opts
   }
   if (overruled.length) {
     const kinds = kindsOf(overruled);
-    phrases.push(`${overruled.length} ${overruled.length === 1 ? "was" : "were"} overruled${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
+    phrases.push(`${overruled.length}${passed.length ? "" : ` review${overruled.length === 1 ? "" : "s"}`} ${overruled.length === 1 ? "was" : "were"} overruled${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
   }
   const reviews = phrases.length ? phrases.join(" and ") : "the reviewer approved it";
   if (opts?.noRepo) return reviews;
-  if (f.quickCheck?.result === "passed") return `${reviews} and the quick check passed`;
+  if (f.quickCheck?.result === "passed") return `${reviews}${overruled.length ? "," : ""} and the quick check passed`;
   if (f.quickCheck?.result === "failed") return `${reviews}. The last quick check failed, but the work is checked again before it merges`;
   return `${reviews}, and the work is checked before it merges`;
 }

@@ -51,6 +51,7 @@ describe("lessons learned from sent-back reviews", () => {
     expect(d!.question).toContain(`Add this lesson to Customer app's brief? "Run the migration check locally before approving."`);
     expect(d!.question).toContain('ticket "Add rate limiting"');
     expect(d!.question).toContain("Current Lessons section (0 of 20)");
+    expect(d!.recommendedWhy).toBe("the reviewer suggested it after asking for changes on this ticket; adding it writes it into Customer app's brief");
     // The CEO is woken once, with the decision.
     const woken = (await c.db.select().from(wakes)).filter((x) => x.agentId === c.ceo.id && JSON.stringify(x).includes("Run the migration check"));
     expect(woken).toHaveLength(1);
