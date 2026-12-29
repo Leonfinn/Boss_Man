@@ -2,11 +2,11 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
-import { clearDraft } from "../drafts";
+import { clearDraft, readDraft, useFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { useAction } from "./settings/shared";
 import { Funding } from "./settings/Funding";
@@ -29,7 +29,7 @@ const STEPS = [
   { id: "git", title: "A git token", why: "So agents can clone, push, and open pull requests on the project's repo." },
   { id: "checks", title: "Checks before merging", why: "Boss Man looks at the repo, through the runner, and proposes the check that runs before work merges. High-risk work can add a slower one." },
   { id: "funding", title: "What pays for the CEO", why: "Funding sources track cost and quota. Choose the one the CEO runs on; the Agents page sets the rest." },
-  { id: "ticket", title: "First task", why: "Optional: something for the team to start on." },
+  { id: "ticket", title: "First task", why: "Give your team something to do. You can skip this and add tasks later from the Board." },
   { id: "before", title: "Before you go", why: "What is ready, what still stops agents starting, and how Boss Man reaches you." },
 ] as const;
 
@@ -804,64 +804,175 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
   );
 }
 
-function TicketStep({ company }: { company: Company }) {
+function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onBack, onGoProject, onNext }: { company: Company; projectTitle: string; nextTitle: string; stepDone: boolean; onChanged: () => void; onBack: () => void; onGoProject: () => void; onNext: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
+  const who = ceo ? (ceo.name === "CEO" ? "the CEO" : ceo.name) : "";
+  const Who = who ? `${who[0]!.toUpperCase()}${who.slice(1)}` : "";
+  // BOS-2814 / BOS-5074: the tick says what will really happen, from the shared start holds (account, runner, fence choice, pauses).
   const block = useStartBlock(company.id);
-  const ready = block !== null && block.items.length === 0;
-  const [form, setForm] = useState({ title: "", body: "", toCeo: false });
+  const promise = ceo ? startPromise({ block, assigneeId: ceo.id, assigneeName: ceo.name, companyName: company.name, companyId: company.id, mode: "wizard" }) : null;
+  const metaKey = `setup-ticket-meta/${company.id}`;
+  const [meta, setMeta, resetMeta, metaRestored] = useFormDraft<{ title: string; toCeo: boolean }>(metaKey, { title: "", toCeo: false }, (v) => !v.title && !v.toCeo);
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
   const bodyKey = `setup-ticket-body/${company.id}`;
+  const [body, setBody] = useState(() => readDraft(bodyKey));
+  const [restoredText, setRestoredText] = useState(() => metaRestored || readDraft(bodyKey) !== "");
+  const [adding, setAdding] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string; taskId?: string } | null>(null);
-  const project = projects.data?.[0];
+  const project = projects.data?.find((p) => !p.archivedAt);
+  const filled = meta.title.trim() !== "" || body.trim() !== "";
+  const done = stepDone || !!note?.ok;
+  useEffect(() => {
+    if (!filled) setRestoredText(false);
+  }, [filled]);
   const add = async (e: FormEvent) => {
     e.preventDefault();
-    if (!project) return;
+    if (!project || adding) return;
+    const toCeo = meta.toCeo && !!ceo;
+    setAdding(true);
     try {
       const t = await api<{ id: string }>(`/api/projects/${project.id}/tickets`, {
         method: "POST",
-        body: { title: form.title.trim(), body: form.body.trim() || null, ...(form.toCeo && ceo ? { assigneeAgentId: ceo.id } : {}) },
+        body: { title: meta.title.trim(), body: body.trim() || null, ...(toCeo ? { assigneeAgentId: ceo!.id } : {}) },
       });
-      setForm({ title: "", body: "", toCeo: false });
+      resetMeta();
+      setBody("");
       clearDraft(bodyKey);
-      setNote({ ok: true, text: "Added.", taskId: t.id });
+      setRestoredText(false);
+      setNote({
+        ok: true,
+        text: toCeo
+          ? `Added to ${project.name} and given to ${who}.`
+          : `Added to ${project.name}. Nobody has it yet: open it and choose who should do it.`,
+        taskId: t.id,
+      });
+      onChanged();
     } catch (err) {
-      setNote({ ok: false, text: (err as Error).message });
+      const reason = (err as Error).message.replace(/\.+$/, "");
+      setNote({ ok: false, text: `The task wasn't added: ${reason}. What you typed is still here. Try again.` });
+    } finally {
+      setAdding(false);
     }
   };
-  if (!project) return <p className="muted">Name a project first (step 2), then come back for this.</p>;
+  if (projects.data === null) {
+    return (
+      <>
+        {projects.error && <p style={{ margin: 0 }}>Boss Man couldn't load your projects. It tries again by itself in about a minute.</p>}
+        <div className="setup-nav">
+          <button type="button" className="btn" onClick={onBack}>
+            Back
+          </button>
+          <button type="button" className="btn primary" onClick={onNext}>
+            Skip for now
+          </button>
+        </div>
+      </>
+    );
+  }
+  if (!project) {
+    return (
+      <>
+        <p style={{ margin: 0 }}>
+          A task needs a project to go in. Name one in the "{projectTitle}" step, then come back.
+        </p>
+        <div className="setup-nav">
+          <button type="button" className="btn" onClick={onBack}>
+            Back
+          </button>
+          <button type="button" className="btn" onClick={onNext}>
+            Skip for now
+          </button>
+          <button type="button" className="btn primary" onClick={onGoProject}>
+            Go to that step
+          </button>
+        </div>
+      </>
+    );
+  }
+  const descriptionOnly = body.trim() !== "" && meta.title.trim() === "";
   return (
-    <form onSubmit={add} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
-      <div className="field">
-        <label htmlFor="setup-ticket-title">Title</label>
-        <input id="setup-ticket-title" required maxLength={200} placeholder="e.g. Draft a one-page proposal template for new clients" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
-      </div>
-      <div className="field">
-        <label htmlFor="setup-ticket-body">Description</label>
-        <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={form.body} onChange={(text) => setForm({ ...form, body: text })} />
-      </div>
-      {ceo && (
-        <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
-          <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once an account is connected and the runner is running.`}
-        </label>
-      )}
-      <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>
-        Add the task to {project.name}
-      </button>
-      {note && (
-        <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
-          {note.text}
-          {note.taskId && (
-            <>
-              {" "}
-              <a href={`#/tickets/${note.taskId}`}>Open the task</a>
-            </>
-          )}
+    <>
+      <form onSubmit={add} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
+        <p style={{ margin: 0, overflowWrap: "anywhere" }}>
+          This adds a task to the Board, in your project <strong>{project.name}</strong>.
+        </p>
+        <div className="field">
+          <label htmlFor="setup-ticket-title">Title</label>
+          <input id="setup-ticket-title" required maxLength={200} placeholder="e.g. Draft a one-page proposal template for new clients" value={meta.title} onChange={(e) => setMeta({ ...meta, title: e.target.value })} />
+        </div>
+        <div className="field">
+          <label htmlFor="setup-ticket-body">Description</label>
+          <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={body} onChange={setBody} />
+        </div>
+        {ceo && (
+          <div className="field" style={{ gap: 4 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+              <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2, minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
+                  {promise?.text ?? `Give it to ${who}.`}
+                </label>
+                {promise?.link && (
+                  <a className="linkish setup-ticket-choose" href={promise.link.href}>
+                    {promise.link.label}
+                  </a>
+                )}
+              </div>
+            </div>
+            <small className="muted">
+              {meta.toCeo
+                ? `${Who} reads the task, plans it and gets it going.`
+                : "If you leave this unticked, the task waits on the Board until you give it to someone."}
+            </small>
+          </div>
+        )}
+        {filled && (
+          <>
+            {descriptionOnly && <small className="muted">Give the task a title first.</small>}
+            <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={adding || descriptionOnly}>
+              {adding ? "Adding…" : "Add this task"}
+            </button>
+          </>
+        )}
+        {note && (!note.ok || !filled) && (
+          <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
+            {note.text}
+            {note.taskId && (
+              <>
+                {" "}
+                <a href={`#/tickets/${note.taskId}`}>Open the task</a>
+              </>
+            )}
+          </p>
+        )}
+      </form>
+      {restoredText && filled && !adding && !(note && !note.ok) && (
+        <p className="muted" style={{ margin: 0 }}>
+          {descriptionOnly ? "You haven't added this task yet." : 'You haven\'t added this task yet. Press "Add this task" to put it on the Board.'}
         </p>
       )}
-    </form>
+      <div className="setup-nav">
+        <button type="button" className="btn" onClick={onBack}>
+          Back
+        </button>
+        {filled ? (
+          adding ? null : (
+            <button type="button" className="btn" onClick={onNext}>
+              Next without adding it
+            </button>
+          )
+        ) : done ? (
+          <button type="button" className="btn primary" onClick={onNext}>
+            Next: {nextTitle}
+          </button>
+        ) : (
+          <button type="button" className="btn primary" onClick={onNext}>
+            Skip for now
+          </button>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -928,7 +1039,7 @@ export function SetupChecklist({ companyId, go, folded = false }: { companyId: s
   );
 }
 
-export function Setup({ companies, go, onChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void }) {
+export function Setup({ companies, go, onChanged, onSetupChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void; /** BOS-4987: the sidebar's setup count reloads when a step is saved. */ onSetupChanged?: () => void }) {
   const progress = usePoll((signal) => api<Progress>("/api/setup-progress", { signal }), 0x7fffffff, "setup-progress-page");
   const [step, setStep] = useState<number | null>(null);
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -968,7 +1079,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const CODE_ONLY = ["git", "checks"];
   const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
-  const refresh = () => (list.reload(), onChanged());
+  const refresh = () => (list.reload(), onChanged(), onSetupChanged?.());
   const save = (patch: Partial<Progress>) => void api("/api/setup-progress", { method: "PUT", body: patch }).catch(() => {});
   const move = (to: number) => {
     setStep(to);
@@ -1020,6 +1131,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
               setCompanyId(id);
               save({ companyId: id, step: 0 });
               onChanged();
+              onSetupChanged?.();
               list.reload();
             }}
           />
@@ -1030,36 +1142,49 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
         {step === 4 && company && <GitStep company={company} onChanged={refresh} checklist={list.data ?? []} />}
         {step === 5 && company && <ChecksStep company={company} onChanged={refresh} />}
         {step === 6 && company && <FundingStep company={company} onChanged={refresh} goTo={move} saved={connected} />}
-        {step === 7 && company && <TicketStep company={company} />}
+        {step === 7 && company && (
+          <TicketStep
+            company={company}
+            projectTitle={STEPS.find((x) => x.id === "project")!.title}
+            nextTitle={STEPS[next]!.title}
+            stepDone={done("ticket")}
+            onChanged={refresh}
+            onBack={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}
+            onGoProject={() => move(STEPS.findIndex((x) => x.id === "project"))}
+            onNext={() => move(next)}
+          />
+        )}
         {step === 8 && company && <BeforeStep items={list.data ?? []} onFix={(id) => move(STEPS.findIndex((x) => x.id === id))} />}
-        <div className="setup-nav">
-          {step > 0 && (
-            <button type="button" className="btn" onClick={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}>
-              Back
-            </button>
-          )}
-          {step < last ? (
-            <>
-              <button type="button" className="btn primary" disabled={!company || !done(s.id)} onClick={() => move(next)}>
-                Next: {STEPS[next]!.title}
+        {step !== 7 && (
+          <div className="setup-nav">
+            {step > 0 && (
+              <button type="button" className="btn" onClick={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}>
+                Back
               </button>
-              {!done(s.id) && (
-                <button type="button" className="linkish" disabled={!company} onClick={() => move(next)}>
-                  Skip this step
+            )}
+            {step < last ? (
+              <>
+                <button type="button" className="btn primary" disabled={!company || !done(s.id)} onClick={() => move(next)}>
+                  Next: {STEPS[next]!.title}
                 </button>
-              )}
-            </>
-          ) : (
-            <button type="button" className="btn primary" onClick={finish}>
-              Leave setup for now
-            </button>
-          )}
-          {step === 0 && (
-            <button type="button" className="linkish" onClick={finish}>
-              Skip setup for now
-            </button>
-          )}
-        </div>
+                {!done(s.id) && (
+                  <button type="button" className="linkish" disabled={!company} onClick={() => move(next)}>
+                    Skip this step
+                  </button>
+                )}
+              </>
+            ) : (
+              <button type="button" className="btn primary" onClick={finish}>
+                Leave setup for now
+              </button>
+            )}
+            {step === 0 && (
+              <button type="button" className="linkish" onClick={finish}>
+                Skip setup for now
+              </button>
+            )}
+          </div>
+        )}
       </section>
     </>
   );

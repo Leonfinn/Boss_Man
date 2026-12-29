@@ -1870,6 +1870,20 @@
       "when": 1798383935450,
       "tag": "0285_company_delete",
       "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1798526813024,
+      "tag": "0286_safety_kept_stopped",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798526813025,
+      "tag": "0287_bizarre_vivisector",
+      "breakpoints": true
     }
   ]
 }
