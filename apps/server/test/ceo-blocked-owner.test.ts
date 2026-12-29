@@ -299,6 +299,38 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(open[0]!.question).not.toContain("Sign in to");
   });
 
+  it("a workspace git refusal on the CEO keeps the older same-failure words and opens no account card on the first failure (BOS-5088)", async () => {
+    const source = await workingFunding();
+    const text =
+      "This run didn't start because the runner couldn't prepare the ticket's working copy. Details: git fetch failed (exit 128): fatal: Authentication failed for 'https://github.com/example/repo.git'";
+    const fail = async () => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    await fail();
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("An agent run has hit the same failure 3 times in 2 hours");
+    expect(open[0]!.question).toContain("Last output:");
+    expect(open[0]!.question).not.toContain("Claude refused its token");
+    expect(open[0]!.question).not.toContain("problem with its AI account");
+  });
+
+  it("a bare git authentication failure on the CEO also keeps the older same-failure words (BOS-5088)", async () => {
+    const source = await workingFunding();
+    const text = "fatal: Authentication failed for 'https://github.com/example/repo.git'";
+    const fail = async () => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    await fail();
+    await fail();
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("An agent run has hit the same failure 3 times in 2 hours");
+    expect(open[0]!.question).not.toContain("Claude refused its token");
+  });
+
   it("the card comes back after a clean run closes it while the CEO keeps failing", async () => {
     const source = await workingFunding();
     const text = "Claude Max: invalid api key: authentication failed";

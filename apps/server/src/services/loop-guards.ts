@@ -55,6 +55,13 @@ const CREDIT_EMPTY = /out of credit|credit balance/i;
 const CREDENTIAL_REFUSED = /invalid api key|authentication|unauthori[sz]ed|forbidden|logged out|sign in again/i;
 /** The four providers whose API-key and credit cards share Soo's wording (OpenAI plans are ChatGPT, not keys). */
 const KEY_PROVIDERS = new Set(["openai", "openrouter", "ollama", "synthetic"]);
+/**
+ * BOS-5088: a git or workspace failure can say "authentication" (a refused GitHub token while fetching or cloning)
+ * without the AI account being refused. Such a failure keeps the older same-failure words and the three-failure
+ * threshold; the runner's own wording is "couldn't prepare the ticket's working copy" and "git <cmd> failed (exit N)"
+ * or "git <cmd> timed out".
+ */
+const TOOL_FAILURE = /couldn't prepare the ticket's working copy|\bgit \S+ (?:failed \(|timed out)|\bfenced git\b|\bfatal: Authentication failed\b/i;
 
 /** The start of an error for the "any other refused login" card: one line, at most 200 characters, cut at a word. */
 function errorStart(text: string): string {
@@ -190,7 +197,9 @@ export function loopGuards(
       const named = accountOutage(input.text);
       // BOS-5088: only a run's own failure gets the account cards and the CEO first-failure rule; a failed check
       // keeps the older "same failure" words. A check has no runId, so its error text can't name an account either.
-      const runFailure = !!input.runId;
+      // A git or workspace failure that says "authentication" (for example a refused GitHub token while fetching)
+      // is not a refused AI account, so it keeps those older words too instead of naming the wrong secret.
+      const runFailure = !!input.runId && !TOOL_FAILURE.test(input.text);
       const served = named ? await servingSource(input.runId) : null;
       const source: FailureSource | null = !named ? null : served ? { ...served, name: served.name || named.name } : { id: DEFAULT_LOGIN_ID, name: named.name };
       // BOS-5088: a refused login on the company's own login is named by the granted token or key, not left as raw text.
