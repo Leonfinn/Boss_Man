@@ -35,7 +35,7 @@ const lessonCard = (): Decision => ({
   context: { type: "lesson", ticketId: "t1" },
 });
 
-const LIMIT_MESSAGE = "A lesson is one line, up to 240 characters; you sent 265 characters. Nothing was saved.";
+const LIMIT_MESSAGE = "The lesson is 265 characters long and the limit is 240. Make it shorter.";
 
 describe("lesson card Edit over the limit (BOS-4651)", () => {
   it("shows the refusal in plain words by the note box and keeps the typed text", async () => {
@@ -57,8 +57,7 @@ describe("lesson card Edit over the limit (BOS-4651)", () => {
     await waitFor(() => expect(bodies).toHaveLength(1));
     expect(bodies[0]).toMatchObject({ answer: "Edit", note: typed });
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("up to 240 characters");
-    expect(alert.textContent).toContain("you sent 265 characters");
+    expect(alert.textContent).toContain("The lesson is 265 characters long and the limit is 240. Make it shorter.");
     expect(alert.textContent).toContain("Your note is kept; try again.");
     // The card stayed open and the typed text is still in the box, word for word.
     expect(onAnswered).not.toHaveBeenCalled();

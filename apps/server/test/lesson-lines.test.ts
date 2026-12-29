@@ -25,14 +25,15 @@ describe("lessonTooLongMessage", () => {
   it("allows exactly the limit and refuses one over it, naming both the limit and the length sent", () => {
     expect(lessonTooLongMessage("L".repeat(LESSON_MAX))).toBeNull();
     const msg = lessonTooLongMessage("L".repeat(LESSON_MAX + 1));
-    expect(msg).toContain(`up to ${LESSON_MAX} characters`);
-    expect(msg).toContain(`you sent ${LESSON_MAX + 1} characters`);
+    expect(msg).toContain(`${LESSON_MAX + 1} characters long`);
+    expect(msg).toContain(`the limit is ${LESSON_MAX}`);
+    expect(msg).toContain("Make it shorter.");
   });
 
   it("counts the folded one-line length and folds whitespace without cutting", () => {
     expect(lessonTooLongMessage("  short \n line  ")).toBeNull();
     const long = "word ".repeat(60);
-    expect(lessonTooLongMessage(long)).toContain(`you sent ${long.replace(/\s+/g, " ").trim().length} characters`);
+    expect(lessonTooLongMessage(long)).toContain(`The lesson is ${long.replace(/\s+/g, " ").trim().length} characters long`);
   });
 });
 

@@ -449,7 +449,7 @@ const foldLesson = (text: string) => text.replace(/\s+/g, " ").trim();
 export function lessonTooLongMessage(text: string): string | null {
   const length = foldLesson(text).length;
   if (length <= LESSON_MAX) return null;
-  return `A lesson is one line, up to ${LESSON_MAX} characters; you sent ${length} characters. Nothing was saved.`;
+  return `The lesson is ${length} characters long and the limit is ${LESSON_MAX}. Make it shorter.`;
 }
 
 /** One-line, bounded text for the decision and the brief. Callers taking typed text check lessonTooLongMessage first. */

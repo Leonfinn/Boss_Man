@@ -713,8 +713,9 @@ describe("proposing a change", () => {
     const long = "L".repeat(LESSON_MAX + 7);
     const r = await p({ lever: "lesson", target: "notes", change: { lesson: long }, metric: "meanRework", scope: { role: "engineer" } });
     expect(isError(r)).toBe(true);
-    expect(textOf(r)).toContain(`up to ${LESSON_MAX} characters`);
-    expect(textOf(r)).toContain(`you sent ${LESSON_MAX + 7} characters`);
+    expect(textOf(r)).toContain(`The lesson is ${LESSON_MAX + 7} characters long`);
+    expect(textOf(r)).toContain(`the limit is ${LESSON_MAX}`);
+    expect(textOf(r)).toContain("Make it shorter.");
     expect(await c.db.select().from(workflowChanges).where(eq(workflowChanges.lever, "lesson"))).toHaveLength(0);
     expect(await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).toHaveLength(0);
   });

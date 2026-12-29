@@ -80,8 +80,9 @@ describe("lessons learned from sent-back reviews", () => {
     // Too long is refused, naming the limit and the length sent.
     r = await c.sendBack("x".repeat(241));
     expect(r.statusCode).toBe(422);
-    expect(r.json().message).toContain(`up to ${LESSON_MAX} characters`);
-    expect(r.json().message).toContain("you sent 241 characters");
+    expect(r.json().message).toContain("The lesson is 241 characters long");
+    expect(r.json().message).toContain(`the limit is ${LESSON_MAX}`);
+    expect(r.json().message).toContain("Make it shorter.");
     // ...and it can't ride on an approval.
     await c.req("PATCH", `/api/tickets/${c.ticket.id}`, { state: "review" });
     r = await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved", lesson: "x" });
@@ -129,8 +130,9 @@ describe("lessons learned from sent-back reviews", () => {
     const over = "L".repeat(LESSON_MAX + 1);
     const refused = await c.answer(d!.id, "Edit", over);
     expect(refused.statusCode).toBe(422);
-    expect(refused.json().message).toContain(`up to ${LESSON_MAX} characters`);
-    expect(refused.json().message).toContain(`you sent ${LESSON_MAX + 1} characters`);
+    expect(refused.json().message).toContain(`The lesson is ${LESSON_MAX + 1} characters long`);
+    expect(refused.json().message).toContain(`the limit is ${LESSON_MAX}`);
+    expect(refused.json().message).toContain("Make it shorter.");
     // Nothing was saved and the same card is still open, ready to be answered again.
     expect(await c.brief()).toBeUndefined();
     expect((await c.open()).find((x) => x.id === d!.id)).toBeDefined();

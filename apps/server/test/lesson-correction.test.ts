@@ -88,8 +88,9 @@ describe("correcting a saved lesson (BOS-4651)", () => {
     const long = "L".repeat(LESSON_MAX + 4);
     const refused = await c.ceoClient.callTool({ name: "wiki", arguments: { action: "edit_lesson", project: "Customer app", from: "Old wording", to: long } });
     expect(isError(refused)).toBe(true);
-    expect(textOf(refused)).toContain(`up to ${LESSON_MAX} characters`);
-    expect(textOf(refused)).toContain(`you sent ${LESSON_MAX + 4} characters`);
+    expect(textOf(refused)).toContain(`The lesson is ${LESSON_MAX + 4} characters long`);
+    expect(textOf(refused)).toContain(`the limit is ${LESSON_MAX}`);
+    expect(textOf(refused)).toContain("Make it shorter.");
     const [page] = await c.db.select().from(wikiPages).where(eq(wikiPages.slug, briefSlug(c.project.id)));
     expect(page!.body).toContain("- Old wording");
   });
