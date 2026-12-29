@@ -134,8 +134,8 @@ type TicketPatch = {
   urgentByOwner?: boolean;
   /** BOS-4466: this write is the owner's (the owner's routes pass it, never an agent tool): its urgent or live-fix mark may take a kept place past the work-in-hand limit. The CEO's tools are known by `byAgentId`'s role. */
   markedByOwner?: boolean;
-  /** BOS-4466: the ticket Boss Man opens itself because main is failing (main-ci.ts only): its urgent mark may take a kept place. */
-  mainFailing?: boolean;
+  /** BOS-4466: a ticket Boss Man opens itself that does real harm while it waits (main failing, a failed update, a leaked secret; kept-mark.ts): its urgent mark may take a kept place. */
+  keptBySystem?: boolean;
   /** Move past a full column anyway. */
   overLimit?: boolean;
   /** A move into review: "new" opens a review round (the owner's move), "keep" (the default here) leaves it to the caller (review.ts moves tickets into review itself). */
@@ -765,7 +765,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const criteria = withUsabilityCriterion(input.acceptanceCriteria ?? [], { featureId, ownerSetup: input.ownerSetup, noCode: input.noCode, gateNoCode: input.noCode ? await purposeToggleOn(db, p.companyId, "usabilityGateNoCode") : false });
       const ownerUrgent = (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1);
       // BOS-4466: urgent that comes from the owner's Priority 1 feature is the owner's mark, whoever makes the ticket.
-      const keptColumns = featureP1 && ownerUrgent ? await keptMarkColumns(db, { owner: true }, now()) : ownerUrgent || input.urgent || input.fixesLive?.trim() ? await keptMarkColumns(db, { owner: ownerUrgent || !!input.markedByOwner, system: !!input.mainFailing, agentId: input.createdByAgentId }, now()) : {};
+      const keptColumns = featureP1 && ownerUrgent ? await keptMarkColumns(db, { owner: true }, now()) : ownerUrgent || input.urgent || input.fixesLive?.trim() ? await keptMarkColumns(db, { owner: ownerUrgent || !!input.markedByOwner, system: !!input.keptBySystem, agentId: input.createdByAgentId }, now()) : {};
       const [t] = await db
         .insert(tickets)
         .values({
@@ -980,7 +980,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (patch.milestoneId) await assertLinkInCompany("milestone", patch.milestoneId, t.companyId);
       if (patch.keyResultId) await assertLinkInCompany("keyResult", patch.keyResultId, t.companyId);
       if (patch.featureId) await assertFeatureInCompany(patch.featureId, t.companyId);
-      const { markedByOwner: ownerMark, mainFailing: _mainFailing, overLimit: _ignored,internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
+      const { markedByOwner: ownerMark, keptBySystem: _keptBySystem, overLimit: _ignored,internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
       const dest = patch.projectId && patch.projectId !== t.projectId ? await project(patch.projectId) : null;
       const kids = dest || newParent ? await db.select().from(tickets).where(eq(tickets.parentTicketId, t.id)) : [];
       if (dest) {

@@ -12,6 +12,7 @@ import { setOwnerTodoFacts } from "../src/services/decisions.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { commandProblem, lintOwnerSteps, parseStep, sh, step } from "../src/services/steps.js";
+import { moveTicket } from "../src/services/ticket-moves.js";
 import { agents, companies, activity, decisions, notifications, ownerHolds, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -2681,6 +2682,24 @@ describe("a failed update is picked up by someone, and the panel says who (BOS-2
     expect(told[0]!.note).toContain(`the diagnosis ticket ${await refOf(c, t!)}, assigned to Dougal, linked to the hold`);
     // So Dougal may release it without the CEO linking it first.
     expect((await releaseHold(c.db, { by: "Dougal", agentId: infra!.id, isCeo: false, outcome: "retry_safe", ownerText: "Disk freed." })).ok).toBe(true);
+  });
+
+  it("the diagnosis ticket takes a kept place past the work-in-hand limit, and waits while none is free (BOS-4466)", async () => {
+    const c = (ctx = await setup());
+    const { ceo, project, infra } = await team(c, { infra: true });
+    await c.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 1, company: 2, kept: 1 } });
+    const ticket = async (assigneeAgentId: string, urgent = false) => (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Earlier work", assigneeAgentId, urgent })).json() as { id: string };
+    const start = (id: string) => moveTicket(c.db, id, "in_progress", { internal: true, overLimit: true });
+    const earlier = await ticket(infra!.id);
+    expect((await start(earlier.id)).held).toBeNull();
+    const owners = await ticket(ceo.id, true);
+    expect((await start(owners.id)).held).toBeNull();
+    await fail(c);
+    const t = (await diagnoses(c)).find((x) => x.title === "Find out why the runner update failed")!;
+    expect((await start(t.id)).held).toMatch(/and the one kept place is taken/);
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, owners.id));
+    expect((await start(t.id)).held).toBeNull();
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ keptMarkBy: "system", keptPlace: true });
   });
 
   it("with no infrastructure engineer the CEO gets the ticket", async () => {

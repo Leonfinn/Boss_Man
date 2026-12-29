@@ -98,6 +98,41 @@ const LISTED: Record<string, number> = {
   "services/work.ts": 1,
 };
 
+/** file -> how often it sets Boss Man's own kept mark: `keptBySystem`, `system` to keptMarkColumns, or `keptMarkBy: "system"`. */
+function systemMarks(dir: string, out: Record<string, number> = {}): Record<string, number> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) systemMarks(path, out);
+    else if (entry.name.endsWith(".ts")) {
+      const file = relative(SRC, path);
+      const found = () => (out[file] = (out[file] ?? 0) + 1);
+      const props = (n: unknown) => (isNode(n) && n.type === "ObjectExpression" ? (n.properties as Node[]) : []);
+      walk(parseAst(readFileSync(path, "utf8"), { lang: "ts" }) as unknown as Node, (n) => {
+        for (const p of props(n)) {
+          const v = p.value as Node | undefined;
+          if (name(p.key) === "keptBySystem" || (name(p.key) === "keptMarkBy" && v?.type === "Literal" && v.value === "system")) found();
+        }
+        if (n.type === "AssignmentExpression" && ["keptBySystem", "keptMarkBy"].includes(name(n.left))) found();
+        if (n.type === "CallExpression" && name(n.callee) === "keptMarkColumns" && props((n.arguments as Node[])[1]).some((p) => name(p.key) === "system")) found();
+      });
+    }
+  }
+  return out;
+}
+
+describe("Boss Man's own kept mark (BOS-4466)", () => {
+  it("is set only for failing main, a failed update and a leaked secret: a new place fails here", () => {
+    expect(systemMarks(SRC)).toEqual({
+      "services/main-ci.ts": 3,
+      "services/self-deploy.ts": 1,
+      "services/github-watch.ts": 1,
+      // The two that write it down for the three above.
+      "services/work.ts": 1,
+      "services/kept-mark.ts": 1,
+    });
+  });
+});
+
 describe("writes of a ticket that could start it (BOS-4466)", () => {
   it("are all listed: a new one must pass the work-in-hand check, or say here why it need not", () => {
     expect(writers(SRC)).toEqual(LISTED);

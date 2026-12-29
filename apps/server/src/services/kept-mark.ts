@@ -11,8 +11,10 @@ import { agents, tickets } from "../db/schema.js";
 export type KeptMarkBy = "owner" | "ceo" | "system";
 
 /**
- * The columns to write with one of those marks, or `{}` when this writer's mark takes no kept place. `system` is only the
- * ticket Boss Man opens itself because main is failing (the CEO's ruling on BOS-4466): the fix must not wait in line.
+ * The columns to write with one of those marks, or `{}` when this writer's mark takes no kept place. `system` is only for three
+ * tickets Boss Man opens itself, which do real harm while they wait (the CEO's rulings on BOS-4466): main is failing
+ * (main-ci.ts), a server or runner update failed (self-deploy.ts) and a secret leaked (github-watch.ts). Their code passes
+ * `keptBySystem` to createTicket; no agent, tool input or route may.
  */
 export async function keptMarkColumns(db: Db, who: { owner?: boolean; system?: boolean; agentId?: string | null }, at: Date): Promise<Pick<typeof tickets.$inferInsert, "keptMarkBy" | "keptMarkAt">> {
   if (who.owner && !who.agentId) return { keptMarkBy: "owner", keptMarkAt: at };

@@ -464,7 +464,7 @@ export function mainCiService(
     /** BOS-3969: optional second-account Actions token (GIT_CI_TOKEN), tried first when re-running a GitHub hiccup. */
     gitCiToken?: (companyId: string) => Promise<string | undefined>;
     /** work.createTicket. */
-    createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string | null; urgent?: boolean; mainFailing?: boolean; risk?: "medium"; state?: "ready" }) => Promise<{ id: string }>;
+    createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string | null; urgent?: boolean; keptBySystem?: boolean; risk?: "medium"; state?: "ready" }) => Promise<{ id: string }>;
     /**
      * BOS-3247: a failing step on main joins an open shared-check fault with the same workflow, job and step (check-failure-key.ts
      * joinMainCiFailure). It never opens one and never counts as a ticket. Called once per run that shows the failure.
@@ -837,7 +837,7 @@ export function mainCiService(
       "",
       "Boss Man opens one ticket per workflow hiccup and says here when main is green again.",
     ].join("\n");
-    const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: owner.agentId, urgent: isStartup, mainFailing: isStartup, risk: "medium", state: "ready" });
+    const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: owner.agentId, urgent: isStartup, keptBySystem: isStartup, risk: "medium", state: "ready" });
     hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url], ...(run.path ? { path: run.path } : {}) };
     await writeState(p.id, state);
     if (owner.agentId && deps.notify) {
@@ -939,7 +939,7 @@ export function mainCiService(
         "",
         "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when main is green again.",
       ].join("\n");
-      const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: true, mainFailing: true, risk: "medium", state: "ready" });
+      const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: true, keptBySystem: true, risk: "medium", state: "ready" });
       const named = namedFiles(report.lines);
       const tree = named.length ? await Promise.resolve().then(() => deps.gitHosts.treePaths(cfg, token, c.sha)).catch(() => null) : null;
       state.open[key] = { ticketId: t.id, workflow: report.workflow, runs: [runUrl], mainAt: c.sha, lastGreen: null, suspects: [], job: report.job, step: report.step, named, scope: redScope(named, null, tree) };
@@ -1444,7 +1444,7 @@ export function mainCiService(
           "",
           "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when main is green again.",
         ].join("\n");
-        const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: !testFault, mainFailing: !testFault, risk: "medium", state: "ready" });
+        const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: !testFault, keptBySystem: !testFault, risk: "medium", state: "ready" });
         // R40: what this red covers. One tree read per ticket opened; a failed read leaves the scope unknown (holds all).
         const named = namedFiles(f.lines);
         const tree = named.length ? await Promise.resolve().then(() => deps.gitHosts.treePaths(cfg, token, run.headSha)).catch(() => null) : null;

@@ -331,7 +331,7 @@ describe("the kept places", () => {
     await (await c.mcp(c.ceo.id)).client.callTool({ name: "update_ticket", arguments: { ticketId: ceos.id, urgent: true, reason: "owner asked" } });
     const root = await c.ticket("ready");
     await c.db.insert(ticketDependencies).values({ blockedTicketId: parked[0]!.id, blockerTicketId: root.id, until: "done" });
-    const mainRed = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, mainFailing: true, state: "ready" });
+    const mainRed = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, keptBySystem: true, state: "ready" });
     expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 60 tickets in hand \(limit 40, with the last 3 places kept/);
     for (const t of [owners, ceos, root]) {
       expect((await c.start(t.id)).held).toBeNull();
@@ -511,10 +511,25 @@ describe("the kept places", () => {
     };
     expect((await c.start((await marked(c.worker.id)).id)).held).toBeNull();
     const second = await marked(c.other.id);
-    expect((await c.start(second.id)).held).toMatch(/^Waiting: Colleague has 4 tickets in hand \(limit 4, and the one kept place is taken\): (\S+-\d+, ){3}\S+-\d+; this starts when the kept place is free again, or when enough of them are merged, done or cancelled\.$/);
+    expect((await c.start(second.id)).held).toMatch(/^Waiting: Colleague has 4 tickets in hand \(limit 4, and the company's one kept place is taken\): (\S+-\d+, ){3}\S+-\d+; this starts when the kept place is free again, or when enough of them are merged, done or cancelled\.$/);
     // With no kept places there is none to take, and none to name.
     await c.limits({ agent: 4, company: 40, kept: 0 });
     expect((await c.start(second.id)).held).toMatch(/^Waiting: Colleague has 4 tickets in hand \(limit 4\): (\S+-\d+, ){3}\S+-\d+; this starts when enough of them are merged/);
+  });
+
+  it("with one ticket in hand, the note says the company's kept places coming free also starts it", async () => {
+    const c = (ctx = await setup());
+    await c.parked("blocked");
+    const takePlace = () => c.parked("blocked", { assigneeAgentId: c.other.id, keptPlace: true });
+    await takePlace();
+    const t = await c.ticket("ready");
+    await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true });
+    await c.limits({ agent: 1, company: 40, kept: 1 });
+    expect((await c.start(t.id)).held).toMatch(/^Waiting: Engineer has 1 ticket in hand \(limit 1, and the company's one kept place is taken\): \S+-\d+; this starts when the kept place is free again, or when that ticket is merged, done or cancelled\.$/);
+    await takePlace();
+    await takePlace();
+    await c.limits({ agent: 1, company: 40, kept: 3 });
+    expect((await c.start(t.id)).held).toMatch(/^Waiting: Engineer has 1 ticket in hand \(limit 1, and all 3 of the company's kept places are taken\): \S+-\d+; this starts when a kept place is free again, or when that ticket is merged, done or cancelled\.$/);
   });
 
   it("two starts at the same moment do not both take the last place", async () => {
@@ -534,9 +549,19 @@ describe("the kept places", () => {
     const other = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, state: "ready" });
     expect((await c.row(other.id)).keptMarkBy).toBeNull();
     expect((await c.start(other.id)).held).toMatch(HELD);
-    const made = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, mainFailing: true, state: "ready" });
+    const made = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, keptBySystem: true, state: "ready" });
     expect((await c.row(made.id)).keptMarkBy).toBe("system");
     expect((await c.start(made.id)).held).toBeNull();
+  });
+
+  it("an agent cannot get Boss Man's own mark, by a tool argument or as the ticket's maker", async () => {
+    const c = (ctx = await setup());
+    const asMaker = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, keptBySystem: true, createdByAgentId: c.worker.id, state: "ready" });
+    expect((await c.row(asMaker.id)).keptMarkBy).toBeNull();
+    const mine = (await c.mcp(c.worker.id)).client;
+    await mine.callTool({ name: "create_ticket", arguments: { title: "Fix billing", description: "It is down.", size: 1, fixesLive: "billing is down", keptBySystem: true, keptMarkBy: "system", project: "Customer app" } });
+    const made = await c.db.select().from(tickets).where(eq(tickets.title, "Fix billing"));
+    expect(made.map((t) => t.keptMarkBy)).not.toContain("system");
   });
 
   it("an agent creating a ticket with its own live-fix text takes no kept place; the CEO creating one does", async () => {
