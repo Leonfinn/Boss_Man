@@ -408,7 +408,7 @@ describe("BOS-5077: install failure kinds and watching for a pack that arrives l
     const detail = `${crash.message} ${crash.stderr}`;
     const logs = mkdtempSync(path.join(tmpdir(), "bm-npm-logs-"));
     expect(npmCiError(crash, logs, detail).kind).toBe("error");
-    writeFileSync(path.join(logs, "2026-12-29T00_00_00_000Z-debug-0.log"), "5 silly fetch manifest zod@4.6.7\n6 http fetch GET https://registry.npmjs.org/npm attempt 1 failed with EAI_AGAIN\n");
+    writeFileSync(path.join(logs, "npm-debug-0.log"), "5 silly fetch manifest zod@4.6.7\n6 http fetch GET https://registry.npmjs.org/npm attempt 1 failed with EAI_AGAIN\n");
     const failed = npmCiError(crash, logs, detail);
     expect(failed.kind).toBe("network");
     expect(failed.message).toContain("EAI_AGAIN");
