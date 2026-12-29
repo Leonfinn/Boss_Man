@@ -7,7 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { startPromise, type RunnerCommand, type SandboxReport, type StartHold } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite, type Db } from "../src/db/client.js";
-import { activity, companies, decisions, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, companies, decisions, runs, tickets, wakes } from "../src/db/schema.js";
 import { FENCE_HELD, FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED, fenceDefaultSweep, GUARD_HELD, GUARD_KEEP_STOPPED, guardHoldSweep } from "../src/services/fence-default.js";
 import { HOLD_RELEASED_REASON } from "../src/services/maintenance.js";
 import { untilWords } from "../src/services/start-holds.js";
@@ -482,7 +482,7 @@ describe("the shared start check (BOS-5074)", () => {
     expect((await c.board(t.id))?.code).toBe("starting");
     expect((await c.detail(t.id)).startHold?.code).toBe("starting");
     // Only a real move into progress (wasStarted) stops explaining it.
-    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "state", summary: "ready -> in_progress: started", at: new Date("2026-12-28T20:30:00Z") });
+    await c.db.update(tickets).set({ firstStartedAt: new Date("2026-12-28T20:30:00Z") }).where(eq(tickets.id, t.id));
     expect(await c.board(t.id)).toBeNull();
   });
 
@@ -496,22 +496,22 @@ describe("the shared start check (BOS-5074)", () => {
     const openOwnerCard = async () => {
       await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Which way?", options: ["Yes", "No"], recommendedOption: "Yes" });
     };
-    const approved = async () => {
-      const r = await c.ticket("Approved change");
+    const queuedCheck = async () => {
+      const r = await c.ticket("Change being checked");
       await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, r.id));
       await c.db.delete(wakes).where(eq(wakes.ticketId, r.id));
-      await c.db.insert(reviewRequests).values({ ticketId: r.id, kind: "code", round: 1, status: "approved" });
+      await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: r.id, kind: "pre_review", scope: "quick", state: "queued", commit: "a".repeat(40), tree: "a".repeat(40) });
     };
     // Only items needing the owner are over their limit.
     await c.db.update(companies).set({ holdStartsOwnerWaiting: 1 }).where(eq(companies.id, c.company.id));
     await openOwnerCard();
     expect(await c.board(t.id)).toMatchObject({ code: "queue", variant: "ownerQueue" });
     expect((await c.detail(t.id)).startHold).toMatchObject({ code: "queue", variant: "ownerQueue" });
-    // Both the owner's items and the merge queue are over their limits.
-    await c.db.update(companies).set({ holdStartsMergesWaiting: 1 }).where(eq(companies.id, c.company.id));
-    await approved();
+    // Both the owner's items and the check queue are over their limits.
+    await c.db.update(companies).set({ holdStartsQuickChecksQueued: 1 }).where(eq(companies.id, c.company.id));
+    await queuedCheck();
     expect(await c.board(t.id)).toMatchObject({ code: "queue", variant: "ownerQueueBoth" });
-    // Only the merge queue is over: plain queue words, no owner button.
+    // Only the check queue is over: plain queue words, no owner button.
     await c.db.update(companies).set({ holdStartsOwnerWaiting: null }).where(eq(companies.id, c.company.id));
     const plain = await c.board(t.id);
     expect(plain).toMatchObject({ code: "queue" });
@@ -521,8 +521,8 @@ describe("the shared start check (BOS-5074)", () => {
   it("does not grow the database reads of a Board start check with the number of unstarted tasks", async () => {
     const c = (ctx = await setup());
     await c.send(report());
-    // Turn the three start-hold limits on too, so the queue counts path is part of what is measured.
-    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { holdStartsMergesWaiting: 100, holdStartsQuickChecksQueued: 100, holdStartsOwnerWaiting: 100 })).statusCode).toBe(200);
+    // Turn both queue start limits on too, so the queue counts path is part of what is measured.
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { holdStartsQuickChecksQueued: 100, holdStartsOwnerWaiting: 100 })).statusCode).toBe(200);
     const add = async (n: number) => {
       for (let i = 0; i < n; i++) await c.ticket(`Start check task ${n}-${i}`);
     };

@@ -100,3 +100,4 @@ export * from "./deploy-rule.js";
 export * from "./share-standing.js";
 export * from "./share-held.js";
 export * from "./release-window-words.js";
+export * from "./setup-checks.js";

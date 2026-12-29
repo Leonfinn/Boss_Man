@@ -174,6 +174,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/bluegreen": "The server's copies",
   "/api/run-limits": "Agents at once",
   "/api/wip-limits": "Tickets in progress",
+  "/api/work-in-hand-limits": "Work in hand limits",
   "/api/ceo-batch": "Gathering notes for the CEO",
   "/api/maintenance": "Maintenance",
   "/api/maintenance/history": "Earlier updates",

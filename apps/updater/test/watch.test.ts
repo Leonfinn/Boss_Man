@@ -48,6 +48,7 @@ function makeEnv(over: Record<string, string> = {}) {
     networks: [cfg.network, cfg.swap.frontNetwork, cfg.swap.launcherNetwork, cfg.swap.selfNetwork, ...(cfg.swap.egressNetwork ? [cfg.swap.egressNetwork] : [])],
     volumes: [...cfg.swap.serverMounts, ...cfg.swap.selfMounts].map((m) => m.source),
     socketBind: `${cfg.swap.socketHostPath}:/var/run/docker.sock`,
+    composeProject: cfg.swap.composeProject,
   });
   const state = stateStore(stateDir, () => new Date(fake.time).toISOString());
   const sent: HttpSendRequest[] = [];

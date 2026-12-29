@@ -142,6 +142,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
 import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
 import { MIGRATION_RENAMED_MARKER_KIND, consumeMigrationRenamedMarker } from "./overlap-return.js";
+import { CARD_ANSWER } from "./wake-reasons.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
 import { infoAskOf, ownContentOf, reportBackNote, startedInfoAnswer } from "./owner-result.js";
@@ -1430,15 +1431,20 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   const [co] = overlap.size ? await db.select({ prefix: companies.ticketPrefix }).from(companies).innerJoin(tickets, eq(tickets.companyId, companies.id)).where(eq(tickets.id, ticketId)) : [];
   // BOS-3327: an overlap hold that was released by renumbering the branch's update says so, instead of "merge main".
   const renamed = overlap.size ? await latestMigrationRenamed(db, ticketId) : [];
-  const lines = blockers.flatMap((b) => {
+  // BOS-4735: the answers come first. The note is cut at the end, and an answer cut off reads as a wake that asks for nothing.
+  const answers: string[] = [];
+  const answerLine = (raisedBy: string | null, question: string, answer: string) => `- ${byOther(raisedBy) ? raiserName(raisedBy) : "You"} asked "${asked(question)}"; ${CARD_ANSWER}${answer}`;
+  const finished = blockers.flatMap((b) => {
     if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }], renamed)];
     if (b.id) {
       const outs = made.filter((m) => m.ticketId === b.id).map((m) => m.slug ?? m.title);
       return [`- "${b.title}" is done.${b.note ? ` Its note: ${b.note}` : ""}${outs.length ? ` It produced: ${outs.join(", ")}.` : ""}`];
     }
-    return b.question && b.answer ? [byOther(b.raisedBy) ? `- ${raiserName(b.raisedBy ?? null)} asked "${asked(b.question)}"; the answer was: ${b.answer}` : `- You asked "${asked(b.question)}"; the answer was: ${b.answer}`] : [];
+    if (b.question && b.answer) answers.push(answerLine(b.raisedBy ?? null, b.question, b.answer));
+    return [];
   });
-  if (answered) lines.push(byOther(answered.raisedByAgentId) ? `- ${raiserName(answered.raisedByAgentId ?? null)} asked "${asked(answered.question)}"; the answer was: ${answered.answer}` : `- You asked "${asked(answered.question)}"; the answer was: ${answered.answer}`);
+  if (answered) answers.push(answerLine(answered.raisedByAgentId ?? null, answered.question, answered.answer));
+  const lines = [...answers, ...finished];
   if (!lines.length) return undefined;
   const foreign = blockers.some((b) => b.question && b.answer && byOther(b.raisedBy)) || (!!answered && byOther(answered.raisedByAgentId));
   const text = `${foreign ? "Not your card: you need to act on this answer only if it changes your work.\n" : ""}What you were waiting on:\n${lines.join("\n")}`;

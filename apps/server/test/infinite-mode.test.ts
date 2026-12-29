@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { CHATGPT_PLAN_AUTH_FEATURE, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { costEvents, notifications, quotaSamples, runners, runs, settings, wakes } from "../src/db/schema.js";
@@ -36,14 +36,14 @@ async function setup(opts: { limits?: Partial<Limits>; sweep?: Partial<SweepLimi
   built.runners.connect(reg.runnerId, (c) => {
     if (c.type === "run.start") commands.push(c);
     return true;
-  });
+  }, [CHATGPT_PLAN_AUTH_FEATURE]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: clock().toISOString(), event });
   const ticket = async (title: string, assigneeAgentId: string) => (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId })).json() as { id: string };
   const plan = async (name = "Synthetic Big") => (await req("POST", "/api/funding-sources", { name, kind: "subscription", provider: "synthetic" })).json() as { id: string };
   const worker = async (name: string) => (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
   const advance = (ms: number) => (offset += ms);
-  return { ...built, db, close, req, company, ceo, project, commands, emit, ticket, plan, worker, advance, clock };
+  return { ...built, db, close, req, company, ceo, project, runnerId: reg.runnerId, commands, emit, ticket, plan, worker, advance, clock };
 }
 
 /** A full subscription window on the plan: routine work on it would be held (BOS-279 test). */
@@ -239,6 +239,9 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     ctx = await setup();
     // An OpenAI (ChatGPT/Codex) plan: the table prices only Claude models, but a Codex run's figure is real cost.
     const codex = (await ctx.req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string };
+    // Work on a ChatGPT plan starts only on a runner signed in for that account (BOS-4886).
+    const now = ctx.clock().toISOString();
+    await ctx.db.update(runners).set({ chatgptFundingSourceId: codex.id, chatgptSignin: { state: "signed_in", reason: null, email: "owner@example.com", consentAt: now, renewedAt: now, readAt: now } }).where(eq(runners.id, ctx.runnerId));
     const agent = await ctx.worker("Codie");
     await ctx.req("PATCH", `/api/agents/${agent.id}`, { agentKind: "codex", fundingSourceId: codex.id, model: "gpt-5" });
     await ctx.req("POST", `/api/agents/${agent.id}/wake`, { reason: "woken by owner" });
