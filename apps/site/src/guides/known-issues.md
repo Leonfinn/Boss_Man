@@ -56,11 +56,20 @@ See [How updates work](/guides/how-updates-work).
 
 ## Ready-made images installs from 0.1.0-beta.3 to beta.7: Claude Code may not install, so the first task fails
 
-**What you see:** after installing from the ready-made images, **Settings → Server and runner → Runner** says "Claude Code isn't installed on this runner", and your first task fails. Pressing **Reconnect runner** may not fix it.
+**What you see:** Boss Man installs and opens as normal, but your first task fails. **Settings → Server and runner → Runner** says "Claude Code isn't installed on this runner". Pressing **Reconnect runner** may not fix it until you have updated.
 
-**Who it affects:** installs made from the ready-made images, versions 0.1.0-beta.3 to beta.7. Installs built from source are not affected. Installs made from 0.1.0-beta.8 or later have the fix.
+**Who it affects:** installs made from the ready-made images, versions 0.1.0-beta.3 to beta.7, whose agents use Claude Code. Installs built from source are not affected, and installs made from 0.1.0-beta.8 or later have the fix.
 
-**What to do:** nothing you did was wrong. Keep your install, and update to 0.1.0-beta.8 or later to get the fix. If you installed 0.1.0-beta.5, beta.6 or beta.7 and the **Install** button does not work, see [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
+**What to do:** this is a fault in Boss Man, not something you did. Keep your install.
+
+1. Update to 0.1.0-beta.8 or later:
+   - From 0.1.0-beta.5, beta.6 or beta.7, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). You paste one block, once.
+   - From 0.1.0-beta.3 or beta.4, follow [Install a release by hand](/guides/install-a-release-by-hand).
+2. Wait for the update and its 15-minute watch to finish. The part with this fix is updated after the watch.
+3. Open **Settings → Server and runner → Runner**. If it still says Claude Code isn't installed, press **Reconnect runner** and wait a few minutes.
+4. If your first task doesn't start again, send its agent a message on the task.
+
+These steps are not yet confirmed on a real install that had this fault.
 
 ## Agents cannot reach other machines on your home network until you open them
 
