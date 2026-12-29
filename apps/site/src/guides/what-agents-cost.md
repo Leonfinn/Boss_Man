@@ -18,6 +18,8 @@ There are two kinds you will meet first:
 
 If you connected Claude in the setup wizard with a setup token, Boss Man has already made the CEO's funding source. To add or change one, open **Settings → Funding**. To choose between a plan and a key, see [Connect a Claude account](/guides/connect-a-claude-account).
 
+From 0.1.0-beta.8, Boss Man says which kind an account is wherever you choose it. A line under **Paid from** reads **Fixed monthly plan (nothing extra per run)** or **Pay as you go (each run is charged to this account)**. The agent's row on the **Agents** page says the same. In **Settings → Funding**, each account's card also lists the agents set to be paid from it.
+
 ## The limits you can set
 
 | Limit | Where | What it counts | At the limit |

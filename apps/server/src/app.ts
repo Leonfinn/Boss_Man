@@ -92,6 +92,7 @@ import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
 import { closeInvalidCards } from "./services/card-validity.js";
+import { markStaleCards } from "./services/card-facts.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
 import { alertLadder, GOT_IT } from "./services/alert-ladder.js";
 import { EngagementError, engagementsService } from "./services/engagements.js";
@@ -148,6 +149,7 @@ import { secretScanService } from "./services/secret-scan.js";
 import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
+import { raiseCrowdedBlockers } from "./services/wait-chain.js";
 import { milestoneDateService } from "./services/milestone-date.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
@@ -172,7 +174,7 @@ import { SecondOpinionSettings, secondOpinionService } from "./services/second-o
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
-import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
+import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, checkImportPreconditions, fetchPointedSkills, ImportError, previewPackage, readPackage } from "./services/company-import.js";
 import { importChecklist } from "./services/import-checklist.js";
@@ -1367,6 +1369,8 @@ export async function buildApp(opts: AppOptions) {
     priorityWatch: () => priorityWatch.run(),
     // BOS-2581: a milestone the owner put in the CEO's hands turning At risk or Late; tells only.
     milestoneRisk: () => milestoneRisk.run(),
+    // BOS-3715: an open ticket three or more finished ones wait on is marked urgent and the CEO told once.
+    raiseCrowded: () => raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input), log: (message) => app.log.error(message) }),
     // BOS-2863: an event check ends 7 days after go-live; it closes as "not observed" and its assignee is warned a day before.
     // BOS-2934: also the old watches, builds watching their own event, and builds left with only their check tickets.
     // BOS-3016: first, the one-time split of builds left Blocked on a watch with no check ticket, so this pass can close them.
@@ -1390,6 +1394,8 @@ export async function buildApp(opts: AppOptions) {
       let closed = await clearing.check();
       // BOS-1193: the validity table runs over every open agent card: a dead one closes by itself.
       closed += await closeInvalidCards(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now, notify: (n) => notes.notify(n) }).catch((err) => { app.log.error({ err }, "closing dead cards failed"); return 0; });
+      // BOS-5038: what is left open is marked when the tickets it is about have moved on.
+      await markStaleCards(db, { now: opts.now, log: (line) => app.log.error(line) }).catch((err) => app.log.error({ err }, "marking cards that may be out of date failed"));
       return closed;
     },
     // A feature the roadmap commits to but nothing is working on (BOS-595): the sweep raises one CEO
@@ -2773,8 +2779,8 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const [r] = await db.select().from(runnersTable).where(eq(runnersTable.companyId, id));
       const launcher = await launch.status(id);
-      // BOS-1498: what this company's runner is given and why, for the wizard's runner step.
-      const memory = launcher ? memoryLine(await launch.checks(), launcher.slug, await checksRunHere(db, id)) : null;
+      // BOS-1498: what this company's runner is given and why, for the wizard's runner step. BOS-5070: one short message.
+      const memory = launcher ? wizardMemoryLine(await launch.checks(), launcher.slug) : null;
       if (!r) return { registered: false, launcher, memoryLine: memory };
       const report = await runnerReport.companyPanel(id);
       // One entry per safety feature for Settings' cards (DR-049 point 1): proven, or the owner chose to run without it on this platform.

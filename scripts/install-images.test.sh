@@ -207,6 +207,14 @@ else
   fi
 fi
 
+# BOS-5082: the images job tags a local boss-man-runner:current, which hid a launcher asking for that name (a real image install has
+# none). The workflow takes the tag away before the real half: this script can't, test-shell.sh scrubs GITHUB_ACTIONS.
+if awk '/^ *docker rmi boss-man-runner:current/ { gone = 1 } /INSTALL_RELEASE_JSON=.* scripts\/install-images\.test\.sh/ { ran = gone } END { exit !ran }' .github/workflows/ci.yml; then
+  ok "CI takes the local boss-man-runner:current tag away before the real install"
+else
+  bad ".github/workflows/ci.yml runs the real install with a local boss-man-runner:current tag in place, which hides an installer that uses it"
+fi
+
 # BOS-2921: the compose file's UPDATER_SPEC_ENV block is a contract with the updater, which refuses some keys there because it sets
 # them for each colour from the release. BOS-2817 added BOSSMAN_IMAGE_INSTALL to the block; the updater then refused to start, and
 # only the real-install half (a Docker daemon) noticed, so GitHub run 46003749123 was the first to see it. Checked here, with no
@@ -231,15 +239,28 @@ if [ -x "$(command -v node)" ]; then
   else bad "the UPDATER_SPEC_ENV check missed BOSSMAN_IMAGE_INSTALL on a copy with it set (exit $rrc): $rout"; fi
 else bad "no node to check docker-compose.images.yml's UPDATER_SPEC_ENV block against the updater"; fi
 
-# BOS-3838: the guide's backup and restore commands, read out of its own code blocks. The merge check runs this part (no Docker needed), so a
-# guide edit that adds, drops or rewords one of the seven commands fails here and not only in the real half's restore drill at the end.
+# BOS-3838 / BOS-4858: the guide's backup and restore commands, read out of its own code blocks. The merge check runs this part (no Docker needed), so a
+# guide edit that adds, drops or rewords one of the eight commands (including the pg_isready -h 127.0.0.1 wait between steps 3 and 4) fails here and not only in the real half's restore drill at the end.
 guide=docs/35-install-from-images.md
 drill_cmds="$(awk '/^### Daily database backup, copy-off and restore/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
 pick() { local n; n="$(printf '%s\n' "$drill_cmds" | grep -cE -- "$1")"; [ "$n" = 1 ] || { echo "FAIL restore drill: the guide has $n commands matching '$1', this test expects exactly 1 (the guide's backup and restore steps changed: update the drill)" >&2; return 1; }; printf '%s\n' "$drill_cmds" | grep -E -- "$1"; }
 c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backups')" && c_setup="$(pick 'run --rm setup$')" \
-  && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
-  || { bad "restore drill: could not find all seven backup and restore commands in the guide"; exit 1; }
-[ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 7 ] && ok "the guide's backup and restore section has the 7 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 7 (a new command needs a place in the restore drill)"; exit 1; }
+  && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_wait="$(pick 'pg_isready -h 127\.0\.0\.1')" \
+  && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
+  || { bad "restore drill: could not find all eight backup and restore commands in the guide"; exit 1; }
+[ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 8 ] && ok "the guide's backup and restore section has the 8 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 8 (a new command needs a place in the restore drill)"; exit 1; }
+
+# BOS-4858: "Going back after an update" stops updater, launcher, the install-labelled containers, and boss-man-backup-1 (which had no install label on beta.7 or earlier).
+goback_cmds="$(awk '/^\*\*Going back after an update\.\*\*/{s=1;next} /^\*\*The updater updates itself/{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+goback_order=('^docker stop boss-man-updater$' '^docker stop boss-man-launcher$' '--filter label=com[.]bossman[.]install=boss-man .*docker stop' '^docker stop boss-man-backup-1$')
+gb_prev=0; gb_ok=1
+for pat in "${goback_order[@]}"; do
+  gb_n="$(awk -v p="$pat" '$0 ~ p { print NR; exit }' <<<"$goback_cmds")"
+  { [ -n "$gb_n" ] && [ "$gb_n" -gt "$gb_prev" ]; } && gb_prev="$gb_n" || { gb_ok=0; echo "$guide: going-back stop command missing or out of order: $pat"; }
+done
+[ "$gb_ok" = 1 ] && [ "$(printf '%s\n' "$goback_cmds" | grep -c .)" = 4 ] \
+  && ok "the guide's going-back section stops updater, launcher, install-labelled containers, and boss-man-backup-1 in order" \
+  || bad "the guide's going-back section stop commands are missing, extra or out of order"
 
 # BOS-4100: the guide's one-off command for an install made before the container log limit, read out of its own code block. It is part of
 # the no-Docker half too, so a guide edit that drops or rewords it fails the merge check and not only the real half below. It must be the
@@ -450,6 +471,20 @@ find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "lab
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
+# BOS-5082: the launcher installs Claude Code with a one-shot container before the runner starts, and a failed install still starts
+# the runner. So run Claude Code inside the runner, from the folder its own lockfile names (the runner's rule for "ready"), and read
+# the launcher's list. Releases made before the Update fix (BOS-4805) all have this fault too, so for them it is only a note.
+# shellcheck disable=SC2016 # expanded inside the runner
+pack_probe='d="/opt/bossman-claude/$(sha256sum /opt/bossman-claude-pack/package-lock.json | cut -c1-24)"; [ -f "$d/READY" ] || { echo "no ready Claude Code folder at $d"; exit 1; }; "$d/node_modules/.bin/claude" --version'
+pack_there=1
+claude="$(docker exec --user 1000:1000 "$(find_name "$P" boss-man.launcher=1)" sh -c "$pack_probe" 2>&1)" || pack_there=0
+runners="$(call GET /runners 2>&1)"
+case "$runners" in *'"packFault"'*) pack_there=0 ;; *'"slug":"smoke"'*) ;; *) pack_there=0 ;; esac
+if [ "$pack_there" = 1 ]; then ok "Claude Code is on the runner and runs: $claude"
+else
+  why="Claude Code isn't on the runner: $claude | launcher's list: $runners | $(docker logs "$NL" 2>&1 | grep -i 'claude pack' | tail -1 | cut -c1-400)"
+  if [ "${INSTALL_BEFORE_UPDATER_FIX:-}" = 1 ]; then echo "NOTE $why. This release was made before the fix (BOS-5082)"; else bad "$why"; fi
+fi # BOS-5082
 # BOS-2528 (BOS-1227 criterion 4): with INSTALL_HELPER_MOVE=1 the live stack is used once more, before the runner is removed: the updater's
 # helper move recreates the launcher while this runner lives, then a move whose guard fails its check changes nothing. Needs a registry
 # that takes pushes (CI's local one); see scripts/helper-move-live.sh.
@@ -620,16 +655,17 @@ done
 ok "log limit: the server answers /api/health after the command"
 echo "::notice title=container log limit (BOS-4100)::the guide's command, as written, took db, backup and proxy from 50m x 5 to json-file 10m x 3 in ${logcap_secs}s; updater untouched; /api/health answers; $(uname -m)"
 
-# BOS-3838: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
+# BOS-3838 / BOS-4858: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
 # commands; this runs each one AS WRITTEN (read out of the guide's own code blocks, so a change to the guide changes what is run), with
-# made-up data only. Two changes to the text, both named: the volume prefix "boss-man_" becomes this test's project, and the example
-# backup file name becomes the real one. The steps are the guide's, in its order:
+# made-up data only. Three changes to the text, all named: the volume prefix "boss-man_" becomes this test's project, the database
+# container name "boss-man-db-1" becomes "${P3}-db-1", and the example backup file name becomes the real one. The steps are the guide's,
+# in its order:
 #   backup side, on the first install (made-up rows, a fresh backup of them by the real backup service): keys archive, copy backups;
-#   restore side, on a fresh third install in its own folder: run --rm setup, tar xzpf over the keys, up -d db, gunzip | exec -T db psql,
-#   up -d. Then the made-up rows must be back, the keys must be the saved ones and the restored server must answer /api/health.
+#   restore side, on a fresh third install in its own folder: run --rm setup, tar xzpf over the keys, up -d db, the guide's own
+#   pg_isready -h 127.0.0.1 wait (no hidden test-only wait), gunzip | exec -T db psql, up -d. Then the made-up rows must be back,
+#   the keys must be the saved ones and the restored server must answer /api/health.
 # Each step prints works or fails and its seconds, the last line is one ::notice annotation with all of them (read it on the run's summary
-# page), and a failure fails this test. The wait for the database between steps 3 and 4 stands in for the owner reading the guide: the
-# guide gives no wait, and a fresh database takes seconds to be ready (the seconds are printed, so a guide that needs a wait can be told).
+# page), and a failure fails this test.
 echo "--- restore drill: the guide's backup and restore commands, as written (BOS-3838)"
 drill_steps=""
 # drill_run <name> <folder> <project> <command>: runs one guide command in its folder under its project, logs it, prints works or fails.
@@ -693,14 +729,13 @@ drill_run "restore 2 put the saved keys back" "$T/restore" "$P3" "$(printf '%s' 
 saved_sum="$(sums3)"
 { [ "$saved_sum" = "$sum1" ] && [ "$new_sum" != "$saved_sum" ]; } && ok "restore drill: the new key was replaced by the saved one (the key files match the first install's)" || bad "restore drill: key files after step 2 do not match the first install's (or setup made no new key)"
 drill_run "restore 3 start the database" "$T/restore" "$P3" "$c_dbup" || exit 1
-# The wait the guide does not give: a fresh database runs its first-start setup (the init process, then a restart) before it takes the restore.
-db_t0=$SECONDS; deadline=$((SECONDS + 120))
-while [ "$(dc3 logs db 2>&1 | grep -c 'database system is ready to accept connections')" -lt 2 ] || ! dc3 exec -T db pg_isready -U bossman -d bossman > "$T/drill-ready.log" 2>&1; do
-  [ "$SECONDS" -lt "$deadline" ] || { dc3 logs --tail 20 db; bad "restore drill: the restored database did not become ready within 2 minutes"; exit 1; }
-  sleep 1
-done
+# BOS-4858: run the guide's own database wait command as written (no hidden test-only wait, which previously masked a missing wait in docs/35).
+db_t0=$SECONDS
+drill_run "restore 3b wait for the database" "$T/restore" "$P3" "$(printf '%s' "$c_wait" | sed "s/boss-man-db-1/${P3}-db-1/g")" || exit 1
+grep -q 'accepting connections' "$T/drill-restore-3b-wait-for-the-database.log" \
+  || { dc3 logs --tail 20 db; bad "restore drill: the guide's database wait finished without printing 'accepting connections'"; exit 1; }
 db_wait=$((SECONDS - db_t0))
-ok "restore drill: the new database was ready to take the restore ${db_wait}s after step 3 returned (the guide gives no wait)"
+ok "restore drill: the guide's database wait printed 'accepting connections' after ${db_wait}s"
 load_t0=$SECONDS
 drill_run "restore 4 load the backup" "$T/restore" "$P3" "$c_load" || exit 1
 load_s=$((SECONDS - load_t0))

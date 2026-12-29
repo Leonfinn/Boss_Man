@@ -14,6 +14,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import { removalRules } from "./agent-history.js";
 import { fencedCommand } from "./fence.js";
@@ -22,9 +23,14 @@ const run = promisify(execFile);
 
 function runGit(args: string[], env: Record<string, string | undefined>, fenceRoot?: string) {
   const fullEnv = { ...env, ...GUARD_ENV } as NodeJS.ProcessEnv;
-  if (!fenceRoot) return run("git", args, { env: fullEnv, maxBuffer: 64 * 1024 * 1024 });
-  const cmd = fencedCommand(removalRules(fenceRoot), "git", args);
-  return run(cmd.bin, cmd.args, { env: fullEnv, maxBuffer: 64 * 1024 * 1024 });
+  // BOS-5044: `--no-pager` skips `check_pager_config` / `read_early_config` (which ignores `--no-includes` and follows
+  // `includeIf` on any discovered repo), and `cwd: "/"` stops `setup_git_directory_gently` from discovering an ambient
+  // checkout such as `APP_ROOT/.git` when running inside the fenced clean-up child (where `APP_ROOT` is read-only and
+  // an `actions/checkout@v7` `includeIf` pointing into `$RUNNER_TEMP` fails with Landlock EACCES).
+  const gitArgs = ["--no-pager", ...args];
+  if (!fenceRoot) return run("git", gitArgs, { cwd: "/", env: fullEnv, maxBuffer: 64 * 1024 * 1024 });
+  const cmd = fencedCommand(removalRules(fenceRoot), "git", gitArgs);
+  return run(cmd.bin, cmd.args, { cwd: "/", env: fullEnv, maxBuffer: 64 * 1024 * 1024 });
 }
 
 /**
@@ -132,13 +138,14 @@ export class GitConfigGuard {
   ) {}
 
   async check(file: string, fenceRoot?: string): Promise<void> {
-    const prev = this.busy.get(file) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(() => this.checkNow(file, fenceRoot));
-    this.busy.set(file, next);
+    const resolved = path.resolve(file);
+    const prev = this.busy.get(resolved) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => this.checkNow(resolved, fenceRoot));
+    this.busy.set(resolved, next);
     try {
       await next;
     } finally {
-      if (this.busy.get(file) === next) this.busy.delete(file);
+      if (this.busy.get(resolved) === next) this.busy.delete(resolved);
     }
   }
 

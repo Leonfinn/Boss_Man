@@ -38,6 +38,8 @@ import {
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
+  unreadableCommandRefusal,
+  UNREADABLE_COMMAND_REFUSAL_RULE,
   commandOf,
   activeJudgeMode,
   type JudgeReading,
@@ -2517,6 +2519,26 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           // The runner dropped off: carry on to the usual CEO-first card, so the verdict is not lost.
         }
       }
+      // BOS-5036: a command whose only risk is a part Boss Man couldn't read (a program, script path, option, find/tar option
+      // or inline code held in a shell variable, or syntax it couldn't parse) is refused at once with how to retype it in full,
+      // raising no card. Kept after PROTECTED_FILE_RULE and falls through to today's card if the runner is offline.
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE) {
+        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const rawVal = raw?.["command"] ?? raw?.["cmd"];
+        const rawCmd =
+          Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
+            ? rawVal
+            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+        const refusal = rawCmd ? unreadableCommandRefusal(rawCmd) : null;
+        if (refusal) {
+          send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
+          if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "deny" })) {
+            record(null, "deny", UNREADABLE_COMMAND_REFUSAL_RULE);
+            return { outcome: "deny" as const, rule: UNREADABLE_COMMAND_REFUSAL_RULE, decisionId: null };
+          }
+          // The runner dropped off: carry on to today's card, so the verdict is not lost.
+        }
+      }
       // BOS-376: the same tool call can come back as a new request (a harness retry, or a second run of the
       // same call). It is the same question: the Allow once this run already got settles it, and a Deny this
       // run already got means it is a fresh card, never an Allow.
@@ -3376,7 +3398,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     /** Boss Man's alerts the team is still handling (BOS-64), for the owner's collapsed "being handled" line. */
     async withTeam() {
       const rows = await db
-        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, holder: agents.name })
+        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, staleReason: decisions.staleReason, holder: agents.name })
         .from(decisions)
         .leftJoin(agents, eq(agents.id, decisions.forAgentId))
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'rung' in ('scrum_master', 'ceo')`))
@@ -3390,7 +3412,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // An alert may bring an `ownerLine` written to the owner, which the page shows; otherwise the page shows what
         // the matter is from the first line, sent whole (no cut mid-sentence), see teamAlertLine in Decisions.tsx.
         const ownerLine = typeof ctx.ownerLine === "string" && ctx.ownerLine.trim() ? ctx.ownerLine.trim() : null;
-        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since };
+        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since, staleReason: r.staleReason };
       });
     },
 
@@ -3419,6 +3441,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         kind: d.kind,
         status: d.status,
         question: d.question,
+        /** BOS-5038: only an open card can be out of date; an answered one keeps the words it had. */
+        staleReason: d.status === "open" ? d.staleReason : null,
         options: d.options as string[],
         recommended: d.recommendedOption,
         recommendedWhy: d.recommendedWhy,

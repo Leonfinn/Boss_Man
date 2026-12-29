@@ -451,7 +451,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       }
       await noteRunTicket(ticketId);
       const [t] = await db.select({ title: tickets.title, watcher: tickets.watcherAgentId, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt }).from(tickets).where(eq(tickets.id, ticketId));
-      const notLiveWarning = t ? await liveClaimWarning(db, t, body) : null;
+      const notLiveWarning = t ? await liveClaimWarning(db, t, body, () => review.branchHasLaterCommits(ticketId, scope.companyId)) : null;
       // A watcher's report reads as a status update (R80).
       const title = t?.watcher && t.watcher === scope.agentId ? `Status: "${t.title}"` : `Reply on "${t?.title ?? "a ticket"}"`;
       await notes.notify({ companyId: scope.companyId, agentId: scope.agentId, level: "note", title, body, link: `#/tickets/${ticketId}` });
@@ -649,7 +649,11 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         // BOS-1021: no owner card on a merged ticket until the merge is running. Judged from merge order, so a
         // ticket merged before the wait existed is covered too.
         const [m] = await db.select({ companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, deploysNothing: tickets.deploysNothing, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, blocksTicketId));
-        const notLive = m ? await goLiveWaitOf(db, m) : null;
+        // BOS-3681: a reopened ticket whose later commits aren't merged is only partly live, so its code isn't clear yet.
+        // Only ask the branch when the recorded merge reads live (base wait null), so a not-live card costs no runner call.
+        const baseWait = m ? await goLiveWaitOf(db, m) : null;
+        const laterForCard = m?.mergeCommit && !baseWait ? await review.branchHasLaterCommits(blocksTicketId, scope.companyId).catch(() => null) : null;
+        const notLive = m ? (baseWait ?? (laterForCard?.later ? await goLiveWaitOf(db, { ...m, laterCommits: laterForCard }) : null)) : null;
         // Only a card that settles an after-merge criterion is held (it can't pass before the merge runs; the
         // criterion check below holds it too). Any other card is posted with a server-written "not live" line.
         // BOS-3050 (N4a): "not live" is read from merge order, but only the goLiveWait column books the go-live wake
@@ -1691,7 +1695,8 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       const ciLine = await review.branchChecksLine(ticketId, scope.companyId);
       // BOS-2907: GitHub's images job per architecture and how far install-images.test.sh got, for Docker-only criteria.
       const imagesLines = await review.imagesJobLines(ticketId, scope.companyId);
-      const liveLine = await goLiveLine(db, t);
+      // BOS-3681: the go-live line reads the branch only when the recorded merge shows live, so it can say "partly live".
+      const liveLine = await goLiveLine(db, t, () => review.branchHasLaterCommits(t.id, scope.companyId));
       // BOS-3949 / BOS-4626: the Board's watch end date (or "no end date"), from the same look-up work.ts uses.
       const watchLine = t.systemState === "watching"
         ? await (async () => {

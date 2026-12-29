@@ -62,7 +62,9 @@ export type ClearWhen =
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again. */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
-  | { kind: "ceoCanAct"; companyId: string };
+  | { kind: "ceoCanAct"; companyId: string }
+  /** The watchdog's card for one rule (BOS-5038): none of the flags it lists is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -350,6 +352,14 @@ export const ALERT_KINDS = {
     repeat: 60 * 60_000,
     groupBy: (c) => (c.companyId ? `spare-capacity:${c.companyId}` : null),
     title: (_c, n) => `Spare capacity: ${n} checks found the company under-used while work waits`,
+  },
+  // watchdog.ts ruleCards (BOS-5038): nobody is picked as Scrum Master, so the stuck tickets that need a choice go on one
+  // card per rule. The watchdog keeps the list up to date itself, so nothing folds here. Stops at the CEO.
+  watchdog_rule: {
+    topRung: "ceo",
+    // The flags' own back-off already spaces the repeats; this only stops a second card minutes after an answer.
+    repeat: 60 * 60_000,
+    clearWhen: () => [{ kind: "watchdogFlagsClosed" }],
   },
   // server-health.ts (BOS-640): the server's rss passed 60% of the memory it may use, or rose more than
   // 1 GiB an hour for two hours. The CEO can ask for the update or the restart; it never reaches the owner

@@ -498,6 +498,9 @@ jobs:
           done
           jq -n --argjson images "$images" --arg reg "$reg" '{schema: 1, version: "ci", registries: [$reg], images: $images}' > "$RUNNER_TEMP/release.json"
           cat "$RUNNER_TEMP/release.json"
+          # BOS-5082: a real image install has no local boss-man-runner:current, and the tag made above would hide an installer
+          # that asks for it. Removed here: test-shell.sh scrubs GITHUB_ACTIONS, so the test can't tell it is on GitHub.
+          docker rmi boss-man-runner:current >/dev/null
           # BOS-2528: INSTALL_HELPER_MOVE=1 also runs scripts/helper-move-live.sh on the live stack (BOS-1227 criterion 4: the launcher
           # is recreated while a runner lives, egress stays closed, and a guard image that fails its check changes nothing).
           # BOS-4285: INSTALL_UPDATER_LIVE=1 also runs scripts/updater-live.sh (BOS-1225#7 updater self-update, BOS-1226#15-17 swap,

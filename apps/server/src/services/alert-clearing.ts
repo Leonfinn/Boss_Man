@@ -10,7 +10,7 @@ import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, expectations, features, fundingSources, modelPrices, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, expectations, features, fundingSources, modelPrices, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes, watchdogFlags } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { PRICE_REFRESH_KEY, type PriceRefreshState } from "./model-price-read.js";
 import { record } from "./activity.js";
@@ -166,7 +166,9 @@ export type ClearWhen =
   /** A held price (BOS-3485): the CEO applied or kept it, or the provider's price came back within 2x, so nothing is held. */
   | { kind: "priceHeldGone"; provider: string; model: string }
   /** An unreadable price list (BOS-3485): it has been read again, or nothing needs it any more. */
-  | { kind: "priceSourceRead"; provider: string };
+  | { kind: "priceSourceRead"; provider: string }
+  /** BOS-5038: none of the watchdog flags the card lists (context.ruleCard.flagIds) is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -349,6 +351,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
+        break;
+      case "watchdogFlagsClosed":
+        out.push({ kind: "watchdogFlagsClosed" });
         break;
       default:
         break;
@@ -665,6 +670,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!f) return "the feature is no longer on record";
         if (f.portalVisible && !f.keepOffPortal) return `"${f.title}" was put on the portal`;
         return null;
+      }
+      case "watchdogFlagsClosed": {
+        // The list changes while the card is open (watchdog.ts refreshRuleCards), so it is read from the card itself.
+        const ids = (card.context as { ruleCard?: { flagIds?: unknown } }).ruleCard?.flagIds;
+        if (!Array.isArray(ids) || !ids.length) return null;
+        const [open] = await db.select({ id: watchdogFlags.id }).from(watchdogFlags).where(and(eq(watchdogFlags.companyId, card.companyId), inArray(watchdogFlags.id, ids as string[]), eq(watchdogFlags.status, "open"))).limit(1);
+        return open ? null : "none of the tickets on it is stuck any more";
       }
       default:
         return null;
