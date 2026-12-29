@@ -545,7 +545,7 @@ export async function buildApp(opts: AppOptions) {
   // The live commit each company's server runs (BOS-284): a deploy, a switch-back, a rollback or a
   // restart after a hand-apply wakes the Release Manager. Its deps are filled in further down.
   const releaseLog = releaseLogService(db, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
@@ -578,7 +578,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-1648: the CEO is woken once when Boss Man can't tell whether a runner update is needed.
     wake: (agentId, input) => scheduler.notify(agentId, input),
     // BOS-2609: a failed update opens its own diagnosis ticket.
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     // Both colours, the same probe Settings shows: the runner trial ends as soon as the standby is stopped (BOS-953). `build` is defined further down; this only runs per request.
     colours: () => probeColours(colour(), build),
     // Quiet = no agent run in flight (an owner chat doesn't count) and no merge landing: a few seconds' outage of the database or proxy would cut them short (BOS-487).
@@ -1483,7 +1483,7 @@ export async function buildApp(opts: AppOptions) {
   const starterJobs = starterJobsService(db, { work, wiki });
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     raiseRemovalDecision: (input) => decisionsSvc.raiseSkillRemoval(input),
     raiseDecision: (input, tx) => decisionsSvc.raiseSkill(input, tx),
     withdrawDecision: (id) => decisionsSvc.withdrawSkill(id),
@@ -1630,7 +1630,7 @@ export async function buildApp(opts: AppOptions) {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     alert: (input) => alerts.raise(input),
     clearCard: (key, summary) => clearOwnerTodo(db, key, summary),
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     closeTicket: (ticketId, note) => work.updateTicket(ticketId, { state: "done", outcome: "completed", stateNote: note }),
     onCall: (event) => githubCalls.record(event),
     rateLimit: githubRateLimit,
@@ -1778,7 +1778,7 @@ export async function buildApp(opts: AppOptions) {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     // BOS-3247: main failing at the same workflow, job and step as an open shared-check fault joins that fault.
     joinFault: (p) => joinMainCiFailure(db, { fault: (kind, f) => ledger.found(kind, f) }, p),
     notify: (agentId, input) => scheduler.notify(agentId, input),
@@ -1796,7 +1796,7 @@ export async function buildApp(opts: AppOptions) {
   const releaseResultWatch = releaseResultWatchService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -1804,7 +1804,7 @@ export async function buildApp(opts: AppOptions) {
   // The nightly whole-repo secrets pass (BOS-1932): one ticket per key-shaped match on main, for the security reviewer.
   const secretScan = secretScanService(db, {
     runners,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
