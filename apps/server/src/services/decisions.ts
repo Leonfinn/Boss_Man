@@ -4813,7 +4813,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
               const withdrawn = { by: "system", note: msg, at: now().toISOString() };
               await db
                 .update(decisions)
-                .set({ status: "withdrawn", answer: null, answeredAt: now(), dedupeKey: null, context: { ...(d.context as Record<string, unknown>), withdrawn } })
+                .set({ status: "withdrawn", answer: null, answeredAt: now(), dedupeKey: null, context: mergeContext({ withdrawn }) })
                 .where(eq(decisions.id, id));
               throw new AnswerError(msg);
             }

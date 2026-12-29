@@ -1888,8 +1888,15 @@
     {
       "idx": 288,
       "version": "7",
-      "when": 1798551293560,
-      "tag": "0288_safety_host_pinning",
+      "when": 1798526813026,
+      "tag": "0288_provider_quota_reading_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 289,
+      "version": "7",
+      "when": 1798563893401,
+      "tag": "0289_safety_host_pinning",
       "breakpoints": true
     }
   ]

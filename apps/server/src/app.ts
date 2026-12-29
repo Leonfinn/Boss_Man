@@ -53,6 +53,7 @@ import { serverStatusService } from "./services/server-status.js";
 import { stoppedChecksNote } from "./services/merge-land.js";
 import { updateImpactService } from "./services/update-impact.js";
 import { WRAP_LINE } from "./services/watch-triggers.js";
+import { updateStages } from "./services/update-stages.js";
 import { watchEndsFor } from "./services/watch-end.js";
 import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
@@ -965,7 +966,7 @@ export async function buildApp(opts: AppOptions) {
     mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: await review.ciWaitCount() }),
     // BOS-4386: the owner's banner for the merge line, one sentence (read when asked, so `mergeQueue` below is built by then).
     mergeLineBanner: (id) => mergeLineBannerOf(id),
-    holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
+    holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, stages: updateStages(r), wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
     updateImpact: (companyId) => updateImpact.recent(companyId),
     mergeTrain: (id) => mergeTrainStatus(db, id, undefined, (ticketId) => review.seatPhase(ticketId)),
     // BOS-2119: read when server_status is asked, after `review` below is built.
@@ -1016,7 +1017,7 @@ export async function buildApp(opts: AppOptions) {
     purge: (id) => launch.purge(id),
     cancelRun: (runId, companyId) => runsSvc.cancel(runId, companyId),
     cancelCheck: (jobId, reason) => checks.cancel(jobId, reason),
-    grantsRemoved: (companyId, grants, usedSourceIds) => funding.companyGrantsRemoved({ companyId, grants, usedSourceIds }),
+    grantsRemoved: (companyId, grants, usedSourceIds, setSourceIds) => funding.companyGrantsRemoved({ companyId, grants, usedSourceIds, setSourceIds }),
     log: (m) => app.log.warn(m),
     notify: async (n) => {
       await notes.notify({ companyId: n.companyId, agentId: null, level: "flag", title: n.title, body: n.body, link: n.link });

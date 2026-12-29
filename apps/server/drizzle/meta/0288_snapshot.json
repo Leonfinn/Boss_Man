@@ -1,5 +1,5 @@
 {
-  "id": "8c8f749d-da6e-43bd-9261-21729e559e07",
+  "id": "5ff43e8a-6340-4bc7-a76e-58b5eb2c3103",
   "prevId": "3893d70d-30c2-42ef-a5d1-12c8d7abf9ae",
   "version": "7",
   "dialect": "postgresql",
@@ -2751,19 +2751,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "fence_off_while_working": {
-          "name": "fence_off_while_working",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "fence_off_host_id": {
-          "name": "fence_off_host_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "guard_off_chosen_at": {
           "name": "guard_off_chosen_at",
           "type": "timestamp with time zone",
@@ -2772,12 +2759,6 @@
         },
         "guard_off_fingerprint": {
           "name": "guard_off_fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "guard_off_host_id": {
-          "name": "guard_off_host_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -2791,18 +2772,6 @@
         "guard_kept_stopped_at": {
           "name": "guard_kept_stopped_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "fence_ask_reason": {
-          "name": "fence_ask_reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "guard_ask_reason": {
-          "name": "guard_ask_reason",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -9804,6 +9773,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used": {
           "name": "used",
           "type": "integer",
@@ -9865,6 +9840,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "provider_quota_readings_secret_id_secrets_id_fk": {
+          "name": "provider_quota_readings_secret_id_secrets_id_fk",
+          "tableFrom": "provider_quota_readings",
+          "tableTo": "secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
