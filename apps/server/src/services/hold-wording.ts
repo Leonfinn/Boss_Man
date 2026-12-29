@@ -327,8 +327,10 @@ export function findHolds(text: string): Hold[] {
       if (!date) {
         if (boundTokens.length < 2) continue;
         // Without a date, an ordinary technical sentence ("waiting for checks", "waiting via X when Y") is not a
-        // named hold: what follows the bound word must be something a person or ticket ends.
-        if (!HOLD_ENDER_PATTERNS.some((re) => re.test(target))) continue;
+        // named hold: what directly follows the bound word must be something a person or ticket ends. A passing
+        // citation later in the sentence (such as a ticket number in parentheses) does not count.
+        const enderWindow = target.trim().split(/\s+/).slice(0, 6).join(" ");
+        if (!HOLD_ENDER_PATTERNS.some((re) => re.test(enderWindow))) continue;
       }
       const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
       const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;

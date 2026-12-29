@@ -171,6 +171,23 @@ describe("hold wording detection", () => {
     expect(phaseHold).toHaveLength(1);
     expect(matchesHold("Still read-only until the setup phase.", phaseHold[0]!)).toBe(true);
   });
+
+  it("meets the ticket acceptance checks for undated technical sentences and real holds", () => {
+    expect(
+      findHolds(
+        "It writes oom_score_adj from the start wrapper (no-core.ts) before landlock_restrict_self (the fence makes /proc read-only, fence.ts L47) and before exec, best-effort: a refused write (AppArmor, BOS-4032) is logged once and never aborts",
+      ),
+    ).toHaveLength(0);
+    const technical = [
+      "This path stays blocked before the cache is warmed.",
+      "We wait once the worker reports ready.",
+      "The migration is paused when the lock is held by another process.",
+    ];
+    for (const line of technical) expect(findHolds(line), line).toHaveLength(0);
+
+    expect(findHolds("Do not start until the owner approves the setup plan")).toHaveLength(1);
+    expect(findHolds("On hold until BOS-12 is signed off by the owner")).toHaveLength(1);
+  });
 });
 
 describe("an owner sign-off that ends a named hold (BOS-4290)", () => {
