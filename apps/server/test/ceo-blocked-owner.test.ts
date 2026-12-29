@@ -11,7 +11,7 @@ import { REFUSED_ANTHROPIC_KEY, REFUSED_CLAUDE } from "../src/services/loop-guar
 let ctx: Awaited<ReturnType<typeof setup>>;
 
 async function setup() {
-  let clock = new Date("2026-12-28T12:00:00Z");
+  let clock = new Date();
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
@@ -32,8 +32,10 @@ afterEach(async () => {
   await ctx.close();
 });
 
-const ownerBlockedCards = () =>
-  ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = 'alert:ceo_blocked_owner'`));
+const openCards = (kind: string) =>
+  ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = ${`alert:${kind}`}`));
+
+const ownerBlockedCards = () => openCards("ceo_blocked_owner");
 
 async function connectFunding() {
   // A key is never auto-linked to the CEO, so an account is connected and none is chosen.
@@ -44,6 +46,14 @@ async function workingFunding() {
   const source = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
   await ctx.db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, ctx.ceo.id));
   return source;
+}
+
+async function failureRun(agentId: string, fundingSourceId: string | null, outcome?: string) {
+  const [run] = await ctx.db
+    .insert(runs)
+    .values({ companyId: ctx.companyId, agentId, fundingSourceId, startedAt: ctx.now(), endedAt: ctx.now(), ...(outcome ? { outcome } : {}) })
+    .returning({ id: runs.id });
+  return run!.id;
 }
 
 async function failCard(kind: "could_not_start" | "repeated_failure", key: string) {
@@ -70,7 +80,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(cards[0]!.question).toBe(
       "The CEO can't work: no working account.\n\nTasks at App Co are waiting because there is no working account to pay for the CEO's work. Open the Dashboard, press Finish setting up in the red bar, then connect an account.\n\nThis card closes by itself once the CEO can work again.",
     );
-    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    const ownerTier = (await ownerBlockedCards()).filter((c) => c.tier === "owner");
     expect(ownerTier).toHaveLength(1);
   });
 
@@ -110,7 +120,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     for (let i = 0; i < 3; i++) {
       await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await makeRun(), text, what: "An agent run" });
     }
-    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    const open = await openCards("account_limit");
     expect(open).toHaveLength(1);
     expect(open[0]).toMatchObject({ tier: "owner", status: "open" });
     expect((open[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_limit");
@@ -124,7 +134,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     await ctx.db.insert(secretGrants).values({ secretId: secret!.id, companyId: ctx.companyId, envName: "ANTHROPIC_API_KEY" });
     const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, fundingSourceId: null, startedAt: ctx.now(), endedAt: ctx.now() }).returning({ id: runs.id });
     await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: run!.id, text: "Invalid API key", what: "An agent run" });
-    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    const open = await openCards("account_limit");
     expect(open).toHaveLength(1);
     expect(open[0]!.question).toBe(REFUSED_ANTHROPIC_KEY("The CEO"));
     expect((open[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_limit");
@@ -135,7 +145,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     await ctx.db.insert(secretGrants).values({ secretId: secret!.id, companyId: ctx.companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
     const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, fundingSourceId: null, startedAt: ctx.now(), endedAt: ctx.now() }).returning({ id: runs.id });
     await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: run!.id, text: "Invalid API key", what: "An agent run" });
-    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    const open = await openCards("account_limit");
     expect(open).toHaveLength(1);
     expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
     expect(open[0]!.question).not.toContain("platform.claude.com");
@@ -150,7 +160,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     };
     const text = "Claude Max: invalid api key: authentication failed";
     for (let i = 0; i < 4; i++) await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: dev.id, runId: await makeRun(), text, what: "An agent run" });
-    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = 'alert:account_limit'`));
+    const open = await openCards("account_limit");
     expect(open).toHaveLength(1);
     expect(open[0]!.question).toBe(REFUSED_CLAUDE("Developer"));
     expect(open[0]!.question).not.toMatch(/2 runs|1 agent/);
@@ -161,7 +171,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     await failCard("repeated_failure", `circular:${ctx.ceo.id}:same`);
     await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-2`);
     expect(await ownerBlockedCards()).toHaveLength(1);
-    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    const ownerTier = (await ownerBlockedCards()).filter((c) => c.tier === "owner");
     expect(ownerTier).toHaveLength(1);
   });
 
@@ -171,7 +181,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     await ctx.db.update(fundingSources).set({ usedUpUntil: until, usedUpSince: ctx.now(), usedUpResetKnown: true }).where(eq(fundingSources.id, source.id));
     await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-usage`);
     expect(await ownerBlockedCards()).toHaveLength(0);
-    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    const ownerTier = (await ownerBlockedCards()).filter((c) => c.tier === "owner");
     expect(ownerTier).toHaveLength(0);
   });
 
@@ -194,7 +204,7 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     });
     expect(raised).not.toBeNull();
     expect(await ownerBlockedCards()).toHaveLength(0);
-    const ownerTier = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.tier, "owner"), eq(decisions.status, "open")));
+    const ownerTier = (await ownerBlockedCards()).filter((c) => c.tier === "owner");
     expect(ownerTier).toHaveLength(0);
   });
 
@@ -212,6 +222,138 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("The CEO can't work: no working account.");
     expect((cards[0]!.context as { ladder: Ladder }).ladder.about).toEqual([dev.id]);
+  });
+
+  it("a refused non-Anthropic key on the CEO opens the account_limit card on the first failure", async () => {
+    const [source] = await ctx.db.insert(fundingSources).values({ name: "OpenAI Pro", kind: "api_payg", provider: "openai" }).returning({ id: fundingSources.id });
+    await ctx.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source!.id), text: "OpenAI Pro: invalid api key", what: "An agent run" });
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("Last output:");
+    expect(open[0]!.question).not.toContain("Claude refused");
+  });
+
+  it("the card comes back after a clean run closes it while the CEO keeps failing", async () => {
+    const source = await workingFunding();
+    const text = "Claude Max: invalid api key: authentication failed";
+    const fail = async () => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(1);
+    ctx.advance(1);
+    await failureRun(ctx.ceo.id, source.id, "success");
+    await ctx.alerts.sweep();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    ctx.advance(30);
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(1);
+  });
+
+  it("the card comes back after Got it once the quiet day ends, even with refusals less than 2 hours apart", async () => {
+    const source = await workingFunding();
+    const text = "Claude Max: invalid api key: authentication failed";
+    const fail = async () => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    await fail();
+    const [card] = await openCards("account_limit");
+    await ctx.decisions.answer(card!.id, "Got it");
+    expect(await openCards("account_limit")).toHaveLength(0);
+    ctx.advance(23 * 60 + 30);
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(0);
+    ctx.advance(31);
+    await fail();
+    expect(await openCards("account_limit")).toHaveLength(1);
+  });
+
+  it("a refused token that joins an open usage-limit card replaces its question and closing rule", async () => {
+    const source = await workingFunding();
+    const limit = "Claude Max: weekly limit reached";
+    for (let i = 0; i < 3; i++) await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text: limit, what: "An agent run" });
+    const [usage] = await openCards("account_limit");
+    expect(usage!.question).toContain("weekly limit reached");
+    expect(usage!.question).not.toContain("Claude refused");
+    const refused = "Claude Max: invalid api key: authentication failed";
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text: refused, what: "An agent run" });
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
+    expect((open[0]!.context as { clearWhen?: unknown }).clearWhen).toEqual([{ kind: "accountRanOk", fundingSourceId: source.id }]);
+    await ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text: limit, what: "An agent run" });
+    const still = await openCards("account_limit");
+    expect(still).toHaveLength(1);
+    expect(still[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
+  });
+
+  it("a ChatGPT plan not signed in on the CEO's only agent opens the owner card", async () => {
+    const [source] = await ctx.db.insert(fundingSources).values({ name: "ChatGPT Plus", kind: "subscription", provider: "openai" }).returning({ id: fundingSources.id });
+    await ctx.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, ctx.ceo.id));
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-chatgpt`);
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("The CEO can't work: no working account.");
+  });
+
+  it("does not open a second owner card when the ChatGPT sign-in card is already open", async () => {
+    const [source] = await ctx.db.insert(fundingSources).values({ name: "ChatGPT Plus", kind: "subscription", provider: "openai" }).returning({ id: fundingSources.id });
+    await ctx.db.update(agents).set({ fundingSourceId: source!.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.alerts.raise({ companyId: ctx.companyId, kind: "chatgpt_signin", from: "owner", question: "Sign in again", dedupeKey: `chatgpt-signin:${ctx.companyId}` });
+    await failCard("could_not_start", `start-fail:${ctx.ceo.id}:wake-chatgpt-card`);
+    expect(await ownerBlockedCards()).toHaveLength(0);
+  });
+
+  it("a failure card parked for another reason opens the owner card once a CEO start cause appears, without waking the CEO or re-appending on each sweep", async () => {
+    let canRun = false;
+    let cause: { code: string; question: string; retrying?: boolean } | null = null;
+    const wakes: string[] = [];
+    const ladder = alertLadder(ctx.db, {
+      notify: async (agentId) => {
+        wakes.push(agentId);
+        return { id: randomUUID(), status: "queued" };
+      },
+      answer: (id, answer) => ctx.decisions.answer(id, answer),
+      watchdog: ctx.watchdog,
+      ceoCanRun: async () => canRun,
+      ceoStartCause: async () => cause,
+      now: ctx.now,
+    });
+    const raised = await ladder.raise({ companyId: ctx.companyId, kind: "could_not_start", from: "ceo", about: [ctx.ceo.id], question: "The CEO could not start.", dedupeKey: `start-fail:${ctx.ceo.id}:parked` });
+    expect(raised).not.toBeNull();
+    expect(await ownerBlockedCards()).toHaveLength(0);
+    canRun = true;
+    cause = { code: "account", question: "The CEO can't work: no working account." };
+    await ladder.sweep();
+    const cards = await ownerBlockedCards();
+    expect(cards).toHaveLength(1);
+    expect((cards[0]!.context as { items?: unknown[] }).items).toHaveLength(1);
+    expect(wakes).toHaveLength(0);
+    await ladder.sweep();
+    const after = await ownerBlockedCards();
+    expect(after).toHaveLength(1);
+    expect((after[0]!.context as { items?: unknown[] }).items).toHaveLength(1);
+    expect(wakes).toHaveLength(0);
+  });
+
+  it("a failure card parked because of a CEO start cause is never handed back to that CEO", async () => {
+    const wakes: string[] = [];
+    const ladder = alertLadder(ctx.db, {
+      notify: async (agentId) => {
+        wakes.push(agentId);
+        return { id: randomUUID(), status: "queued" };
+      },
+      answer: (id, answer) => ctx.decisions.answer(id, answer),
+      watchdog: ctx.watchdog,
+      ceoCanRun: async () => true,
+      ceoStartCause: async () => ({ code: "account", question: "The CEO can't work: no working account." }),
+      now: ctx.now,
+    });
+    const raised = await ladder.raise({ companyId: ctx.companyId, kind: "could_not_start", from: "ceo", about: [ctx.ceo.id], question: "The CEO could not start.", dedupeKey: `start-fail:${ctx.ceo.id}:parked-start` });
+    expect(raised).not.toBeNull();
+    expect(await ownerBlockedCards()).toHaveLength(1);
+    await ladder.sweep();
+    expect(wakes).toHaveLength(0);
+    const [card] = await ctx.db.select().from(decisions).where(eq(decisions.id, raised!.id));
+    expect((card!.context as { ladder: Ladder }).ladder).toMatchObject({ rung: "ceo", parked: expect.stringContaining("can't start") });
+    expect(await ownerBlockedCards()).toHaveLength(1);
   });
 
   it("the card closes by itself once the CEO can work again", async () => {

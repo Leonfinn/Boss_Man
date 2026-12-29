@@ -4,11 +4,13 @@
 // engineering/copy/bos-5088-words-for-the-card-when-the-ceo-cant-work.
 //
 // The agent fence and network guard are left out: they have their own owner cards (fence-default.ts).
-// Google sign-in has its own card; pauses the owner chose open no card; a usage limit and anything
-// Boss Man is still retrying clears by itself, and a refused token has the account_limit owner card.
+// Google sign-in and a lapsed ChatGPT sign-in have their own cards; pauses the owner chose open no card;
+// a usage limit and anything Boss Man is still retrying clears by itself, and a refused token or key has
+// the account_limit owner card. A refused CEO login the shared start answer still reports as blocked
+// (such as a ChatGPT plan not signed in yet) falls through to its cause below.
 import { and, eq, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies } from "../db/schema.js";
+import { agents, companies, decisions } from "../db/schema.js";
 
 /** One cause from the shared start answer that stops the CEO and needs the owner. */
 export type CeoStartCause = {
@@ -38,8 +40,10 @@ export function ceoStartCauseService(
 ) {
   return {
     async forCompany(companyId: string): Promise<CeoStartCause | null> {
-      // A usage limit or Google stop clears by itself or has its own card; a refused token has account_limit.
-      if ((await deps.ceoRunBlock(companyId)) !== null) return null;
+      // A usage limit clears by itself and a Google stop has its own card. A refused login is covered by
+      // account_limit, but the shared start answer may still report a cause (e.g. ChatGPT not signed in).
+      const runBlock = await deps.ceoRunBlock(companyId);
+      if (runBlock === "usage" || runBlock === "google") return null;
       const [company] = await db.select({ name: companies.name, paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
       if (!company || company.paused) return null;
       const [ceo] = await db
@@ -51,6 +55,12 @@ export function ceoStartCauseService(
       const block = await deps.startBlock(companyId);
       // Only a CEO that cannot start at all opens a card: no account chosen is fine while it can still start.
       if (!block || !block.ceoBlocked) return null;
+      // BOS-4886's own sign-in card already tells the owner when a ChatGPT sign-in lapsed; don't open a second.
+      const [chatgptCard] = await db
+        .select({ id: decisions.id })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), eq(decisions.dedupeKey, `chatgpt-signin:${companyId}`)));
+      if (chatgptCard) return null;
       const who = ceoWho(ceo.name);
       // Accounts are connected but none is chosen for the CEO: the next step is to choose, not to connect one.
       if (ceo.fundingSourceId == null && block.accountsConnected) {

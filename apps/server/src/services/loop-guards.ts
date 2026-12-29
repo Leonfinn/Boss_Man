@@ -189,17 +189,18 @@ export function loopGuards(
                 : REFUSED_ANTHROPIC_KEY
               : null
           : null;
-      // BOS-5088: a refused credential or empty balance with its own words on the CEO itself opens its owner card on
-      // the first failure: with the CEO as the only agent there may never be a third, and a dead credential never
-      // retries itself. Other auth errors, such as identity verification, keep today's words and the third failure.
+      // BOS-5088: any auth refusal on the CEO itself opens its owner card on the first failure: with the CEO as the
+      // only agent there may never be a third, and a dead credential never retries itself. With its own words for a
+      // refused Claude token, Anthropic key or empty Anthropic credit; today's words for anything else. Every refusal
+      // reaches the alert so folding keeps one open card and the 24-hour key lets it come back after "Got it".
       let ceoRefusal = false;
       let authWho = "The CEO";
-      if (ownWords && input.agentId) {
+      if (named?.auth && input.agentId) {
         const [who] = await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, input.agentId));
         ceoRefusal = who?.role === "ceo";
         if (who) authWho = who.role === "ceo" && (!who.name || who.name === "CEO") ? "The CEO" : who.name || "An agent";
       }
-      if (ceoRefusal ? n !== 1 : n < limits.circularFailures) return { count: n, circular: ceoRefusal && n > 1 };
+      if (!ceoRefusal && n < limits.circularFailures) return { count: n, circular: false };
       const [t] = input.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, input.ticketId)) : [];
       // An auth or credit failure closes only on a clean run on the account; a revoked key leaves the quota
       // windows empty, so "room again" would close it at once (BOS-469, security review).

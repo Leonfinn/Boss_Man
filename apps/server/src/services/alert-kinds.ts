@@ -263,7 +263,8 @@ export const ALERT_KINDS = {
     groupBy: (c) => (c.companyId && c.account ? `account:${c.companyId}:${c.account.fundingSourceId}:account_limit` : null),
     title: (c, n) => {
       // BOS-5088: an auth or credit card keeps its first full question, with the steps to fix it, when the same
-      // failure comes back; only a usage-limit card rewrites its heading with the count.
+      // failure comes back; only a usage-limit card rewrites its heading with the count. alert-ladder's append
+      // replaces a usage-limit card's question and closing rule if a refusal joins it.
       if (c.account?.auth) return undefined;
       return `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} failed on ${c.account?.window ?? "a usage limit"}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`;
     },

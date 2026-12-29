@@ -512,19 +512,23 @@ export function alertLadder(
     const [c] = await db.select({ watchdog: companies.watchdog }).from(companies).where(eq(companies.id, d.companyId));
     const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     if (!ceo) return false;
-    const back = await ceoTakesAgain(d.companyId);
+    const failure = !!ladder.kind && CEO_FAILURE_KINDS.has(ladder.kind);
+    const cause = failure && deps.ceoStartCause ? await deps.ceoStartCause(d.companyId) : null;
+    // BOS-5088: a CEO stopped by a cause only the owner can fix cannot take its failure card back either.
+    const back = cause ? false : await ceoTakesAgain(d.companyId);
     const why = ladder.parked ?? "it waited for the CEO";
     if (!back) {
       // Still blocked. The reason can change (the cap frees and the account becomes the next one), so name
       // the current one on the card without waking anyone. The clock is stopped either way.
       const h = await holder(d.companyId, "ceo", []);
-      const blocked = "skip" in h ? `${LABEL.ceo} was skipped: ${h.skip}` : why;
+      const blocked = "skip" in h ? `${LABEL.ceo} was skipped: ${h.skip}` : cause ? `${LABEL.ceo} was skipped: the CEO can't start right now (${cause.code})` : why;
       if (blocked !== why) {
         const kept: Ladder = { ...ladder, parked: blocked, hops: [...ladder.hops, { to: "ceo", at: now().toISOString(), why: blocked }] };
         const [row] = await db.update(decisions).set({ context: mergeContext({ ladder: kept }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open"))).returning({ id: decisions.id });
         if (!row) return false;
         await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo.id, decisionId: d.id, reason: blocked, summary: `Held with the CEO: ${blocked}` });
       }
+      await openOwnerCardForCeoBlock(d, ladder, cause);
       return false;
     }
     const minutes = readWatchdogSettings(c?.watchdog).alertMinutes;
@@ -549,20 +553,43 @@ export function alertLadder(
    * rewritten, no second card and no new wake. The kinds table supplies a heading for the folded card;
    * without one the original question stays and only the list of items is added.
    */
-  async function appendAlert(open: typeof decisions.$inferSelect, input: AlertInput, heading?: (cause: AlertCause, count: number) => string | undefined): Promise<void> {
-    const ctx = open.context as { items?: Array<{ question: string; at: string; agents?: string[] }>; pageUrl?: string } & Record<string, unknown>;
+  async function appendAlert(open: typeof decisions.$inferSelect, input: AlertInput, heading?: (cause: AlertCause, count: number) => string | undefined, clearWhen?: ClearWhen[]): Promise<void> {
+    const ctx = open.context as { items?: Array<{ question: string; at: string; agents?: string[] }>; pageUrl?: string; cause?: AlertCause } & Record<string, unknown>;
     const items = [...(ctx.items ?? []), { question: input.question, at: now().toISOString(), ...(input.cause?.agents?.length ? { agents: input.cause.agents.filter((x): x is string => !!x) } : {}) }];
     // The cause carries every agent named so far, so the heading says how many, not just the last one.
     const agents = [...new Set(items.flatMap((i) => i.agents ?? []))];
     // A resetsAt is a fact as of the raise that reported it (BOS-1425): the folded card names the latest, not
     // the one on its first raise. Other cause facts (the account, the window) stay as the card was raised.
+    // BOS-5088: an auth or credit refusal already on the card also stays when a usage limit comes back, and a
+    // refusal joining a usage-limit card replaces that card's question and closing rule so it cannot hide.
+    const priorAuth = !!ctx.cause?.account?.auth;
+    const broughtAuth = !!input.cause?.account?.auth;
     const cause = input.cause
-      ? { ...input.cause, ...(input.cause.account && "resetsAt" in input.cause.account ? { account: { ...input.cause.account, resetsAt: input.cause.account.resetsAt ?? null } } : {}) }
+      ? {
+          ...input.cause,
+          ...(input.cause.account
+            ? {
+                account: {
+                  ...input.cause.account,
+                  ...(priorAuth ? { auth: true } : {}),
+                  ...("resetsAt" in input.cause.account ? { resetsAt: input.cause.account.resetsAt ?? null } : {}),
+                },
+              }
+            : {}),
+        }
       : undefined;
-    const question = (heading && cause ? heading({ ...cause, agents }, items.length) : undefined) ?? open.question;
+    const question = broughtAuth && !priorAuth ? input.question : ((heading && cause ? heading({ ...cause, agents }, items.length) : undefined) ?? open.question);
     await db
       .update(decisions)
-      .set({ question, context: mergeContext({ items, lastAppendedAt: now().toISOString(), ...(cause ? { cause } : {}) }) })
+      .set({
+        question,
+        context: mergeContext({
+          items,
+          lastAppendedAt: now().toISOString(),
+          ...(cause ? { cause } : {}),
+          ...(broughtAuth && !priorAuth && clearWhen?.length ? { clearWhen } : {}),
+        }),
+      })
       .where(and(eq(decisions.id, open.id), eq(decisions.status, "open")));
   }
 
@@ -606,7 +633,7 @@ export function alertLadder(
         .where(and(eq(decisions.companyId, input.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = ${decisionsKind}`, sql`${decisions.context}->'ladder'->>'groupBy' = ${foldKey}`))
         .limit(1);
       if (open) {
-        await appendAlert(open, input, row.title);
+        await appendAlert(open, input, row.title, clearWhen);
         return { id: open.id, rung: ((open.context as { ladder: Ladder }).ladder.rung) };
       }
     }
@@ -647,6 +674,14 @@ export function alertLadder(
    */
   async function openOwnerCardForCeoBlock(d: typeof decisions.$inferSelect, ladder: Ladder, cause: CeoStartCause | null): Promise<void> {
     if (!ladder.kind || !CEO_FAILURE_KINDS.has(ladder.kind) || !cause || cause.retrying) return;
+    const key = `ceo-blocked:${d.companyId}:${cause.code}`;
+    // Already told: a sweep that offers the parked failure card again must not add another item to the owner card.
+    const [open] = await db
+      .select({ id: decisions.id })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, d.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'groupBy' = ${key}`))
+      .limit(1);
+    if (open) return;
     await raiseAlert({
       companyId: d.companyId,
       kind: "ceo_blocked_owner",
@@ -656,7 +691,7 @@ export function alertLadder(
       ticketId: ladder.ticketId,
       about: ladder.about,
       cause: { ceoBlockedCause: cause.code, agents: ladder.about },
-      dedupeKey: `ceo-blocked:${d.companyId}:${cause.code}`,
+      dedupeKey: key,
       context: { type: "question", ceoBlockedCause: cause.code },
     });
   }
