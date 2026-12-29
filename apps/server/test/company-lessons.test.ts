@@ -219,7 +219,7 @@ describe("company-wide lessons (BOS-3462)", () => {
     const fromTwo = replaces.find((x) => (x.context as { projectId: string }).projectId === second)!;
     // BOS-3853 (D6): when the list is full, not adding the lesson drops nothing, so that is the recommended answer.
     expect(fromOne.recommendedOption).toBe("Don't add it");
-    expect(fromOne.recommendedWhy).toContain("the list is full (20), so adding one drops another; not adding it drops nothing");
+    expect(fromOne.recommendedWhy).toContain("the list is full (20), so adding this one removes another; leaving it out removes none");
     await c.ceoAnswer(fromOne.id, "Replace #1");
     const [updated] = await c.db.select().from(decisions).where(eq(decisions.id, fromTwo.id));
     expect(updated!.options as string[]).not.toContain("Replace #1: Company 1");

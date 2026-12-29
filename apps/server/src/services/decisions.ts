@@ -91,6 +91,7 @@ import {
   cleanRecommendedWhy,
   recommendedMissingFromOptions,
   recommendedWhyLine,
+  shortWhyTitle,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
@@ -639,7 +640,7 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
       question: `"${t.title}" was approved, but its merge didn't finish (${why}). This isn't a problem with the agent's work.${fix}`,
       options: [CHECK_AGAIN, CHECK_SEND_BACK],
       recommendedOption: CHECK_AGAIN,
-      recommendedWhy: "the safe choice. This changes nothing and work carries on.",
+      recommendedWhy: "the safe choice. The work isn't sent back or changed; if the check passes this time, it merges",
       // The CEO first, like a stuck check (BOS-1015): it can run the check again or send the work back; skipping the check stays the owner's.
       tier: "ceo",
       dedupeKey: `merge-stuck:${t.id}`,
@@ -707,7 +708,7 @@ export async function raiseOwnerHandBack(
       question: `The owner answered a card ${input.why} and nobody was watching it:\n"${input.question.slice(0, 300)}"\n${said}\nMake a follow-up ticket for what they said, or reply to them on the ticket saying why none is needed, then answer this card. If neither happens within ${HAND_BACK_MINUTES / 60} hours it reaches the owner as an alert.`,
       options: [HAND_BACK_TICKETED, HAND_BACK_NO_TICKET],
       recommendedOption: HAND_BACK_TICKETED,
-      recommendedWhy: `the owner's note on "${input.question.replace(/\s+/g, " ").trim().slice(0, 70)}" has no agent watching it; a follow-up ticket keeps it tracked`,
+      recommendedWhy: `the owner's note on "${shortWhyTitle(input.question, 70)}" has no agent watching it; a follow-up ticket keeps it tracked`,
       tier: "ceo",
       dedupeKey: handBackKey(input.decisionId),
       context: { type: "question", ticketId: input.ticketId ?? undefined, triedFirst: "The owner's note went to nobody: the card has no agent behind it.", ladder: { rung: "ceo", since: at, minutes: HAND_BACK_MINUTES, ticketId: input.ticketId, about: [] as string[], hops: [{ to: "ceo", at, why: "the owner's note on a card nobody watches is the CEO's to act on" }] } } as DecisionContext,
@@ -1809,7 +1810,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           question: `${where}. The new lesson is "${text}", from ticket ${ctx.ticketId}. Adding it drops one: which? Judge overlap and value, or answer "${LESSON_DONT_ADD}". Give a one-line reason as the note.`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
           recommendedOption: LESSON_DONT_ADD,
-          recommendedWhy: `the list is full (${LESSONS_CAP}), so adding one drops another; not adding it drops nothing`,
+          recommendedWhy: `the list is full (${LESSONS_CAP}), so adding this one removes another; leaving it out removes none`,
           tier: "ceo",
           dedupeKey: ctx.company ? `company-lesson-replace:${d.companyId}:${text}` : `lesson-replace:${ctx.projectId}:${text}`,
           context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: text, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
@@ -1839,7 +1840,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           question: `${where} (${LESSONS_CAP}). The new lesson is "${ctx.lesson}". The owner was asked which line it replaces and answered in their own words: ${answer}\n\nPick the line their words point to, or "${LESSON_DONT_ADD}" if they ask for something else (then ask the owner).`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
           recommendedOption: LESSON_DONT_ADD,
-          recommendedWhy: "the list is full and the owner's answer doesn't pick a line; not adding it drops nothing",
+          recommendedWhy: "the owner's answer doesn't name a line exactly; leaving the lesson out removes none",
           tier: "ceo",
           dedupeKey: `lesson-replace-ceo:${d.id}`,
           context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: ctx.lesson, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
@@ -1950,13 +1951,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function settleSecondOpinion(decisionId: string, r: SecondOpinionResult) {
     const note: SecondNote = "failed" in r ? { state: "failed", reason: r.failed } : r.verdict === "deny" ? { state: "deny", reason: r.reason } : { state: "allow" };
     const suggest = note.state === "deny" ? DENY : ALLOW;
+    const secondWhy =
+      note.state === "allow"
+        ? "Boss Man's rules count this as safe, and a second check agreed"
+        : note.state === "deny"
+          ? "the safe choice. A second check advised against it; Deny means it isn't run"
+          : "Boss Man's rules count this as safe; the second check didn't answer";
     await db
       .update(decisions)
       .set({
         context: sql`jsonb_set(${decisions.context}, '{judge,second}', ${JSON.stringify(note)}::jsonb)`,
         recommendedOption: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN ${suggest} ELSE ${decisions.recommendedOption} END`,
-        // BOS-3849: the answer may have just changed, so a reason saved for the old one goes with it.
-        recommendedWhy: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN NULL ELSE ${decisions.recommendedWhy} END`,
+        // BOS-3849/BOS-3855: the answer may have just changed, so the Why line changes with it (never cleared).
+        recommendedWhy: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN ${secondWhy} ELSE ${decisions.recommendedWhy} END`,
       })
       .where(and(eq(decisions.id, decisionId), sql`${decisions.context} #>> '{judge,second,state}' = 'pending'`));
     if (note.state === "failed") log(`second opinion for decision ${decisionId} failed (${note.reason}); the rules judge decided alone`);
@@ -2198,7 +2205,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${planMissingWalkthrough ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
         options: [APPROVE_PLAN, KEEP_PLANNING],
         recommendedOption: planMissingWalkthrough ? KEEP_PLANNING : APPROVE_PLAN,
-        recommendedWhy: planMissingWalkthrough ? "the plan doesn't say how this works in real use (day 1, after updates, a week on)" : "Boss Man's plan checks found nothing missing. It has not judged the plan itself.",
+        recommendedWhy: planMissingWalkthrough
+          ? "the plan doesn't say how this works in real use (day 1, after updates, a week on)"
+          : summary.outcomeWarning
+            ? "the plan covers what Boss Man checks for, but read the warning above first. It has not judged the plan itself."
+            : "Boss Man's plan checks found nothing missing. It has not judged the plan itself.",
         raisedByAgentId: run?.agentId ?? null,
         tier,
         forAgentId,
@@ -2677,11 +2688,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
       const permissionVerdict = judge?.mode === "advise" ? (judge.second?.state === "pending" ? "deny" : judge.verdict) : recommendedVerdict(info);
       const permissionWhy =
-        judge?.mode === "advise"
-          ? judge.second?.state === "pending"
-            ? "the rules judge allows it, but the second opinion is still pending, so Deny is the safe choice and leaves it unchanged"
-            : `${judge.verdict === "allow" ? "the rules judge allows it" : "the rules judge denies it"}: ${judge.reason}`
-          : `${permissionVerdict === "allow" ? "Boss Man's rule allows it" : "Boss Man's rule denies it"}: ${explain.summary}`;
+        judge?.mode === "advise" && judge.second?.state === "pending"
+          ? "the safe choice. Boss Man's rules count it as safe, but a second check is still running; Deny means it isn't run"
+          : permissionVerdict === "allow"
+            ? "Boss Man's rules count this as safe"
+            : "Boss Man's rules don't count this as safe; Deny means it isn't run";
       const [row] = await db
         .insert(decisions)
         .values({
@@ -3109,6 +3120,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     async raiseMilestoneDate(input: { companyId: string; agentId: string | null; milestoneId: string; milestoneTitle: string; oldTargetDate: string | null; targetDate: string; question: string; reason: string }, dbc: Db = db) {
       const dedupeKey = `milestone_date:${input.milestoneId}`;
       const at = now();
+      const [proposer] = input.agentId ? await dbc.select({ name: agents.name }).from(agents).where(eq(agents.id, input.agentId)) : [];
+      const proposerName = proposer?.name ?? "An agent";
       const options = [APPROVE_MILESTONE_DATE, KEEP_MILESTONE_DATE];
       const row = await dbc.transaction(async (tx) => {
         // The card this replaces: closed as superseded, its key freed so this one can take it.
@@ -3126,7 +3139,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: input.question,
             options,
             recommendedOption: APPROVE_MILESTONE_DATE,
-            recommendedWhy: cleanRecommendedWhy(`the milestone date was proposed for a reason: ${input.reason}`),
+            recommendedWhy: cleanRecommendedWhy(`${proposerName} asked for this; their reason is above`),
             raisedByAgentId: input.agentId,
             dedupeKey,
             context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate, reason: input.reason } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
@@ -3160,7 +3173,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const reason = input.why.replace(/\s+/g, " ").trim();
       const [row] = await db
         .insert(decisions)
-        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: reason ? SKILL_REMOVE : NO_RECOMMENDATION, ...(reason ? { recommendedWhy: `the CEO asked for this: ${reason}` } : {}), raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
+        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: reason ? SKILL_REMOVE : NO_RECOMMENDATION, ...(reason ? { recommendedWhy: "the CEO asked for this; their reason is above" } : {}), raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       if (row) return { id: row.id, existing: false };

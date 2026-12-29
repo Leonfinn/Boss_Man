@@ -1716,7 +1716,7 @@ export function schedulerService(
         question: `${named} used ${usd(status.usedMicros)} of a ${usd(status.limitMicros)} budget ${window}. Work carries on, because this limit only asks. Raise it by half, make it a hard stop, or leave it as it is?`,
         options: [RAISE_BUDGET, HARD_STOP, LEAVE_BUDGET],
         recommendedOption: LEAVE_BUDGET,
-        recommendedWhy: "the safe choice. Work carries on either way, and this spends no more.",
+        recommendedWhy: `the safe choice. The budget stays at ${usd(status.limitMicros)} and still only asks, so work and spending carry on`,
         dedupeKey: `budget-ask:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}:${policy.limitMicros}`,
         context: { type: "budget_limit", policyId: policy.id },
       })

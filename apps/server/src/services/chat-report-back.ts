@@ -214,7 +214,7 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
       // the card never shows a paste prompt), so the owner can ask about the report without it looking like a hand-over.
       options: [REPORT_CARD_ACK, ASK_A_QUESTION],
       recommendedOption: REPORT_CARD_ACK,
-      recommendedWhy: "the work is finished and its report is ready; Got it closes the report and changes nothing",
+      recommendedWhy: "the work is finished and nothing more is needed; Got it just closes this card",
       // Boss Man raises it itself: no raising agent, so no agent can answer it, and not a system card, so the CEO can't either.
       tier: "owner",
       dedupeKey: `report-ready:${t.id}:${closeStamp(t)}`,

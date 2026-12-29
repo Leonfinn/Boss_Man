@@ -562,7 +562,7 @@ export function retroService(
         ].join("\n\n");
         const [row] = await db
           .insert(decisions)
-          .values({ companyId, kind: "approval", question, options: [APPLY_CHANGE, SKIP_CHANGE], recommendedOption: APPLY_CHANGE, recommendedWhy: cleanRecommendedWhy(`the workflow retro suggests this (expected: ${plain(input.expected)}); skipping leaves everything as it is`), tier: approver, raisedByAgentId: agentId, dedupeKey: `workflow:${changeId}`, context: { type: "workflow_change", changeId } })
+          .values({ companyId, kind: "approval", question, options: [APPLY_CHANGE, SKIP_CHANGE], recommendedOption: APPLY_CHANGE, recommendedWhy: cleanRecommendedWhy("the workflow retro expects it to help, and Boss Man checks the result later so you can undo it"), tier: approver, raisedByAgentId: agentId, dedupeKey: `workflow:${changeId}`, context: { type: "workflow_change", changeId } })
           .returning({ id: decisions.id });
         decisionId = row!.id;
         if (approver === "ceo") await self.tellCeo(companyId, question);
@@ -923,12 +923,12 @@ export function retroService(
         `Keep leaves the change as it is. Revert ${revertText(c, playbookInstalled)}.`,
       ].join("\n\n");
       const resultWhy = worse
-        ? `it got worse: ${showMetric(c.metric, c.baseline)} before and ${showMetric(c.metric, value)} now; reverting restores the old setting`
+        ? `it got worse: ${showMetric(c.metric, c.baseline)} before, ${showMetric(c.metric, value)} now. Reverting undoes the change`
         : value === null || c.baseline === null
-          ? "one of the measurements can't be taken, so keeping leaves the change as it is"
+          ? "one of the figures can't be measured, so nothing shows it did harm"
           : value === c.baseline
-            ? `it held steady at ${showMetric(c.metric, value)}; keeping leaves the change as it is`
-            : `it moved the right way: ${showMetric(c.metric, c.baseline)} before and ${showMetric(c.metric, value)} now; keeping leaves it in place`;
+            ? `it held steady at ${showMetric(c.metric, value)}, so it did no harm`
+            : `it moved the right way: ${showMetric(c.metric, c.baseline)} before, ${showMetric(c.metric, value)} now`;
       const [row] = await db
         .insert(decisions)
         .values({ companyId: c.companyId, kind: "approval", question, options: [KEEP_CHANGE, REVERT_CHANGE], recommendedOption: worse ? REVERT_CHANGE : KEEP_CHANGE, recommendedWhy: cleanRecommendedWhy(resultWhy), tier: c.approver, dedupeKey: `workflow-check:${c.id}`, context: { type: "workflow_check", changeId: c.id } })

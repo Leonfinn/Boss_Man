@@ -226,13 +226,15 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         ? `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; applying the update replaces it. Keep waiting, or stop waiting and apply the update by hand?`
         : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the trial ends). Keep waiting, update now, or cancel the update?`
       : hand
-        ? `Keep waiting, or stop waiting (this lifts the hold; you can still apply the update by hand, at the risk of running short of memory as on 3 Nov)?`
-        : `Keep waiting, update now anyway (it may run short of memory and be switched back, as on 3 Nov), or cancel the update?`;
+        ? `Keep waiting, or stop waiting (this lifts the hold; you can still apply the update by hand, at the risk of running short of memory)?`
+        : `Keep waiting, update now anyway (it may run short of memory and be switched back), or cancel the update?`;
     // For a hand-applied update, "stop waiting" is the cancel option: it lifts the hold so the owner can apply it.
     const recommended = leak ? (hand ? CANCEL_UPDATE : UPDATE_NOW_ANYWAY) : options[0]!;
     const why = leak
-      ? `the running server uses ${gb(leak.liveMb)}, where a fresh one needs about ${gb(leak.freshMb)}, so waiting won't free the memory`
-      : `the update has waited ${w.minutes} minutes and the machine isn't quiet yet (${busy}); waiting keeps it safe`;
+      ? hand
+        ? "waiting won't free the memory. Cancelling only lifts the hold, so you can apply the update by hand"
+        : "waiting won't free the memory, because the running server is what uses it; the update replaces it"
+      : "the safe choice. Boss Man stays on the version it runs now, and updating while memory is short could fail";
     await db
       .insert(decisions)
       .values({

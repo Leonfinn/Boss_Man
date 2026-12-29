@@ -59,20 +59,24 @@ describe("rules judge setting (BOS-337)", () => {
   it("watch is the default: the older rule still suggests, the judge's reading is only recorded", async () => {
     const w = await ctx.ask(OLD_DENY_JUDGE_ALLOW);
     expect(w).toMatchObject({ recommendedOption: "Deny", context: { judge: { mode: "watch", verdict: "allow" } } });
+    expect(w.recommendedWhy).toBe("Boss Man's rules don't count this as safe; Deny means it isn't run");
   });
 
   it("advise: the judge's verdict is the suggested button and its fixed reason is on the card", async () => {
     await setMode("advise");
     const a = await ctx.ask(OLD_DENY_JUDGE_ALLOW);
     expect(a).toMatchObject({ recommendedOption: "Allow once", context: { judge: { mode: "advise", verdict: "allow", row: "ok" } } });
+    expect(a.recommendedWhy).toBe("Boss Man's rules count this as safe");
     const b = await ctx.ask(OLD_ALLOW_JUDGE_DENY);
     expect(b).toMatchObject({ recommendedOption: "Deny", context: { judge: { mode: "advise", verdict: "deny", row: "secret", reason: expect.stringMatching(/secret/) } } });
+    expect(b.recommendedWhy).toBe("Boss Man's rules don't count this as safe; Deny means it isn't run");
   });
 
   it("off: the older text rule suggests, nothing is recorded", async () => {
     expect((await setMode("off")).statusCode).toBe(200);
     const a = await ctx.ask(OLD_DENY_JUDGE_ALLOW);
     expect(a.recommendedOption).toBe("Deny");
+    expect(a.recommendedWhy).toBe("Boss Man's rules don't count this as safe; Deny means it isn't run");
     expect((a.context as { judge?: unknown }).judge).toBeUndefined();
   });
 

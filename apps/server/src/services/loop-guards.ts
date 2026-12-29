@@ -101,10 +101,14 @@ export function loopGuards(
         .where(and(eq(decisions.companyId, t!.companyId), eq(decisions.kind, "approval"), sql`${decisions.context}->>'type' = 'review_loop'`, sql`${decisions.context}->>'ticketId' = ${input.ticketId}`));
       const recommended = movable.length ? MOVE_AFTER_MERGE : earlier.length === 0 ? SEND_BACK : STOP_WORK;
       const recommendedWhy = movable.length
-        ? cleanRecommendedWhy(`${movable.map((c) => `"${c}"`).join(", ")} can only be checked once the work is live, so the review can't pass it now`)
+        ? cleanRecommendedWhy(
+            movable.length === 1
+              ? "this check can only be made once the work is live, so another review round can't pass it"
+              : "these checks can only be made once the work is live, so another review round can't pass them",
+          )
         : earlier.length === 0
-          ? cleanRecommendedWhy(`${why}; sending it back asks for a fresh look`)
-          : cleanRecommendedWhy(`${why}; the review has looped ${earlier.length + 1} times, so another round is unlikely to pass it`);
+          ? cleanRecommendedWhy("this is the first time it has got stuck, and another round may settle it")
+          : cleanRecommendedWhy(`it has got stuck ${earlier.length + 1} times now, so another round is unlikely to pass it`);
       const ask = {
         companyId: t!.companyId,
         question: `Review of "${t!.title}" looks stuck: ${why}. Send the review back again, or stop work on the ticket?${movable.length ? ` Or move ${movable.map((c) => `"${c}"`).join(", ")} to after the merge, since it can only be checked once the work is live?` : ""}`,

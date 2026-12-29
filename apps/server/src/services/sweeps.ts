@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, cleanRecommendedWhy, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
+import { ageWords, cleanRecommendedWhy, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, shortWhyTitle, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { attributeLegacyHoldLinks, releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
@@ -571,9 +571,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           recommended,
           why:
             recommended === LEAVE_IT
-              ? `the safe choice. The owner holds "${b.t.title}", so leaving it changes nothing; work carries on`
+              ? `the safe choice. "${shortWhyTitle(b.t.title)}" is with the owner, so nothing changes and the work behind it keeps waiting`
               : recommended === CHASE
-                ? `${b.assignee ?? "The assignee"} has been idle on "${b.t.title}" for ${ago(idle)}; a nudge is the smallest move`
+                ? `${b.assignee ?? "The assignee"} hasn't moved "${shortWhyTitle(b.t.title)}" for ${ago(idle)}; a nudge may restart it and changes nothing else`
                 : `nobody is assigned to "${b.t.title}", so reassigning gives it someone to act`,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
@@ -602,8 +602,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           recommended,
           why:
             recommended === DROP
-              ? `the engagement "${e.title}" is rejected, so dropping the link changes nothing`
-              : `the engagement "${e.title}" has had no activity for ${ago(idle)}; chasing moves it forward`,
+              ? `"${shortWhyTitle(e.title)}" was rejected, so it won't be finished; dropping the link lets the waiting work carry on`
+              : `"${shortWhyTitle(e.title)}" has had no activity for ${ago(idle)}; a nudge may get it moving`,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
@@ -1876,7 +1876,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed with nothing moving. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
             options: [REASSIGN, "Got it"],
             recommended: REASSIGN,
-            recommendedWhy: `${agent} was woken ${recent.length} times in the last day with nothing moving, so reassigning gives "${ticket.title}" a new owner`,
+            recommendedWhy: `${agent} was woken ${recent.length} times in the last day with nothing moving, so reassigning gives it to someone else`,
             dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
             clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
           });
@@ -1904,7 +1904,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `"${ticket.title}" looks stuck. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.${reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it."}`,
             options: reassign ? [REASSIGN, "Got it"] : ["Got it"],
             recommended: reassign ? REASSIGN : "Got it",
-            ...(reassign ? { recommendedWhy: `${agent} has run on "${ticket.title}" ${empty} times with no new commit or move, so reassigning gives it a new owner` } : {}),
+            ...(reassign ? { recommendedWhy: `${agent} has run on "${shortWhyTitle(ticket.title)}" ${empty} times with no new commit or move, so reassigning gives it to someone else` } : {}),
             dedupeKey: key,
             clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
           });

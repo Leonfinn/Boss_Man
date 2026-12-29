@@ -23,6 +23,14 @@ export function cleanRecommendedWhy(raw: unknown): string | null {
   return `${cut}…`;
 }
 
+/** BOS-3855: a quoted title or note kept short inside a Why line: at most max characters, ending "…" when cut. */
+export function shortWhyTitle(raw: string, max = 60): string {
+  const one = raw.replace(/\s+/g, " ").trim();
+  if (one.length <= max) return one;
+  if (max <= 1) return "…";
+  return `${one.slice(0, max - 1).trimEnd()}…`;
+}
+
 type CardShape = { options: readonly string[] | null | undefined; recommendedOption: string | null | undefined };
 
 /**

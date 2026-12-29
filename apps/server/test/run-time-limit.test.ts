@@ -115,7 +115,7 @@ describe("run time limit", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]!.options).toEqual(["Raise the limit", "Leave it"]);
     expect(cards[0]!.recommendedOption).toBe("Leave it");
-    expect(cards[0]!.recommendedWhy).toBe("the safe choice. The limit stays at 60 minutes and no other run is stopped");
+    expect(cards[0]!.recommendedWhy).toBe("the safe choice. The limit stays at 60 minutes, and later runs that pass it are stopped too");
     expect(cards[0]!.tier).toBe("owner");
     expect(cards[0]!.question).toContain("Engineer");
     expect(cards[0]!.dedupeKey).toBe(`run-time-limit:${id}`);

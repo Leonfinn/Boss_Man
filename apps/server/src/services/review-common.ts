@@ -308,7 +308,7 @@ export async function raiseCheckStuck(db: Db, t: { companyId: string; id: string
       question: own?.question ?? `"${t.title}": the merge check \`${command}\` couldn't finish (it ${reason}). This isn't a problem with the agent's work.`,
       options: [CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP],
       recommendedOption: CHECK_AGAIN,
-      recommendedWhy: "the safe choice. This changes nothing and work carries on.",
+      recommendedWhy: "the safe choice. The work isn't sent back or changed; if the check passes this time, it merges",
       // The CEO first (BOS-446): Boss Man has already retried by itself, and the CEO can retry or send it back.
       // A CI access or billing card (BOS-1070) goes to the owner: only they can change the token or the plan.
       tier,

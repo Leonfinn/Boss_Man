@@ -578,10 +578,10 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
         const recommendedWhy = advise
           ? `${reviewer} advises against it${p.verdictSummary ? `: ${p.verdictSummary}` : ""}`
           : unreviewed
-            ? "the safe choice. Nobody reviewed it yet, so Reject adds nothing to the library"
+            ? "the safe choice. Nobody has reviewed it yet, and not adding it leaves your skills as they are"
             : conditional
               ? `${reviewer} recommends it with conditions${p.conditions?.length ? `: ${p.conditions.join("; ")}` : ""}`
-              : `${reviewer} recommends it${p.findings?.length ? ` (${p.findings.length} finding${p.findings.length === 1 ? "" : "s"})` : ""}`;
+              : `${reviewer} recommends it${p.findings?.length ? `, with ${p.findings.length} finding${p.findings.length === 1 ? "" : "s"} to read first` : ""}`;
         const d = await deps.raiseDecision({ companyId: p.companyId, proposalId: p.id, agentId: p.proposedByAgentId, question, options: advise ? [SKILL_REJECT, SKILL_OVERRIDE] : conditional ? [SKILL_CONDITIONS, SKILL_REJECT] : unreviewed ? [SKILL_REJECT, SKILL_ADD] : [SKILL_ADD, SKILL_REJECT], recommended: advise || unreviewed ? SKILL_REJECT : conditional ? SKILL_CONDITIONS : SKILL_ADD, recommendedWhy }, tx as unknown as Db);
         const [updated] = await tx.update(skillProposals).set({ status: "awaiting_owner", decisionId: d?.id ?? p.decisionId, updatedAt: now() }).where(eq(skillProposals.id, p.id)).returning();
         return updated!;

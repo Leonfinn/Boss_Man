@@ -85,7 +85,7 @@ export function policyRulesService(db: Db, now: () => Date = () => new Date()) {
           question: `The CEO proposes a rule: ${input.name}\n\n${input.explanation}${input.outcome === "allow" ? "\n\nBecause it allows things, it never overrides the built-in protection against destructive commands and pushes." : ""}`,
           options: [ADD_RULE, DONT_ADD_RULE],
           recommendedOption: input.explanation?.trim() ? ADD_RULE : NO_RECOMMENDATION,
-          ...(input.explanation?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${input.explanation}`) } : {}),
+          ...(input.explanation?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
           context: { type: "rule_proposal", rule: { name: input.name, match, outcome: input.outcome } },
         })
         .returning({ id: decisions.id });

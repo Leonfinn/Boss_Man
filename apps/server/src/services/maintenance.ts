@@ -697,10 +697,10 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     const canSwap = !h.swapWhenDone && options.includes(SWAP_WHEN_DONE);
     const recommended = canSwap ? SWAP_WHEN_DONE : WAIT_TEN_MORE;
     const why = canSwap
-      ? "nothing is lost. The work finishes, then the runners swap by themselves."
+      ? "nothing is stopped now. The work going finishes, then the runners swap by themselves"
       : forecastAt
-        ? `the checks should finish about ${fmtTime(forecastAt)} if they take their usual time; waiting keeps the work they have saved`
-        : "the safe choice. Stopping the runs loses what they haven't saved.";
+        ? `the checks should finish about ${fmtTime(forecastAt)}; waiting lets them finish instead of starting again`
+        : "the safe choice. Nothing is stopped; stopping the runs now loses what they haven't saved";
     const goAt = drainGoAheadAt(h);
     const swapLine = h.swapWhenDone ? `You chose "${SWAP_WHEN_DONE}", and the work is still going.` : `"${SWAP_WHEN_DONE}" keeps new runs and checks held and swaps by itself, with nothing more to press (for at most ${SWAP_WHEN_DONE_CAP_MINUTES} minutes).`;
     const stopText = [

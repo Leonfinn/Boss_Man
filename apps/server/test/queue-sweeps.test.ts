@@ -536,8 +536,8 @@ describe("stale blockers (R21)", () => {
     const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(row!.question).toBe('"Buy domain" (assigned to CEO) has blocked "Set up TLS" with no activity for 25 hours.');
     expect(row!.recommendedOption).toBe("Chase");
-    expect(row!.recommendedWhy).toContain('CEO has been idle on "Buy domain"');
-    expect(row!.recommendedWhy).toContain("a nudge is the smallest move");
+    expect(row!.recommendedWhy).toContain('CEO hasn\'t moved "Buy domain" for');
+    expect(row!.recommendedWhy).toContain("a nudge may restart it and changes nothing else");
 
     await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Chase" });
     // Only the chase matters here: 25 idle hours also bring R29's "nothing startable" wake and its stall alert.

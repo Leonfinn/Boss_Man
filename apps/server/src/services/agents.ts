@@ -472,7 +472,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           question: [`The CEO wants to hire ${p.name} as ${job}.`, labelConfig(config), p.skills?.length ? `Skills: ${p.skills.join(", ")}.` : null, p.reason ? `Why: ${p.reason}` : null, instructions ? `Their instructions:\n${instructions.slice(0, 3000)}` : null, "If you want different values, choose Don't hire and ask the CEO to propose it again; you can also change them on the Agents page after hiring."].filter(Boolean).join("\n\n"),
           options: [HIRE, DONT_HIRE],
           recommendedOption: p.reason?.trim() ? HIRE : NO_RECOMMENDATION,
-          ...(p.reason?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${p.reason}`) } : {}),
+          ...(p.reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
           context: { type: "hire", proposal: { ...p, ...config, model: config.model, fundingSourceId: config.fundingSourceId, harness: config.harness, provider: config.provider, instructions }, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
@@ -541,7 +541,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           question: [`The CEO wants to change ${a.name}'s model setup.`, `Current: ${labelConfig(before)}`, `Proposed: ${labelConfig(config)}`, `Thinking stays at ${a.thinking || "default"}.`, p.reason ? `Why: ${p.reason}` : null, when].filter(Boolean).join("\n\n"),
           options: [MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT],
           recommendedOption: p.reason?.trim() ? MODEL_APPROVE : NO_RECOMMENDATION,
-          ...(p.reason?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${p.reason}`) } : {}),
+          ...(p.reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
           context: { type: "model_change", agentId, before, proposed: config, derivedSource: !p.fundingSourceId || p.fundingSourceId !== config.fundingSourceId, runningRunId: running?.id ?? null, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
@@ -583,7 +583,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
             question: [`The CEO wants to change ${a.name}'s instructions.`, reason ? `Why: ${reason}` : null, `New instructions:\n${instructions.slice(0, 3000)}`].filter(Boolean).join("\n\n"),
             options: [APPLY, KEEP],
             recommendedOption: reason?.trim() ? APPLY : NO_RECOMMENDATION,
-            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${reason}`) } : {}),
+            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
             context: { type: "instructions", agentId, instructions, byAgentId: ceoId },
           })
           .returning({ id: decisions.id });
@@ -616,7 +616,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
             question: [rules ? "The CEO wants to change the company's standing rules." : "The CEO wants to clear the company's standing rules.", reason ? `Why: ${reason}` : null].filter(Boolean).join("\n\n"),
             options: [APPLY, KEEP],
             recommendedOption: reason?.trim() ? APPLY : NO_RECOMMENDATION,
-            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${reason}`) } : {}),
+            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
             context: { type: "standing_rules", text: rules, byAgentId: ceoId },
           })
           .returning({ id: decisions.id });
@@ -674,7 +674,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
             question: [`The CEO wants to rename ${a.name} to ${name}.`, reason ? `Why: ${reason}` : null, `Only the display name changes: their id, tickets, runs, notes and history stay with them.`].filter(Boolean).join("\n\n"),
             options: [APPLY, KEEP],
             recommendedOption: reason?.trim() ? APPLY : NO_RECOMMENDATION,
-            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${reason}`) } : {}),
+            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
             context: { type: "rename", agentId, newName: name, before: a.name, byAgentId: ceoId },
           })
           .returning({ id: decisions.id });
@@ -810,7 +810,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           options: [TEAM_HIRE, TEAM_NOT_NOW],
           recommendedOption: hires.some((h) => h.reason?.trim()) ? TEAM_HIRE : NO_RECOMMENDATION,
           ...(hires.some((h) => h.reason?.trim())
-            ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${hires.map((h) => h.reason?.trim()).filter(Boolean).join("; ")}`) }
+            ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") }
             : {}),
           context: { type: "team_plan", projectId: project?.id ?? null, covered: plan.covered, costLine: cost, hires, byAgentId: ceoId },
         })

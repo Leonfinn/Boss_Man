@@ -6,7 +6,7 @@
 // and closes itself when the feature is settled elsewhere (someone ticks it on, or marks it keep-off by
 // hand), so a later choice never leaves a stale card behind (DR-016, BOS-470).
 import { and, eq, inArray, ne } from "drizzle-orm";
-import { portalVerdict } from "@boss-man/shared";
+import { portalVerdict, shortWhyTitle } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, featureAreas, featureDrivers, features } from "../db/schema.js";
 
@@ -99,8 +99,8 @@ export async function raiseHeldPortalCards(db: Db, at: Date): Promise<{ raised: 
           options: PORTAL_OPTIONS,
           recommendedOption: f.hasPublicSummary ? PORTAL_PUBLISH : PORTAL_KEEP_OFF,
           recommendedWhy: f.hasPublicSummary
-            ? `"${f.title}" has a public summary written, so publishing shows it on the portal`
-            : `"${f.title}" has no public summary yet, so keeping it off hides nothing visitors could read`,
+            ? `"${shortWhyTitle(f.title)}" has a public summary written, so publishing shows it on the portal`
+            : `"${shortWhyTitle(f.title)}" has no public summary yet, so visitors would have nothing to read`,
           tier: "owner" as const,
           dedupeKey: featurePortalKey(f.id),
           createdAt: at,

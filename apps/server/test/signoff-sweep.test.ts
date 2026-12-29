@@ -128,12 +128,26 @@ describe("the files count on a sign-off card (BOS-1236)", () => {
     expect(await filesOf()).toBe(7);
     const whyOf = async (cardId: string) => (await c.db.select().from(decisions).where(eq(decisions.id, cardId)))[0]!.recommendedWhy;
     // BOS-3855: the Why line is built from this ticket's own reviews and last quick check.
-    expect(await whyOf(id)).toBe("1 review passed (code) and no quick check is recorded");
+    expect(await whyOf(id)).toBe("1 review passed (code), and the work is checked before it merges");
     await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: ticket.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: "d".repeat(40), tree: "3".repeat(40), state: "passed", exitCode: 0, endedAt: new Date() });
     const id2 = await raiseSignoffCard(c.db, ticket, { reviewer: "Sam", reviewerAgentId: c.senior.id, head: "b".repeat(40) });
     expect(await whyOf(id2)).toBe("1 review passed (code) and the quick check passed");
     const listed = ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string; context: { files?: number | null } }>).find((d) => d.id === id2)!;
     expect(listed.context.files).toBeNull();
+  });
+
+  it("builds the Why line from the reviews and check it has: overruled, failed, none and a project with no repo (BOS-3855)", async () => {
+    const { signoffWhy } = await import("../src/services/signoff.js");
+    const reviews = [
+      { name: "A", kind: "code", verdict: "passed" as const },
+      { name: "B", kind: "security", verdict: "overruled" as const },
+    ];
+    expect(signoffWhy({ reviews, quickCheck: null })).toBe("1 review passed (code) and 1 was overruled (security), and the work is checked before it merges");
+    expect(signoffWhy({ reviews, quickCheck: { result: "failed", sha: "a", at: "2026-01-01T00:00:00Z" } })).toBe(
+      "1 review passed (code) and 1 was overruled (security). The last quick check failed, but the work is checked again before it merges",
+    );
+    expect(signoffWhy({ reviews: [], quickCheck: null })).toBe("the reviewer approved it, and the work is checked before it merges");
+    expect(signoffWhy({ reviews: [{ name: "A", kind: "code", verdict: "passed" }], quickCheck: null }, { noRepo: true })).toBe("1 review passed (code)");
   });
 });
 

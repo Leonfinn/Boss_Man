@@ -472,7 +472,7 @@ describe("merge cards clean themselves up (BOS-149)", () => {
     await raiseMergeStuck(c.db, { id: t.id, title: "Merge me", companyId: c.company.id }, "the merge check timed out after 10 min");
     expect(await mergeCards()).toHaveLength(1);
     const first = (await mergeCards())[0]!;
-    expect(first.recommendedWhy).toBe("the safe choice. This changes nothing and work carries on.");
+    expect(first.recommendedWhy).toBe("the safe choice. The work isn't sent back or changed; if the check passes this time, it merges");
 
     await raiseMergeStuck(c.db, { id: t.id, title: "Merge me", companyId: c.company.id }, "approved but the merge didn't finish");
     expect(await mergeCards()).toHaveLength(1);

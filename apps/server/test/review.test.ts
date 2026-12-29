@@ -749,7 +749,7 @@ describe("server-owned check queue (BOS-316)", () => {
       expect(c.sent.filter((x) => x.type === "workspace.verify")).toHaveLength(1 + INFRA_RETRY_ATTEMPTS);
       expect(d).toMatchObject({ tier: "ceo", options: ["Run the check again", "Send it back to the agent", "Merge without the check"] });
       expect(d!.question).toContain("`pnpm test` couldn't finish (it was killed)");
-      expect(d!.recommendedWhy).toBe("the safe choice. This changes nothing and work carries on.");
+      expect(d!.recommendedWhy).toBe("the safe choice. The work isn't sent back or changed; if the check passes this time, it merges");
       // BOS-1873: on the CEO's rung of the alert ladder, so the owner's queue doesn't show it for the first hour; the CEO's wake names it.
       expect((d!.context as { ladder?: unknown }).ladder).toMatchObject({ rung: "ceo", minutes: 60, ticketId: c.ticket.id });
       expect((await c.decisions.queue({ companyId: c.company.id })).map((x) => x.id)).not.toContain(d!.id);

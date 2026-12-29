@@ -49,7 +49,7 @@ describe("the CEO builds the team (R62)", () => {
     expect(await c.db.select().from(agents).where(eq(agents.name, "Sam"))).toEqual([]);
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     expect(d).toMatchObject({ tier: "owner", options: ["Hire", "Don't hire"], recommendedOption: "Hire", raisedByAgentId: c.ceo.id });
-    expect(d!.recommendedWhy).toBe("the CEO asked for this: Someone should keep an eye on the checkout tickets.");
+    expect(d!.recommendedWhy).toBe("the CEO asked for this; their reason is above");
     expect(d!.question).toContain("The CEO wants to hire Sam as Scrum Master.");
     expect(d!.question).toContain("Why: Someone should keep an eye");
 
@@ -312,7 +312,7 @@ describe("the CEO builds the team (R62)", () => {
     expect(textOf(await client.callTool({ name: "propose_model_change", arguments: change }))).toMatch(/waiting for the owner/);
     const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
     expect(d).toMatchObject({ options: ["Approve", "Edit", "Reject"], recommendedOption: "Approve" });
-    expect(d!.recommendedWhy).toBe("the CEO asked for this: Cheaper for routine work.");
+    expect(d!.recommendedWhy).toBe("the CEO asked for this; their reason is above");
     // Nothing changes until the owner answers. The Engineer starts on the blank (Default) model, paid from the only
     // Claude plan, so the card shows that as its current setup and the proposal only takes effect on the owner's say-so.
     expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: c.funding.id });

@@ -19,14 +19,24 @@ import { systemMoveTicket } from "./ticket-transition.js";
 import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
 
 /** BOS-3855: the sign-off Why line, built from the ticket's own reviews and last quick check. */
-export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">): string {
-  const passed = f.reviews.filter((r) => r.verdict === "passed" || r.verdict === "overruled");
-  const kinds = [...new Set(passed.map((r) => r.kind))];
-  const reviews = passed.length
-    ? `${passed.length} review${passed.length === 1 ? "" : "s"} passed${kinds.length ? ` (${kinds.join(", ")})` : ""}`
-    : "the reviews passed";
-  const check = f.quickCheck ? `the quick check ${f.quickCheck.result}` : "no quick check is recorded";
-  return `${reviews} and ${check}`;
+export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">, opts?: { noRepo?: boolean }): string {
+  const passed = f.reviews.filter((r) => r.verdict === "passed");
+  const overruled = f.reviews.filter((r) => r.verdict === "overruled");
+  const kindsOf = (rows: typeof passed) => [...new Set(rows.map((r) => r.kind))];
+  const phrases: string[] = [];
+  if (passed.length) {
+    const kinds = kindsOf(passed);
+    phrases.push(`${passed.length} review${passed.length === 1 ? "" : "s"} passed${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
+  }
+  if (overruled.length) {
+    const kinds = kindsOf(overruled);
+    phrases.push(`${overruled.length} ${overruled.length === 1 ? "was" : "were"} overruled${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
+  }
+  const reviews = phrases.length ? phrases.join(" and ") : "the reviewer approved it";
+  if (opts?.noRepo) return reviews;
+  if (f.quickCheck?.result === "passed") return `${reviews} and the quick check passed`;
+  if (f.quickCheck?.result === "failed") return `${reviews}. The last quick check failed, but the work is checked again before it merges`;
+  return `${reviews}, and the work is checked before it merges`;
 }
 
 type Ticket = typeof tickets.$inferSelect;
@@ -196,12 +206,13 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
   // default "Merge ..." question and "Approve and merge" option become "Approve this work? ..." and "Approve". Every
   // caller that raises the card by default path (a reviewer's approval under the owner-signoff policy, a lost card the
   // sweep raises again) follows suit; one that passes its own question/options keeps them.
-  const words = o.question && o.options ? null : await noRepoSignoff(db, t);
+  const repo = await noRepoSignoff(db, t);
+  const words = o.question && o.options ? null : repo;
   const options = o.options ?? words?.options ?? [APPROVE_MERGE, "Send it back"];
   const question = o.question ?? (words && words.noRepo
     ? `${words.question(t.title)} ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`
     : `Merge "${t.title}"? ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`);
-  const why = signoffWhy(await signoffFacts(db, t.id, o.files ?? null));
+  const why = signoffWhy(await signoffFacts(db, t.id, o.files ?? null), { noRepo: repo.noRepo });
   const id = await db.transaction(async (txn) => {
     const tx = txn as unknown as Db;
     await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() }, deferred);
