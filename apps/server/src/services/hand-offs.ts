@@ -313,7 +313,7 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
     ];
     const notDup = f.notDuplicateReason?.trim() ? [`**Not a duplicate (said when created):** ${f.notDuplicateReason.trim()}`, ""] : [];
     const body = [`**Why:** ${f.why}`, "", ...notDup, ...suggestion, ...needs, ...carried, `Handed on by ${ref} ("${t.title}") when it closed: [${ref}](#/tickets/${t.id}).`, ...footer].join("\n");
-    const made = await work.createTicket(t.projectId, { title: f.title, body, risk: t.risk ?? "medium", state: ready ? "ready" : "backlog", overLimit: opts.isManager, ...(ready ? { assigneeAgentId: assigneeIds[i]! } : {}), ...(isTaskSize(f.size) ? { size: f.size } : {}), featureId: joins?.id ?? null, createdByAgentId: byAgentId, ...(carry.length ? { acceptanceCriteria: carry } : {}) });
+    const made = await work.createTicket(t.projectId, { title: f.title, body, risk: t.risk ?? "medium", state: ready ? "ready" : "backlog", overLimit: opts.isManager, ...(ready ? { assigneeAgentId: assigneeIds[i]! } : {}), ...(isTaskSize(f.size) ? { size: f.size } : {}), featureId: joins?.id ?? null, createdByAgentId: byAgentId, createdBySystem: true, ...(carry.length ? { acceptanceCriteria: carry } : {}) });
     const [numbered] = await db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, made.id));
     const newRef = ticketRef(prefix, numbered?.number) ?? `"${made.title}"`;
     const [who] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, assigneeIds[i]!));

@@ -53,7 +53,7 @@ export function starterJobsService(db: Db, deps: StarterJobsDeps) {
     try {
       const slug = await logPage(companyId, job);
       const body = job.body.replace("{log}", slug ? `the wiki page [[${slug}]]` : "the log");
-      const t = await deps.work.createTicket(projectId, { title: job.title, body, noCode: true, risk: "low", state: "backlog" });
+      const t = await deps.work.createTicket(projectId, { title: job.title, body, noCode: true, risk: "low", state: "backlog", createdBySystem: true });
       // Assigned directly rather than at creation: an assignment in Backlog would wake the assignee for nothing. The
       // schedule's first reopening wakes them.
       await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, t.id));

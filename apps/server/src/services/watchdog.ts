@@ -19,6 +19,7 @@ import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
+import { mergeContext } from "./decision-context.js";
 import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
 import type { AddonFacts } from "./addons.js";
@@ -140,6 +141,27 @@ const SUGGEST: Record<WatchdogRule, string> = {
   check_line_backed_up: "nothing to do on the ticket: tell the CEO the check line is backed up, once",
   owner_decision_waiting: "nothing: Boss Man reminds the owner",
 };
+
+/** BOS-5038: most fixed steps Boss Man takes in one pass with nobody picked as Scrum Master, so a first pass over old flags floods no one. */
+const MAX_UNPICKED_STEPS = 10;
+/** Most tickets listed on one rule's card; the rest are counted. */
+const RULE_CARD_LINES = 30;
+
+/** BOS-5038: how a rule's card for the CEO says what is wrong ("3 tickets ...") and what to do, in ordinary actions, not the Scrum Master's tool. */
+const RULE_CARD: Partial<Record<WatchdogRule, { what: string | ((n: number) => string); todo: string }>> = {
+  unassigned: { what: (n) => `${n === 1 ? "has" : "have"} nobody assigned`, todo: "Give each one to the agent whose job it is, or move it to Backlog if it should wait." },
+  run_ended_unmoved: { what: (n) => `did not move on when ${n === 1 ? "its" : "their"} last run ended`, todo: "Nudge the agent it is assigned to, asking them to carry on or say what it waits on, or give it to someone else." },
+  review_loop: { what: (n) => `${n === 1 ? "keeps" : "keep"} going back and forth between review and changes`, todo: "Read the last reviews and settle each one: say on the ticket what is enough to pass, split the work, or change who does it. Answering this card counts as taking them up, so only new send-backs bring them back." },
+  stale_review: { what: (n) => `${n === 1 ? "is" : "are"} in review with nobody Boss Man could chase`, todo: "Ask an agent who can review it, or move it on if its review is finished." },
+  check_line_backed_up: { what: (n) => `${n === 1 ? "has" : "have"} waited a long time for a quick check`, todo: "Nothing needs doing on the tickets: look at what holds the check line up (Settings → Server and runner)." },
+};
+
+type RuleCard = { rule: WatchdogRule; flagIds: string[]; ticketIds: string[] };
+/** The rule and tickets of a watchdog card (BOS-5038), or null for any other card. */
+function ruleCardOf(context: unknown): RuleCard | null {
+  const r = (context as { ruleCard?: Partial<RuleCard> } | null)?.ruleCard;
+  return r?.rule && Array.isArray(r.flagIds) ? { rule: r.rule, flagIds: r.flagIds, ticketIds: Array.isArray(r.ticketIds) ? r.ticketIds : [] } : null;
+}
 
 /** What the assignee is told when Boss Man wakes or nudges them itself (BOS-3448). */
 function fixedStepNote(rule: WatchdogRule, d: Trip["detail"]) {
@@ -354,8 +376,15 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
    * undone action still counts.
    */
   async function withinCap(companyId: string, group: "runs" | "nudges", s: WatchdogSettings, detail = "") {
-    const kinds = group === "runs" ? ["sweep_wake"] : [...WATCHDOG_NUDGE_KINDS];
     const max = group === "runs" ? s.maxSmRunsPerHour : s.maxNudgesPerHour;
+    if ((await usedThisHour(companyId, group)) < max) return true;
+    await trip(companyId, group === "runs" ? `it would have woken the Scrum Master more than ${max} times in an hour${detail ? ` (${detail})` : ""}` : `the Scrum Master would have taken more than ${max} actions that reach someone in an hour`);
+    return false;
+  }
+
+  /** How many actions of this group reached someone in the rolling hour. */
+  async function usedThisHour(companyId: string, group: "runs" | "nudges"): Promise<number> {
+    const kinds = group === "runs" ? ["sweep_wake"] : [...WATCHDOG_NUDGE_KINDS];
     // Only the counts that mean "reached someone" spend the cap: alert hops, trips, upserts and summaries
     // sit in the same log and never did. Record-only entries (BOS-166) reached nobody either, so the test
     // for a recorded row and the named list both keep a rehearsal from tripping the watchdog.
@@ -375,9 +404,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           sql`(${watchdogActions.after}->'wakeIds' is null or jsonb_array_length(${watchdogActions.after}->'wakeIds') = 0 or exists (select 1 from jsonb_array_elements_text(${watchdogActions.after}->'wakeIds') as elem(wake_id) join wakes dw on dw.id = elem.wake_id::uuid where dw.status <> 'dropped' or dw.status_reason = 'undone by the watchdog'))`,
         ),
       );
-    if ((row?.n ?? 0) < max) return true;
-    await trip(companyId, group === "runs" ? `it would have woken the Scrum Master more than ${max} times in an hour${detail ? ` (${detail})` : ""}` : `the Scrum Master would have taken more than ${max} actions that reach someone in an hour`);
-    return false;
+    return row?.n ?? 0;
   }
 
   /**
@@ -470,6 +497,12 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .from(decisions)
       .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), sql`${decisions.context}->>'type' = 'review_loop'`, isNotNull(decisions.answeredAt))))
       settle((d.context as { ticketId?: string }).ticketId ?? null, d.answeredAt);
+    // BOS-5038: the same for the CEO's answer on the watchdog's own card about review loops, for each ticket it lists.
+    for (const d of await db
+      .select({ context: decisions.context, answeredAt: decisions.answeredAt })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), sql`${decisions.context}->'ruleCard'->>'rule' = 'review_loop'`, isNotNull(decisions.answeredAt))))
+      for (const id of ruleCardOf(d.context)?.ticketIds ?? []) settle(id, d.answeredAt);
     const bounces = new Map<string, number>();
     for (const r of await db
       .select({ ticketId: ticketReviews.ticketId, createdAt: ticketReviews.createdAt })
@@ -710,10 +743,10 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     return moved;
   }
 
-  function flagLine(f: typeof watchdogFlags.$inferSelect, info: { ref: string; title: string; state: string } | undefined, names: Map<string, string>, assigneeId: string | null) {
+  /** What is known about one flag, in plain words, for the Scrum Master's list and the CEO's card. */
+  function flagFacts(f: typeof watchdogFlags.$inferSelect, names: Map<string, string>, assigneeId: string | null) {
     const d = f.detail as Trip["detail"];
-    const suggest = SUGGEST[f.rule as WatchdogRule];
-    const facts = [
+    return [
       d.idleMs !== undefined && f.rule !== "unassigned" && f.rule !== "review_loop" ? `${ago(d.idleMs)}` : null,
       d.runOutcome ? `run ended with "${d.runOutcome.slice(0, 80)}"` : null,
       d.bounces ? `sent back ${d.bounces} times` : null,
@@ -721,8 +754,117 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       d.holds ? `holds up ${d.holds} other ticket${d.holds === 1 ? "" : "s"}` : null,
       assigneeId ? `assigned to ${names.get(assigneeId) ?? "an agent"}` : "unassigned",
       f.snoozeCount ? `snoozed ${f.snoozeCount} time${f.snoozeCount === 1 ? "" : "s"} already` : null,
-    ].filter(Boolean);
-    return `- ${info?.ref ?? f.ticketId} "${title(info?.title ?? "a ticket")}" (${info?.state ?? "?"}), flag ${f.id}: ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}; ${facts.join(", ")}. Suggested: ${suggest}.`;
+    ].filter(Boolean).join(", ");
+  }
+
+  function flagLine(f: typeof watchdogFlags.$inferSelect, info: { ref: string; title: string; state: string } | undefined, names: Map<string, string>, assigneeId: string | null) {
+    return `- ${info?.ref ?? f.ticketId} "${title(info?.title ?? "a ticket")}" (${info?.state ?? "?"}), flag ${f.id}: ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}; ${flagFacts(f, names, assigneeId)}. Suggested: ${SUGGEST[f.rule as WatchdogRule]}.`;
+  }
+
+  // ---------- Nobody picked as Scrum Master (BOS-5038) ----------
+
+  /** The card for one rule: what is wrong first (the Decisions page shows that line alone), what to do, then the tickets. */
+  function ruleCardText(rule: WatchdogRule, flags: Array<typeof watchdogFlags.$inferSelect>, snap: Awaited<ReturnType<typeof snapshot>>, names: Map<string, string>) {
+    const words = RULE_CARD[rule] ?? { what: `need${flags.length === 1 ? "s" : ""} a look (${WATCHDOG_RULE_LABEL[rule]})`, todo: "Nudge the agent it is assigned to, or assign it to someone who can take it on." };
+    const lines = flags.slice(0, RULE_CARD_LINES).map((f) => {
+      const info = snap.titles.get(f.ticketId);
+      return `- ${info?.ref ?? f.ticketId} "${title(info?.title ?? "a ticket")}" (${info?.state ?? "?"}): ${flagFacts(f, names, info?.assigneeAgentId ?? null)}`;
+    });
+    const more = flags.length - lines.length;
+    return [
+      `${flags.length} ticket${flags.length === 1 ? "" : "s"} ${typeof words.what === "string" ? words.what : words.what(flags.length)}.`,
+      `${words.todo} A ticket leaves this card by itself once it moves on, and the card closes when none is left.`,
+      untrusted("board: the stuck tickets", lines.join("\n")),
+      ...(more > 0 ? [`${more} more ${more === 1 ? "is" : "are"} not listed here; they come into view as these are dealt with.`] : []),
+    ].join("\n");
+  }
+
+  const ruleCardContext = (rule: WatchdogRule, flags: Array<typeof watchdogFlags.$inferSelect>, question: string, t: Date) => ({
+    items: [{ question, at: t.toISOString() }],
+    ruleCard: { rule, flagIds: flags.map((f) => f.id), ticketIds: flags.map((f) => f.ticketId) },
+  });
+
+  /** The company's open cards of this kind, by rule, with the flags on each that are still open (oldest first). */
+  async function openRuleCards(companyId: string) {
+    const out = new Map<string, { id: string; listed: number; flags: Array<typeof watchdogFlags.$inferSelect> }>();
+    const cards = await db.select({ id: decisions.id, context: decisions.context }).from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context} ? 'ruleCard'`));
+    for (const card of cards) {
+      const on = ruleCardOf(card.context);
+      if (!on) continue;
+      const flags = on.flagIds.length ? await db.select().from(watchdogFlags).where(and(eq(watchdogFlags.companyId, companyId), inArray(watchdogFlags.id, on.flagIds), eq(watchdogFlags.status, "open"))).orderBy(watchdogFlags.openedAt) : [];
+      out.set(on.rule, { id: card.id, listed: on.flagIds.length, flags });
+    }
+    return out;
+  }
+
+  /** Rewrites an open card's list in place. It wakes nobody: whoever holds the card already has it. False when it was closed meanwhile. */
+  async function rewriteRuleCard(id: string, rule: WatchdogRule, flags: Array<typeof watchdogFlags.$inferSelect>, snap: Awaited<ReturnType<typeof snapshot>>, names: Map<string, string>, t: Date) {
+    const question = ruleCardText(rule, flags, snap, names);
+    const done = await db.update(decisions).set({ question, context: mergeContext(ruleCardContext(rule, flags, question, t)) }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id });
+    return done.length > 0;
+  }
+
+  /** Takes tickets that have moved on off the open cards. A card with none left is closed by its own condition (watchdogFlagsClosed). */
+  async function refreshRuleCards(companyId: string, snap: Awaited<ReturnType<typeof snapshot>>, t: Date) {
+    for (const [rule, card] of await openRuleCards(companyId)) {
+      if (!card.flags.length || card.flags.length === card.listed) continue;
+      await rewriteRuleCard(card.id, rule as WatchdogRule, card.flags, snap, await agentNames(companyId), t);
+    }
+  }
+
+  /**
+   * With nobody picked as Scrum Master, what Boss Man can't settle itself goes on one card per rule for the CEO, never one
+   * per ticket. An open card takes the new tickets in; a card answered under an hour ago leaves them due for a later pass.
+   */
+  async function ruleCards(c: typeof companies.$inferSelect, wanted: Array<typeof watchdogFlags.$inferSelect>, snap: Awaited<ReturnType<typeof snapshot>>, s: WatchdogSettings, t: Date, names: Map<string, string>) {
+    const byRule = new Map<WatchdogRule, Array<typeof watchdogFlags.$inferSelect>>();
+    for (const f of wanted) byRule.set(f.rule as WatchdogRule, [...(byRule.get(f.rule as WatchdogRule) ?? []), f]);
+    const moved = await movedSince(snap, wanted);
+    const open = s.recordOnly ? new Map() : await openRuleCards(c.id);
+    let listed = 0;
+    for (const [rule, flags] of byRule) {
+      const n = `${flags.length} ticket${flags.length === 1 ? "" : "s"}`;
+      const reason = `${n}: ${WATCHDOG_RULE_LABEL[rule]}`;
+      if (s.recordOnly) {
+        await recordMove({ companyId: c.id, kind: "record_rule_card", reason, after: { flagIds: flags.map((f) => f.id) }, summary: `Record only: would have listed ${n} on a card for the CEO (${WATCHDOG_RULE_LABEL[rule]}). Nothing was sent.` });
+      } else {
+        const card = open.get(rule) as { id: string; flags: Array<typeof watchdogFlags.$inferSelect> } | undefined;
+        const already = new Set(card?.flags.map((f) => f.id));
+        const fresh = flags.filter((f) => !already.has(f.id));
+        let cardId: string | null = null;
+        if (card) {
+          if (!fresh.length) cardId = card.id;
+          else {
+            const all = [...card.flags, ...fresh].sort((a, b) => a.openedAt.getTime() - b.openedAt.getTime());
+            if (await rewriteRuleCard(card.id, rule, all, snap, names, t)) cardId = card.id;
+          }
+        } else if (deps.alertCeo) {
+          const question = ruleCardText(rule, flags, snap, names);
+          const raised = (await deps.alertCeo({
+            companyId: c.id,
+            kind: "watchdog_rule",
+            from: "ceo",
+            why: "nobody is picked as Scrum Master, and this needs a choice",
+            question,
+            about: [],
+            dedupeKey: `watchdog-rule:${c.id}:${rule}`,
+            context: ruleCardContext(rule, flags, question, t),
+          })) as { id: string } | null;
+          cardId = raised?.id ?? null;
+        }
+        // No card this time: the flags stay due, so a later pass asks again.
+        if (!cardId) continue;
+        if (!card || fresh.length) await log({ companyId: c.id, kind: "rule_card", targetAgentId: (await ceo(c.id))?.id ?? null, reason, after: { decisionId: cardId, flagIds: flags.map((f) => f.id) }, undoable: false, summary: `Boss Man ${card ? "added to" : "raised"} one card for the CEO: ${reason}` });
+      }
+      for (const f of flags) await pushBack(f, s, t, moved);
+      listed += flags.length;
+    }
+    return listed;
+  }
+
+  async function agentNames(companyId: string) {
+    const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(eq(agents.companyId, companyId));
+    return new Map(team.map((a) => [a.id, a.name]));
   }
 
   /**
@@ -1133,6 +1275,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     await db.update(companies).set({ watchdogLastSweepAt: t }).where(eq(companies.id, c.id));
     await quotaHeldAlerts(c, s, t);
     await spareCapacity(c, s, t);
+    await refreshRuleCards(c.id, snap, t);
 
     // An escalated flag the CEO hasn't cleared within its limit starts over: the Scrum Master gets it again, with fresh snoozes.
     const escalated = await db.select().from(watchdogFlags).where(and(eq(watchdogFlags.companyId, c.id), eq(watchdogFlags.status, "open"), isNotNull(watchdogFlags.escalatedAt)));
@@ -1155,8 +1298,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       )
       .orderBy(watchdogFlags.openedAt);
     if (!due.length) return { flagged: 0 };
-    const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(eq(agents.companyId, c.id));
-    const names = new Map(team.map((a) => [a.id, a.name]));
+    const names = await agentNames(c.id);
     const later = (f: typeof watchdogFlags.$inferSelect) => new Date(t.getTime() + ruleLimitMs(f.rule as WatchdogRule, s));
 
     // Rule 2: the owner is reminded once, by Boss Man; after that the daily summary carries it.
@@ -1245,24 +1387,32 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const open = due.filter((x) => x.rule !== "owner_decision_waiting" && x.snoozeCount < 2);
     if (!open.length) return { flagged: 0 };
     const sm = await scrumMaster(c.id);
-    // Nobody picked (or paused): the flags stay open (the health indicator shows them), nothing is spent, and Boss Man
-    // takes no fixed step either, so a watchdog with no Scrum Master still reaches nobody.
-    if (!sm || sm.paused) return { flagged: 0 };
+    // A paused Scrum Master was picked and then stopped on purpose: the flags stay open (the health indicator shows them)
+    // and nobody is reached until they are back.
+    if (sm?.paused) return { flagged: 0 };
+    // BOS-5038: with nobody picked, Boss Man takes the fixed steps itself, oldest first, at most 10 a pass and never past
+    // the hourly limit (which would pause the watchdog and page the owner over old flags). The rest stay due for later passes.
+    let stepsLeft = sm ? Infinity : s.recordOnly ? MAX_UNPICKED_STEPS : Math.min(MAX_UNPICKED_STEPS, Math.max(0, s.maxNudgesPerHour - (await usedThisHour(c.id, "nudges"))));
     // BOS-3448: a rule with one fixed step gets it from Boss Man the first time its flag comes due; only what
-    // that can't settle (no step possible, or still stuck at the next due time) is handed to the Scrum Master.
+    // that can't settle (no step possible, or still stuck at the next due time) is handed to the Scrum Master,
+    // or, with nobody picked, put on that rule's card for the CEO.
     const fixed = (f: typeof watchdogFlags.$inferSelect) => s.fixedSteps && !!FIXED_STEP[f.rule as WatchdogRule];
     const stepped = await steppedFlags(c.id, open.filter(fixed), s.recordOnly);
     const fresh = open.filter((f) => fixed(f) && !stepped.has(f.id));
     const handOff = new Set<string>();
     const done: Array<typeof watchdogFlags.$inferSelect> = [];
     for (const f of fresh.filter((x) => x.rule !== "check_line_backed_up")) {
+      if (stepsLeft <= 0) break;
       const r = await takeFixedStep(c, f, snap, s, names);
       if (r === "tripped") return { flagged: 0 };
       if (r === "hand_off") handOff.add(f.id);
-      else done.push(f);
+      else {
+        done.push(f);
+        stepsLeft--;
+      }
     }
     const backedUp = fresh.filter((x) => x.rule === "check_line_backed_up");
-    if (backedUp.length) {
+    if (backedUp.length && stepsLeft > 0) {
       const r = await tellCeoCheckLine(c, backedUp, snap, s);
       if (r === "tripped") return { flagged: 0 };
       if (r === "hand_off") for (const f of backedUp) handOff.add(f.id);
@@ -1276,6 +1426,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // on the board, the health chip and the daily summary; a flag that clears and opens again gets its step again.
     for (const f of open.filter((x) => fixed(x) && stepped.has(x.id))) await db.update(watchdogFlags).set({ dueAt: new Date(t.getTime() + ruleLimitMs(f.rule as WatchdogRule, s)) }).where(eq(watchdogFlags.id, f.id));
     const wanted = open.filter((f) => !fixed(f) || handOff.has(f.id));
+    if (!sm) return { flagged: wanted.length ? await ruleCards(c, wanted, snap, s, t, names) : 0 };
     const lineOf = (f: typeof watchdogFlags.$inferSelect) => {
       const info = snap.titles.get(f.ticketId);
       return flagLine(f, info, names, info?.assigneeAgentId ?? null);
@@ -1553,6 +1704,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     if (issue.escalatedAt) return "ceo";
     return "scrum_master";
   };
+  /** BOS-5038: with nobody picked as Scrum Master, Boss Man has the fixed steps and the CEO has the rest. */
+  const unpickedHolder = (rule: string, s: WatchdogSettings, onCard: boolean): "boss_man" | "ceo" => (!onCard && s.fixedSteps && FIXED_STEP[rule as WatchdogRule] ? "boss_man" : "ceo");
 
 
   type DoneItem = { label: string; reason: string; at: string };
@@ -1564,7 +1717,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     ticketTitle: string;
     warning: string;
     rule: string | null;
-    holder: "scrum_master" | "ceo" | "owner";
+    holder: "boss_man" | "scrum_master" | "ceo" | "owner";
     since: string;
     done: DoneItem[];
     nextAt: string | null;
@@ -1593,19 +1746,24 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const extraTickets = ticketIds.length ? await db.select().from(tickets).where(and(inArray(tickets.id, ticketIds), eq(tickets.companyId, companyId))) : [];
     const byId = new Map(extraTickets.map((x) => [x.id, x]));
     const actions = ticketIds.length ? await db.select().from(watchdogActions).where(and(eq(watchdogActions.companyId, companyId), inArray(watchdogActions.ticketId, ticketIds))).orderBy(desc(watchdogActions.createdAt)) : [];
+    const picked = !!(await scrumMaster(companyId));
+    const onCard = new Set([...(await openRuleCards(companyId)).values()].flatMap((card) => card.flags.map((f) => f.id)));
+    // A card's log line names no single ticket, so it is found by the flags it lists.
+    const cardActions = onCard.size ? await db.select().from(watchdogActions).where(and(eq(watchdogActions.companyId, companyId), eq(watchdogActions.kind, "rule_card"))).orderBy(desc(watchdogActions.createdAt)).limit(50) : [];
 
     const issues: OpenIssue[] = flags.map(({ f, ticket, assignee }) => {
-      const holder = holderOf({ rule: f.rule, escalatedAt: f.escalatedAt });
+      const usual = holderOf({ rule: f.rule, escalatedAt: f.escalatedAt });
+      const holder = usual === "scrum_master" && (onCard.has(f.id) || !picked) ? unpickedHolder(f.rule, s, onCard.has(f.id)) : usual;
       const since = f.lastFlaggedAt ?? f.openedAt;
-      const done = actions
-        .filter((a) => a.flagId === f.id && a.kind !== "sweep_wake")
+      const done = [...cardActions.filter((a) => onCard.has(f.id) && ((a.after as { flagIds?: string[] } | null)?.flagIds ?? []).includes(f.id)), ...actions.filter((a) => a.flagId === f.id && a.kind !== "sweep_wake")]
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .slice(0, 3)
         .map((a) => ({ label: (WATCHDOG_ACTION_LABEL as Record<string, string>)[a.kind] ?? "Acted", reason: a.reason, at: a.createdAt.toISOString() }));
       let nextAt: Date | null;
       let nextText: string;
       if (holder === "ceo" && f.escalatedAt) {
         nextAt = new Date(f.escalatedAt.getTime() + ruleLimitMs(f.rule as WatchdogRule, s));
-        nextText = "Comes back to the Scrum Master";
+        nextText = picked ? "Comes back to the Scrum Master" : "Checks again";
       } else if (holder === "owner") {
         nextAt = f.dueAt > t ? f.dueAt : null;
         nextText = f.dueAt > t ? "Reminds you again" : "The daily summary carries it until you answer";
@@ -1618,7 +1776,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       } else {
         nextAt = null;
         // BOS-3448: a fixed-step rule's step is Boss Man's own, not the Scrum Master's.
-        nextText = s.fixedSteps && FIXED_STEP[f.rule as WatchdogRule] ? "Due now: Boss Man takes its step on the next check" : "Due now: the next check hands it to the Scrum Master";
+        nextText = s.fixedSteps && FIXED_STEP[f.rule as WatchdogRule] ? "Due now: Boss Man takes its step on the next check" : picked ? "Due now: the next check hands it to the Scrum Master" : "Due now: the next check puts it on a card for the CEO";
       }
       return {
         id: f.id,
@@ -1985,13 +2143,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           await tx.update(agents).set({ duty: null }).where(and(eq(agents.companyId, companyId), eq(agents.duty, SCRUM_MASTER_DUTY)));
           if (scrumMasterAgentId) await tx.update(agents).set({ duty: SCRUM_MASTER_DUTY }).where(eq(agents.id, scrumMasterAgentId));
         }
-        // Switching it on needs somebody to wake (BOS-762 keeps it on by default, but a company that is on
-        // by default and has not picked a Scrum Master yet reaches nobody; the sweep leaves its flags open).
-        // Only refuse an explicit "on"; a company already on by default may still edit its limits freely.
-        if (rest.enabled === true) {
-          const [sm] = await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.duty, SCRUM_MASTER_DUTY), isNull(agents.retiredAt)));
-          if (!sm) throw new WatchdogError(422, "Pick the Scrum Master before switching the watchdog on.");
-        }
+        // Nobody has to be picked to switch it on (BOS-5038): Boss Man then takes the fixed steps itself.
         await tx
           .update(companies)
           .set({ watchdog: next, ...(next.enabled ? { watchdogTrippedAt: null, watchdogTrippedReason: null } : {}) })

@@ -62,6 +62,9 @@ describe("Synthetic quota", () => {
     const { secret } = (await c.req("POST", "/api/secrets", { name: "Synthetic key", kind: "generic", value: "sk-syn-good" })).json();
     await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "SYNTHETIC_API_KEY" });
     const s = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json();
+    // No run has used it yet: an agent set to pay from it is what ties it to the company (BOS-4715).
+    const hired = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer", agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: s.id });
+    expect(hired.statusCode).toBe(201);
     expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toMatchObject({ used: 1230, limit: 10_000, measure: "weekly" });
   });
 

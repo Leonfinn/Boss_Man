@@ -4,9 +4,11 @@ import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizz
 import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
+import { type StartHold } from "@boss-man/shared";
 import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
 import { usableFundingSources } from "./company-funding.js";
+import { companyGateHolds } from "./start-holds.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -46,12 +48,12 @@ const ENV_PROVIDERS: Record<string, string> = {
 type GrantRow = { secretId: string; envName: string };
 type AccountContext = {
   usable: Awaited<ReturnType<typeof usableFundingSources>>;
-  runner: { state: string | null; stop: string | null } | null;
+  runner: { state: string | null; stop: string | null; chatgpt: typeof runners.$inferSelect["chatgptSignin"]; chatgptSourceId: string | null } | null;
 };
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date }) {
   /**
    * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
@@ -70,11 +72,18 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const source = usable.find((s) => s.id === agent.fundingSourceId);
       if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
       if (source.provider === "google") {
-        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
+        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
         if (r?.state === "signed_in" && !r.stop) return { ok: true };
         if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
         const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
         return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
+      }
+      // BOS-4886: a ChatGPT plan (OpenAI subscription) runs only on the runner's ChatGPT sign-in for this account, never on a granted OpenAI API key.
+      if (source.provider === "openai" && source.kind === "subscription") {
+        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
+        if (r?.chatgptSourceId === source.id && r.chatgpt?.state === "signed_in") return { ok: true };
+        const state = r?.chatgptSourceId === source.id && r.chatgpt?.state === "sign_in_again" ? "needs a new sign-in" : "not signed in";
+        return { ok: false, label: "a ChatGPT sign-in under Settings → Funding", reason: `ChatGPT sign-in needed: ${source.name} ${state === "not signed in" ? "is not signed in" : state} on this company's runner (press Continue with ChatGPT under Settings → Funding)` };
       }
       // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
       // counts for Claude Code even when its token is granted to the company that owns it.
@@ -133,11 +142,11 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
      * nothing paying for them. Both empty means every agent can start.
      */
     async startBlock(companyId: string) {
-      const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+      const [c] = await db.select({ id: companies.id, name: companies.name }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
-      const [[runner], [runnerAgy], grants, usable] = await Promise.all([
+      const [[runner], [runnerSignins], grants, usable] = await Promise.all([
         db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
-        db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
         usableFundingSources(db, companyId),
       ]);
@@ -148,11 +157,11 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // BOS-4794 review: work out the account for each agent, not from the CEO alone, so a working worker isn't
       // told it has no account when only the CEO's sign-in is bad. Paused agents aren't expected to start.
       const active = team.filter((a) => !a.paused);
-      const accountDeps: AccountContext = { usable, runner: runnerAgy ?? null };
+      const accountDeps: AccountContext = { usable, runner: runnerSignins ?? null };
       const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants, accountDeps) })));
       const blocked = accounts.filter(({ account }) => !account.ok);
       const runnerMissing = !runner || !deps.isConnected(runner.id);
-      const someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
+      let someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
       const shown = blocked.find(({ agent }) => agent.id === ceo?.id) ?? blocked[0];
       if (shown) items.push({ id: "claude", label: shown.account.label ?? "an account to run on", reason: shown.account.reason ?? "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
@@ -160,12 +169,29 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         items.push({ id: "funding", label: "what pays for the CEO", reason: `${displayName(ceo)} has no account to run on yet` });
       }
       if (runnerMissing) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
+      // BOS-5074: one shared list of holds, starting with these setup facts and adding the runner's safety gate,
+      // the pauses and an update hold. The old fields stay for older clients and the checklist.
+      const holds: StartHold[] = [];
+      if (shown) holds.push({ code: "account", agentId: shown.agent.id, agentName: displayName(shown.agent), ceoBlocked: shown.agent.id === ceo?.id, workerOnly: shown.agent.id !== ceo?.id, companyName: c.name });
+      if (ceo && !ceo.fundingSourceId) holds.push({ code: "funding", agentId: ceo.id, agentName: displayName(ceo), ceoBlocked: true, companyName: c.name });
+      if (runnerMissing) holds.push({ code: "runner", companyName: c.name });
+      const gate = await companyGateHolds(db, companyId, { isConnected: deps.isConnected, requireProof: !!deps.requireRunnerProof, now: deps.now?.() ?? new Date() });
+      // BOS-5074 review: a paused agent is a reason the wizard and Board's new-task form must not promise a start.
+      for (const a of team.filter((x) => x.paused)) holds.push({ code: "agent_paused", agentId: a.id, agentName: displayName(a), companyName: c.name });
+      holds.push(...gate.holds);
+      // BOS-5074: a company-wide hold (fence, guard, safety check, pause, update) stops every agent, so no agent can start.
+      if (gate.holds.some((h) => !h.agentId)) someCanStart = false;
       return {
         items,
         noFunding: blocked.map(({ agent }) => agent.id),
         blockedNames: blocked.map(({ agent }) => displayName(agent)),
         ceoBlocked: blocked.some(({ agent }) => agent.id === ceo?.id),
         someCanStart,
+        holds,
+        ceoId: ceo?.id ?? null,
+        ceoNeedsFunding: !!ceo && !ceo.fundingSourceId,
+        ceoName: ceo?.name ?? null,
+        companyName: c.name,
       };
     },
 
@@ -192,7 +218,17 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
         .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
         .filter((id): id is string => !!id);
-      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(jobTicketIds.length ? and(eq(tickets.companyId, companyId), notInArray(tickets.id, jobTicketIds)) : eq(tickets.companyId, companyId));
+      // BOS-4987: neither are the other tickets Boss Man opens by itself (a project brief, a scanner or CI ticket),
+      // nor a task an agent made on its own: only a ticket the owner asked for ticks "Write a first ticket".
+      // The system markers are matched with NOT EXISTS so the query does not grow with every ticket Boss Man opens.
+      const systemPrefix = `system-ticket:${companyId}:`;
+      const ownerMade = and(
+        eq(tickets.companyId, companyId),
+        isNull(tickets.createdByAgentId),
+        jobTicketIds.length ? notInArray(tickets.id, jobTicketIds) : undefined,
+        sql`not exists (select 1 from ${settings} where ${settings.key} = ${systemPrefix} || ${tickets.id})`,
+      );
+      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(ownerMade);
       const { firstMerge, work } = await this.progress();
       const [anyProject] = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId)).limit(1);
       const base = [

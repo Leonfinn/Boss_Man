@@ -21,7 +21,7 @@ import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import { faultHasKind, matchingFaultKey } from "./fault-match.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, PLAN_APPROVED_NOTE } from "./wake-reasons.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
@@ -37,7 +37,7 @@ const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 /** The owner's chat wake reason (scheduler.ts CHAT_REASON): a held one is short-fused (5 minutes, not 15). */
 const CHAT_WAKE = "owner_chat";
 /** The words scheduler.ts APPROVED_PLAN_LINE puts in the first run's prompt; the test pins the two together. */
-export const PLAN_APPROVED_NOTE = "The owner approved your plan: start building it now.";
+export { PLAN_APPROVED_NOTE } from "./wake-reasons.js";
 /** Wake holds that are by design (the owner's quiet hours, an agent's working hours): not a stall. */
 const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || /quiet hours/i.test(reason);
 
