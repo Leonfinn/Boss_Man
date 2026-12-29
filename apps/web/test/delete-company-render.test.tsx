@@ -57,7 +57,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const here = { id: "c1", name: "Main Co" } as Company;
 const trial = { id: "c2", name: "Trial company for the BOS-3266 throwaway install with a long name" } as Company;
 
-const pageHtml = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="set-page">${body}</div></main></body></html>`;
+const pageHtml = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="set-page">${body}</div></main></body></html>`;
 const html = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPick="c2" />));
 const startedAt = new Date().toISOString();
 const stuckPending = [{ companyId: "c2", name: trial.name, startedAt, step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }];

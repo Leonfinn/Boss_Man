@@ -58,7 +58,7 @@ const fourLinks: WaitChainLink[] = [
   link({ id: "e", ref: "APP-53", title: "Approve the retention rule", state: "ready", assignee: "Dana", depth: 4 }),
 ];
 
-const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:24px;max-width:1100px"><div class="card" style="margin-bottom:16px"><strong>Passed, held:</strong> the reviews passed.</div>${inner}</main></body></html>`;
+const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:24px;max-width:1100px"><div class="card" style="margin-bottom:16px"><strong>Passed, held:</strong> the reviews passed.</div>${inner}</main></body></html>`;
 
 const heldHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: fourLinks, chainEnds: true }} approved={false} />));
 const approvedHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: fourLinks, chainEnds: true }} approved={true} />));
