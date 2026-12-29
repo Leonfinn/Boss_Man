@@ -120,6 +120,7 @@ describe("telling a replacement from the updater that is waiting for one", () =>
     const s = await withUpdater();
     expect(await hasOwnName(s.deps, s.self.id.slice(0, 12))).toBe(true);
     expect(await hasOwnName(s.deps, "0123456789ab")).toBe(false);
+    expect(await hasOwnName(s.deps, "")).toBe(false);
   });
 
   test("restarted while its relabelled replacement is still waiting, it removes that one and carries on", async () => {

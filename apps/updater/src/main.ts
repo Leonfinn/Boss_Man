@@ -1,7 +1,7 @@
 // The updater container's entry point: verifies a release, downloads it, installs the Claude pack and (with the install's swap
 // settings) swaps the server colours through the Docker API, then updates itself last (design sections 5 and 8).
 import { hostname } from "node:os";
-import { loadConfig,UpdaterError } from "./config.js";
+import { loadConfig, UpdaterError } from "./config.js";
 import { createContainerReadingsCache, inspectContainerReadings } from "./container-readings.js";
 import { dockerClient, socketTransport } from "./docker.js";
 import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";

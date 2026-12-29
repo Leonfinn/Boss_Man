@@ -336,7 +336,7 @@ export async function healComposeLabels(d: MoveDeps, tried: { done: boolean }): 
  * ask itself to hand over before it listens, for ever. The hostname of an updater container is the start of its id.
  */
 export async function hasOwnName(d: Pick<MoveDeps, "cfg" | "docker">, hostname: string): Promise<boolean> {
-  if (!d.cfg.swap) return false;
+  if (!d.cfg.swap || !hostname) return false;
   const holder = await d.docker.inspectOurs(d.cfg.swap.selfName).catch(() => null);
   return !!holder && holder.Id.startsWith(hostname);
 }
