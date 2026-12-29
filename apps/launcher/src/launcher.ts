@@ -351,7 +351,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (!existsSync(path.join(netguardDir(cfg, slug), "allow"))) writeAllow(slug, []);
     // The Claude pack (DR-050): install it into the shared named volume before the runner starts. It never
     // blocks the runner: a failure means Claude is absent on this runner, and OpenCode and Codex keep working.
-    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
+    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image);
     if (!pack.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
     // BOS-3777: remembered for the runner list (the server reads it for Settings → Server and runner); gone once an install works.
     try {
