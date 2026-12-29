@@ -1346,7 +1346,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               on a ticket that waits on a card, and a long feed must not push it out of sight. */}
           <TicketOpenCards ticketId={t.id} companyId={t.companyId} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
-          <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
+          <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} startHold={t.startHold} onReload={ticket.reload} />
           <TicketRecord ticketId={t.id} />
           <TicketChecks ticketId={t.id} />
           <TicketStateHistory ticketId={t.id} />
@@ -1399,7 +1399,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             </dd>
             <dt>
               <label htmlFor="t-assignee">{t.systemState === "review" ? "Written by" : "Assigned to"}</label>
-              <FieldHelp label="Assigned to">Assigning an agent starts it straight away. In review this shows who wrote the work.</FieldHelp>
+              <FieldHelp label="Assigned to">The agent you choose starts within a minute or so, if they are free and nothing is holding the task. In review, this shows who wrote the work.</FieldHelp>
             </dt>
             <dd>
               <select id="t-assignee" value={t.assigneeAgentId ?? (t.assignedToOwner ? "owner" : "")} disabled={t.systemState === "done"} onChange={(e) => void assign(e.target.value)}>

@@ -1,11 +1,12 @@
 // BOS-979: the secrets and private-details scan is the runner's own installed copy, run before the branch's check command.
 // The branch can't switch it off, and the owner's list never reaches the command (not in its environment, not in its tree).
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const SCANNER = fileURLToPath(new URL("../../../scripts/scan-added-lines.mjs", import.meta.url));
@@ -22,8 +23,8 @@ const tmp = (prefix: string) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) // retries: git's detached auto-maintenance can still be writing (ENOTEMPTY);
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 /** A shared repo whose origin/main is the base, and a commit on top of it that adds `content` to notes.txt. */

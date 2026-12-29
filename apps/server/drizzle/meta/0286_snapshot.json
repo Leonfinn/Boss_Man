@@ -1,5 +1,5 @@
 {
-  "id": "21bf096d-c431-4b64-bf19-e838263b54d7",
+  "id": "c5eba509-e58a-4828-8467-1e87810ad250",
   "prevId": "c45d6bdb-8063-4d68-8ca1-96ef1f515c9b",
   "version": "7",
   "dialect": "postgresql",
@@ -2760,6 +2760,18 @@
         "guard_off_fingerprint": {
           "name": "guard_off_fingerprint",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "fence_kept_stopped_at": {
+          "name": "fence_kept_stopped_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "guard_kept_stopped_at": {
+          "name": "guard_kept_stopped_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
@@ -10681,12 +10693,6 @@
         "read_head": {
           "name": "read_head",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "read_omitted": {
-          "name": "read_omitted",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
