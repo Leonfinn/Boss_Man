@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Setup, SetupChecklist } from "../src/pages/Setup";
-import { stubFetchByUrl } from "./stub-fetch";
+import { stubFetchByUrl, type Routes } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -930,45 +930,49 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
   const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
   const items = (over: Record<string, { done: boolean; label?: string; test?: unknown; tests?: unknown }> = {}) =>
     ["company", "project", "runner", "credential", "git", "checks", "funding", "ticket", "merged"].map((id) => ({ id, label: id, done: true, ...(over[id] ?? {}) }));
+  const common = (step: number, work?: string) => ({ dismissed: false, step, companyId: "c1", ...(work ? { work } : {}) });
+  const claudeRoutes = (over: Routes) =>
+    stubFetchByUrl({
+      "/api/setup-progress": common(3),
+      "/api/companies/c1/projects": [],
+      "/api/companies/c1/grants": [],
+      "/api/secrets": [],
+      "/api/funding-sources": [],
+      "/api/companies/c1/setup-checklist": items(),
+      ...over,
+    });
 
   it("saving a Claude plan token runs the real test; refused stays unticked and a new working token ticks it", async () => {
     let saved = false;
     let checkCalls = 0;
     let reply: { ok: boolean; status: string; message: string } | null = null;
     let release: ((r: { ok: boolean; status: string; message: string }) => void) | null = null;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        const method = init?.method ?? "GET";
-        if (url === "/api/setup-progress") return json({ dismissed: false, step: 3, companyId: "c1" });
-        if (url.endsWith("/grants") && method === "GET") return json(saved ? [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }] : []);
-        if (url === "/api/secrets" && method === "POST") return json({ secret: { id: "s1" }, warnings: [] });
-        if (url.endsWith("/api/secrets/s1/value") && method === "PUT") return json({});
-        if (url.endsWith("/api/secrets/s1/grants") && method === "POST") {
-          saved = true;
-          return json({});
-        }
-        if (url === "/api/funding-sources" && method === "POST") return json({ id: "f1" });
-        if (url === "/api/funding-sources" && method === "GET") return json([]);
-        if (url.endsWith("/api/agents/a1")) return json({});
-        if (url.endsWith("/check-claude")) {
-          checkCalls++;
-          if (checkCalls === 1)
-            return await new Promise<Response>((resolve) => {
-              release = (r) => {
-                reply = r;
-                resolve(json(r));
-              };
-            });
-          return json(reply);
-        }
-        if (url.endsWith("/setup-checklist")) {
-          const passed = reply?.status === "passed";
-          return json(items({ credential: { done: passed, ...(reply ? { test: { status: reply.status, message: reply.message } } : {}) } }));
-        }
-        return json([]);
-      }),
-    );
+    claudeRoutes({
+      "/api/companies/c1/grants": () => (saved ? [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }] : []),
+      "/api/secrets": (_url: string, init?: RequestInit) => (init?.method === "POST" ? json({ secret: { id: "s1" }, warnings: [] }) : []),
+      "/api/secrets/s1/value": () => json({}),
+      "/api/secrets/s1/grants": () => {
+        saved = true;
+        return json({});
+      },
+      "/api/funding-sources": (_url: string, init?: RequestInit) => (init?.method === "POST" ? json({ id: "f1" }) : []),
+      "/api/agents/a1": {},
+      "/api/companies/c1/check-claude": () => {
+        checkCalls++;
+        if (checkCalls === 1)
+          return new Promise<Response>((resolve) => {
+            release = (r) => {
+              reply = r;
+              resolve(json(r));
+            };
+          });
+        return json(reply);
+      },
+      "/api/companies/c1/setup-checklist": () => {
+        const passed = reply?.status === "passed";
+        return items({ credential: { done: passed, ...(reply ? { test: { status: reply.status, message: reply.message } } : {}) } });
+      },
+    });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Claude Pro or Max plan"));
     fireEvent.change(await screen.findByLabelText("The setup token"), { target: { value: "sk-ant-oat01-made-up" } });
@@ -998,18 +1002,12 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
       reason: "runner_offline",
       message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again.",
     };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        const method = init?.method ?? "GET";
-        if (url === "/api/setup-progress") return json({ dismissed: false, step: 3, companyId: "c1" });
-        if (url.endsWith("/grants")) return json([{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }]);
-        if (url.endsWith("/setup-checklist"))
-          return json(items({ runner: { done: false }, credential: { done: reply.status === "passed", test: { status: reply.status, ...(reply.reason ? { reason: reply.reason } : {}), message: reply.message } } }));
-        if (url.endsWith("/check-claude")) return json(reply);
-        return json([]);
-      }),
-    );
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({ runner: { done: false }, credential: { done: reply.status === "passed", test: { status: reply.status, ...(reply.reason ? { reason: reply.reason } : {}), message: reply.message } } }),
+      "/api/companies/c1/check-claude": () => json(reply),
+    });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     expect(await screen.findByText("Not tested yet")).toBeTruthy();
     expect(screen.getByText(/isn't connected yet\. That is the next step\. Once it is connected, come back and test it again\./)).toBeTruthy();
@@ -1024,27 +1022,20 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
 
   it("a Claude test that couldn't run while the workspace was offline offers Test the token once the workspace is connected", async () => {
     let passed = false;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/setup-progress") return json({ dismissed: false, step: 3, companyId: "c1" });
-        if (url.endsWith("/grants")) return json([{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }]);
-        if (url.endsWith("/setup-checklist"))
-          return json(
-            items({
-              credential: {
-                done: passed,
-                test: { status: passed ? "passed" : "not_tested", reason: passed ? undefined : "runner_offline", message: passed ? "Claude answered, so your token works." : "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." },
-              },
-            }),
-          );
-        if (url.endsWith("/check-claude")) {
-          passed = true;
-          return json({ ok: true, status: "passed", message: "Claude answered, so your token works." });
-        }
-        return json([]);
-      }),
-    );
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({
+          credential: {
+            done: passed,
+            test: { status: passed ? "passed" : "not_tested", reason: passed ? undefined : "runner_offline", message: passed ? "Claude answered, so your token works." : "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." },
+          },
+        }),
+      "/api/companies/c1/check-claude": () => {
+        passed = true;
+        return json({ ok: true, status: "passed", message: "Claude answered, so your token works." });
+      },
+    });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     expect(await screen.findByText(/Your agents' workspace is connected now, so you can test it\./)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Test the token" }));
@@ -1052,23 +1043,16 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
   });
 
   it("a Claude test that stopped shows its technical detail last", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/setup-progress") return json({ dismissed: false, step: 3, companyId: "c1" });
-        if (url.endsWith("/grants")) return json([{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }]);
-        if (url.endsWith("/setup-checklist"))
-          return json(
-            items({
-              credential: {
-                done: false,
-                test: { status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", detail: "socket hang up" },
-              },
-            }),
-          );
-        return json([]);
-      }),
-    );
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({
+          credential: {
+            done: false,
+            test: { status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", detail: "socket hang up" },
+          },
+        }),
+    });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     expect(await screen.findByText(/The test stopped before Claude answered\./)).toBeTruthy();
     expect(screen.getByText("Technical detail: socket hang up")).toBeTruthy();
@@ -1077,40 +1061,38 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
   type GitReply = { ok: boolean; canPush: boolean; status: string; message: string; reason?: string; detail?: string; host?: string; repo?: string; actionsRefused?: boolean };
   type GitProject = { id: string; name: string; repoUrl: string | null; gitHost?: string | null };
   type GitState = { saved: boolean; checks: string[]; reply: (id: string) => GitReply; projects?: GitProject[]; defaultBranch?: string; failCheck?: boolean };
-  const stubGit = (state: GitState) =>
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        const method = init?.method ?? "GET";
-        const projects = state.projects ?? [project];
-        if (url === "/api/setup-progress") return json({ dismissed: false, step: 4, companyId: "c1", work: "code" });
-        if (url.endsWith("/grants") && method === "GET") return json(state.saved ? [{ id: "g1", envName: "GIT_TOKEN", secretId: "s1", secretName: "App Co git token" }] : []);
-        if (url.endsWith("/projects") && method === "GET") return json(projects);
-        if (url.includes("/api/projects/") && method === "PATCH") return json({});
-        if (url === "/api/secrets" && method === "POST") return json({ secret: { id: "s1" }, warnings: [] });
-        if (url.endsWith("/api/secrets/s1/value") && method === "PUT") return json({});
-        if (url.endsWith("/api/secrets/s1/grants") && method === "POST") {
-          state.saved = true;
-          return json({});
-        }
-        if (url.endsWith("/check-git-token")) {
-          if (state.failCheck) throw new Error("Failed to fetch");
-          const id = url.split("/").at(-2)!;
-          state.checks.push(id);
-          return json({ ...state.reply(id), ...(state.defaultBranch ? { defaultBranch: state.defaultBranch } : {}) });
-        }
-        if (url.endsWith("/setup-checklist")) {
-          const tests: Record<string, { status: string; message: string }> = {};
-          for (const p of projects) {
-            const r = state.reply(p.id);
-            if (state.checks.includes(p.id)) tests[p.id] = { status: r.status, message: r.message };
-          }
-          const allPassed = projects.length > 0 && projects.every((p) => tests[p.id]?.status === "passed");
-          return json(items({ git: { done: allPassed, tests } }));
-        }
+  const stubGit = (state: GitState) => {
+    const check = (id: string) => () => {
+      if (state.failCheck) throw new Error("Failed to fetch");
+      state.checks.push(id);
+      return json({ ...state.reply(id), ...(state.defaultBranch ? { defaultBranch: state.defaultBranch } : {}) });
+    };
+    return stubFetchByUrl({
+      "/api/setup-progress": common(4, "code"),
+      "/api/companies/c1/grants": () => (state.saved ? [{ id: "g1", envName: "GIT_TOKEN", secretId: "s1", secretName: "App Co git token" }] : []),
+      "/api/companies/c1/projects": (_url: string, init?: RequestInit) => ((init?.method ?? "GET") === "GET" ? (state.projects ?? [project]) : json({})),
+      "/api/projects/p1": () => json({}),
+      "/api/projects/p2": () => json({}),
+      "/api/projects/p1/check-git-token": check("p1"),
+      "/api/projects/p2/check-git-token": check("p2"),
+      "/api/secrets": (_url: string, init?: RequestInit) => (init?.method === "POST" ? json({ secret: { id: "s1" }, warnings: [] }) : []),
+      "/api/secrets/s1/value": () => json({}),
+      "/api/secrets/s1/grants": () => {
+        state.saved = true;
         return json({});
-      }),
-    );
+      },
+      "/api/companies/c1/setup-checklist": () => {
+        const projects = state.projects ?? [project];
+        const tests: Record<string, { status: string; message: string }> = {};
+        for (const p of projects) {
+          const r = state.reply(p.id);
+          if (state.checks.includes(p.id)) tests[p.id] = { status: r.status, message: r.message };
+        }
+        const allPassed = projects.length > 0 && projects.every((p) => tests[p.id]?.status === "passed");
+        return json(items({ git: { done: allPassed, tests } }));
+      },
+    });
+  };
 
   const works = (id = "p1"): GitReply => ({ ok: true, canPush: true, status: "passed", host: "github", repo: id === "p1" ? "a/b" : "a/shop", message: `The token works: Boss Man can read ${id === "p1" ? "a/b" : "a/shop"} and save to it.` });
   const outcomes = [

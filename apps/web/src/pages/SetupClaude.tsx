@@ -442,6 +442,11 @@ export function ClaudeStep({ company, onChanged, onSaved, checklist }: { company
   const [localTest, setLocalTest] = useState<TokenCheckView | "testing" | null>(null);
   // BOS-5087: show the saved banner at once, before the grants poll comes back.
   const [localSaved, setLocalSaved] = useState<ConnectOption | null>(null);
+  // BOS-5087 review: don't carry one company's local test result or saved banner over to another.
+  useEffect(() => {
+    setLocalTest(null);
+    setLocalSaved(null);
+  }, [company.id]);
   // Only once both loads have answered: an error answer is not a list, and must not crash the step.
   if (grants.data === null) return <Loader label="Loading what your agents can connect to" size={16} />;
   if (!Array.isArray(grants.data)) return <LoadError what="what your agents can connect to" message="Boss Man sent something unexpected. Reload the page, or continue with a later step." onRetry={grants.reload} />;

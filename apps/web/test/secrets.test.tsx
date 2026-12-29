@@ -187,15 +187,12 @@ describe("agents per key", () => {
 
   it("BOS-5087: a refused Claude setup-token in Settings says how to replace it with Rotate", async () => {
     const grant = { id: "g1", secretId: "s1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretName: "App Co Claude plan", hint: null, deployTargetId: null, agentIds: [] };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === "/api/companies/c1/grants") return json([grant]);
-        if (url.endsWith("/check-claude") && init?.method === "POST")
-          return json({ ok: false, status: "refused", message: "Claude didn't accept this token. It may have expired, or part of it may be missing." });
-        return json([]);
-      }),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/grants": [grant],
+      "/api/companies/c1/deploy-targets": [],
+      "/api/secrets": [],
+      "/api/companies/c1/check-claude": () => json({ ok: false, status: "refused", message: "Claude didn't accept this token. It may have expired, or part of it may be missing." }),
+    });
     render(<Credentials company={company} />);
     fireEvent.click(await screen.findByRole("button", { name: "Check with Claude" }));
     expect(

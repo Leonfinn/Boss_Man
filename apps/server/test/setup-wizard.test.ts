@@ -708,6 +708,9 @@ describe("the setup wizard (R56)", () => {
     expect(await bad.item()).toMatchObject({ done: false, tests: { [bad.project.id]: { status: "refused" } } });
 
     // Read-only token: a real test that fails its job, not a pass.
+    await c.app.close();
+    await c.close();
+    ctx = undefined;
     const ro = (ctx = await setup(false));
     await ro.req("PUT", "/api/setup-progress", { work: "code" });
     const { company: roCompany } = (await ro.req("POST", "/api/companies", { name: "RO Git Co" })).json() as { company: { id: string } };
@@ -730,6 +733,9 @@ describe("the setup wizard (R56)", () => {
       if (url === `${GITEA}/leon/site.git/info/refs?service=git-receive-pack`) return new Response("no", { status: auth === tokenBasic ? 403 : 401 });
       return new Response("{}", { status: 404 });
     }) as typeof globalThis.fetch;
+    await ro.app.close();
+    await ro.close();
+    ctx = undefined;
     const limited = (ctx = await setup(true, limitedFetch));
     await limited.req("PUT", "/api/setup-progress", { work: "code" });
     const { company: limitedCompany } = (await limited.req("POST", "/api/companies", { name: "Limited Git Co" })).json() as { company: { id: string } };
@@ -795,6 +801,161 @@ describe("the setup wizard (R56)", () => {
     const rotated = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
     expect(rotated.find((i) => i.id === "credential")).toMatchObject({ done: false, label: "Test your Claude setup token" });
     expect(rotated.find((i) => i.id === "git")).toMatchObject({ done: false, label: "Test your git token" });
+  });
+
+  it("BOS-5087 review: passing results from several repos tested at once are all kept", async () => {
+    const tokenBasic = `Basic ${Buffer.from("gitea-token:").toString("base64")}`;
+    const repos = ["one", "two", "three"];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      const repo = /^(.+)\/api\/v1\/repos\/leon\/(one|two|three)$/.exec(url);
+      if (repo && repo[1] === GITEA) return new Response(JSON.stringify({ full_name: `leon/${repo[2]}`, permissions: { push: true, pull: true } }), { status: 200 });
+      const push = /^(.+)\/(one|two|three)\.git\/info\/refs\?service=git-receive-pack$/.exec(url);
+      if (push && push[1] === `${GITEA}/leon`) return new Response("ok", { status: auth === tokenBasic ? 200 : 403 });
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const c = (ctx = await setup(true, fetchImpl));
+    await c.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company } = (await c.req("POST", "/api/companies", { name: "Many Repos Co" })).json() as { company: { id: string } };
+    const ids: string[] = [];
+    for (const name of repos) {
+      const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: `Site ${name}` })).json() as { id: string };
+      await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/${name}.git` });
+      ids.push(project.id);
+    }
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Many git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    const results = await Promise.all(ids.map((id) => c.req("POST", `/api/projects/${id}/check-git-token`)));
+    expect(results.map((r) => r.json().status)).toEqual(["passed", "passed", "passed"]);
+    type Item = { id: string; done: boolean; tests?: Record<string, { status: string }> };
+    const item = ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
+    expect(item.done).toBe(true);
+    expect(Object.keys(item.tests ?? {}).sort()).toEqual([...ids].sort());
+  });
+
+  it("BOS-5087 review: a not tested result does not undo an earlier pass for the same token", async () => {
+    let offline = false;
+    const tokenBasic = `Basic ${Buffer.from("gitea-token:").toString("base64")}`;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (offline) throw new Error("getaddrinfo ENOTFOUND");
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      if (url === `${GITEA}/api/v1/repos/leon/site`) return new Response(JSON.stringify({ full_name: "leon/site", permissions: { push: true, pull: true } }), { status: 200 });
+      if (url === `${GITEA}/leon/site.git/info/refs?service=git-receive-pack`) return new Response("ok", { status: auth === tokenBasic ? 200 : 403 });
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const c = (ctx = await setup(true, fetchImpl));
+    await c.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company } = (await c.req("POST", "/api/companies", { name: "Keep Pass Git Co" })).json() as { company: { id: string } };
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Keep git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: true, status: "passed" });
+    offline = true;
+    expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: false, status: "not_tested", reason: "unreachable" });
+    type Item = { id: string; done: boolean; tests?: Record<string, { status: string }> };
+    const item = ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "git")!;
+    expect(item).toMatchObject({ done: true, tests: { [project.id]: { status: "passed" } } });
+  });
+
+  it("BOS-5087 review: a Claude not tested result does not undo an earlier pass for the same token", async () => {
+    const c = (ctx = await setup(false));
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Keep Pass Claude Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Keep Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Keep Claude Max", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    const release = c.runners.connect(reg.runnerId, (cmd) => {
+      if (cmd.type === "credential.check") queueMicrotask(() => c.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: { ok: true, status: "passed", message: "Claude answered, so your token works." } }));
+      return true;
+    });
+    expect((await c.req("POST", `/api/companies/${company.id}/check-claude`)).json()).toMatchObject({ ok: true, status: "passed" });
+    release();
+    expect((await c.req("POST", `/api/companies/${company.id}/check-claude`)).json()).toMatchObject({ ok: false, status: "not_tested", reason: "runner_offline" });
+    type Item = { id: string; done: boolean; test?: { status: string } };
+    const item = ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Item[]).find((i) => i.id === "credential")!;
+    expect(item).toMatchObject({ done: true, test: { status: "passed" } });
+  });
+
+  it("BOS-5087 review: the push test uses the configured API address, not the repo URL guess", async () => {
+    const seen: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      seen.push(url);
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      if (url === `${GITEA}/api/v1/repos/leon/site`) return new Response(JSON.stringify({ full_name: "leon/site", permissions: { push: true, pull: true } }), { status: 200 });
+      if (url === `${GITEA}/leon/site.git/info/refs?service=git-receive-pack`) return new Response("ok", { status: 200 });
+      if (url === "https://api.github.com/repos/leon/site") return new Response(JSON.stringify({ full_name: "leon/site", permissions: { push: true, pull: true }, default_branch: "main" }), { status: 200 });
+      if (url === "https://github.com/leon/site.git/info/refs?service=git-receive-pack") return new Response("ok", { status: 200 });
+      if (url === "https://api.github.com/repos/leon/site/actions/runs?per_page=1") return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const c = (ctx = await setup(true, fetchImpl));
+    await c.req("PUT", "/api/setup-progress", { work: "code" });
+    const { company } = (await c.req("POST", "/api/companies", { name: "Address Co" })).json() as { company: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Address git", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    const gitea = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "LAN Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${gitea.id}`, { repoUrl: "git@192.168.1.50:leon/site.git", gitHost: "gitea", gitApiBase: `${GITEA}/api/v1` });
+    expect((await c.req("POST", `/api/projects/${gitea.id}/check-git-token`)).json()).toMatchObject({ ok: true, status: "passed", host: "gitea", repo: "leon/site" });
+    expect(seen).toContain(`${GITEA}/leon/site.git/info/refs?service=git-receive-pack`);
+    expect(seen.some((u) => u.startsWith("https://192.168.1.50"))).toBe(false);
+
+    const github = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "WWW Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${github.id}`, { repoUrl: "https://www.github.com/leon/site.git", gitHost: "github", gitApiBase: "https://api.github.com" });
+    expect((await c.req("POST", `/api/projects/${github.id}/check-git-token`)).json()).toMatchObject({ ok: true, status: "passed", host: "github" });
+    expect(seen).toContain("https://github.com/leon/site.git/info/refs?service=git-receive-pack");
+    expect(seen.some((u) => u.startsWith("https://www.github.com"))).toBe(false);
+  });
+
+  it("BOS-5087 security review: a git token with a line break is refused before the host is called, and never stored in the clear", async () => {
+    let hostCalls = 0;
+    const fetchImpl = (async (input: string | URL | Request) => {
+      hostCalls++;
+      const url = String(input);
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const c = (ctx = await setup(true, fetchImpl));
+    const { company } = (await c.req("POST", "/api/companies", { name: "Bad Paste Co" })).json() as { company: { id: string } };
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Bad paste git", kind: "generic", value: "made-up\nFAKEVALUE" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    hostCalls = 0;
+    const r = await c.req("POST", `/api/projects/${project.id}/check-git-token`);
+    expect(r.json()).toMatchObject({ ok: false, status: "refused", reason: "unauthorized" });
+    expect(hostCalls).toBe(0);
+    expect(JSON.stringify(r.json())).not.toContain("FAKEVALUE");
+    const rows = await c.db.select().from(settings);
+    expect(rows.filter((x) => x.key.startsWith("setup-token-checks:")).some((x) => JSON.stringify(x.value).includes("FAKEVALUE"))).toBe(false);
+  });
+
+  it("BOS-5087 security review: a host error that quotes the token does not store or return it", async () => {
+    const token = "made-up-token-FAKE9";
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === `${GITEA}/api/v1/version`) return new Response(JSON.stringify({ version: "28.0.0" }), { status: 200 });
+      if (url === `${GITEA}/api/v1/repos/leon/site`) throw new Error(`request failed with ${token}`);
+      return new Response("{}", { status: 404 });
+    }) as typeof globalThis.fetch;
+    const c = (ctx = await setup(true, fetchImpl));
+    const { company } = (await c.req("POST", "/api/companies", { name: "Echo Co" })).json() as { company: { id: string } };
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Echo git", kind: "generic", value: token })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    const r = await c.req("POST", `/api/projects/${project.id}/check-git-token`);
+    expect(r.json()).toMatchObject({ ok: false, status: "not_tested", reason: "unreachable" });
+    expect(JSON.stringify(r.json())).not.toContain(token);
+    expect(r.json().detail).toContain("[removed]");
+    const rows = await c.db.select().from(settings);
+    expect(rows.filter((x) => x.key.startsWith("setup-token-checks:")).some((x) => JSON.stringify(x.value).includes(token))).toBe(false);
   });
 
   it("BOS-3666: a company created through the wizard starts with the default run time limit, and the owner can clear it", async () => {

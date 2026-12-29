@@ -66,9 +66,14 @@ describe("setup-token check through the runner (R58)", () => {
     await refused.app.close();
     await refused.close();
 
-    // An older runner sends only ok/message: a check that couldn't run (Claude Code isn't installed) is not a bad token.
+    // An older runner sends only ok/message: it needs an update, not a wait-and-retry message about the token.
     const oldRunner = (ctx = await setup(true, { ok: false, message: "The check failed: Claude Code isn't installed on this runner yet, so the run didn't start. Details: no ready Claude pack yet." }));
     await oldRunner.grantToken();
-    expect((await oldRunner.req("POST", `/api/companies/${oldRunner.company.id}/check-claude`)).json()).toMatchObject({ ok: false, status: "not_tested" });
+    expect((await oldRunner.req("POST", `/api/companies/${oldRunner.company.id}/check-claude`)).json()).toMatchObject({
+      ok: false,
+      status: "not_tested",
+      reason: "runner_old",
+      message: "Your agents' workspace needs an update before it can run this test. Update the runner in Settings → Server and runner → Updates, then test it again.",
+    });
   });
 });

@@ -455,10 +455,13 @@ export function projectRoutes(
       result = { ok: false, canPush: false, status: "not_tested", reason: "no_host", message: "Not tested yet. Boss Man doesn't recognise the git site at this repo address. Check the address in step 2, then test it again." };
     else {
       const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
+      const scrub = (s: string | undefined) => (token && token.length >= 4 && s ? s.split(token).join("[removed]") : s);
       if (!token) result = { ok: false, canPush: false, status: "not_tested", reason: "no_token", host: kind, repo, message: "There is no git token saved yet. Add one first, then test it." };
+      else if (/[\u0000-\u001f\u007f-\u009f]/.test(token))
+        result = { ok: false, canPush: false, status: "refused", reason: "unauthorized", host: kind, repo, message: `${host} didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under "How do I get a token?" above.` };
       else
         try {
-          result = await gitHosts.checkAccess({ kind, apiBase: p.gitApiBase, webBase: a.origin, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
+          result = await gitHosts.checkAccess({ kind, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
         } catch (err) {
           // A rate-limit or host fault thrown as GitHostError is not a bad token; a network failure means the site couldn't be reached.
           if (err instanceof GitHostError && err.rateLimited)
@@ -468,6 +471,8 @@ export function projectRoutes(
           else
             result = { ok: false, canPush: false, status: "not_tested", reason: "unreachable", host: kind, repo, detail: (err as Error).message, message: `Not tested yet. Boss Man couldn't reach ${host}. Check the repo address and your internet connection, then test it again.` };
         }
+      // BOS-5087 security review: never store or show a token a host error quoted back.
+      if (result.detail) result.detail = scrub(result.detail);
     }
     const stored = { status: result.status, message: result.message, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}), ...(result.host ? { host: result.host } : {}), ...(result.repo ? { repo: result.repo } : {}), ...(result.retryAt ? { retryAt: result.retryAt } : {}), ...(result.actionsRefused ? { actionsRefused: true } : {}) };
     await setup.recordGitCheck(p.companyId, p.id, stored, ref);
@@ -489,18 +494,19 @@ export function projectRoutes(
     const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
     type ClaudeResult = { ok: boolean; message: string; status: TokenCheckStatus; reason?: ClaudeCheckReason; detail?: string };
     const STOPPED = "The test stopped before Claude answered. Wait a minute, then test it again.";
+    const RUNNER_OLD = "Your agents' workspace needs an update before it can run this test. Update the runner in Settings → Server and runner → Updates, then test it again.";
     let result: ClaudeResult;
     if (!runner || !runners.isConnected(runner.id)) result = { ok: false, status: "not_tested", reason: "runner_offline", message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." };
     else
       try {
         const data = await runners.request<{ ok: boolean; message: string; status?: TokenCheckStatus; reason?: ClaudeCheckReason; detail?: string }>(runner.id, (requestId) => ({ type: "credential.check", requestId }), 2 * 60_000);
-        // An older runner sends no status: treat only ok as a pass and anything else as not tested, never as a refused token.
-        if (!data.status) result = data.ok ? { ok: true, status: "passed", message: "Claude answered, so your token works." } : { ok: false, status: "not_tested", reason: "other", message: STOPPED, ...(data.message ? { detail: data.message } : {}) };
+        // An older runner sends no status: treat only ok as a pass and anything else as not tested needing a runner update, never as a refused token.
+        if (!data.status) result = data.ok ? { ok: true, status: "passed", message: "Claude answered, so your token works." } : { ok: false, status: "not_tested", reason: "runner_old", message: RUNNER_OLD, ...(data.message ? { detail: data.message } : {}) };
         else result = { ok: data.ok, status: data.status, ...(data.reason ? { reason: data.reason } : {}), message: data.ok ? "Claude answered, so your token works." : data.message, ...(data.detail ? { detail: data.detail } : {}) };
       } catch (err) {
         if (err instanceof RunnerGone) result = { ok: false, status: "not_tested", reason: "restarted", message: "Your agents' workspace restarted during the test. Wait a minute, then test it again." };
         else if (err instanceof RunnerTimeout) result = { ok: false, status: "not_tested", reason: "timeout", message: "Claude didn't answer in time. Make sure the computer running Boss Man can reach the internet, then test it again." };
-        else if (/too old/i.test((err as Error).message)) result = { ok: false, status: "not_tested", reason: "runner_old", message: "Your agents' workspace needs an update before it can run this test. Update the runner in Settings → Server and runner → Updates, then test it again." };
+        else if (/too old/i.test((err as Error).message)) result = { ok: false, status: "not_tested", reason: "runner_old", message: RUNNER_OLD };
         else result = { ok: false, status: "not_tested", reason: "other", message: STOPPED, detail: (err as Error).message };
       }
     await setup.recordClaudeCheck(id, { status: result.status, message: result.message, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}) }, ref);

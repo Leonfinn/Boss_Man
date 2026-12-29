@@ -52,7 +52,8 @@ type AccountContext = {
 type TokenSecretRef = { secretId: string; version: number };
 type StoredTokenCheck = TokenCheckView & { at: string; secretId: string | null; secretVersion: number | null };
 type StoredTokenChecks = { grandfathered?: { credential: TokenSecretRef | null; git: TokenSecretRef | null }; claude?: StoredTokenCheck; git?: Record<string, StoredTokenCheck> };
-const tokenChecksKey = (companyId: string) => `setup-token-checks:${companyId}`;
+export const tokenChecksKey = (companyId: string) => `setup-token-checks:${companyId}`;
+export const NEW_COMPANY_TOKEN_CHECKS: StoredTokenChecks = { grandfathered: { credential: null, git: null } };
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
@@ -112,9 +113,6 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, tokenChecksKey(companyId)));
     return (row?.value as StoredTokenChecks | undefined) ?? {};
   };
-  const writeTokenChecks = async (companyId: string, value: StoredTokenChecks) => {
-    await db.insert(settings).values({ key: tokenChecksKey(companyId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-  };
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -148,19 +146,44 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
 
     /** BOS-5087: a new company is never grandfathered: its Claude plan and git tokens need a real test before they tick. */
     async markCompanyNew(companyId: string) {
-      await db.insert(settings).values({ key: tokenChecksKey(companyId), value: { grandfathered: { credential: null, git: null } } }).onConflictDoNothing();
+      await db.insert(settings).values({ key: tokenChecksKey(companyId), value: NEW_COMPANY_TOKEN_CHECKS }).onConflictDoNothing();
     },
 
-    /** BOS-5087: remembers the outcome of the real setup-token test for the checklist tick (pass, refused or not tested yet). */
+    /** BOS-5087 review: one atomic update per result, so concurrent checks don't overwrite each other, and a test that couldn't run never replaces an earlier pass for the same token. */
     async recordClaudeCheck(companyId: string, result: TokenCheckView, secret: TokenSecretRef | null) {
-      const cur = await readTokenChecks(companyId);
-      await writeTokenChecks(companyId, { ...cur, claude: { ...result, at: new Date().toISOString(), secretId: secret?.secretId ?? null, secretVersion: secret?.version ?? null } });
+      const rec: StoredTokenCheck = { ...result, at: new Date().toISOString(), secretId: secret?.secretId ?? null, secretVersion: secret?.version ?? null };
+      const keepPassed =
+        result.status === "not_tested" && secret
+          ? sql`(${settings.value}->'claude'->>'status' = 'passed' and ${settings.value}->'claude'->>'secretId' = ${secret.secretId} and ${settings.value}->'claude'->>'secretVersion' = ${String(secret.version)})`
+          : sql`false`;
+      await db
+        .insert(settings)
+        .values({ key: tokenChecksKey(companyId), value: { claude: rec } })
+        .onConflictDoUpdate({
+          target: settings.key,
+          set: {
+            value: sql`case when ${keepPassed} then ${settings.value} else jsonb_set(coalesce(${settings.value}, '{}'::jsonb), '{claude}', ${JSON.stringify(rec)}::jsonb, true) end`,
+          },
+        });
     },
 
-    /** BOS-5087: remembers the outcome of a git-token check for one project's repo (the step ticks only when every repo passes). */
+    /** BOS-5087 review: one atomic update per repo, so passing results from several repos tested at once are all kept. */
     async recordGitCheck(companyId: string, projectId: string, result: TokenCheckView, secret: TokenSecretRef | null) {
-      const cur = await readTokenChecks(companyId);
-      await writeTokenChecks(companyId, { ...cur, git: { ...(cur.git ?? {}), [projectId]: { ...result, at: new Date().toISOString(), secretId: secret?.secretId ?? null, secretVersion: secret?.version ?? null } } });
+      const rec: StoredTokenCheck = { ...result, at: new Date().toISOString(), secretId: secret?.secretId ?? null, secretVersion: secret?.version ?? null };
+      const existing = sql`${settings.value}->'git'->${projectId}`;
+      const keepPassed =
+        result.status === "not_tested" && secret
+          ? sql`(${existing}->>'status' = 'passed' and ${existing}->>'secretId' = ${secret.secretId} and ${existing}->>'secretVersion' = ${String(secret.version)} and ${existing}->>'host' is not distinct from ${result.host ?? null} and ${existing}->>'repo' is not distinct from ${result.repo ?? null})`
+          : sql`false`;
+      const nextGit = sql`jsonb_set(coalesce(${settings.value}->'git', '{}'::jsonb), ARRAY[${projectId}]::text[], ${JSON.stringify(rec)}::jsonb, true)`;
+      const updated = sql`jsonb_set(coalesce(${settings.value}, '{}'::jsonb), '{git}', ${nextGit}, true)`;
+      await db
+        .insert(settings)
+        .values({ key: tokenChecksKey(companyId), value: { git: { [projectId]: rec } } })
+        .onConflictDoUpdate({
+          target: settings.key,
+          set: { value: sql`case when ${keepPassed} then ${settings.value} else ${updated} end` },
+        });
     },
 
     /**
@@ -252,8 +275,17 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // then. The snapshot is taken once, on first sight; a new company is marked not grandfathered when it is created.
       let checks = await readTokenChecks(companyId);
       if (!checks.grandfathered) {
-        checks = { ...checks, grandfathered: { credential: working.ok && claudeGrant ? refOf(claudeGrant) : null, git: gitGrant ? refOf(gitGrant) : null } };
-        await writeTokenChecks(companyId, checks);
+        const snapshot = { credential: working.ok && claudeGrant ? refOf(claudeGrant) : null, git: gitGrant ? refOf(gitGrant) : null };
+        await db
+          .insert(settings)
+          .values({ key: tokenChecksKey(companyId), value: { grandfathered: snapshot } })
+          .onConflictDoUpdate({
+            target: settings.key,
+            set: { value: sql`jsonb_set(coalesce(${settings.value}, '{}'::jsonb), '{grandfathered}', ${JSON.stringify(snapshot)}::jsonb, true)` },
+            setWhere: sql`(${settings.value}->>'grandfathered') is null`,
+          });
+        checks = await readTokenChecks(companyId);
+        if (!checks.grandfathered) checks = { ...checks, grandfathered: snapshot };
       }
       const grandfather = checks.grandfathered!;
       const matches = (rec: StoredTokenCheck | undefined, grant: { secretId: string; version: number }) => !!rec && rec.secretId === grant.secretId && rec.secretVersion === grant.version;

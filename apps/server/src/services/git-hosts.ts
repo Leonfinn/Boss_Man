@@ -595,21 +595,23 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     const url = `${gitWebBase(cfg)}/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}.git/info/refs?service=git-receive-pack`;
     const basic = (username: string, password: string) => `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
     const attempts = cfg.kind === "github" ? [basic("x-access-token", token), basic(token, "")] : [basic(token, "")];
+    const scrub = (text: string) => (token.length >= 4 ? text.split(token).join("[removed]") : text);
+    const rateLimited = (r: Response) => r.status === 429 || (r.status === 403 && r.headers.get("x-ratelimit-remaining") === "0");
     let last: Response | null = null;
     for (const authorization of attempts) {
       let res: Response;
       try {
         res = await http(url, { method: "GET", headers: { authorization, accept: "*/*", "user-agent": "git/2.0" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
       } catch (err) {
-        return { state: "unreachable", detail: (err as Error).message };
+        return { state: "unreachable", detail: scrub((err as Error).message) };
       }
       await res.text().catch(() => "");
       last = res;
       if (res.status === 200) return { state: "ok" };
-      if (res.status !== 401 && res.status !== 403) break;
+      if (rateLimited(res) || (res.status !== 401 && res.status !== 403)) break;
     }
     if (!last) return { state: "host_fault", detail: "no answer" };
-    if (last.status === 429 || (last.status === 403 && last.headers.get("x-ratelimit-remaining") === "0")) {
+    if (rateLimited(last)) {
       const retryAt = parseGithubRateLimitUntil(last.headers, now());
       return { state: "rate_limited", ...(retryAt ? { retryAt: retryAt.toISOString() } : {}) };
     }
@@ -681,6 +683,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     async checkAccess(cfg: GitHostConfig, token: string): Promise<{ ok: boolean; canPush: boolean; canReadChecks?: boolean; defaultBranch?: string; message: string; status: TokenCheckStatus; reason?: GitCheckReason; detail?: string; host: "github" | "gitea"; repo: string; retryAt?: string; actionsRefused?: boolean }> {
       const host = cfg.kind === "github" ? "GitHub" : "Gitea";
       const repo = `${cfg.owner}/${cfg.repo}`;
+      const scrub = (text: string) => (token.length >= 4 ? text.split(token).join("[removed]") : text);
       const readOnlyMessage =
         cfg.kind === "github"
           ? `This token can read ${repo} but not save to it, so agents couldn't deliver work. Open the token on GitHub and set Contents, Pull requests and Workflows to Read and write, then test it again.`
@@ -688,9 +691,9 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       const res = await call(cfg, token, "GET", "");
       if (res.rateLimited) return { ok: false, canPush: false, status: "not_tested", reason: "rate_limited", host: cfg.kind, repo, ...(res.retryAt ? { retryAt: res.retryAt.toISOString() } : {}), message: `${host} is limiting how often Boss Man can ask it things. Wait an hour, then test it again.` };
       if (res.status === 401) return { ok: false, canPush: false, status: "refused", reason: "unauthorized", host: cfg.kind, repo, message: `${host} didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under "How do I get a token?" above.` };
-      if (res.status === 403) return { ok: false, canPush: false, status: "refused", reason: "forbidden", host: cfg.kind, repo, detail: `HTTP ${res.status}: ${messageOf(res.json, res.status)}`, message: `${host} wouldn't let this token open ${repo}. If the repo belongs to an organisation, ask its admin whether it has to approve your token. Then test it again.` };
+      if (res.status === 403) return { ok: false, canPush: false, status: "refused", reason: "forbidden", host: cfg.kind, repo, detail: scrub(`HTTP ${res.status}: ${messageOf(res.json, res.status)}`), message: `${host} wouldn't let this token open ${repo}. If the repo belongs to an organisation, ask its admin whether it has to approve your token. Then test it again.` };
       if (res.status === 404) return { ok: false, canPush: false, status: "refused", reason: "not_found", host: cfg.kind, repo, message: `${host} couldn't find ${repo} with this token. Check the repo address in step 2. If it is right, the token has no access to that repo: give it access on ${host}, then test it again.` };
-      if (!res.ok || !res.json || Array.isArray(res.json)) return { ok: false, canPush: false, status: "not_tested", reason: "host_fault", host: cfg.kind, repo, detail: `HTTP ${res.status}`, message: `Not tested yet. ${host} had a problem of its own. Wait a few minutes, then test it again.` };
+      if (!res.ok || !res.json || Array.isArray(res.json)) return { ok: false, canPush: false, status: "not_tested", reason: "host_fault", host: cfg.kind, repo, detail: scrub(`HTTP ${res.status}`), message: `Not tested yet. ${host} had a problem of its own. Wait a few minutes, then test it again.` };
       const perms = (res.json.permissions ?? {}) as { push?: boolean; admin?: boolean };
       const personCanPush = perms.push === true || perms.admin === true;
       // The repo's own default branch, so the setup wizard can fill it in (BOS-2823).
