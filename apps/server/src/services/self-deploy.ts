@@ -1067,8 +1067,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // DR-042 point 5: the runner card names the live tickets whose only step is the runner update, kept as a list.
     const runnerTickets = target === "runner" ? (await runnerOnlyTickets(db, repo, commit)).map((t) => ({ ticketId: t.ticketId, title: t.title })) : [];
     // The button still raises its card when no runner update is needed (the owner may know of a runner fault), but says
-    // so in the one answer's words (BOS-1648), and says "can't tell" with its reason when that is the answer.
-    const need = target === "runner" && requested ? await runnerNeed(a) : null;
+    // so in the one answer's words (BOS-1648), and says "can't tell" with its reason when that is the answer. An
+    // automatic runner card can also be raised on "can't tell", so ask for the answer on every runner card.
+    const need = target === "runner" ? await runnerNeed(a) : null;
     const alreadyRun = need?.state === "not_needed" ? `${need.words} Nothing to do, unless you know of a fault in the runners.\n\n` : need?.state === "unknown" ? `${need.words}\n\n` : "";
     const infra = target === "server" && (a?.infraPaths.length ?? 0) > 0;
     // Merge commits only repeat the ticket's title; the commits under them say what changed.
@@ -1280,12 +1281,16 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         kind: "approval",
         question: question + handLine + (target === "server" && !infra ? await stagingLine(commit, !!urgent) : ""),
         options,
-        recommendedOption: held?.notNow ? NOT_NOW : options[0]!,
+        recommendedOption: held?.notNow ? NOT_NOW : target === "runner" && need?.state === "not_needed" ? NOT_NOW : options[0]!,
         recommendedWhy: cleanRecommendedWhy(
           held?.notNow
             ? "the last update did not finish, so leaving this one for now lets you check before another goes out"
             : target === "runner"
-              ? "the runners are on older code; the new image is checked first"
+              ? need?.state === "not_needed"
+                ? "the runners are already up to date, so they would come back with the same code"
+                : need?.state === "needed"
+                  ? "the runners are on older code; the new image is checked first"
+                  : "Boss Man can't tell if the runners are up to date; updating puts them on the version the server runs"
               : infra
                 ? "the latest checked work is ready; approving puts the steps on your queue and changes nothing yet"
                 : changeCount > 0

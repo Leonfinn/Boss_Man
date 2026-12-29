@@ -1168,7 +1168,7 @@ describe("stalled runs (R32)", () => {
     ctx.advance(2 * 60_000);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(1);
     const [row] = await ctx.alerts();
-    expect(row).toMatchObject({ kind: "stalled_run", recommendedOption: "Keep waiting", recommendedWhy: "the safe choice. This changes nothing and work carries on" });
+    expect(row).toMatchObject({ kind: "stalled_run", recommendedOption: "Keep waiting", recommendedWhy: "the safe choice. The run isn't stopped now, and if it is only busy, cancelling would cut its work short" });
     expect(row!.question).toBe('CEO has sent nothing for 6 minutes while working on "Checkout error states". It may be stuck, or busy with a long command.');
     expect(ctx.commands.some((c) => c.type === "run.cancel")).toBe(false);
 

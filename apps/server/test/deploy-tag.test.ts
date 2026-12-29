@@ -288,7 +288,7 @@ describe("deploying an earlier version again (BOS-2329)", () => {
     const card = (await c.db.select().from(decisions)).find((x) => x.status === "open" && (x.context as { deployId?: string }).deployId === again.id)!;
     expect(card.question).toContain("You asked to deploy again");
     expect(card.question).toContain(c.o.F.slice(0, 7));
-    expect(card.recommendedWhy).toBe("you asked for this version again");
+    expect(card.recommendedWhy).toBe("this version deployed to Production successfully before");
     // The list the fold reads carries the link.
     const list = (await c.req("GET", `/api/deploys?companyId=${c.company.id}&targetId=${old.targetId}&limit=20`)).json() as { deploy: { id: string; redeployOf: string | null } }[];
     expect(list.find((x) => x.deploy.id === again.id)!.deploy.redeployOf).toBe(old.id);

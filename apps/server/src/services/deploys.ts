@@ -637,7 +637,7 @@ export function deploysService(
         question: `${ready ? `${ready.heading}.\n\n` : ""}${again ? "You asked to" : `${agent?.name ?? "An agent"} wants to`} ${again ? "deploy again" : "deploy"} ${again ? `${short(resolved.commit)} (the version from ${again.of.finishedAt?.toISOString().slice(0, 10) ?? "earlier"})` : input.ref}${again ? "" : ships} to ${t.name}${t.isProduction ? " (production)" : ""}.${input.notes ? ` Notes: ${input.notes}` : ""}${tagNote}`,
         options: ["Approve", "Reject"],
         recommendedOption: input.notes?.trim() ? "Approve" : NO_RECOMMENDATION,
-        ...(input.notes?.trim() ? { recommendedWhy: cleanRecommendedWhy(again ? "you asked for this version again" : `${agent?.name ?? "An agent"} asked for this; their notes are above`) } : {}),
+        ...(input.notes?.trim() ? { recommendedWhy: cleanRecommendedWhy(again ? `this version deployed to ${t.name} successfully before` : `${agent?.name ?? "An agent"} asked for this; their notes are above`) } : {}),
         raisedByAgentId: actor.agentId,
         tier: "owner",
         context: { type: "deploy", deployId: d!.id, ...(resolved.commit ? { commit: resolved.commit } : {}), ...(ready ? { urgent: ready } : {}) },
