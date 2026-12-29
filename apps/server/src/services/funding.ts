@@ -410,7 +410,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const users = new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null));
     const synthetic = source.provider === "synthetic";
     const payers = [...new Set([...users, ...(await companiesSetToPay(source))])];
-    if (!payers.length && synthetic) return { why: `no agent is set to pay from this source and no run used it in the last 7 days, so there is no ${label} key to read it with` };
+    if (!payers.length && synthetic) return { why: `no agent is set to pay from this source and no run used it in the last 7 days, so there is no ${label} key to read it with. This only matters once an agent pays from it` };
     if (!payers.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
     const grants = await db.select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, payers), isNull(secretGrants.deployTargetId)));
     const aKey = `${/^[aeiou]/i.test(label) ? "an" : "a"} ${label} API key (add it as ${envName} in Settings → Secrets)`;
@@ -419,7 +419,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     // A company that has only been set to pay from it and has no key can't spend on it, so it doesn't make the key unclear.
     const keyed = new Set(grants.map((g) => g.companyId));
     if ([...users].some((id) => !keyed.has(id))) return { why: `not every company using this source has ${aKey}` };
-    if (new Set(grants.map((g) => g.secretId)).size > 1) return { why: `the companies ${using} have different ${label} API keys, so no one account's usage covers it` };
+    if (new Set(grants.map((g) => g.secretId)).size > 1) {
+      const differ = `the companies ${using} have different ${label} API keys, so`;
+      if (!synthetic) return { why: `${differ} no one account's usage covers it` };
+      return { why: `${differ} Boss Man can't tell which account to read. The key you pick counts for all of them. If they have separate ${label} accounts, give each company its own funding source and pick its key there` };
+    }
     return { secretId: grants[0]!.secretId };
   }
 
@@ -597,7 +601,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     if (PROVIDER_USAGE_ENV[source.provider]) {
       const found = await providerSecret(source, now());
       // Synthetic's card gives the whole reason above this line, beside the hold it switches off (BOS-4715).
-      if ("why" in found) return none(source.provider === "synthetic" ? "there is no key to read the plan with" : found.why);
+      if ("why" in found) return none(source.provider === "synthetic" ? "no key is picked to read this plan with" : found.why);
     }
     const [last] = await db.select({ day: fundingReadbacks.day, verdict: fundingReadbacks.verdict, words: fundingReadbacks.words }).from(fundingReadbacks).where(eq(fundingReadbacks.fundingSourceId, source.id)).orderBy(desc(fundingReadbacks.day)).limit(1);
     return { against: mark.what, none: null, last: last ?? null };

@@ -514,7 +514,7 @@ describe("the daily readback, Synthetic (BOS-4715)", () => {
     await ctx.built.ledger.pass();
     expect(await ctx.cards()).toHaveLength(0);
     expect(await ctx.kept(s.id)).toMatchObject({ verdict: "unread", words: expect.stringContaining("different Synthetic API keys") });
-    expect((await ctx.status(s.id)).readback).toEqual({ against: null, none: "No outside figure to check against: there is no key to read the plan with.", last: null });
+    expect((await ctx.status(s.id)).readback).toEqual({ against: null, none: "No outside figure to check against: no key is picked to read this plan with.", last: null });
   });
 
   it("a source with a key and no reading is still a mismatch", async () => {

@@ -11,6 +11,9 @@ import { notifications, providerQuotaReadings, quotaSamples, runs, secrets, wake
 const QUOTA_URL = "https://api.synthetic.new/v2/quotas";
 const MODEL = "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017";
 const MINUTE = 60_000;
+/** The card's words when the companies' keys differ; the page adds the full stop. */
+const DIFFERENT_KEYS =
+  "the companies using this source or set to pay from it have different Synthetic API keys, so Boss Man can't tell which account to read. The key you pick counts for all of them. If they have separate Synthetic accounts, give each company its own funding source and pick its key there";
 
 type Ctx = Awaited<ReturnType<typeof setup>>;
 let ctx: Ctx;
@@ -115,7 +118,7 @@ describe("a Synthetic source with no key picked, two companies with a key each (
   it("nobody pays from it yet: unknown, and no key is tried", async () => {
     await ctx.company("Other Co", "key-b");
     const s = await ctx.source();
-    expect((await ctx.quota(s.id)).noKey).toContain("no agent is set to pay from this source");
+    expect((await ctx.quota(s.id)).noKey).toBe("no agent is set to pay from this source and no run used it in the last 7 days, so there is no Synthetic key to read it with. This only matters once an agent pays from it");
     expect(ctx.asked).toEqual([]);
   });
 
@@ -150,7 +153,7 @@ describe("a Synthetic source with no key picked, two companies with a key each (
     await ctx.ranOn(b.id, theirs.id, s.id);
     const q = await ctx.quota(s.id);
     expect(q).toMatchObject({ used: null, limit: null });
-    expect(q.noKey).toBe("the companies using this source or set to pay from it have different Synthetic API keys, so no one account's usage covers it");
+    expect(q.noKey).toBe(DIFFERENT_KEYS);
     // Every company's CEO reads this reason, so it names no company.
     expect(JSON.stringify(await ctx.funding.syntheticUsage(a.id))).not.toContain("Other Co");
     await ctx.refreshSyntheticQuota();
@@ -187,7 +190,7 @@ describe("a Synthetic source with no key picked, two companies with a key each (
     expect(await ctx.wake(theirs.id)).toBe("launched");
     const q = await ctx.quota(s.id);
     expect(q).toMatchObject({ used: null, limit: null, history: [] });
-    expect(q.noKey).toBe("the companies using this source or set to pay from it have different Synthetic API keys, so no one account's usage covers it");
+    expect(q.noKey).toBe(DIFFERENT_KEYS);
     expect(ctx.asked).toEqual(["key-a"]);
   });
 

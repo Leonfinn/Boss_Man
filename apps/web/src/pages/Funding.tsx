@@ -626,7 +626,7 @@ function holdSummary(
   fallbackRank: number | null,
 ): string {
   // BOS-4715: with no key to read the quota with, the hold can't act, so the closed line must not say it does.
-  const held = s.providerQuota?.noKey ? `Off until a key is picked, then held at ${holdAtPct}%` : `Held at ${holdAtPct}%`;
+  const held = !s.providerQuota?.noKey ? `Held at ${holdAtPct}%` : overage === "all" ? "Nothing is held" : `Off until a key is picked, then held at ${holdAtPct}%`;
   // A Google subscription always holds, so it has no extra-usage choice (BOS-3379).
   if (google) return `${held} · everything held at the limit`;
   const extra = overage === "pause" ? "everything held at the limit" : overage === "urgent" ? (s.source.provider === "synthetic" ? "urgent work keeps running on top-up credit" : "urgent work keeps running") : s.source.provider === "synthetic" ? "all work keeps running on top-up credit" : "all work keeps running";
@@ -657,7 +657,7 @@ function ProviderQuotaBlock({ q, source }: { q: NonNullable<FundingStatus["provi
         </span>
         <span className="muted">Quota unknown: {q.noKey}.</span>
         <span className="muted">
-          To pick one: Settings → Funding → Funding sources, press Edit beside {source.name}, choose its Synthetic account key and save.
+          To pick one: Settings → Funding → Funding sources, press Edit beside {source.name}, choose a key under "Synthetic account key" and press Save.
         </span>
       </div>
     );
