@@ -14,6 +14,7 @@ import { PROTOCOL_VERSION } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, costEvents, runnerEvents, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { opencodeStoreTransitions } from "../src/services/opencode-version.js";
+import { RunnerGone } from "../src/services/runners.js";
 
 const HEARTBEAT = 100;
 
@@ -142,8 +143,12 @@ describe("runner protocol (R31)", () => {
     conn.start();
     await waitFor(async () => conn.isLive, Boolean);
     // agy is installed by the first sign-in, after hello, so the runner sends the whole list again.
-    conn.sendDirect({ type: "harness.versions", harnessVersions: { "claude-code": "2.1.316", agy: "1.5.23" } });
-    const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    // Sent on every look (BOS-4770): a slow machine can drop the link here, and a message sent once is then lost for good.
+    // The hello of a new link carries no versions, so only this message can store them.
+    const status = await waitFor(() => {
+      conn.sendDirect({ type: "harness.versions", harnessVersions: { "claude-code": "2.1.316", agy: "1.5.23" } });
+      return ctx.built.serverStatus.status(ctx.companyId);
+    }, (s) => !!s.runner?.harnessVersions?.agy);
     expect(status.runner?.harnessVersions).toEqual({ "claude-code": "2.1.316", agy: "1.5.23" });
     conn.stop();
   });
@@ -411,9 +416,20 @@ describe("runner protocol (R31)", () => {
     conn.start();
     await waitFor(async () => ctx.built.runners.isConnected(ctx.reg.runnerId), Boolean);
     const projectId = randomUUID();
-    const ok = await ctx.built.runners.request(ctx.reg.runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId: "00000000-0000-4000-8000-000000000001" }));
-    expect(ok).toEqual({ files: [] });
-    await expect(ctx.built.runners.request(ctx.reg.runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId: randomUUID() }))).rejects.toThrow("no such workspace");
+    // Asked again only when the link itself was cut (BOS-4770): a slow machine can drop it here, which fails the request
+    // before the runner answers. Any answer from the runner, an error included, comes straight back.
+    const ask = async (ticketId: string, end = Date.now() + 10_000): Promise<unknown> => {
+      for (;;) {
+        try {
+          return await ctx.built.runners.request(ctx.reg.runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId }));
+        } catch (err) {
+          if (!(err instanceof RunnerGone) || Date.now() > end) throw err;
+          await waitFor(async () => ctx.built.runners.isConnected(ctx.reg.runnerId), Boolean);
+        }
+      }
+    };
+    expect(await ask("00000000-0000-4000-8000-000000000001")).toEqual({ files: [] });
+    await expect(ask(randomUUID())).rejects.toThrow("no such workspace");
     expect(journal.lastSeq).toBe(0);
     conn.stop();
   });

@@ -44,7 +44,7 @@ Each answer was checked against Boss Man's code on 6 December 2026. Boss Man is 
 
 **The story.** In the same case, weekly costs went from $127 to $891, then $6,240, then $18,400. The write-up suggests an alert when a day's spend is more than three times the average of the week before.
 
-**What Boss Man does.** Not covered yet. Boss Man has caps and limits, but no alert when spending per day or per hour jumps. If you use a Claude or ChatGPT plan, **Settings → Funding** shows when the week's allowance will run out at the current pace, but that is about your plan, not dollars.
+**What Boss Man does.** Not covered yet. Boss Man has caps and limits, but no alert when spending per day or per hour jumps. If you use a Claude plan, **Settings → Funding** shows when the week's allowance will run out at the current pace, but that is about your plan, not dollars. (Running agents on a ChatGPT plan is planned but not available yet: use an OpenAI API key for now.)
 
 ## An agent deleted a live database
 

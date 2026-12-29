@@ -10,7 +10,7 @@ import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes, watchdogFlags } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
@@ -107,6 +107,8 @@ export type ClearWhen =
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner (any runner, on an older card) says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The ChatGPT sign-in card (BOS-4885): the company's runner is signed in again, or its sign-in was removed on purpose. */
+  | { kind: "chatgptSignedIn"; companyId: string }
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again (or there is no Google source or runner any more). */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
@@ -159,7 +161,9 @@ export type ClearWhen =
    */
   | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string }
   /** BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen; each member drops off when met, and the card closes when none are left. */
-  | { kind: "undeliveredGroupCleared" };
+  | { kind: "undeliveredGroupCleared" }
+  /** BOS-5038: none of the watchdog flags the card lists (context.ruleCard.flagIds) is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -254,6 +258,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "googleSignedIn":
         if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId, ...(typeof c.companyId === "string" ? { companyId: c.companyId } : {}) });
         break;
+      case "chatgptSignedIn":
+        if (typeof c.companyId === "string") out.push({ kind: "chatgptSignedIn", companyId: c.companyId });
+        break;
       case "googleAgyStarts":
         if (typeof c.companyId === "string") out.push({ kind: "googleAgyStarts", companyId: c.companyId });
         break;
@@ -334,6 +341,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
         break;
+      case "watchdogFlagsClosed":
+        out.push({ kind: "watchdogFlagsClosed" });
+        break;
       default:
         break;
     }
@@ -402,7 +412,7 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  * is read back (held-off portal), and one that only hands the news to someone else (ceoCanAct).
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
-  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "checkFailureQuiet", "companyRanOk", "costBackInBand",
+  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
   "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
@@ -558,6 +568,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         }
         return s.state === "signed_in" ? "Google's agy on the runner is signed in again" : null;
       }
+      case "chatgptSignedIn": {
+        const [r] = await db.select({ saved: runners.chatgptSignin, account: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, c.companyId));
+        if (!r) return "the company's runner was removed";
+        if (!r.account) return "the ChatGPT account was removed from Boss Man";
+        if (r.saved?.state === "signed_in") return "the company's runner is signed in with ChatGPT again";
+        return r.saved?.ownerSignedOut ? "the ChatGPT sign-in was removed on purpose" : null;
+      }
       case "googleAgyStarts": {
         const [s] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
         if (!s) return "the Google subscription was removed";
@@ -634,6 +651,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!f) return "the feature is no longer on record";
         if (f.portalVisible && !f.keepOffPortal) return `"${f.title}" was put on the portal`;
         return null;
+      }
+      case "watchdogFlagsClosed": {
+        // The list changes while the card is open (watchdog.ts refreshRuleCards), so it is read from the card itself.
+        const ids = (card.context as { ruleCard?: { flagIds?: unknown } }).ruleCard?.flagIds;
+        if (!Array.isArray(ids) || !ids.length) return null;
+        const [open] = await db.select({ id: watchdogFlags.id }).from(watchdogFlags).where(and(eq(watchdogFlags.companyId, card.companyId), inArray(watchdogFlags.id, ids as string[]), eq(watchdogFlags.status, "open"))).limit(1);
+        return open ? null : "none of the tickets on it is stuck any more";
       }
       default:
         return null;

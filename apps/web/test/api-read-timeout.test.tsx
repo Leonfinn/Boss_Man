@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usePoll } from "../src/hooks";
 import { api, apiOnce, ApiError, READ_TIMEOUT_MS } from "../src/api";
 import { SHARED_GET_STALE_MS } from "../src/shared-get";
-import { resetServerWatch } from "../src/server-watch";
+import { resetServerWatch, serverDown } from "../src/server-watch";
 
 // BOS-2559: a read that never answers must fail like an error, and a poll waiting on it must try again on its
 // next tick. Fake timers throughout: nothing here waits on the real clock.
@@ -62,6 +62,16 @@ describe("apiOnce: a read that never answers", () => {
     );
     await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS * 3);
     expect(settled).toBe(false);
+  });
+
+  it("does not raise the slow-server banner for a slow write", async () => {
+    let answer!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((res) => (answer = res))));
+    const got = apiOnce<{ ok: number }>("/api/companies/c2", { method: "DELETE", body: { name: "Trial Co" } });
+    await vi.advanceTimersByTimeAsync(20_000);
+    answer(json({ ok: 1 }));
+    await expect(got).resolves.toEqual({ ok: 1 });
+    expect(serverDown()).toBe(false);
   });
 
   it("still passes a caller's own abort through as an AbortError", async () => {

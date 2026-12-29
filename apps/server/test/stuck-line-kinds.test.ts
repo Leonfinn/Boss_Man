@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { readFileSync } from "node:fs";
 import { EXPECT_RULES, ledgerStatus, recordFaultPlan, stuckLedger } from "../src/services/stuck-ledger.js";
@@ -1334,6 +1334,64 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
       await ctx.built.ledger.pass();
     }
     expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
+  });
+});
+
+// BOS-3677 (review round 1): these close only on something after the fixer's part (30 quiet minutes, a merge, a queue that drains),
+// so the end of the fixer's run says nothing about them. Each stays with the fixer until its act-by time.
+describe("a fault that settles later stays with the fixer after their run ends (BOS-3677)", () => {
+  const failAgain = () => record(ctx.db, { companyId: ctx.companyId, kind: CHECK_FAILURE_KIND, summary: "failed", detail: { key: "check-step:typecheck:enospc", source: "gate_check", files: [] }, at: clock });
+  /** What still stands for each kind, so neither the closer nor the sweep ends the card before its act-by time. */
+  const raise = {
+    "shared-check-failure": async () => {
+      await failAgain();
+      return ctx.built.ledger.found("shared-check-failure", { companyId: ctx.companyId, subject: "check-step:typecheck:enospc", ref: { key: "check-step:typecheck:enospc", words: "The same check failure is on 2 tickets." } });
+    },
+    "main-red": async () => {
+      await ctx.db.update(projects).set({ mainState: "red", mainStateCommit: "d".repeat(40), mainStateSince: clock }).where(eq(projects.id, ctx.projectId));
+      return ctx.built.ledger.found("main-red", { companyId: ctx.companyId, subject: ctx.projectId, ref: { words: "Main failed its own check." } });
+    },
+    "restart-cap-held": async () => {
+      const t = await ctx.ticket("Held merge");
+      return ctx.built.ledger.found("restart-cap-held", { companyId: ctx.companyId, subject: t.id, ref: { words: "\"Held merge\" waited 60 minutes." } });
+    },
+    "quick-check-overdue": async () => {
+      const t = await ctx.ticket("Old quick change");
+      await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+      return ctx.built.ledger.found("quick-check-overdue", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "A quick check has waited 95 minutes." } });
+    },
+    "queue-growing": async () => {
+      await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 95 * MIN) });
+      return ctx.built.ledger.found("queue-growing", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "The check queue keeps growing." } });
+    },
+  } as const;
+
+  it.each(Object.keys(raise) as Array<keyof typeof raise>)("%s: the run ends, the card stays with the fixer, and it climbs at its act-by time", async (kind) => {
+    const card = await raise[kind]();
+    expect(await ctx.ladderOf(card!.id)).toMatchObject({ rung: "fixer", minutes: EXPECT_RULES[kind].actByMin });
+    const raisedAt = clock.getTime();
+    const [wake] = await ctx.faultWakes();
+    expect(wake!.agentId).toBe(ctx.infra.id);
+    ctx.advance(1);
+    const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: wake!.ticketId, startedAt: clock }).returning();
+    await ctx.db.update(wakes).set({ status: "launched", runId: run!.id }).where(eq(wakes.id, wake!.id));
+    ctx.advance(5);
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "end_turn" }).where(eq(runs.id, run!.id));
+
+    // Right after the run, and again a minute before the act-by time: still the fixer's, still open, and the CEO was not woken.
+    for (const minute of [7, EXPECT_RULES[kind].actByMin - 1]) {
+      clock = new Date(raisedAt + minute * MIN);
+      // The failure came back, so the 30 quiet minutes have not passed and only the act-by time can move the card.
+      if (kind === "shared-check-failure") await failAgain();
+      await ctx.built.ledger.pass();
+      await ctx.built.alerts.sweep();
+      expect((await ctx.ladderOf(card!.id)).rung).toBe("fixer");
+      expect((await ctx.faultCards(kind)).map((c) => c.status)).toEqual(["open"]);
+      expect((await ctx.faultWakes()).filter((w) => w.agentId === ctx.ceo.id && w.note?.includes(card!.id))).toEqual([]);
+    }
+    clock = new Date(raisedAt + EXPECT_RULES[kind].actByMin * MIN);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card!.id)).rung).toBe("ceo");
   });
 });
 

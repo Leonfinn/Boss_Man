@@ -16,6 +16,7 @@
 //  - an already set-up folder: closed as it is.
 import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import { cleanOpencodeConfigDir, clearNonFolders } from "./protected-files.js";
 
 export type OpencodeConfigHomeResult = {
   /** The folder OpenCode reads its global config from: `<XDG_CONFIG_HOME>/opencode`. */
@@ -24,6 +25,8 @@ export type OpencodeConfigHomeResult = {
   before: "new" | "existing" | "replaced-link";
   /** False only when the runner runs as root, which ignores the mode bits: the folder is then still open to the install. */
   closed: boolean;
+  /** Planted config taken out (BOS-4417), for the runner's log. */
+  removed: string[];
 };
 
 /**
@@ -34,6 +37,9 @@ export type OpencodeConfigHomeResult = {
  * is removed (never what it points at) and the folder made new, so the runner never changes a mode elsewhere.
  */
 export function prepareOpencodeConfigHome(xdgConfigHome: string, opts: { isRoot?: boolean } = {}): OpencodeConfigHomeResult {
+  const removed: string[] = [];
+  // BOS-4417: a link or file an agent left in the parent's place is removed itself, so it can't stop every later run.
+  clearNonFolders(path.dirname(xdgConfigHome), xdgConfigHome, removed);
   mkdirSync(xdgConfigHome, { recursive: true });
   const dir = path.join(xdgConfigHome, "opencode");
   const st = lstatSync(dir, { throwIfNoEntry: false });
@@ -44,10 +50,12 @@ export function prepareOpencodeConfigHome(xdgConfigHome: string, opts: { isRoot?
     before = "replaced-link";
   }
   if (before !== "existing") mkdirSync(dir, { mode: 0o755 });
+  // BOS-4417: wipe any planted OpenCode config/plugins (preserving BOS-4044's node_modules/bun.lock/package.json) before re-closing.
+  else cleanOpencodeConfigDir(xdgConfigHome, removed);
   // Read and enter, no write: OpenCode's own check for "can I write here" fails, so it skips the install.
   chmodSync(dir, 0o555);
   const isRoot = opts.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);
-  return { dir, before, closed: !isRoot };
+  return { dir, before, closed: !isRoot, removed };
 }
 
 /** Undoes the close so a folder the runner owns (a probe's throwaway home) can be emptied and removed. Never throws. */

@@ -1,5 +1,5 @@
 {
-  "id": "e9ae8fff-8706-4167-a593-c190be77e413",
+  "id": "3834a192-d59f-406a-ad44-014cfa6805ef",
   "prevId": "25689e62-dc85-4948-87aa-4c2d42046d14",
   "version": "7",
   "dialect": "postgresql",
@@ -1801,6 +1801,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "merge_base": {
+          "name": "merge_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "merge_base_tree": {
+          "name": "merge_base_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "state": {
           "name": "state",
@@ -9608,6 +9620,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "main_state_tree": {
+          "name": "main_state_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "ticket_cost_cap_micros": {
           "name": "ticket_cost_cap_micros",
           "type": "bigint",
@@ -14266,31 +14284,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "first_started_at": {
-          "name": "first_started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_mark_by": {
-          "name": "kept_mark_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_mark_at": {
-          "name": "kept_mark_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kept_place": {
-          "name": "kept_place",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
         "wip_held_at": {
           "name": "wip_held_at",
           "type": "timestamp with time zone",
@@ -14462,28 +14455,6 @@
           ],
           "isUnique": false,
           "where": "\"tickets\".\"monitor_at\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tickets_in_hand": {
-          "name": "tickets_in_hand",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "assignee_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"tickets\".\"first_started_at\" is not null and \"tickets\".\"merged_at\" is null and \"tickets\".\"system_state\" <> 'done'",
           "concurrently": false,
           "method": "btree",
           "with": {}

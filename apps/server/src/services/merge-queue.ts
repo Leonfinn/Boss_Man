@@ -4,7 +4,7 @@
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { linkWords, type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
@@ -22,6 +22,7 @@ import { goLiveWaitWords } from "@boss-man/shared";
 import { landingEtas, lineClearAt, turnOverdue } from "./landing-turn-eta.js";
 import { companyReleaseWindows } from "./release-window.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
+import { crowdedBlockers } from "./wait-chain.js";
 
 /** BOS-1942: the place a check job's record names: a check worker by its name, or the company runner (the server's own machine). */
 const placeOf = (workerId: string | null, worker: string | null) => (workerId ? (worker ?? "a check worker") : "company runner");
@@ -242,6 +243,8 @@ export type StatusLine = {
   since: string;
   next: string;
   blocker: string | null;
+  /** BOS-4217: why a seat wait is happening, in plain words, shown in the row's message. */
+  message?: string;
   /** BOS-2359: when the ticket is estimated to land (ISO): one usual GitHub wait after its run began, or after the landing turn ahead of it. Absent when not known. */
   landsAt?: string;
   /** BOS-3945: a seat waiting only for GitHub CI carries its restart history, so the ticket page shows the same figures as the queue. */
@@ -268,8 +271,37 @@ export type LandingTurnView = {
   line: Array<{ ticketId: string; ref: string | null; title: string | null; landsAt: string | null }>;
 };
 
-/** The label of a merge waiting for a place in the merge line; the place count is added to this same text, so both use the one constant. */
-const PLACE_WAIT_LABEL = "waiting for a place in the merge line";
+/** The label of a merge waiting for a place in the merge queue; the place count is added to this same text, so both use the one constant. */
+const PLACE_WAIT_LABEL = "waiting for a place in the merge queue";
+
+/**
+ * BOS-4217: why a merge that is NOT seated waits for a place, in plain words, and what stands in its way. The step is always the
+ * "waiting for a place in the merge queue" label, so the place count is added to it as before; `message` is the cause alone
+ * (shown after "Why:"), and `blocker` is only set when it says something the cause does not already say (shown after "In the
+ * way:"). Never "merge line", "seats" or "train".
+ */
+export type SeatWaitReason = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "held_alone" | "behind_held_alone" | "other";
+export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { words: string; blocker: string | null }> = {
+  slots_full: { words: "every place in the merge queue is taken", blocker: null },
+  check_slots_full: { words: "the merge queue is holding a free place open for it because every check place is busy", blocker: null },
+  update_hold: { words: "no new merge starts while a server or runner update holds new checks", blocker: null },
+  interrupted: { words: "the server restarted during its merge, so it is waiting to start again", blocker: "Only a few restarted merges go at once after a server update." },
+  queue_off: { words: "the merge queue is turned off, so it waits in the older one-at-a-time way", blocker: null },
+  held_alone: { words: "it has to land on main alone, because it clashed with the merges ahead in the merge queue", blocker: null },
+  behind_held_alone: { words: "a ticket ahead has to land on main alone, so nothing new takes a place behind it", blocker: null },
+  other: { words: "another cause the merge record does not name", blocker: null },
+};
+
+/**
+ * BOS-4217: the row's step, cause and blocker for a seat wait, from the reason recorded on its merge line (or worked out now when
+ * there is none yet). The cause is what the Merge queue page shows beside the waiting ticket in plain words; the blocker is
+ * null where the cause already says it all, so the page does not print the same reason twice.
+ */
+export function seatWaitCopy(reason: SeatWaitReason, detail: string | null): { step: string; message: string; blocker: string | null } {
+  const r = SEAT_WAIT_WORDS[reason] ?? SEAT_WAIT_WORDS.other;
+  const body = reason === "other" && detail ? detail : r.words;
+  return { step: PLACE_WAIT_LABEL, message: body, blocker: r.blocker };
+}
 
 /**
  * waiting_for_ci (BOS-1871): its landing is under way, its check holds no slot any more, and it waits only for GitHub CI on its merge copy.
@@ -319,6 +351,8 @@ export type WaitingRow = {
   ci?: CiWaitInfo;
   /** BOS-1515: held by the merge train to land on main alone: who it clashed with (refs), the files, since when. */
   heldAlone?: { clashWith: string[]; files: string[]; since: string | null; holdsLine: boolean } | null;
+  /** BOS-4217: why it waits for a place in plain words, shown beside the row; absent for every other state. */
+  seatWhy?: string | null;
 };
 
 /** BOS-1515: a ticket the merge train holds to land on main alone (merge-stall.ts mergeTrainStatus). */
@@ -338,10 +372,53 @@ export type HoldingCardView = {
   staleHint: string | null;
 };
 
-/** A card's question as one short line for the screen. */
+const firstQuestionLine = (q: string) => q.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+
+/** A card's question as one short plain-text line for a label or title: links show their words, never markup (BOS-4167). */
 export function shortQuestion(q: string, max = 140): string {
-  const line = q.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+  const line = firstQuestionLine(linkWords(q));
   return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
+}
+
+// A Markdown link, a [[page]] name, or a bare #/route: one unit that must never be cut in half.
+const QUESTION_LINK = /!?\[(?:[^\[\]]|\[[^\[\]]*\])+\]\([^)]*\)|\[\[[^\]]+\]\]|#[\/][a-z]+(?:\/[^\s]*)?/g;
+
+/**
+ * A card's question as one short line that keeps its links whole (BOS-4167): the merge queue's screen renders them
+ * clickable, so a cut at the limit stops before a link, never through its title or address. The limit counts the
+ * words a person sees (link titles, not stored addresses).
+ */
+export function shortQuestionWithLinks(q: string, max = 140): string {
+  const line = firstQuestionLine(q);
+  if (linkWords(line).length <= max) return line;
+  const units: Array<{ raw: string; visible: number }> = [];
+  const plain = (text: string) => {
+    for (const m of text.matchAll(/\S+\s*/g)) units.push({ raw: m[0], visible: m[0].length });
+  };
+  let at = 0;
+  for (const m of line.matchAll(QUESTION_LINK)) {
+    if (m.index! > at) plain(line.slice(at, m.index!));
+    units.push({ raw: m[0], visible: linkWords(m[0]).length });
+    at = m.index! + m[0].length;
+  }
+  if (at < line.length) plain(line.slice(at));
+  const limit = max - 1;
+  let out = "";
+  let seen = 0;
+  let cut = false;
+  for (const u of units) {
+    if (out && seen + u.visible > limit) {
+      cut = true;
+      break;
+    }
+    out += u.raw;
+    seen += u.visible;
+    if (seen >= limit) {
+      cut = true;
+      break;
+    }
+  }
+  return cut ? `${out.trimEnd()}…` : out.trimEnd();
 }
 
 export type RecentRow = {
@@ -355,6 +432,9 @@ export type RecentRow = {
   /** BOS-1938: the ticket's last finished merge check, quick or full, per stage; absent when no step times were kept. */
   stageLine?: string;
 };
+
+/** BOS-3715: an open ticket three or more finished tickets are waiting on, as the Merge queue's top section names it. */
+export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 export type MergeQueueView = {
   companyId: string;
@@ -390,8 +470,10 @@ export type MergeQueueView = {
   startBrakeOff?: StartBrakeOff | null;
   /** BOS-2359: each project's landing turn in this company, with the estimates; empty when no turn is held. */
   landingTurns?: LandingTurnView[];
-  /** BOS-3211: each project whose release window is open: workflow-file changes wait until the next Release run ends. Absent when none is. */
+  /** BOS-3211: each project whose release window is open: workflow-file changes wait until a Release run releases or is refused. Absent when none is. */
   releaseWindows?: Array<{ projectId: string; project: string; label: string; closes: string; why: string; closesBy: string }>;
+  /** BOS-3715: open tickets three or more finished tickets are waiting on; shown at the top of the Merge queue. Absent when none are. */
+  crowdedBlockers?: CrowdedBlockerView[];
 };
 
 /** One plain line from a check's last output: the first error-looking line, or the last line. */
@@ -591,6 +673,8 @@ export function mergeQueueService(
     places?: (companyId: string) => Promise<Map<string, { place: number | null; why: string | null; seatPlace?: number | null; lane?: string | null }>>;
     /** BOS-2508: each ticket the merge train holds waiting for a seat, with its place among them (1 = seated next), job or not. */
     seatPlaces?: (companyId: string) => Promise<Map<string, number>>;
+    /** BOS-4217: why a ticket waits for a place, from its newest merge-line hold (worked out now when it has none yet). */
+    seatWaitReason?: (ticketId: string) => Promise<{ reason: SeatWaitReason; detail: string | null } | null>;
     /** BOS-1486: whether this company's runner is connected right now (a waiting merge can't start without one). */
     runnerConnected?: (companyId: string) => Promise<boolean>;
     /** BOS-1486: a runner update is holding the line (a wrap-up hold is not one). */
@@ -819,6 +903,19 @@ export function mergeQueueService(
       const t = now();
       const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
       const prefix = company?.prefix ?? null;
+      // BOS-3715: finished tickets held behind one open ticket; that ticket is marked urgent and shown at the top here.
+      const crowded = await crowdedBlockers(db, { companyId }).catch(() => []);
+      const crowdedTickets = crowded.length
+        ? await db
+            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assignee: agents.name, urgent: tickets.urgent })
+            .from(tickets)
+            .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+            .where(inArray(tickets.id, crowded.map((c) => c.ticketId)))
+        : [];
+      const crowdedRows: CrowdedBlockerView[] = crowded.flatMap((c) => {
+        const t = crowdedTickets.find((x) => x.id === c.ticketId);
+        return t ? [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, assignee: t.assignee ?? null, urgent: t.urgent, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }] : [];
+      });
 
       const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf } = await liveMerges(companyId);
       // BOS-3945: each seat's GitHub CI restart history, read from the merge records, so a run that restarted says why.
@@ -1023,7 +1120,7 @@ export function mergeQueueService(
           else waiting.push({ ...base, state: "held", label: `held by ${hold.reviewer ?? "a reviewer"}: ${hold.label}`, stuck: false, next: hold.ready ? "What it waited for is done; the reviewer re-checks and releases it." : "Boss Man wakes the reviewer once what it waits on has closed.", actor: "agent", decisionId: null });
           continue;
         }
-        const view = (kind: HoldingCardView["kind"], staleHintText: string | null = null): HoldingCardView => ({ id: card!.id, kind, question: shortQuestion(card!.question), raisedBy: card!.raisedBy, raisedAt: card!.raisedAt.toISOString(), staleHint: staleHintText });
+        const view = (kind: HoldingCardView["kind"], staleHintText: string | null = null): HoldingCardView => ({ id: card!.id, kind, question: shortQuestionWithLinks(card!.question), raisedBy: card!.raisedBy, raisedAt: card!.raisedAt.toISOString(), staleHint: staleHintText });
         if (card?.type === "risk_review") {
           // BOS-4017: with no code repo there is nothing to merge; approving finishes the work.
           const noRepo = !r.repoUrl;
@@ -1124,11 +1221,12 @@ export function mergeQueueService(
           waiting.push({
             ...base,
             state: "waiting_for_slot",
-            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge line or has passed its check, within an hour at most`,
+            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge queue or has passed its check, within an hour at most`,
             stuck: capStuck,
             next: capStuck ? "It has waited past the restart limit's hour and did not start by itself. Retry the merge on the ticket to start it now." : "Boss Man starts it by itself; nothing to do.",
             actor: "system",
             decisionId: null,
+            seatWhy: seatWaitCopy("interrupted", null).message,
           });
           continue;
         }
@@ -1138,7 +1236,7 @@ export function mergeQueueService(
         if (alone) {
           // BOS-1515: held to land on main alone. Say who it clashed with and in which files, and what happens next.
           const clash = clashWords(alone.clashWith, alone.files);
-          blockerOf.set(r.id, "The tickets ahead of it in the merge line haven't merged yet.");
+          blockerOf.set(r.id, "The tickets ahead of it in the merge queue haven't merged yet.");
           waiting.push({
             ...base,
             state: "waiting_for_seat",
@@ -1154,8 +1252,11 @@ export function mergeQueueService(
           continue;
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
-          blockerOf.set(r.id, "Every place in the merge line is taken.");
-          waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
+          // BOS-4217: say why it waits for a place, from the reason on its merge line (or worked out now when it has none yet).
+          const r0 = await deps.seatWaitReason?.(r.id).catch(() => null);
+          const copy = seatWaitCopy(r0?.reason ?? "slots_full", r0?.detail ?? null);
+          if (copy.blocker) blockerOf.set(r.id, copy.blocker);
+          waiting.push({ ...base, state: "waiting_for_seat", label: `${copy.step}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null, seatWhy: copy.message });
           continue;
         }
         if (detail?.mainRed) {
@@ -1207,7 +1308,7 @@ export function mergeQueueService(
           const s = stepOf.get(w.ticketId);
           if (s) stepOf.set(w.ticketId, `${s}; ${p.lane}`);
         }
-        w.statusLine = { step: stepOf.get(w.ticketId) ?? w.label, since: sinceOf.get(w.ticketId) ?? t.toISOString(), next: w.next ?? "", blocker: blockerOf.get(w.ticketId) ?? null, ...(w.ci ? { ci: w.ci } : {}) };
+        w.statusLine = { step: stepOf.get(w.ticketId) ?? w.label, since: sinceOf.get(w.ticketId) ?? t.toISOString(), next: w.next ?? "", blocker: blockerOf.get(w.ticketId) ?? null, ...(w.seatWhy ? { message: w.seatWhy } : {}), ...(w.ci ? { ci: w.ci } : {}) };
       }
       // BOS-2359: who holds each landing turn, what it waits for, and when it and the tickets behind it should land: one usual
       // GitHub wait (the median of recent passed waits) per landing. The estimate goes onto the same status line (BOS-1517).
@@ -1302,6 +1403,7 @@ export function mergeQueueService(
         clearAt: clearAt === null ? null : new Date(clearAt).toISOString(),
         clearTickets,
         ...(estimateUnreliable ? { estimateUnreliable } : {}),
+        ...(crowdedRows.length ? { crowdedBlockers: crowdedRows } : {}),
         ...(landingTurns.length ? { landingTurns } : {}),
         ...(await (async () => {
           const windows = await companyReleaseWindows(db, companyId, t).catch(() => []);

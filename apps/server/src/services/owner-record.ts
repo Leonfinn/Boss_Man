@@ -301,7 +301,8 @@ const ASK_TABLE: AskRow[] = [
     asks: (t) => /\b(?:repo\.probe|failing checks?|checks? (?:is |are )?(?:still )?fail(?:ing|ed)?|this host panel|(?:probe|check)\b[^.?\n]{0,40}\bfail(?:s|ed|ing)?)\b/i.test(t) && isQuestion(t),
     answer: (r) => {
       const h = r.host;
-      if (!h?.reportedAt) return [];
+      // BOS-4655: an image install has no host deployer (hostName is null); container-only readings must never answer host.checks.
+      if (!h?.reportedAt || !h.hostName) return [];
       const probe = h.facts["repo.probe"]?.value.trim();
       const bad = failingChecks(h.facts);
       const value = `${probe ? `repo.probe = ${probe}` : "repo.probe not reported"}; ${bad.length ? `failing: ${bad.map((k) => `${k} = ${h.facts[k]!.value.trim()}`).join(", ")}` : "no failing check"} (host report at ${utc(h.reportedAt)})`;
@@ -341,10 +342,10 @@ const ASK_TABLE: AskRow[] = [
     // owner is not the one to ask. Only a question about what an agent runs on now: "Which model should Freddy move to?"
     // is the owner's choice and passes. The text must name a live agent; a card that names none is never answered here.
     key: "agent.setup",
-    asks: (t) => isQuestion(t) && !CHOICE.test(t) && /\b(?:model|harness|provider|funding source|paid (?:from|by)|(?:runs?|running) on)\b/i.test(t),
+    asks: (t) => isQuestion(t) && !CHOICE.test(t) && /\b(?:model|harness|provider|thinking (?:level|setting)|funding source|paid (?:from|by)|(?:runs?|running) on)\b/i.test(t),
     answer: (r, text) =>
       namedAgents(text, r.agents).map((a) => ({
-        value: `${shortAgentName(a.name)} runs on ${a.harnessLabel}, provider ${a.providerLabel ?? "not set"}, model ${a.model}, paid from ${a.paidFrom ? `${a.paidFrom.name} (${a.paidFrom.kind})` : "no funding source"}`,
+        value: `${shortAgentName(a.name)} runs on ${a.harnessLabel}, provider ${a.providerLabel ?? "not set"}, model ${a.model}, thinking ${a.thinking}, paid from ${a.paidFrom ? `${a.paidFrom.name} (${a.paidFrom.kind})` : "no funding source"}`,
         source: `agent_setup ${shortAgentName(a.name)}`,
         at: null,
         fresh: true,
