@@ -12,7 +12,7 @@
 //    goes by itself once the runner can fence again or the owner chooses Off in Settings. (Until BOS-373 an
 //    unchosen Watch was set to Off here, which let agents run unfenced with nobody choosing it.)
 // The sweep runs with the others (about once a minute), so it covers a boot as well as each runner report.
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { FENCE_OFF_CONSEQUENCE, hasChatgptLogin, platformFingerprint, SAFETY_KEEP_STOPPED, SAFETY_WORDS, safetyCardQuestion, type SandboxReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, notifications, runners } from "../db/schema.js";
@@ -112,7 +112,7 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
     .select({ id: companies.id })
     .from(companies)
     .leftJoin(runners, eq(runners.companyId, companies.id))
-    .where(and(sql`(${canFence}) or (${chosenOff})`, sql`${companies.fenceKeptStoppedAt} is not null or exists (select 1 from ${decisions} where ${decisions.dedupeKey} = 'fence-unavailable:' || ${companies.id}::text)`));
+    .where(and(or(canFence, chosenOff), or(isNotNull(companies.fenceKeptStoppedAt), sql`exists (select 1 from ${decisions} where ${decisions.dedupeKey} = 'fence-unavailable:' || ${companies.id}::text)`)));
   let released = 0;
   for (const c of over) released += await closeFenceUnavailableCard(db, c.id, now, "The runner can fence agents again, or the owner chose Off.");
 
