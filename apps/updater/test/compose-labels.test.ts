@@ -86,6 +86,24 @@ describe("an updater without Compose's labels remakes itself once", () => {
     expect(s.creates()).toEqual([]);
   });
 
+  test("an Install that starts while Docker answers is left alone, and the remake waits for a later tick", async () => {
+    const s = await withUpdater();
+    s.state.update({ stage: "done" });
+    let started = false;
+    s.daemon.failCall = (c) => {
+      if (!started && c.path === "/containers/updater/json") {
+        started = true;
+        s.state.begin("0.3.0", sha("3"));
+      }
+      return undefined;
+    };
+    const tried = { done: false };
+    expect(await healComposeLabels(s.deps, tried)).toBe("skipped");
+    expect(tried.done).toBe(false);
+    expect(s.creates()).toEqual([]);
+    expect(s.state.get()).toMatchObject({ stage: "verifying", version: "0.3.0" });
+  });
+
   test("nothing is done during a move, or where the Compose project cannot be told", async () => {
     const busy = await withUpdater();
     busy.state.update({ stage: "pulling" });
@@ -152,6 +170,23 @@ describe("converge(): Compose started an older updater", () => {
     const pulled = paths.findIndex((p) => p.startsWith("/images/create") && decodeURIComponent(p).includes("boss-man-updater"));
     expect(pulled).toBeGreaterThanOrEqual(0);
     expect(paths.indexOf("/containers/create?name=updater-next")).toBeGreaterThan(pulled);
+  });
+
+  test("an Install that starts while its updater downloads is left alone", async () => {
+    const s = await withUpdater();
+    s.state.update({ currentVersion: "0.2.0" });
+    let started = false;
+    s.daemon.failCall = (c) => {
+      if (!started && c.path.startsWith("/images/create") && decodeURIComponent(c.path).includes("boss-man-updater")) {
+        started = true;
+        s.state.begin("0.3.0", sha("3"));
+      }
+      return undefined;
+    };
+    await converge(s.deps);
+    expect(started).toBe(true);
+    expect(s.creates()).toEqual([]);
+    expect(s.state.get()).toMatchObject({ stage: "verifying", version: "0.3.0" });
   });
 
   test("an updater image that cannot be downloaded leaves this updater running, with nothing made", async () => {

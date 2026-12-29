@@ -10,7 +10,7 @@ import type { MoveDeps } from "./move.js";
 import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
 import { RELABEL_FROM, updaterSpec, type SwapReady } from "./spec.js";
-import type { Report } from "./state.js";
+import { RUNNING_STAGES, type Report } from "./state.js";
 import { isSwap, realClock, type SwapDeps } from "./swap.js";
 
 export const NEXT_SUFFIX = "-next";
@@ -202,6 +202,8 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
   if (!entry || !d.gate) return "skipped";
   const mine = digestOfInfo(await d.docker.inspectOurs(d.cfg.swap.selfName).catch(() => null));
   if (!mine || mine === entry.digest) return "skipped";
+  // With no move of its own waiting on it, it gives way to one that started during an await: handOver writes over the stage.
+  if (!pending && RUNNING_STAGES.includes(d.state.get().stage)) return "skipped";
   return handOver(d, d.gate, { version: release.version, digest: entry.digest }, pending);
 }
 
@@ -311,11 +313,12 @@ function failed(d: MoveDeps, pending: unknown, why: string): "failed" {
 export async function healComposeLabels(d: MoveDeps, tried: { done: boolean }): Promise<"skipped" | "ok" | "handed-over" | "failed"> {
   if (!isSwap(d)) return "skipped";
   const { cfg, docker, state, gate } = d;
-  const stage = state.get().stage;
   if (tried.done || !gate || !cfg.swap.composeProject) return "skipped";
-  if (stage !== "idle" && stage !== "done" && stage !== "failed" && stage !== "rolled-back") return "skipped";
   const info = await docker.inspectOurs(cfg.swap.selfName).catch(() => null);
   if (!info) return "skipped";
+  // Read after the await: an Install may have started while Docker answered.
+  const stage = state.get().stage;
+  if (stage !== "idle" && stage !== "done" && stage !== "failed" && stage !== "rolled-back") return "skipped";
   if (info.Config.Labels?.["com.docker.compose.config-hash"]) return "ok";
   const digest = digestOfInfo(info);
   if (!digest) return "skipped";
