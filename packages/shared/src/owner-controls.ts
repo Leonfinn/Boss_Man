@@ -324,7 +324,7 @@ export const OWNER_FIELDS = {
   // The Settings page's search box (BOS-2348).
   Settings: ["Find a setting"],
   Setup: [
-    "Company name", "What it's for", "Project name", "The CEO", "Title", "Description",
+    "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
     // The company step's own run time limit (BOS-3666).
     "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
