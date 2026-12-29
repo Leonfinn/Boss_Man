@@ -1,5 +1,5 @@
 // BOS-1503: since legacy check mode went, a merge with checks is a queued job, except a pull-request landing, which still
-// runs the project's checks on the branch through the in-process gate (unqueuedChecks: separate commands, killed-check and
+// runs the project's checks on the branch through the in-process gate (unqueuedChecks: killed-check and
 // lock-wait retries, the gate's own slot limit). Gate tests of that logic land by pull request on this fake Gitea.
 // The fuller fake, with branches, commit lists and refused merges, is pull-requests.test.ts's own.
 

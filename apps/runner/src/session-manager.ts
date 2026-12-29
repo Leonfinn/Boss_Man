@@ -1714,8 +1714,7 @@ export class SessionManager {
         }
         const work =
           command.type === "workspace.verify"
-            ? // BOS-4885: fenced as well while a ChatGPT login is saved here, so an ordinary merge check doesn't cost the owner the sign-in.
-              ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, undefined, undefined, command.fence || (!!this.opts.chatgpt?.held() && ws.checkFence !== null), command.scanList)
+            ? ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, { commit: command.commit, scanList: command.scanList, timeoutMs: command.timeoutMs })
             : (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets): Promise<unknown> =>
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)

@@ -10,6 +10,7 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 // BOS-4618 adds "opencode-store-per-run" (26): the runner sends a per-run storeCounted mark on run.ended.
 // BOS-4885 adds "chatgpt-signin" (27): the runner can sign in with ChatGPT and keeps the login.
 // BOS-4886 adds "chatgpt-plan-auth" (28): the runner can run Codex on the ChatGPT plan's 1-hour access token.
+// BOS-4700 adds "verify-commit" (29): the runner runs workspace.verify in a fresh clone of its commit.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -39,10 +40,11 @@ const KNOWN_FEATURES = [
   "opencode-store-per-run",
   "chatgpt-signin",
   "chatgpt-plan-auth",
+  "verify-commit",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 28 capability names the server and runner agree on", () => {
+  it("lists exactly the 29 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

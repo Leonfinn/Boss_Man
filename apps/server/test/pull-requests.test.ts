@@ -1,10 +1,11 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
-import type { RunnerCommand } from "@boss-man/shared";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { VERIFY_TIMEOUT_MS, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkResults, notifications, projects, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkResults, decisions, notifications, projects, tickets, wakes } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -68,7 +69,9 @@ function fakeGitea() {
 
 // pin: the runner announces "merge-pin" like the real one: workspace.push answers branch_moved unless its pin is the branch tip
 // held in pin.branch; workspace.covers answers pin.covers. The pins the pushes carried are kept in pin.pins.
-type PinRunner = { branch: string; covers: boolean; pins: Array<string | undefined>; ignores?: boolean };
+// checks: the project's check answers each workspace.verify by the commit asked for (a failure for one listed in failing);
+// old: the runner is from before "verify-commit"; during: what happens while the check runs.
+type PinRunner = { branch: string; covers: boolean; pins: Array<string | undefined>; ignores?: boolean; checks?: { failing: string[]; old?: boolean; during?: () => Promise<unknown>; run?: (command: string) => boolean } };
 
 async function setup(opts: { token?: boolean; pin?: PinRunner } = {}) {
   const gitea = fakeGitea();
@@ -99,11 +102,16 @@ async function setup(opts: { token?: boolean; pin?: PinRunner } = {}) {
         : pin && c.pin && c.pin !== pin.branch ? { status: "branch_moved", head: pin.branch, pinned: c.pin } : { status: "pushed", branch: `bossman/${c.ticketId}`, commit: pin?.branch ?? HEAD };
       queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
     }
+    if (c.type === "workspace.verify") {
+      const commit = c.commit ?? opts.pin!.branch;
+      const ok = opts.pin!.checks!.run ? opts.pin!.checks!.run(c.command) : !opts.pin!.checks!.failing.includes(commit);
+      void Promise.resolve(opts.pin!.checks!.during?.()).then(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { ok, exitCode: ok ? 0 : 1, timedOut: false, output: ok ? "passed" : "1 test failed", ms: 1, fenced: true, commit } }));
+    }
     if (c.type === "workspace.covers") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { covers: opts.pin?.covers ?? false, reason: "", newCommits: opts.pin?.covers ? 0 : 1, handMerges: 0 } }));
     if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "merged", commit: "c".repeat(40) } }));
     if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "No other branch uses this ticket's migration numbers." } }));
     return true;
-  }, opts.pin ? ["signoff-covers", "merge-pin"] : undefined);
+  }, opts.pin ? ["signoff-covers", "merge-pin", ...(opts.pin.checks && !opts.pin.checks.old ? ["verify-commit"] : [])] : undefined);
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", body: "Limit the API to 100 requests a minute.", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   // The covers check needs the ticket's branch, as a real ticket has one.
   if (opts.pin) await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
@@ -204,6 +212,93 @@ describe("the pull-request push is pinned to the reviewed head (BOS-1413 follow-
     expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
     expect(pin.pins).toEqual([REVIEWED, LATE]);
     expect(await c.state()).toMatchObject({ systemState: "done", pullRequestNumber: 7 });
+  });
+
+  // BOS-4700: the project's check runs on the commit that gets the pull request, on a runner that runs it in a fresh clone.
+  const withChecks = async (pin: PinRunner) => {
+    const c = (ctx = await setup({ pin }));
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: `${GITEA}/leon/site.git`, landing: "pull_request", verifyCommand: "pnpm test" });
+    const checked = () => c.sent.flatMap((x) => (x.type === "workspace.verify" ? [x.commit] : []));
+    const results = async () => (await c.db.select({ sha: checkResults.sha, passed: checkResults.passed }).from(checkResults).where(and(eq(checkResults.ticketId, c.ticket.id), eq(checkResults.kind, "verify"))).orderBy(asc(checkResults.at)));
+    return { c, checked, results };
+  };
+
+  it("checks the reviewed head by name, once, and records the check on it", async () => {
+    const { c, checked, results } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks: { failing: [] } });
+    expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
+    expect(checked()).toEqual([REVIEWED]);
+    expect(await results()).toEqual([{ sha: REVIEWED, passed: true }]);
+  });
+
+  // Each ask is a fresh clone of its own, so a deeper check asked for by itself would not find what the first one installed.
+  it("asks for the project's check and a different deeper check once, as one command in one clone", async () => {
+    const { c } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks: { failing: [] } });
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm install && pnpm typecheck", deepVerifyCommand: "pnpm test:e2e" });
+    await c.db.update(tickets).set({ risk: "high" }).where(eq(tickets.id, c.ticket.id));
+    expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
+    const asks = c.sent.filter((x) => x.type === "workspace.verify");
+    // The two share one clock, so they get the time both had.
+    expect(asks).toEqual([expect.objectContaining({ command: "(export BOSSMAN_FULL_CHECK_NEXT=1; pnpm install && pnpm typecheck\n) && (pnpm test:e2e\n)", timeoutMs: 2 * VERIFY_TIMEOUT_MS })]);
+    expect(await c.db.select({ sha: checkResults.sha, kind: checkResults.kind, passed: checkResults.passed }).from(checkResults).where(eq(checkResults.ticketId, c.ticket.id))).toEqual([{ sha: REVIEWED, kind: "deep_verify", passed: true }]);
+  });
+
+  // BOS-4700: joining the two commands must keep the same verdict as running them separately, even with `;`, `||`, `#` or `exit`.
+  it("runs the joined project and deeper checks in subshells so neither alters the other's verdict", async () => {
+    const run = (command: string) => spawnSync("sh", ["-c", command], { stdio: "ignore" }).status === 0;
+    const { c } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks: { failing: [], run } });
+    await c.db.update(tickets).set({ risk: "high" }).where(eq(tickets.id, c.ticket.id));
+    for (const [verifyCommand, deepVerifyCommand] of [
+      ["false", "echo build; echo e2e"],
+      ["false", "true || echo never"],
+      ["true # unit tests", "false"],
+      ["test -f no-such-file || exit 0", "false"],
+    ]) {
+      await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand, deepVerifyCommand });
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+      expect((await c.approve()).json()).toMatchObject({ outcome: "verify_failed" });
+    }
+    expect(c.gitea.calls.some((x) => x.method === "POST")).toBe(false);
+    // A trailing semicolon in the project check must not cause a syntax error before `&&`.
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "true;", deepVerifyCommand: "true" });
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+    expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
+  });
+
+  it("checks the commit main was merged into too, before it gets a pull request", async () => {
+    const { c, checked, results } = await withChecks({ branch: LATE, covers: true, pins: [], checks: { failing: [] } });
+    expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
+    expect(checked()).toEqual([REVIEWED, LATE]);
+    expect(await results()).toEqual([{ sha: REVIEWED, passed: true }, { sha: LATE, passed: true }]);
+  });
+
+  it("opens no pull request when the commit main was merged into fails the check", async () => {
+    const { c } = await withChecks({ branch: LATE, covers: true, pins: [], checks: { failing: [LATE] } });
+    expect((await c.approve()).json()).toMatchObject({ outcome: "verify_failed" });
+    expect(c.gitea.calls.some((x) => x.method === "POST")).toBe(false);
+    expect(await c.state()).toMatchObject({ systemState: "in_progress", pullRequestNumber: null });
+  });
+
+  it("pushes and merges nothing when the ticket leaves review while its check runs", async () => {
+    const checks: NonNullable<PinRunner["checks"]> = { failing: [] };
+    const { c, checked } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks });
+    checks.during = () => c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, c.ticket.id));
+    expect((await c.approve()).json()).toMatchObject({ outcome: "check_stuck" });
+    expect(checked()).toEqual([REVIEWED]);
+    expect(c.sent.some((x) => x.type === "workspace.push")).toBe(false);
+    expect(c.gitea.calls.some((x) => x.method === "POST")).toBe(false);
+  });
+
+  it("asks nothing of a runner too old to check in a fresh clone: nothing is pushed and a card names the update", async () => {
+    const { c, checked } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks: { failing: [], old: true } });
+    expect((await c.approve()).json()).toMatchObject({ outcome: "check_stuck" });
+    expect(checked()).toEqual([]);
+    expect(c.sent.some((x) => x.type === "workspace.push")).toBe(false);
+    expect(c.gitea.calls.some((x) => x.method === "POST")).toBe(false);
+    expect(await c.state()).toMatchObject({ systemState: "review", pullRequestNumber: null });
+    const cards = await c.db.select({ question: decisions.question, tier: decisions.tier }).from(decisions).where(sql`${decisions.context}->>'type' = 'check_stuck'`);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.tier).toBe("ceo");
+    expect(cards[0]!.question).toContain("Build and update runners");
   });
 });
 
