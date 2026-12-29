@@ -124,6 +124,19 @@ describe("the shared start check (BOS-5074)", () => {
     expect((await c.board(first.id))?.code).toBe("starting");
   });
 
+  it("BOS-5076: before the runner's first report there is no safety choice, and 'run without' is refused", async () => {
+    const c = (ctx = await setup());
+    const safety = async () => ((await c.req("GET", `/api/companies/${c.company.id}/runner`)).json() as { safety: unknown }).safety;
+    expect(await safety()).toBeNull();
+    for (const feature of ["fence", "guard"]) {
+      expect((await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature, run: true })).statusCode).toBe(409);
+    }
+    const [row] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    expect(row).toMatchObject({ fenceMode: "watch", fenceModeChosenAt: null, guardOffChosenAt: null });
+    await c.send(report({ level: "unavailable", guard: "absent" }));
+    expect(await safety()).toMatchObject({ fence: { proven: false }, guard: { proven: false } });
+  });
+
   it("names the network guard when it is absent and no choice is made", async () => {
     const c = (ctx = await setup());
     await c.send(report({ level: "full", guard: "absent" }));
@@ -396,6 +409,19 @@ describe("the shared start check (BOS-5074)", () => {
       expect((await choose(c, false)).statusCode).toBe(200);
       await sweep(c.db, new Date());
       expect(await open(c)).toEqual([]);
+      expect(await hold(c)).toMatchObject({ variant: "stopped" });
+    });
+
+    it(`BOS-5076: a ${feature} card still open after the owner chose to keep agents stopped is closed, and the choice stays`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      const [card] = await open(c);
+      // What the upgrade leaves for an earlier Settings choice: the choice saved, its card never closed.
+      await c.db.update(companies).set(feature === "fence" ? { fenceKeptStoppedAt: new Date() } : { guardKeptStoppedAt: new Date() }).where(eq(companies.id, c.company.id));
+      await sweep(c.db, new Date());
+      await sweep(c.db, new Date());
+      expect((await c.cards(type)).map((d) => [d.id, d.status, d.dedupeKey])).toEqual([[card!.id, "withdrawn", null]]);
       expect(await hold(c)).toMatchObject({ variant: "stopped" });
     });
 

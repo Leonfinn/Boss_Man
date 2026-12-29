@@ -128,6 +128,14 @@ describe("the safety panels", () => {
     expect(screen.queryByTestId("safety-cards")).toBeNull();
   });
 
+  it("shows no panel and no choice before the runner's first safety report", async () => {
+    stub(null);
+    render(<Runner company={company} />);
+    await screen.findByTestId("runner-now");
+    expect(screen.queryByTestId("safety-cards")).toBeNull();
+    expect(screen.queryByText("Run agents without the fence")).toBeNull();
+  });
+
   it("leaves out the old guard warning while the guard panel shows", async () => {
     const launcher = { slug: "app-co", container: { state: "running", status: "Up 2 hours", image: "i", guard: "unavailable" } };
     stub(safety(works, unchosen), launcher);

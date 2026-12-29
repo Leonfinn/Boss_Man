@@ -121,6 +121,13 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
   let released = 0;
   for (const c of over) released += await closeFenceUnavailableCard(db, c.id, now, "The runner can fence agents again, or the owner chose Off.");
 
+  // A card left open after the owner chose to keep agents stopped: before BOS-5076 a Settings choice didn't close it.
+  const chosen = await db
+    .select({ id: companies.id })
+    .from(companies)
+    .where(and(isNotNull(companies.fenceKeptStoppedAt), sql`exists (select 1 from ${decisions} where ${decisions.dedupeKey} = 'fence-unavailable:' || ${companies.id}::text and ${decisions.status} = 'open')`));
+  for (const c of chosen) released += await withdrawSafetyCard(db, c.id, fenceUnavailableKey(c.id), now, "The owner chose to keep agents stopped.");
+
   const due = await db
     .select({ id: companies.id, name: companies.name })
     .from(companies)
@@ -151,13 +158,8 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
   return { raised, heldCards, released };
 }
 
-/**
- * Ends a fence-unavailable episode: withdraws its open card, forgets "keep agents stopped" and lets the key go, so a
- * later episode asks again. Returns how many open cards it withdrew.
- */
-export async function closeFenceUnavailableCard(db: Db, companyId: string, now: Date, note: string): Promise<number> {
-  await db.update(companies).set({ fenceKeptStoppedAt: null }).where(and(eq(companies.id, companyId), isNotNull(companies.fenceKeptStoppedAt)));
-  const key = fenceUnavailableKey(companyId);
+/** Withdraws a safety card's open row and lets its key go. What the owner chose is left as it is. */
+async function withdrawSafetyCard(db: Db, companyId: string, key: string, now: Date, note: string): Promise<number> {
   const withdrawn = { by: "system", note, at: now.toISOString() };
   const open = await db
     .update(decisions)
@@ -168,6 +170,15 @@ export async function closeFenceUnavailableCard(db: Db, companyId: string, now: 
   await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
   for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
   return open.length;
+}
+
+/**
+ * Ends a fence-unavailable episode: withdraws its open card, forgets "keep agents stopped" and lets the key go, so a
+ * later episode asks again. Returns how many open cards it withdrew.
+ */
+export async function closeFenceUnavailableCard(db: Db, companyId: string, now: Date, note: string): Promise<number> {
+  await db.update(companies).set({ fenceKeptStoppedAt: null }).where(and(eq(companies.id, companyId), isNotNull(companies.fenceKeptStoppedAt)));
+  return withdrawSafetyCard(db, companyId, fenceUnavailableKey(companyId), now, note);
 }
 
 /** The owner's answer on a fence-unavailable card: running without the fence is their choice of Off, recorded as such. */
@@ -270,17 +281,7 @@ export async function applyGuardAnswer(db: Db, companyId: string, answer: string
 /** Ends a guard episode: withdraws its open card and lets the key go. Returns how many open cards it withdrew. */
 export async function closeGuardCard(db: Db, companyId: string, now: Date, note: string): Promise<number> {
   await db.update(companies).set({ guardKeptStoppedAt: null }).where(and(eq(companies.id, companyId), isNotNull(companies.guardKeptStoppedAt)));
-  const key = guardUnavailableKey(companyId);
-  const withdrawn = { by: "system", note, at: now.toISOString() };
-  const open = await db
-    .update(decisions)
-    .set({ status: "withdrawn", answeredAt: now, dedupeKey: null, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn })}::jsonb` })
-    .where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open")))
-    .returning({ id: decisions.id });
-  for (const r of open) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
-  await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
-  for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
-  return open.length;
+  return withdrawSafetyCard(db, companyId, guardUnavailableKey(companyId), now, note);
 }
 
 /**
@@ -319,6 +320,9 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
       if (!r.length) await rewordOpenCard(db, guardUnavailableKey(c.id), safetyCardQuestion("guard", { company: c.name, reason: c.sandbox?.guard?.reason }));
     } else if (state === "on" || chosen) {
       released += await closeGuardCard(db, c.id, now, "The network guard is proven on, or the owner chose to run without it.");
+    } else if (c.guardKeptStoppedAt) {
+      // As for the fence: an earlier choice can have left its card open.
+      released += await withdrawSafetyCard(db, c.id, guardUnavailableKey(c.id), now, "The owner chose to keep agents stopped.");
     }
   }
   return { raised, released };

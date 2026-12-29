@@ -2757,8 +2757,9 @@ export async function buildApp(opts: AppOptions) {
       if (!r) return { registered: false, launcher, memoryLine: memory };
       const report = await runnerReport.companyPanel(id);
       // One entry per safety feature for Settings' cards (DR-049 point 1): proven, or the owner chose to run without it on this platform.
+      // Before the runner's first report nothing is known to be broken, so there is nothing to choose.
       const [co] = await db.select().from(companies).where(eq(companies.id, id));
-      const safety = co ? { ...featureStates(co, r.sandbox), chatgpt: hasChatgptLogin(r.chatgptSignin) } : null;
+      const safety = co && r.sandbox ? { ...featureStates(co, r.sandbox), chatgpt: hasChatgptLogin(r.chatgptSignin) } : null;
       const connection = await connectionSummary(db, r.id);
       return { registered: true, runnerId: r.id, connected: runners.isConnected(r.id), connection, lastSeenAt: r.lastSeenAt, imageVersion: r.imageVersion, diskUsedBytes: r.diskUsedBytes, diskCheckedAt: r.diskCheckedAt, addons: r.addons, sandbox: r.sandbox, sandboxCheckedAt: r.sandboxCheckedAt, safety, launcher, report, memoryLine: memory };
     });
@@ -2768,8 +2769,10 @@ export async function buildApp(opts: AppOptions) {
     owner.post("/api/companies/:id/safety-choice", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const b = z.object({ feature: z.enum(["guard", "fence"]), run: z.boolean() }).parse(req.body);
-      const [r] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
+      const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
       if (!r) return reply.code(404).send({ error: "no_runner", message: "No runner is connected, so this can't be saved yet. Try again once the runner is back." });
+      // Without a report the choice would have no platform, and so would hold on every machine.
+      if (b.run && !r.sandbox) return reply.code(409).send({ error: "not_checked", message: "Boss Man hasn't finished checking this machine, so nothing was saved. Try again once the check is done." });
       const at = new Date();
       if (b.feature === "guard") await chooseGuard(db, id, b.run, at);
       else await chooseFence(db, id, b.run, at);
