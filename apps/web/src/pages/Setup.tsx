@@ -831,7 +831,7 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
               <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2, minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
               <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                 <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
-                  <HoldWords text={promise?.text ?? `Give it to ${who}.`} />
+                  {promise ? <HoldWords text={promise.text} /> : `Give it to ${who}.`}
                 </label>
                 {promise?.link && (
                   <a className="linkish setup-ticket-choose" href={promise.link.href}>
