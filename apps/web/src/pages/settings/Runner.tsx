@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CHATGPT_FENCE_OFF_WARNING, RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
+import { RUNNER_ADDONS, safetyPanel, safetySaved, type AddonReport, type SafetyFeature, type SafetyState } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
@@ -229,7 +229,7 @@ export function ClaudeInstallLine({ reason }: { reason: string }) {
   );
 }
 
-type Safety = { fingerprint: string | null; fence: { proven: boolean; runWithout: boolean }; guard: { proven: boolean; runWithout: boolean; reason: string | null } } | null;
+type Safety = { fence: SafetyState; guard: SafetyState & { reason: string | null }; chatgpt?: boolean } | null;
 
 /**
  * BOS-3776: the launcher's guard state words in plain words for the guard row. The stored words ("down", "retrying",
@@ -246,41 +246,43 @@ const LAUNCHER_GUARD_WORDS = new Map<string, string>([
 const launcherGuardWord = (guard: string | undefined): string => LAUNCHER_GUARD_WORDS.get(guard ?? "") ?? "not reported";
 
 /**
- * One card per safety feature the runner hasn't proven (DR-049 point 1): agents stay stopped unless the owner chooses
- * to run them without it. The choice is kept with the runner's platform, so a new host or kernel asks again.
+ * One panel per safety feature that isn't working (DR-049 point 1): agents stay stopped unless the owner chooses
+ * to run them without it.
  */
-export function SafetyCards({ companyId, safety, connected, onChanged }: { companyId: string; safety: Safety | undefined; connected: boolean; onChanged: () => void }) {
+export function SafetyCards({ company, safety, connected, onChanged }: { company: Pick<Company, "id" | "name">; safety: Safety | undefined; connected: boolean; onChanged: () => void }) {
   const act = useAction();
-  if (!safety) return null;
-  const choose = (feature: "guard" | "fence", run: boolean) =>
+  if (!safety || !connected) return null;
+  const choose = (feature: SafetyFeature, run: boolean) =>
     act.run(async () => {
-      await api(`/api/companies/${companyId}/safety-choice`, { method: "POST", body: { feature, run } });
+      await api(`/api/companies/${company.id}/safety-choice`, { method: "POST", body: { feature, run } });
       onChanged();
-      return run ? "Agents will run without it on this host." : "Agents stay stopped until it works.";
+      return safetySaved(feature, run, safety);
     });
-  const cards = [
-    { feature: "guard" as const, state: safety.guard, name: "network guard", what: "keeps agents off your home network", note: safety.guard.reason ? `The runner's own check says: ${safety.guard.reason}.` : "The runner hasn't proven its network guard yet." },
-    { feature: "fence" as const, state: safety.fence, name: "fence", what: "keeps agents out of each other's files and keys", note: "The runner's own check says it can't fence agents (its kernel has no usable Landlock, or the container blocks it)." },
-  ].filter((f) => !f.state.proven);
-  if (!connected || cards.length === 0) return null;
+  const panels = (["fence", "guard"] as const).flatMap((feature) => {
+    const panel = safetyPanel(feature, { company: company.name, states: safety, chatgpt: safety.chatgpt, reason: safety.guard.reason });
+    return panel ? [{ feature, ...panel }] : [];
+  });
+  if (panels.length === 0) return null;
   return (
     <div data-testid="safety-cards">
-      {cards.map((f) => (
-        <div key={f.feature} className="card" role="group" aria-label={`Missing: ${f.name}`} data-testid={`safety-card-${f.feature}`} style={{ marginTop: 12 }}>
-          <p>
-            <strong>This runner has no proven {f.name}.</strong> The {f.name} {f.what}. {f.note}{" "}
-            {f.state.runWithout ? "You chose to run agents without it on this host." : "Agents are stopped until it works or you choose otherwise."}
+      {panels.map((p) => (
+        <div key={p.feature} className="card" role="group" aria-labelledby={`safety-${p.feature}`} data-testid={`safety-card-${p.feature}`} style={{ marginTop: 12 }}>
+          <p id={`safety-${p.feature}`}>
+            <strong>{p.heading}</strong>
           </p>
-          <p className="muted" style={{ fontSize: 13 }}>
-            Your choice is kept for this host{safety.fingerprint ? ` (${safety.fingerprint})` : ""}; a new host or kernel asks again.{f.feature === "fence" ? ` Running agents without the fence: ${CHATGPT_FENCE_OFF_WARNING.charAt(0).toLowerCase()}${CHATGPT_FENCE_OFF_WARNING.slice(1)}` : ""}
-          </p>
-          <div className="row" style={{ gap: 8 }}>
-            <button type="button" className={f.state.runWithout ? "btn" : "btn primary"} disabled={act.busy} onClick={() => void choose(f.feature, false)} aria-pressed={!f.state.runWithout}>
-              Keep agents stopped
-            </button>
-            <button type="button" className={f.state.runWithout ? "btn primary" : "btn"} disabled={act.busy} onClick={() => void choose(f.feature, true)} aria-pressed={f.state.runWithout}>
-              {f.feature === "guard" ? "Run agents without the network guard" : "Run agents without the fence"}
-            </button>
+          {p.paragraphs.map((line, i) => (
+            <p key={i} style={{ overflowWrap: "anywhere" }}>
+              {line.lead && <strong>{line.lead}</strong>}
+              {line.lead && line.text ? " " : ""}
+              {line.text}
+            </p>
+          ))}
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {p.buttons.map((b) => (
+              <button key={b.label} type="button" className={b.recommended ? "btn primary" : "btn"} disabled={act.busy} onClick={() => void choose(p.feature, b.run)}>
+                {b.label}
+              </button>
+            ))}
           </div>
         </div>
       ))}
@@ -389,9 +391,10 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
           )}
         </dl>
         </div>
-        {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && <GuardWarning guard={c.guard} />}
+        {/* The guard panel says this better, and offers the choice. */}
+        {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && !(connected && s?.registered && s.safety && !s.safety.guard.proven) && <GuardWarning guard={c.guard} />}
         {c?.packFault && <ClaudeInstallLine reason={c.packFault.reason} />}
-        <SafetyCards companyId={company.id} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
+        <SafetyCards company={company} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
         {launched.error && (
           <p className="error" role="alert">
             {launched.error}
@@ -476,7 +479,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
           {s?.registered ? "Issue a new runner token" : "Register a runner"}
         </button>
       )}
-      {s?.registered && <SafetyCards companyId={company.id} safety={s.safety} connected={s.connected} onChanged={status.reload} />}
+      {s?.registered && <SafetyCards company={company} safety={s.safety} connected={s.connected} onChanged={status.reload} />}
       {s?.registered && <ConnectionFold history={s.connection} />}
       {s?.registered && <RunnerAddons report={s.addons} />}
       {act.view}

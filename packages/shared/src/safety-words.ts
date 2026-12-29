@@ -14,6 +14,7 @@ const otherDevices = "reach other devices on your network, such as a router or s
 export const SAFETY_WORDS = {
   fence: {
     name: "fence",
+    short: "fence",
     runLabel: "Run agents without the fence",
     notWorking: "The agent fence isn't working on this machine",
     lock: "The fence is a lock that keeps each agent to its own files.",
@@ -24,6 +25,7 @@ export const SAFETY_WORDS = {
   },
   guard: {
     name: "network guard",
+    short: "guard",
     runLabel: "Run agents without the network guard",
     notWorking: "The network guard isn't working on this machine",
     lock: "The guard keeps agents off your home network.",
@@ -35,6 +37,76 @@ export const SAFETY_WORDS = {
 };
 
 export const safetyCheckSaid = (reason: string | null | undefined) => (reason ? `What the check said: ${reason}` : null);
+
+export type SafetyState = { proven: boolean; runWithout: boolean; keptStopped: boolean };
+export type SafetyPanel = {
+  heading: string;
+  paragraphs: Array<{ lead?: string; text?: string }>;
+  buttons: Array<{ label: string; run: boolean; recommended?: boolean }>;
+};
+
+const otherFeature = (f: SafetyFeature): SafetyFeature => (f === "fence" ? "guard" : "fence");
+const stopsAgents = (s: SafetyState) => !s.proven && !s.runWithout;
+
+/** One panel in Settings: the one state this protection is in, or null once it works. */
+export function safetyPanel(feature: SafetyFeature, o: { company: string; states: Record<SafetyFeature, SafetyState>; chatgpt?: boolean; reason?: string | null }): SafetyPanel | null {
+  const w = SAFETY_WORDS[feature];
+  const state = o.states[feature];
+  if (state.proven) return null;
+  const other = SAFETY_WORDS[otherFeature(feature)];
+  const otherState = o.states[otherFeature(feature)];
+  const chatgpt = feature === "fence" && o.chatgpt ? ` ${SAFETY_CHATGPT}` : "";
+  const said = safetyCheckSaid(o.reason);
+  const reason = feature === "guard" && said ? [{ text: said }] : [];
+  const neither = otherState.proven ? [] : [{ lead: `The ${other.name} isn't working either. Tasks start only if you choose to run without both.` }];
+  const run = { label: w.runLabel, run: true };
+
+  if (state.runWithout) {
+    const stillStopped = stopsAgents(otherState);
+    return {
+      heading: stillStopped ? `You chose to run without the ${w.name}` : `Agents run without the ${w.name}, as you chose`,
+      paragraphs: [
+        { text: `${w.notWorking}. ${w.could(o.company)}` },
+        { lead: "To stop:", text: `no new tasks start until the ${w.short} works or you change this. Tasks already running carry on until they finish.` },
+        ...(stillStopped ? [{ lead: `Agents are still stopped, because the ${other.name} isn't working.` }] : []),
+        { text: SAFETY_ASK_AGAIN },
+        ...reason,
+      ],
+      buttons: [{ label: SAFETY_STOP, run: false }],
+    };
+  }
+  if (state.keptStopped) {
+    return {
+      heading: "Agents are stopped, as you chose",
+      paragraphs: [
+        { text: `${w.notWorking}, so no tasks start. You can still chat with the CEO. ${w.stoppedNext}` },
+        { lead: "To start tasks now:", text: `you can ${w.runLabel.charAt(0).toLowerCase()}${w.runLabel.slice(1)}. ${w.couldThen(o.company)}${chatgpt}` },
+        ...neither,
+        ...reason,
+      ],
+      buttons: [run],
+    };
+  }
+  return {
+    heading: `${w.notWorking}, so agents are stopped`,
+    paragraphs: [
+      { text: `${w.lock} You can still chat with the CEO. Choose what to do:` },
+      { lead: `${SAFETY_KEEP_STOPPED}:`, text: `no tasks start. ${w.keepNext}` },
+      { lead: `${w.runLabel}:`, text: `tasks can start. ${w.couldThen(o.company)}${chatgpt}` },
+      ...neither,
+      { text: `You can change this here at any time. ${SAFETY_ASK_AGAIN}` },
+      ...reason,
+    ],
+    buttons: [{ label: SAFETY_KEEP_STOPPED, run: false, recommended: true }, run],
+  };
+}
+
+/** What the panel says after a button is pressed. */
+export function safetySaved(feature: SafetyFeature, run: boolean, states: Record<SafetyFeature, SafetyState>): string {
+  if (!run) return "Saved. No new tasks start.";
+  const other = otherFeature(feature);
+  return stopsAgents(states[other]) ? `Saved. Agents are still stopped, because the ${SAFETY_WORDS[other].name} isn't working.` : "Saved. Tasks can start.";
+}
 
 /** The card on Decisions: heading, what waits, what each answer does, and where to change it. */
 export function safetyCardQuestion(feature: SafetyFeature, o: { company: string; chatgpt?: boolean; reason?: string | null }): string {

@@ -301,7 +301,8 @@ const NOT_FROM_BUTTONS: Partial<Record<OwnerScreen, string[]>> = {
   Notifications: ["Unread", "Read"],
   // The Updates card's buttons come from updateStatus() in settings/updates.tsx as `label:` values and are drawn by
   // one loop in System.tsx, so no <button> holds their text (BOS-1238). The tests in updates.test.tsx check the labels.
-  "Server and runner": ["Review and deploy", "Check for updates now", "Cancel queued runner update", "Cancel the update", "Stop making room", "Lift the hold now"],
+  // The fence and guard panels draw theirs from safetyPanel() in shared/src/safety-words.ts (BOS-5076); safety-cards.test.tsx checks them.
+  "Server and runner": ["Review and deploy", "Check for updates now", "Cancel queued runner update", "Cancel the update", "Stop making room", "Lift the hold now", "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence", "Stop agents"],
 };
 
 // The label scanner (buttonLabels, fieldLabels, shown) is in src/services/guard-scan.ts (BOS-2522), shared with the
