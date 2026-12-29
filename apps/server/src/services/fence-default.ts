@@ -147,11 +147,11 @@ export function agentHold(c: HoldCompany, sandbox: SandboxReport | null, checked
   return isGuardChosenOff(c, sandbox.platform) ? null : GUARD_HELD;
 }
 
-/** Fixed lock order (companies -> runners FOR UPDATE) shared by recordSandbox and every owner safety-choice writer (BOS-5083). */
+/** Fixed lock order (companies -> runners FOR NO KEY UPDATE) shared by recordSandbox and every owner safety-choice writer (BOS-5083). */
 async function lockCompanyAndRunner(tx: Db, companyId: string) {
-  const [company] = await tx.select().from(companies).where(eq(companies.id, companyId)).for("update");
+  const [company] = await tx.select().from(companies).where(eq(companies.id, companyId)).for("no key update");
   if (!company) return null;
-  const [runner] = await tx.select().from(runners).where(eq(runners.companyId, companyId)).for("update");
+  const [runner] = await tx.select().from(runners).where(eq(runners.companyId, companyId)).for("no key update");
   return { company, runner: runner ?? null };
 }
 
@@ -370,7 +370,7 @@ export function computeFenceModePatch(
 }
 
 /**
- * Applies a PATCH /api/companies/:id update that includes fenceMode under the shared companies -> runners FOR UPDATE lock
+ * Applies a PATCH /api/companies/:id update that includes fenceMode under the shared companies -> runners FOR NO KEY UPDATE lock
  * (BOS-5083), so it serialises cleanly against concurrent runner.sandbox reports.
  */
 export async function updateCompanyWithFenceMode(
@@ -698,7 +698,7 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
 
 /**
  * Records a runner's latest sandbox self-test and reconciles both agent fence and network guard choices atomically
- * under a single companies -> runners FOR UPDATE lock (BOS-5083). Always resolves companyId from the authenticated
+ * under a single companies -> runners FOR NO KEY UPDATE lock (BOS-5083). Always resolves companyId from the authenticated
  * runner row, never from the report payload, and dispatches owner notices strictly after the transaction commits.
  */
 export async function reconcileSandboxSafety(
