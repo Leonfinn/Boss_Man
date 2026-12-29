@@ -32,6 +32,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "used-up": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "used-up-owner": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "no-serving-source-repair": "an alert card's group key per funding source, not a setting (BOS-3609)",
+  "ceo-blocked": "an alert card's group key per company and cause, not a setting (BOS-5088)",
   "spare-capacity": "an alert marker",
   "fence-default": "a once-only card marker",
   "fence-unavailable": "an alert marker",
