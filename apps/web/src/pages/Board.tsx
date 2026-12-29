@@ -933,7 +933,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         <span className="state-line" data-testid="board-being-checked-note">
           <span className="ico" aria-hidden="true">⧗</span>
           {t.githubBudgetWait ? (
-            <span>{`GitHub's CI before review is ${t.githubBudgetWait}.`} Reviewers are woken when it passes.</span>
+            <span>{`GitHub's CI before review is ${t.githubBudgetWait}.`} It starts by itself, and reviewers are woken when it passes.</span>
           ) : t.checkDeferred ? (
             <span>Quick check passed, held for GitHub CI: {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}</span>
           ) : (

@@ -1305,7 +1305,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                     {!beingChecked
                       ? "Every reviewer approved. Boss Man checks and merges it itself, so nothing is needed from you."
                       : t.githubBudgetWait
-                        ? `GitHub's CI before review is ${t.githubBudgetWait}. Boss Man pushes the branch by itself then, so nothing is needed from you now.`
+                        ? `GitHub's CI before review is ${t.githubBudgetWait}. This is Boss Man's own hourly limit on what it sends to GitHub, not money. The branch goes by itself then, so nothing is needed from you now.`
                         : t.checkDeferred
                           ? `Its quick check has passed and it is held for GitHub CI: ${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)} Nothing is needed from you now.`
                           : "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."}

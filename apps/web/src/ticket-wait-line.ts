@@ -115,7 +115,7 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
   if (t.githubBudgetWait && (t.systemState === "review" || t.systemState === "in_progress")) {
     const checking = t.systemState === "review" && !!t.checkHoldAt && !reviewsOpen;
     // No stage meaning here: it says the quick check is running.
-    return { kind: "checking", text: `${checking ? "Being checked: " : ""}GitHub's CI before review is ${t.githubBudgetWait}.`, ownerAction: `Nothing for you to do. Boss Man pushes the branch by itself then${checking ? ", and reviewers are woken when that run passes" : ""}.` };
+    return { kind: "checking", text: `${checking ? "Being checked: " : ""}GitHub's CI before review is ${t.githubBudgetWait}.`, ownerAction: `Nothing for you to do. Boss Man pushes the branch by itself then${checking ? ", and reviewers are woken when GitHub's CI passes" : ""}.` };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
     if (t.checkDeferred) {

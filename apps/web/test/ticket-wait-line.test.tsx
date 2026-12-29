@@ -83,9 +83,9 @@ describe("ticket page wait line (BOS-3077)", () => {
     show({ systemState: "review", checkHoldAt: new Date().toISOString(), githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" });
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toContain("Being checked: GitHub's CI before review is waiting for GitHub budget, next slot at 14:05 UTC.");
-    expect(line.textContent).toContain("Boss Man pushes the branch by itself then, and reviewers are woken when that run passes.");
+    expect(line.textContent).toContain("Boss Man pushes the branch by itself then, and reviewers are woken when GitHub's CI passes.");
     expect(line.textContent).not.toContain("running the first quick check");
-    expect(document.body.textContent).toContain("Boss Man pushes the branch by itself then, so nothing is needed from you now.");
+    expect(document.body.textContent).toContain("This is Boss Man's own hourly limit on what it sends to GitHub, not money. The branch goes by itself then, so nothing is needed from you now.");
     expect(document.body.textContent).not.toContain("Its quick check is queued or running");
   });
 

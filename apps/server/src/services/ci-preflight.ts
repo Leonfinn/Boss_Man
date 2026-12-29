@@ -418,7 +418,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         budgetWaits.set(t.id, w.nextSlotAt);
         if (budgetAnnouncedAt === w.nextSlotAt) return;
         budgetAnnouncedAt = w.nextSlotAt;
-        void record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes your branch automatically when the slot opens and you are woken with the result.` }).catch(() => undefined);
+        void record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do: Boss Man pushes the branch by itself then, and the ticket's agent is woken with the result.` }).catch(() => undefined);
       },
     };
     // BOS-4255: the second account's token was refused as suspended while the run went (or the pause was already on): the run is

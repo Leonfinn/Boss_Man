@@ -87,7 +87,7 @@ describe("Review lane stage words (BOS-3742)", () => {
     stub([lane({ tickets: [card({ id: "t2", title: "Checking", reviewStage: "checking", checkLine: "waiting for its check", githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" })] })]);
     render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     const checking = await screen.findByRole("region", { name: "Being checked" });
-    expect(checking.textContent).toContain("GitHub's CI before review is waiting for GitHub budget, next slot at 14:05 UTC. Reviewers are woken when it passes.");
+    expect(checking.textContent).toContain("GitHub's CI before review is waiting for GitHub budget, next slot at 14:05 UTC. It starts by itself, and reviewers are woken when it passes.");
     expect(checking.textContent).not.toContain("Quick check:");
   });
 
