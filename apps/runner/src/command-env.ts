@@ -20,7 +20,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDaemonOnlySecret } from "@boss-man/shared";
+import { CHATGPT_PLAN_ENV_NAME, isDaemonOnlySecret } from "@boss-man/shared";
 
 /** The run can't start safely: the tool-server list has a shape the strip can't be sure of. Never worded as "pass the login on". */
 export class CommandEnvError extends Error {}
@@ -30,7 +30,7 @@ export class CommandEnvError extends Error {}
 /** Paid Claude API-key logins kept out of Claude's start-up environment altogether (BOS-4627); never includes CLAUDE_CODE_OAUTH_TOKEN. */
 export const CLAUDE_API_KEY_LOGINS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"] as const;
 const CLAUDE_LOGINS = ["CLAUDE_CODE_OAUTH_TOKEN", ...CLAUDE_API_KEY_LOGINS];
-const CODEX_LOGINS = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+const CODEX_LOGINS = ["OPENAI_API_KEY", "CODEX_API_KEY", CHATGPT_PLAN_ENV_NAME];
 const OPENCODE_LOGINS = ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"];
 
 /** The names the harness itself needs in its start-up environment as its model login. A tool server may not take one of these out of it. */

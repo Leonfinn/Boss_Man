@@ -1881,8 +1881,15 @@
     {
       "idx": 287,
       "version": "7",
-      "when": 1798548437384,
-      "tag": "0287_work_in_hand",
+      "when": 1798526813025,
+      "tag": "0287_bizarre_vivisector",
+      "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1798555364005,
+      "tag": "0288_work_in_hand",
       "breakpoints": true
     }
   ]
