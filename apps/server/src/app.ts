@@ -442,9 +442,11 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-2335: the second-account card closes when GIT_CI_TOKEN is granted, not at the next merge.
   watchCiTokenGrant(secretsSvc, db);
-  // BOS-4727: agents with no account whose company login is proven to be a shared plan's own go on that plan. Run at every
-  // start (main.ts) and when a login, a subscription or its shares change. It never throws.
-  const linkSameLogin = () => linkSameLoginAgents(db, { reveal: (id) => secretsSvc.reveal(id), log: (m) => app.log.info(m) });
+  // BOS-4727: agents with no account whose company login is proven to be a shared plan's own go on that plan, and come off it
+  // when that is no longer so. Run at every start (main.ts) and when a login, a subscription or its shares change. It never
+  // throws. One pass at a time: the last one always reads the logins as the last change left them.
+  let lastLink: Promise<number> = Promise.resolve(0);
+  const linkSameLogin = () => (lastLink = lastLink.then(() => linkSameLoginAgents(db, { reveal: (id) => secretsSvc.reveal(id), log: (m) => app.log.info(m) })));
   secretsSvc.onGrantChange(({ envName }) => {
     if (isClaudeLoginName(envName)) void linkSameLogin();
   });
@@ -2617,6 +2619,8 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const body = SecretInput.pick({ value: true, acceptUnusualFormat: true, verify: true, endsOn: true }).parse(req.body);
       const result = await secretsSvc.rotate(id, body.value, body);
+      // A plan's own login may be given to no company, so no grant change says it was replaced (BOS-4727).
+      await linkSameLogin();
       return result ?? reply.code(404).send({ error: "not_found" });
     });
 
@@ -2632,7 +2636,9 @@ export async function buildApp(opts: AppOptions) {
 
     owner.delete("/api/secrets/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      return (await secretsSvc.remove(id)) ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });
+      const removed = await secretsSvc.remove(id);
+      await linkSameLogin();
+      return removed ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });
     });
 
     const GrantInput = z.object({

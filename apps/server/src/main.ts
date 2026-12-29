@@ -272,10 +272,11 @@ leader.onPromote(async () => {
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
   // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
   // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
-  // BOS-4727: then, at every start, put an agent whose company login is proven to be a shared plan's own on that plan.
+  // BOS-4727: then, at every start and whether or not that worked, put an agent whose company login is proven to be a shared
+  // plan's own on that plan, and take one off whose login no longer is.
   void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m))
-    .then(linkSameLogin)
-    .catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
+    .catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"))
+    .then(linkSameLogin);
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));

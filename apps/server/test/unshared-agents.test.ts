@@ -268,6 +268,91 @@ describe("anything short of proof links nothing, and only names the agent", () =
   });
 });
 
+describe("a link Boss Man made is taken off when its proof has gone", () => {
+  /** Ada linked by Boss Man to a plan whose login is saved apart from Acme's copy, so either can change alone. */
+  const linked = async (over: Partial<typeof fundingSources.$inferInsert> = {}) => {
+    const [own, planLogin] = [await secret(SAME), await secret(SAME)];
+    const grantId = await grant(own, acme);
+    await grant(planLogin, acme, "PLAN_LOGIN");
+    const max = await plan("Claude Max", { secretId: planLogin, ...over });
+    await share(max);
+    const ada = await agent(acme, "Ada");
+    expect(await link()).toBe(1);
+    return { own, planLogin, grantId, max, ada };
+  };
+  const steps = async (id: string) => (await history(id)).sort((a, b) => +a.createdAt - +b.createdAt).map((h) => [h.field, h.before, h.after]);
+  const takenOff = async (c: { max: string; ada: string }) => {
+    await vi.waitFor(async () => expect(await accountOf(c.ada)).toBeNull(), { timeout: 20_000 });
+    expect(await steps(c.ada)).toEqual([["funding_linked", null, c.max], ["funding_linked", c.max, null]]);
+    expect(await names(c.max)).toEqual([["Acme", "Ada"]]);
+    // Nothing more to do on the next start.
+    expect(await link()).toBe(0);
+    expect(await steps(c.ada)).toHaveLength(2);
+  };
+
+  it("the company is given a different login, then the plan's own again: off, then back on", async () => {
+    const c = await linked();
+    await call("DELETE", `/api/grants/${c.grantId}`);
+    await takenOff(c);
+    const other = await call("POST", `/api/secrets/${await secret(OTHER)}/grants`, { companyId: acme, envName: ENV, everyAgent: true });
+    expect(await link()).toBe(0);
+    expect(await accountOf(c.ada)).toBeNull();
+    // Taking a link off is not the owner clearing the account, so proof brings it back. Two changes in a row end on the last.
+    await call("DELETE", `/api/grants/${other.id}`);
+    await call("POST", `/api/secrets/${c.own}/grants`, { companyId: acme, envName: ENV, everyAgent: true });
+    await vi.waitFor(async () => expect(await accountOf(c.ada)).toBe(c.max), { timeout: 20_000 });
+  });
+
+  it("the company's saved login is replaced in place, on a plan that is no longer shared too", async () => {
+    const c = await linked();
+    await t.db.delete(fundingShares);
+    await call("PUT", `/api/secrets/${c.own}/value`, { value: OTHER });
+    expect(await accountOf(c.ada)).toBeNull();
+    await share(c.max);
+    await takenOff(c);
+  });
+
+  it("the plan's own login is replaced, though it is given to no company", async () => {
+    const c = await linked({ fallbackRank: 1 });
+    await t.db.delete(secretGrants).where(eq(secretGrants.envName, "PLAN_LOGIN"));
+    await call("PUT", `/api/secrets/${c.planLogin}/value`, { value: OTHER });
+    await takenOff(c);
+  });
+
+  it("another way to pay reaches the agent", async () => {
+    const c = await linked();
+    await call("POST", `/api/secrets/${await secret(OTHER)}/grants`, { companyId: acme, envName: "ANTHROPIC_AUTH_TOKEN", everyAgent: true });
+    await takenOff(c);
+  });
+
+  it("the login goes to other agents only", async () => {
+    const c = await linked();
+    const bo = await agent(acme, "Bo", { model: "synthetic/some-model" });
+    await call("PUT", `/api/grants/${c.grantId}/agents`, { agentIds: [bo] });
+    await takenOff(c);
+  });
+
+  it("nothing changes while a login can't be read, or when both copies hold the same new login", async () => {
+    const c = await linked();
+    const said: string[] = [];
+    expect(await linkSameLoginAgents(t.db, { reveal: async () => Promise.reject(new Error("bad key")), log: (m) => said.push(m) })).toBe(0);
+    expect(said.join("\n")).toMatch(/could not finish.*bad key/);
+    expect(await linkSameLoginAgents(t.db, { reveal: async () => OTHER, log: () => {} })).toBe(0);
+    expect(await accountOf(c.ada)).toBe(c.max);
+    expect(await steps(c.ada)).toHaveLength(1);
+  });
+
+  it("an account the owner chose stays, even the same plan chosen again after a link", async () => {
+    const c = await linked();
+    const bo = await agent(acme, "Bo", { fundingSourceId: c.max });
+    await call("PATCH", `/api/agents/${c.ada}`, { fundingSourceId: null });
+    await call("PATCH", `/api/agents/${c.ada}`, { fundingSourceId: c.max });
+    await call("DELETE", `/api/grants/${c.grantId}`);
+    expect(await link()).toBe(0);
+    expect([await accountOf(c.ada), await accountOf(bo)]).toEqual([c.max, c.max]);
+  });
+});
+
 describe("when it runs by itself", () => {
   /** A company on a login, and an agent there with no account. */
   const ready = async () => {
