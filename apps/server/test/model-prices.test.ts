@@ -6,9 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
-import { checkEndedRun, checkUnpricedRun, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, unpricedGoneReason } from "../src/services/cost-check.js";
+import { checkEndedRun, checkUnpricedRun, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedGoneReason } from "../src/services/cost-check.js";
 import { fetchedPriceFor } from "../src/services/model-price-read.js";
-import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld } from "../src/services/model-prices.js";
+import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
 import { PriceSourceError } from "../src/services/price-sources.js";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/price-sources/${name}`, import.meta.url), "utf8");
@@ -18,17 +18,27 @@ let close: () => Promise<void>;
 let companyId: string;
 let ollamaSource: string;
 let subscriptionSource: string;
-let clock = Date.parse("2026-12-08T12:00:00Z");
+let clock = Date.now();
 let page = fixture("ollama-pricing.html");
 let reach = true;
 let reads = 0;
 let failures: PriceFailure[] = [];
 let held: PriceHeld[] = [];
+let unread: PriceUnread[] = [];
+/** What the next tellings of the CEO answer, in order; then true. */
+let tellings: Array<boolean | Error> = [];
 
+const answer = () => {
+  const next = tellings.shift() ?? true;
+  if (next instanceof Error) throw next;
+  return next;
+};
+const openRouterModels = JSON.stringify({ data: ["a", "b", "c", "d"].map((m) => ({ id: `acme/${m}`, pricing: { prompt: "0.000001", completion: "0.000002" } })).concat({ id: "acme/tiny:free", pricing: { prompt: "0", completion: "0" } }) });
 const fetchPage = async (url: string) => {
   reads++;
   if (!reach) throw new PriceSourceError("ollama.com could not be reached (offline)");
   if (url === "https://ollama.com/pricing") return page;
+  if (url === "https://openrouter.ai/api/v1/models") return openRouterModels;
   throw new PriceSourceError(`no stub for ${url}`);
 };
 const service = (over: { lookupWaitMs?: number; fetchPage?: (url: string) => Promise<string> } = {}) =>
@@ -38,17 +48,20 @@ const service = (over: { lookupWaitMs?: number; fetchPage?: (url: string) => Pro
     log: () => {},
     lookupWaitMs: over.lookupWaitMs,
     onFailed: async (f) => void failures.push(f),
-    onHeld: async (h) => void held.push(h),
+    onHeld: async (h) => (held.push(h), answer()),
+    onUnread: async (u) => (unread.push(u), answer()),
   });
 
 beforeEach(async () => {
   ({ db, close } = await openPglite());
-  clock = Date.parse("2026-12-08T12:00:00Z");
+  clock = Date.now();
   page = fixture("ollama-pricing.html");
   reach = true;
   reads = 0;
   failures = [];
   held = [];
+  unread = [];
+  tellings = [];
   const [c] = await db.insert(companies).values({ name: "Co" }).returning();
   companyId = c!.id;
   const [o] = await db.insert(fundingSources).values({ name: "Ollama", kind: "api_payg", provider: "ollama" }).returning();
@@ -144,12 +157,14 @@ describe("a run on a model with no price", () => {
   });
 
   it("stops waiting for a site that hangs, so a run's end is never held up", async () => {
-    let opened = false;
-    const svc = service({ lookupWaitMs: 30, fetchPage: () => { opened = true; return new Promise<string>(() => {}); } });
+    let asked!: () => void;
+    const opened = new Promise<void>((resolve) => (asked = resolve));
+    const svc = service({ lookupWaitMs: 30, fetchPage: () => (asked(), new Promise<string>(() => {})) });
     const id = await unpricedRun("ollama-cloud/ergo");
     // Returns only because the wait ran out: the page read never answers (the test's own time limit is the proof).
     await svc.beforeRunEvent({ type: "run.ended", runId: id });
-    expect(opened).toBe(true);
+    // The lookup may still be on its way to the page when the wait runs out.
+    await opened;
     expect(await rowFor("ergo")).toBeUndefined();
   });
 
@@ -214,8 +229,11 @@ describe("when every lookup fails", () => {
     const svc = service();
     const out = await svc.ensure("gateway", "acme-large");
     expect(out.state).toBe("failed");
-    expect(failures).toEqual([{ provider: "gateway", key: "acme-large", reason: expect.stringContaining("no published price list it can read for") }]);
+    expect(failures).toEqual([{ provider: "gateway", key: "acme-large", reason: "LLM gateway's prices depend on your contract, so there is no price list Boss Man can read" }]);
     expect(g).toBeTruthy();
+    // A provider with no readable list and no contract pricing is not told its prices depend on a contract.
+    await svc.ensure("synthetic", "acme-large");
+    expect(failures.at(-1)!.reason).toBe("there is no price list Boss Man can read for Synthetic");
   });
 
   it("is picked up for a model that already has unpriced runs but no price row (runs from before this existed)", async () => {
@@ -285,6 +303,63 @@ describe("a price that moves by more than 2x", () => {
     expect(held[0]).toMatchObject({ previousFrom: "built-in list", previous: { input: 2, output: 10 } });
     expect(await fetchedPriceFor(db, "ollama", "ollama-cloud/kimi-k3.1-pro")).toBeNull();
   });
+
+  it("shows the built-in figures, not 'being looked up', while a first read is held and after it is refused", async () => {
+    page = page.replace("$2.00", "$9.00");
+    const svc = service();
+    await svc.ensure("ollama", "ollama-cloud/kimi-k3.1-pro");
+    const builtIn = { input: 2, output: 10, sourceKind: "built-in list", source: "Boss Man's built-in list, prices as of 7 Dec 2026" };
+    expect((await svc.view("ollama")).prices).toEqual([expect.objectContaining({ ...builtIn, status: "held", held: expect.objectContaining({ input: 9 }) })]);
+    await svc.decideHeld("ollama", "kimi-k3.1-pro", "keep");
+    expect((await svc.view("ollama")).prices).toEqual([expect.objectContaining({ ...builtIn, held: null })]);
+  });
+
+  it("tells the CEO again at the next read when nobody could be told, and not after they have been", async () => {
+    await priceInUse(0.8, 10);
+    tellings = [new Error("database is busy"), false, true];
+    const svc = service();
+    for (let day = 0; day < 5; day++) {
+      await svc.refreshAll();
+      clock += 86_400_000;
+    }
+    expect(held).toHaveLength(3);
+    expect((await rowFor("kimi-k3.1-pro"))!.heldToldAt).not.toBeNull();
+  });
+});
+
+describe("re-costing earlier runs", () => {
+  const price = () => db.insert(modelPrices).values({ provider: "ollama", model: "ergo", status: "applied", inputPerM: 1.1, outputPerM: 3.3, sourceUrl: "https://ollama.com/pricing", sourceKind: "own page", fetchedAt: new Date(clock), lastCheckedAt: new Date(clock) });
+  const only = { provider: "ollama", key: "ergo" };
+
+  it("spends a limit only on runs of that model that can be costed", async () => {
+    await price();
+    const earlier = (hours: number) => new Date(clock - hours * 3_600_000);
+    await unpricedRun("ollama-cloud/glm-5.4", ollamaSource, earlier(9));
+    const noTokens = await unpricedRun("ollama-cloud/ergo", ollamaSource, earlier(8));
+    await db.update(runs).set({ inputTokens: 0, outputTokens: 0 }).where(eq(runs.id, noTokens));
+    const hasCost = await unpricedRun("ollama-cloud/ergo", ollamaSource, earlier(7));
+    await db.insert(costEvents).values({ runId: hasCost, fundingSourceId: ollamaSource, companyId, costMicros: 5 });
+    const target = await unpricedRun("ollama-cloud/ergo", ollamaSource, earlier(6));
+    expect((await repriceUnpricedRuns(db, { only, limit: 1 })).runs.map((r) => r.runId)).toEqual([target]);
+  });
+
+  it("writes one cost row when two passes overlap", async () => {
+    await price();
+    const run = await unpricedRun("ollama-cloud/ergo");
+    await Promise.all([repriceUnpricedRuns(db, { only }), repriceUnpricedRuns(db, { only })]);
+    expect(await costRows(run)).toHaveLength(1);
+  });
+
+  it("settles a run on a free model with no cost row, so it is not looked at again", async () => {
+    const [o] = await db.insert(fundingSources).values({ name: "Router", kind: "api_payg", provider: "openrouter" }).returning();
+    const run = await unpricedRun("acme/tiny:free", o!.id);
+    const svc = service();
+    await svc.ensure("openrouter", "acme/tiny:free");
+    expect(await costRows(run)).toHaveLength(0);
+    expect((await db.select({ c: runs.costCheck }).from(runs).where(eq(runs.id, run)))[0]!.c).toBe("ok");
+    expect(await checkUnpricedRun(db, run)).toBeNull();
+    expect((await repriceUnpricedRuns(db, { only: { provider: "openrouter", key: "acme/tiny:free" } })).runs).toEqual([]);
+  });
 });
 
 describe("the daily read", () => {
@@ -294,7 +369,7 @@ describe("the daily read", () => {
     expect((await rowFor("ergo"))!.lastCheckedAt!.getTime()).toBe(clock);
     expect((await db.select().from(modelPrices).where(eq(modelPrices.model, "ergo")))[0]!.fetchedAt!.getTime()).toBe(clock - 5 * 86_400_000);
     const stored = await db.query.settings.findFirst({ where: (s, { eq: e }) => e(s.key, PRICE_REFRESH_KEY) });
-    expect(stored!.value).toMatchObject({ ok: true });
+    expect(stored!.value).toMatchObject({ unread: {} });
     // A restarted server is a new service object over the same database.
     clock += 23 * 3_600_000;
     expect(await service().refreshIfDue()).toBe(false);
@@ -314,6 +389,48 @@ describe("the daily read", () => {
     reach = true;
     expect(await svc.refreshIfDue()).toBe(true);
     expect((await rowFor("ergo"))!.lastError).toBeNull();
+  });
+
+  it("says each source's own reason when a price is not found at the daily read", async () => {
+    await db.insert(modelPrices).values([
+      { provider: "ollama", model: "gone-model", status: "applied", inputPerM: 1, outputPerM: 2, fetchedAt: new Date(clock) },
+      { provider: "anthropic", model: "opus-5-5", status: "applied", inputPerM: 1, outputPerM: 2, fetchedAt: new Date(clock) },
+    ]);
+    const other = JSON.stringify(Object.fromEntries(["a", "b", "c", "d"].map((m) => [`claude-other-${m}`, { litellm_provider: "anthropic", input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 }])));
+    await service({
+      fetchPage: async (url) => {
+        if (url === "https://ollama.com/pricing") return page;
+        if (url.startsWith("https://platform.claude.com/")) throw new PriceSourceError("platform.claude.com did not answer within 10 seconds");
+        return other;
+      },
+    }).refreshAll();
+    expect((await rowFor("gone-model"))!.lastError).toBe("ollama.com/pricing does not list gone-model");
+    const [anthropic] = await db.select().from(modelPrices).where(eq(modelPrices.provider, "anthropic"));
+    expect(anthropic!.lastError).toBe("platform.claude.com did not answer within 10 seconds; github.com/BerriAI/litellm does not list opus-5-5");
+  });
+
+  it("reports a list unreadable for a day until someone has been told, and forgets it once it is read", async () => {
+    await db.insert(modelPrices).values({ provider: "ollama", model: "ergo", status: "applied", inputPerM: 1.1, outputPerM: 3.3, sourceUrl: "https://ollama.com/pricing", sourceKind: "own page", fetchedAt: new Date(clock), lastCheckedAt: new Date(clock) });
+    reach = false;
+    const svc = service();
+    const since = clock;
+    tellings = [false];
+    const hours = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        await svc.refreshIfDue();
+        clock += 3_600_000;
+      }
+    };
+    await hours(24);
+    expect(unread).toHaveLength(0);
+    await hours(30);
+    // The first telling reached nobody, so there is a second, and no third.
+    expect(unread).toHaveLength(2);
+    expect(unread[0]).toEqual({ provider: "ollama", reason: expect.stringContaining("could not be reached"), since: new Date(since) });
+    reach = true;
+    await hours(1);
+    const stored = await db.query.settings.findFirst({ where: (s, { eq: e }) => e(s.key, PRICE_REFRESH_KEY) });
+    expect(stored!.value).toMatchObject({ unread: {} });
   });
 
   it("gives a model used in the last 30 days a stored price with its source, even when the built-in list prices it", async () => {

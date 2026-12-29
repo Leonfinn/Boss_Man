@@ -84,11 +84,11 @@ const withPrices: FundingStatus = {
   source: { id: "s1", name: "Ollama", kind: "api_payg", provider: "ollama" },
   totalSpentMicros: 8_400_000,
   prices: {
-    refreshedAt: "2026-12-08T09:15:00.000Z",
     prices: [
-      row({ model: "kimi-k3.1-pro", input: 2, output: 10, cacheRead: 0.2 }),
+      row({ model: "kimi-k3.1-pro", input: 2, output: 10, cacheRead: 0.2, lastError: "ollama.com could not be reached (timeout)" }),
+      row({ model: "mistral-large-4", status: "held", input: 2, output: 6, cacheRead: 0.2, sourceKind: "built-in list", source: "Boss Man's built-in list, prices as of 7 Dec 2026", held: { input: 9, output: 6, source: "ollama.com/pricing", at: "2026-12-08T09:15:00.000Z" } }),
       row({ model: "ergo", input: 1.1, output: 3.3, cacheRead: 0.033, held: { input: 5, output: 3.3, source: "ollama.com/pricing", at: "2026-12-08T09:15:00.000Z" } }),
-      row({ model: "glm-5.4-with-a-very-long-model-name-that-keeps-going-to-test-wrapping", input: 1.4, output: 4.4, cacheRead: null, source: "raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json", sourceKind: "community catalogue" }),
+      row({ model: "glm-5.4-with-a-very-long-model-name-that-keeps-going-to-test-wrapping", input: 1.4, output: 4.4, cacheRead: null, source: "github.com/BerriAI/litellm", sourceKind: "community catalogue" }),
       row({ model: "brand-new-model", status: "pending", lastError: "ollama.com could not be reached (offline)" }),
       row({ model: "gone-model", status: "failed", lastError: "ollama.com/pricing does not list gone-model" }),
     ],
@@ -120,6 +120,7 @@ const read = () => {
     lookingText: looking?.textContent ?? null,
     lookingInside: inside(looking),
     overflow: card.scrollWidth - card.clientWidth,
+    tableOverflow: wrap ? wrap.scrollWidth - wrap.clientWidth : -1,
   };
 };
 
@@ -136,19 +137,24 @@ describe.skipIf(!browser)("funding card prices used, in a real browser (BOS-3485
       try {
         await p.setContent(page(withPrices), { waitUntil: "load" });
         const got = await p.evaluate(read);
-        expect(got.rows).toBe(5);
+        expect(got.rows).toBe(6);
+        expect(got.text).toMatch(/last checked/i);
+        expect(got.text).toContain("Not updated at the last check: ollama.com could not be reached (timeout). The price shown stays in use.");
+        expect(got.text).toContain("Boss Man's built-in list, prices as of 7 Dec 2026");
         expect(got.foldInside).toBe(true);
         expect(got.wrapInside).toBe(true);
-        expect(got.text).toContain("$2");
+        expect(got.text).toContain("$2.00");
         expect(got.text).toContain("ollama.com/pricing");
-        expect(got.text).toContain("community catalogue, not the provider's own page");
-        expect(got.text).toContain("A new price is held, not applied: $5 in / $3.3 out");
-        expect(got.text).toContain("Price being looked up: ollama.com could not be reached (offline)");
+        expect(got.text).toContain("github.com/BerriAI/litellm (a public price list, not the provider's own page)");
+        expect(got.text).toContain("New price not used yet: $5.00 in / $3.30 out.");
+        expect(got.text).toContain("Price being looked up: ollama.com could not be reached (offline). Boss Man tries again by itself.");
         expect(got.text).toContain("No price known: ollama.com/pricing does not list gone-model");
         expect(got.lookingText).toMatch(/12 runs, price being looked up for brand-new-model: cost not counted yet/);
         expect(got.lookingInside).toBe(true);
         // The card itself never scrolls sideways (a wide table scrolls inside its own wrapper).
         expect(got.overflow).toBeLessThanOrEqual(1);
+        // On a phone the rows stack, so no column is off the screen.
+        if (d.name === "phone-390") expect(got.tableOverflow).toBeLessThanOrEqual(1);
         const path = await shotPath(d.name);
         if (path) await p.screenshot({ path, fullPage: true });
       } finally {
@@ -156,6 +162,19 @@ describe.skipIf(!browser)("funding card prices used, in a real browser (BOS-3485
       }
     });
   }
+
+  it("says which model is being looked up and which has no price when a card has both", async () => {
+    const p = await browser!.newPage({ viewport: { width: 390, height: 844 } });
+    try {
+      const mixed = { ...withPrices, unpricedRuns: { runs: 12, models: ["ergo", "brand-new-model"], tokens: 900_000, lookingUp: ["brand-new-model"] } } as unknown as FundingStatus;
+      await p.setContent(page(mixed), { waitUntil: "load" });
+      const got = await p.evaluate(read);
+      expect(got.text).toContain("12 runs on ergo, brand-new-model: cost not counted (900k tokens). Price being looked up for brand-new-model. No price known for ergo.");
+      expect(got.overflow).toBeLessThanOrEqual(1);
+    } finally {
+      await p.close();
+    }
+  });
 
   it("a card with no prices read shows no fold and keeps its old words", async () => {
     const p = await browser!.newPage({ viewport: { width: 1550, height: 1611 } });

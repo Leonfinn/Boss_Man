@@ -7,6 +7,17 @@ import { modelPrices } from "../db/schema.js";
 
 type Row = typeof modelPrices.$inferSelect;
 
+/** The `settings` key holding when the price lists were last read, and which of them cannot be read. */
+export const PRICE_REFRESH_KEY = "model_prices_refresh";
+export type PriceRefreshState = {
+  /** When every provider was last tried in one pass (the daily read). */
+  at: string;
+  /** When the providers that could not be read were last tried. */
+  triedAt: string;
+  /** Each provider whose list cannot be read: since when, and whether the CEO has been told. */
+  unread: Record<string, { since: string; told: boolean }>;
+};
+
 /** The price a row is applying, or null for a pending, failed or held-only row (no applied price yet). */
 export const rowPrice = (row: Row | null | undefined): ListPrice | null =>
   row && row.inputPerM !== null && row.outputPerM !== null

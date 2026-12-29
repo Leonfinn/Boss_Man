@@ -26,10 +26,10 @@ const status = (over: Partial<FundingStatus>) =>
   }) as unknown as FundingStatus;
 
 describe("Who used it on an unpriced provider (BOS-3377)", () => {
-  it("says the runs happened but no cost was recorded, never 'Not used' while the chart shows runs", () => {
+  it("says the runs happened but no cost was counted, never 'Not used' while the chart shows runs", () => {
     render(<SourceCard s={status({})} />);
     expect(screen.queryByText("Not used in the last 7 days")).toBeNull();
-    expect(screen.getByText(/12 runs in the last 7 days, but no cost recorded for them/)).toBeTruthy();
+    expect(screen.getByText(/12 runs in the last 7 days, but no cost counted for them/)).toBeTruthy();
   });
 
   it("still says 'Not used' when there truly were no runs", () => {

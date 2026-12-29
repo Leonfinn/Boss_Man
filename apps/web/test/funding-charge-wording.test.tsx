@@ -91,6 +91,23 @@ describe("how each account charges on the forms and rows (BOS-3590)", () => {
     expect(screen.getByText(/spending limits cannot count it/)).toBeTruthy();
   });
 
+  it("marks the row 'no price yet' when the provider has a price list, matching its own explanation (BOS-3485)", async () => {
+    const a = agent({ model: "ollama-cloud/ergo", agentKind: "opencode", fundingSourceId: "payg", funding: "Ollama", fundingKind: "api_payg", fundingProvider: "ollama" });
+    stubAgents([a], [source("payg", "Ollama", "ollama", "api_payg")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    const mark = await screen.findByTestId("no-price-known-a1");
+    expect(mark.textContent).toContain("no price yet");
+    expect(mark.getAttribute("title")).toContain("When an agent runs on it");
+  });
+
+  it("marks nothing for a model whose price has been read (BOS-3485)", async () => {
+    const a = agent({ model: "ollama-cloud/ergo", agentKind: "opencode", fundingSourceId: "payg", funding: "Ollama", fundingKind: "api_payg", fundingProvider: "ollama" });
+    stubAgents([a], [source("payg", "Ollama", "ollama", "api_payg", { pricedModels: ["ollama/ergo"] })]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    await screen.findByText(/Ollama · pay as you go/);
+    await waitFor(() => expect(screen.queryByTestId("no-price-known-a1")).toBeNull());
+  });
+
   it("says before saving that a model or account change waits for the next run while one is going, and repeats it after saving", async () => {
     const a = agent({ status: "working", fundingSourceId: "plan", funding: "Claude Max", fundingKind: "subscription", fundingProvider: "anthropic" });
     stubAgents([a], [source("plan", "Claude Max", "anthropic", "subscription")]);

@@ -66,9 +66,10 @@ describe("a held price", () => {
     await ctx.modelPrices.refreshAll();
     let cards = await heldCards();
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("moved by more than 2x");
-    expect(cards[0]!.question).toContain("$1.1 in / $3.3 out");
-    expect(cards[0]!.question).toContain("$5 in / $3.3 out");
+    expect(cards[0]!.question).toContain("is more than double, or less than half, the price Boss Man uses");
+    expect(cards[0]!.question).toContain("In use (last read price): $1.10 in / $3.30 out");
+    expect(cards[0]!.question).toContain("Now on ollama.com/pricing: $5.00 in / $3.30 out");
+    expect(cards[0]!.question).toContain("applies to every company on this server");
     expect(cards[0]!.status).toBe("open");
     expect(cards[0]!.dedupeKey).toBe("price-held:ollama:ergo");
     for (let day = 0; day < 7; day++) {

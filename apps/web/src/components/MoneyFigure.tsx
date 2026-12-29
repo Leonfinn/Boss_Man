@@ -22,7 +22,7 @@ export function moneyParts(micros: number, coverage?: PricedCoverage): { priced:
   const lookingUp = coverage.unpricedModels.length > 0 && coverage.unpricedModels.every((m) => coverage.lookingUp?.includes(m));
   const note = lookingUp
     ? coverage.pricedRuns > 0
-      ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} a price being looked up: not counted yet`
+      ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} not counted yet: price being looked up`
       : "price being looked up: cost not counted yet"
     : coverage.pricedRuns > 0
       ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} no price: not counted`

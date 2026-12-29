@@ -5,7 +5,7 @@ import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
 import { priceKey } from "@boss-man/shared";
-import { checkEndedRun, checkUnpricedRun, raiseUnpricedAlert, unpricedGoneReason, unpricedModelKey } from "../src/services/cost-check.js";
+import { checkEndedRun, checkUnpricedRun, raiseUnpricedAlert, unpricedGoneReason, unpricedModelKey, unpricedQuestion } from "../src/services/cost-check.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { isAlertKind, kindCeiling } from "../src/services/alert-kinds.js";
 
@@ -57,12 +57,20 @@ describe("checkUnpricedRun", () => {
     expect(found).toMatchObject({ companyId, fundingSourceId: credit.id, sourceKind: "api_credit", model: "unpriced-model-one" });
     expect(found!.question).toContain('"Ollama credit"');
     expect(found!.question).toContain("unpriced-model-one");
-    expect(found!.question).toContain("when a run by Freddy ended");
+    expect(found!.question).toContain("(last used by Freddy)");
     // BOS-3485: says what Boss Man tried and why it failed, and asks for nothing the product could do itself.
+    expect(found!.question).toContain("Boss Man could not find a price");
     expect(found!.question).toContain("Reason: ollama.com could not be reached (offline)");
-    expect(found!.question).toMatch(/the provider's own published price list/);
-    expect(found!.question).toMatch(/tokens or allowance/);
+    expect(found!.question).toContain("tried at least five times over about 7 hours");
     expect(found!.question).not.toMatch(/add a price for the model/);
+  });
+
+  it("promises no retries for a provider with no price list, and leaves out an unknown agent (BOS-3485)", () => {
+    const question = unpricedQuestion("claude-example", "Bedrock", "bedrock", null, "Amazon Bedrock's prices depend on your contract, so there is no price list Boss Man can read");
+    expect(question).toContain('Boss Man has no price for the model claude-example on the funding source "Bedrock", so');
+    expect(question).toContain("The provider's own usage page has the real cost.");
+    expect(question).not.toContain("tried");
+    expect(question).not.toContain("last used by");
   });
 
   it("asks nobody while the price is still being looked up or no lookup has started (BOS-3485)", async () => {

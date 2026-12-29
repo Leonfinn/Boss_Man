@@ -56,7 +56,7 @@ import { watchEndsFor } from "./services/watch-end.js";
 import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
 import { raiseCostAlert, raiseUnpricedAlert, unpricedFindingsFor } from "./services/cost-check.js";
-import { companiesUsingPrice, heldPriceCard, modelPricesService } from "./services/model-prices.js";
+import { companiesUsingPrice, heldPriceCard, modelPricesService, unreadPricesCard } from "./services/model-prices.js";
 import { pricedModelKeys } from "./services/model-price-read.js";
 import { makeFetchPage } from "./services/price-sources.js";
 import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons.js";
@@ -1618,9 +1618,14 @@ export async function buildApp(opts: AppOptions) {
       }
     },
     onHeld: async (h) => {
-      for (const companyId of await companiesUsingPrice(db, h)) {
-        await alerts.raise(heldPriceCard(companyId, h) as Parameters<typeof alerts.raise>[0]);
-      }
+      const companyIds = await companiesUsingPrice(db, h);
+      for (const companyId of companyIds) await alerts.raise(heldPriceCard(companyId, h) as Parameters<typeof alerts.raise>[0]);
+      return companyIds.length > 0;
+    },
+    onUnread: async (u) => {
+      const companyIds = await companiesUsingPrice(db, { provider: u.provider });
+      for (const companyId of companyIds) await alerts.raise(unreadPricesCard(companyId, u) as Parameters<typeof alerts.raise>[0]);
+      return companyIds.length > 0;
     },
   });
   if (opts.priceLookups) runners.setPriceLookupHook((ev) => modelPrices.beforeRunEvent(ev));

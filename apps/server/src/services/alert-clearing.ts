@@ -12,6 +12,7 @@ import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
 import { agents, decisions, expectations, features, fundingSources, modelPrices, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
+import { PRICE_REFRESH_KEY, type PriceRefreshState } from "./model-price-read.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
@@ -163,7 +164,9 @@ export type ClearWhen =
   /** BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen; each member drops off when met, and the card closes when none are left. */
   | { kind: "undeliveredGroupCleared" }
   /** A held price (BOS-3485): the CEO applied or kept it, or the provider's price came back within 2x, so nothing is held. */
-  | { kind: "priceHeldGone"; provider: string; model: string };
+  | { kind: "priceHeldGone"; provider: string; model: string }
+  /** An unreadable price list (BOS-3485): it has been read again, or nothing needs it any more. */
+  | { kind: "priceSourceRead"; provider: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -251,6 +254,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "priceHeldGone":
         if (typeof c.provider === "string" && typeof c.model === "string") out.push({ kind: "priceHeldGone", provider: c.provider, model: c.model });
+        break;
+      case "priceSourceRead":
+        if (typeof c.provider === "string") out.push({ kind: "priceSourceRead", provider: c.provider });
         break;
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
@@ -553,6 +559,10 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "priceHeldGone": {
         const [row] = await db.select({ held: modelPrices.heldInputPerM }).from(modelPrices).where(and(eq(modelPrices.provider, c.provider), eq(modelPrices.model, c.model)));
         return row && row.held !== null ? null : "no price is held for this model any more";
+      }
+      case "priceSourceRead": {
+        const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PRICE_REFRESH_KEY));
+        return (row?.value as PriceRefreshState | undefined)?.unread[c.provider] ? null : "the price list has been read again";
       }
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());

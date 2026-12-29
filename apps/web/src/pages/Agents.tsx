@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { Star } from "lucide-react";
-import { DAY_NAMES, describeRoles, fitsFundingSources, fundingChargeBeside, fundingChargeText, fundingPickLine, HARNESSES, isInfiniteModel, movesToPayAsYouGo, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type FundingFit, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
+import { DAY_NAMES, describeRoles, fitsFundingSources, fundingChargeBeside, fundingChargeText, fundingPickLine, HARNESSES, isInfiniteModel, movesToPayAsYouGo, priceReadOnFirstRun, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type FundingFit, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
 import { api, usd, type Company, type FundingSource, type PricedCoverage, type ReviewPolicy } from "../api";
 import { MoneyFigure } from "../components/MoneyFigure";
 import { Avatar } from "../components/Avatar";
@@ -241,9 +241,9 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
 }
 
 /** BOS-3590: the account's name, how it charges beside it, and a "no price known" mark for an unpriced model. */
-export function AgentChargeBeside({ a }: { a: Pick<AgentRow, "id" | "model" | "funding" | "fundingKind" | "fundingProvider"> }) {
+export function AgentChargeBeside({ a, read }: { a: Pick<AgentRow, "id" | "model" | "funding" | "fundingKind" | "fundingProvider">; read?: string[] }) {
   const charge = fundingChargeBeside(a.fundingKind);
-  const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider);
+  const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider, read);
   return (
     <>
       {a.funding}
@@ -251,7 +251,7 @@ export function AgentChargeBeside({ a }: { a: Pick<AgentRow, "id" | "model" | "f
       {noPrice ? (
         <span className="tag amber" data-testid={`no-price-known-${a.id}`} title={noPrice}>
           {" "}
-          no price known
+          {priceReadOnFirstRun(a.model, a.fundingProvider) ? "no price yet" : "no price known"}
         </span>
       ) : null}
     </>
@@ -1244,7 +1244,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ? <AgentChargeBeside a={a} /> : usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ? <AgentChargeBeside a={a} read={sources.data?.[0]?.pricedModels} /> : usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.offUntil && !a.retiredAt && (
               <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>

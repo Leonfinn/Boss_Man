@@ -22,6 +22,8 @@ export type PriceSource = {
   /** "own page" (the provider's published page), "api" (its machine-readable list) or "community catalogue". */
   kind: "own page" | "api" | "community catalogue";
   parse: (body: string) => SourcePrice[];
+  /** Reading stops past this many bytes. */
+  maxBytes: number;
 };
 
 /** Dollars per million tokens above this is a parse mistake, not a price. */
@@ -34,9 +36,22 @@ function checked(p: SourcePrice, allowFree = false): SourcePrice | null {
   return p;
 }
 
+/** A longer name is not a model's: the key rules never have to work on a huge cell. */
+const MAX_NAME = 200;
+
+/** Every `<tag …>…</tag>` block, in one pass: a lazy regex over a page of unclosed tags would take quadratic time. */
+function blocks(html: string, open: RegExp, close: RegExp): string[] {
+  const parts = html.split(close);
+  parts.pop();
+  return parts.flatMap((part) => {
+    const at = part.search(open);
+    return at < 0 ? [] : [part.slice(at)];
+  });
+}
+
 const stripTags = (s: string) =>
   s
-    .replace(/<[^>]*>/g, "")
+    .replace(/<[^<>]*>/g, "")
     .replace(/&amp;/g, "&")
     .replace(/&nbsp;|&#160;/g, " ")
     .replace(/&#36;/g, "$")
@@ -53,8 +68,8 @@ function dollars(cell: string): number | null {
 
 export function parseOllamaPricing(html: string): SourcePrice[] {
   const out: SourcePrice[] = [];
-  for (const table of html.match(/<table[\s\S]*?<\/table>/gi) ?? []) {
-    const rows = (table.match(/<tr[\s\S]*?<\/tr>/gi) ?? []).map((r) => (r.match(/<t[hd][\s\S]*?<\/t[hd]>/gi) ?? []).map(stripTags));
+  for (const table of blocks(html, /<table\b/i, /<\/table>/i)) {
+    const rows = blocks(table, /<tr\b/i, /<\/tr>/i).map((r) => blocks(r, /<t[hd]\b/i, /<\/t[hd]>/i).map(stripTags));
     const head = rows[0]?.map((c) => c.toLowerCase()) ?? [];
     const iModel = head.findIndex((c) => c === "model");
     const iIn = head.findIndex((c) => /^input/.test(c));
@@ -64,7 +79,7 @@ export function parseOllamaPricing(html: string): SourcePrice[] {
     for (const cells of rows.slice(1)) {
       const name = cells[iModel];
       // Off-peak rows are a time-of-day discount a run's recorded time cannot use (the BOS-3377 rule).
-      if (!name || /off-?peak/i.test(name)) continue;
+      if (!name || name.length > MAX_NAME || /off-?peak/i.test(name)) continue;
       const input = dollars(cells[iIn] ?? "");
       const output = dollars(cells[iOut] ?? "");
       // A row with "-" for a side has no stated price for it: it is not guessed (BOS-3208); the built-in list may know it.
@@ -95,7 +110,7 @@ export function parseOpenRouterModels(body: string): SourcePrice[] {
   };
   const out: SourcePrice[] = [];
   for (const m of data as Array<{ id?: unknown; pricing?: Record<string, unknown> }>) {
-    if (typeof m?.id !== "string" || !m.pricing) continue;
+    if (typeof m?.id !== "string" || m.id.length > MAX_NAME || !m.pricing) continue;
     const input = perM(m.pricing.prompt);
     const output = perM(m.pricing.completion);
     // A negative price ("-1") is OpenRouter's marker for a router with no fixed price.
@@ -130,7 +145,7 @@ export function parseAnthropicPricing(md: string): SourcePrice[] {
     if (!cols || /^:?-+:?$/.test(cells[0] ?? "")) continue;
     // "Claude Mythos 5.2 ([limited availability](https://…))" -> "Claude Mythos 5.2"; "A and B" rows name two models at one price.
     const name = stripTags(cells[cols.model] ?? "").replace(/\s*\(.*$/, "").trim();
-    if (!/^claude\b/i.test(name)) continue;
+    if (name.length > MAX_NAME || !/^claude\b/i.test(name)) continue;
     const input = dollars(cells[cols.input] ?? "");
     const output = dollars(cells[cols.output] ?? "");
     if (input === null || output === null) continue;
@@ -159,7 +174,7 @@ export function parseLiteLlm(litellmProvider: string, providerKey: string) {
     const perM = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? Math.round(v * 1e12) / 1e6 : null);
     const out: SourcePrice[] = [];
     for (const [id, e] of Object.entries(json as Record<string, Record<string, unknown>>)) {
-      if (!e || typeof e !== "object" || e.litellm_provider !== litellmProvider) continue;
+      if (id.length > MAX_NAME || !e || typeof e !== "object" || e.litellm_provider !== litellmProvider) continue;
       const input = perM(e.input_cost_per_token);
       const output = perM(e.output_cost_per_token);
       if (input === null || output === null) continue;
@@ -173,14 +188,20 @@ export function parseLiteLlm(litellmProvider: string, providerKey: string) {
 
 // ---------------------------------------------------------------- which sources price which provider
 
-const OLLAMA: PriceSource = { provider: "ollama", url: "https://ollama.com/pricing", kind: "own page", parse: parseOllamaPricing };
-const OPENROUTER: PriceSource = { provider: "openrouter", url: "https://openrouter.ai/api/v1/models", kind: "api", parse: parseOpenRouterModels };
-const ANTHROPIC: PriceSource = { provider: "anthropic", url: "https://platform.claude.com/docs/en/about-claude/pricing.md", kind: "own page", parse: parseAnthropicPricing };
-const ANTHROPIC_CATALOGUE: PriceSource = { provider: "anthropic", url: LITELLM_URL, kind: "community catalogue", parse: parseLiteLlm("anthropic", "anthropic") };
-const OPENAI_CATALOGUE: PriceSource = { provider: "openai", url: LITELLM_URL, kind: "community catalogue", parse: parseLiteLlm("openai", "openai") };
+/** A published price page is tens of KB; the model lists are a few MB (LiteLLM's was 7 MB on 29 Dec 2026). */
+const PAGE_BYTES = 2 * 1024 * 1024;
+/** The largest any source may send. */
+export const MAX_PAGE_BYTES = 12 * 1024 * 1024;
+
+const OLLAMA: PriceSource = { provider: "ollama", url: "https://ollama.com/pricing", kind: "own page", parse: parseOllamaPricing, maxBytes: PAGE_BYTES };
+const OPENROUTER: PriceSource = { provider: "openrouter", url: "https://openrouter.ai/api/v1/models", kind: "api", parse: parseOpenRouterModels, maxBytes: MAX_PAGE_BYTES };
+const ANTHROPIC: PriceSource = { provider: "anthropic", url: "https://platform.claude.com/docs/en/about-claude/pricing.md", kind: "own page", parse: parseAnthropicPricing, maxBytes: PAGE_BYTES };
+const catalogue = (provider: string): PriceSource => ({ provider, url: LITELLM_URL, kind: "community catalogue", parse: parseLiteLlm(provider, provider), maxBytes: MAX_PAGE_BYTES });
+const ANTHROPIC_CATALOGUE = catalogue("anthropic");
+const OPENAI_CATALOGUE = catalogue("openai");
 // Registered for when Boss Man gains a DeepSeek or Gemini API funding provider; no funding provider maps to them today.
-const DEEPSEEK_CATALOGUE: PriceSource = { provider: "deepseek", url: LITELLM_URL, kind: "community catalogue", parse: parseLiteLlm("deepseek", "deepseek") };
-const GEMINI_CATALOGUE: PriceSource = { provider: "gemini", url: LITELLM_URL, kind: "community catalogue", parse: parseLiteLlm("gemini", "gemini") };
+const DEEPSEEK_CATALOGUE = catalogue("deepseek");
+const GEMINI_CATALOGUE = catalogue("gemini");
 
 const SOURCES: Record<string, PriceSource[]> = {
   ollama: [OLLAMA],
@@ -194,35 +215,53 @@ const SOURCES: Record<string, PriceSource[]> = {
 /** The sources to try, in order, for a provider; empty when Boss Man knows no published source (Bedrock, Foundry, a gateway). */
 export const sourcesFor = (provider: string): PriceSource[] => SOURCES[provider] ?? [];
 
-/** The same list, as a short plain line for the screens: "ollama.com/pricing". */
-export const sourceLabel = (url: string): string => url.replace(/^https:\/\//, "").replace(/\/$/, "");
+/** A source address as a short plain line for the screens: "ollama.com/pricing". The catalogue's raw file address means nothing to a reader. */
+export const sourceLabel = (url: string): string => (url === LITELLM_URL ? "github.com/BerriAI/litellm" : url.replace(/^https:\/\//, "").replace(/\/$/, ""));
 
 // ---------------------------------------------------------------- reading a page
 
-export type Fetcher = (url: string) => Promise<string>;
+export type Fetcher = (url: string, maxBytes?: number) => Promise<string>;
 
-/** A page larger than this is not a price list (the LiteLLM file is about 5 MB). */
-export const MAX_PAGE_BYTES = 12 * 1024 * 1024;
 export const PAGE_TIMEOUT_MS = 10_000;
+
+/** The body as text, abandoned as soon as it passes the limit, so an endless answer is never held in memory. */
+async function readUpTo(res: Response, maxBytes: number, host: string): Promise<string> {
+  const tooBig = () => new PriceSourceError(`${host} sent more than a price list should be`);
+  if (Number(res.headers.get("content-length") ?? 0) > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw tooBig();
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooBig();
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
 
 /**
  * Reads one fixed https address with a time limit and a size limit, sending nothing but a plain GET (no key, no cookie).
- * A redirect to another host is refused: the address that answered must be the one asked.
+ * No redirect is followed: following one would send a request to whatever address the answer named.
  */
-export const makeFetchPage = (fetchImpl?: typeof fetch): Fetcher => async (url) => {
+export const makeFetchPage = (fetchImpl?: typeof fetch): Fetcher => async (url, maxBytes = MAX_PAGE_BYTES) => {
   const u = new URL(url);
   if (u.protocol !== "https:") throw new PriceSourceError(`${url} is not https`);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), PAGE_TIMEOUT_MS);
   try {
-    const res = await (fetchImpl ?? fetch)(url, { signal: ctl.signal, headers: { "user-agent": "Boss-Man price reader", accept: "text/html,text/markdown,application/json" }, redirect: "follow" });
-    if (new URL(res.url || url).hostname !== u.hostname) throw new PriceSourceError(`${u.hostname} sent the request to another host`);
+    const res = await (fetchImpl ?? fetch)(url, { signal: ctl.signal, headers: { "user-agent": "Boss-Man price reader", accept: "text/html,text/markdown,application/json" }, redirect: "manual" });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) throw new PriceSourceError(`${u.hostname} sent the request to another address`);
     if (!res.ok) throw new PriceSourceError(`${u.hostname} answered ${res.status}`);
-    const length = Number(res.headers.get("content-length") ?? 0);
-    if (length > MAX_PAGE_BYTES) throw new PriceSourceError(`${u.hostname} sent ${length} bytes, more than a price list should be`);
-    const text = await res.text();
-    if (text.length > MAX_PAGE_BYTES) throw new PriceSourceError(`${u.hostname} sent more than a price list should be`);
-    return text;
+    return await readUpTo(res, maxBytes, u.hostname);
   } catch (err) {
     if (err instanceof PriceSourceError) throw err;
     const name = (err as { name?: string })?.name;

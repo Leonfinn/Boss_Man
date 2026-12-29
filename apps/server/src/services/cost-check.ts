@@ -2,11 +2,12 @@
 // model's list price (packages/shared/src/list-price.ts). A run far outside the band is marked on the run row
 // (`runs.costCheck`), the cost panel warns beside figures that include it, and the CEO (not the owner) gets one
 // alert per company that closes by itself (DR-016, clearWhen costBackInBand) once the recent checked runs are in band.
-import { and, desc, eq, gt, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, priceKey, priceProviderOf, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, modelPrices, runs, settings, tickets } from "../db/schema.js";
 import { fetchedPriceFor, modelPriceRow } from "./model-price-read.js";
+import { sourcesFor } from "./price-sources.js";
 import { bookedAccounts, servedAccount } from "./served-account.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
@@ -108,6 +109,10 @@ export async function reconcileRunCost(tx: Handle, runId: string, provider: stri
 
 export type RepricedRun = { runId: string; model: string; fundingSourceId: string; costMicros: number };
 
+/** Locks an unpriced run until the transaction ends; false when another pass has settled it meanwhile, so it gets no second cost row. */
+const lockUnpriced = async (tx: Pick<Db, "select">, runId: string): Promise<boolean> =>
+  (await tx.select({ check: runs.costCheck }).from(runs).where(eq(runs.id, runId)).for("update"))[0]?.check === NO_LIST_PRICE_CHECK;
+
 /**
  * BOS-3377: cost the runs that were marked `skipped:no_list_price` but whose model now has a price, so an unpriced
  * provider's past runs stop reading as free once the price table gains their model. A model gets a price after the
@@ -133,7 +138,27 @@ export async function repriceUnpricedRuns(
   const fetchedCache = new Map<string, Awaited<ReturnType<typeof fetchedPriceFor>>>();
   try {
     const since = opts.since ?? (opts.only ? new Date(0) : new Date(Date.now() - 30 * 86_400_000));
-    const rows = await db
+    // Everything that rules a run out is in the query, so a limit is spent only on runs this pass can settle.
+    const candidates = and(
+      eq(runs.costCheck, NO_LIST_PRICE_CHECK),
+      isNotNull(runs.fundingSourceId),
+      gte(runs.startedAt, since),
+      sql`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0) > 0`,
+      notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
+    );
+    let wanted: SQL | undefined;
+    if (opts.only) {
+      // Which recorded names share the price key is decided in code (priceKey), then asked for by name.
+      const pairs = await db.selectDistinct({ model: runs.model, provider: fundingSources.provider }).from(runs).leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId)).where(candidates);
+      const mine = pairs.flatMap((p) => {
+        const provider = priceProviderOf(p.provider, p.model);
+        if (!p.model || provider !== opts.only!.provider || priceKey(provider, p.model) !== opts.only!.key) return [];
+        return [and(eq(runs.model, p.model), p.provider === null ? isNull(fundingSources.provider) : eq(fundingSources.provider, p.provider))];
+      });
+      if (mine.length === 0) return { runs: out, skipped };
+      wanted = or(...mine);
+    }
+    const query = db
       .select({
         id: runs.id,
         model: runs.model,
@@ -152,52 +177,52 @@ export async function repriceUnpricedRuns(
       })
       .from(runs)
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
-      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)))
-      .orderBy(runs.startedAt)
-      .limit(opts.limit ?? 5000);
+      .where(and(candidates, wanted))
+      .orderBy(runs.startedAt);
+    const rows = await (opts.limit ? query.limit(opts.limit) : query);
     for (const r of rows) {
       const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
-      if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
-        skipped++;
-        continue;
-      }
-      if (opts.only) {
-        const provider = priceProviderOf(r.provider, r.model);
-        if (provider !== opts.only.provider || !r.model || priceKey(provider, r.model) !== opts.only.key) continue;
-      }
       // BOS-3485: a price fetched from the provider (a dollar-measured source only) wins over the built-in list.
       const cacheKey = `${r.provider ?? ""}|${r.model ?? ""}`;
       if (!fetchedCache.has(cacheKey)) fetchedCache.set(cacheKey, r.kind && DOLLAR_KINDS.includes(r.kind) ? await fetchedPriceFor(db, r.provider, r.model) : null);
-      const costMicros = standardCostMicros(r.model, tokens, r.provider ?? null, fetchedCache.get(cacheKey));
-      if (costMicros === null || costMicros <= 0) {
+      const fetched = fetchedCache.get(cacheKey);
+      const costMicros = standardCostMicros(r.model, tokens, r.provider ?? null, fetched);
+      // A price read as free (OpenRouter's ":free" models) settles the run with no cost row, or it would be retried for good.
+      const free = costMicros === 0 && fetched != null;
+      if (costMicros === null || (costMicros <= 0 && !free)) {
         skipped++;
         continue;
       }
-      // A cost row already present means the run was costed by its own tool or a later pass: never add a second one.
-      const [spent] = await db.select({ n: sql<number>`count(*)::int` }).from(costEvents).where(eq(costEvents.runId, r.id));
-      if (Number(spent?.n ?? 0) > 0) {
-        skipped++;
+      const settled = { runId: r.id, model: r.model ?? "unknown", fundingSourceId: r.fundingSourceId!, costMicros };
+      if (opts.dryRun) {
+        out.push(settled);
         continue;
       }
-      out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: r.fundingSourceId!, costMicros });
-      if (opts.dryRun) continue;
-      await db.insert(costEvents).values({
-        runId: r.id,
-        fundingSourceId: r.fundingSourceId!,
-        companyId: r.companyId,
-        agentId: r.agentId ?? null,
-        projectId: r.ticketId ? (await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, r.ticketId)))[0]?.projectId ?? null : null,
-        engagementId: r.engagementId ?? null,
-        model: r.model,
-        inputTokens: tokens.input,
-        outputTokens: tokens.output,
-        cacheReadTokens: tokens.cacheRead,
-        cacheWriteTokens: tokens.cacheWrite,
-        costMicros,
-        basis: "list_estimate",
-        occurredAt: r.startedAt,
+      const wrote = await db.transaction(async (tx) => {
+        if (!(await lockUnpriced(tx, r.id))) return false;
+        if (!free) {
+          await tx.insert(costEvents).values({
+            runId: r.id,
+            fundingSourceId: r.fundingSourceId!,
+            companyId: r.companyId,
+            agentId: r.agentId ?? null,
+            projectId: r.ticketId ? (await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, r.ticketId)))[0]?.projectId ?? null : null,
+            engagementId: r.engagementId ?? null,
+            model: r.model,
+            inputTokens: tokens.input,
+            outputTokens: tokens.output,
+            cacheReadTokens: tokens.cacheRead,
+            cacheWriteTokens: tokens.cacheWrite,
+            costMicros,
+            basis: "list_estimate",
+            occurredAt: r.startedAt,
+          });
+        }
+        await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+        return true;
       });
-      await db.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+      if (wrote) out.push(settled);
+      else skipped++;
     }
   } catch (err) {
     console.warn(`unpriced reprice failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -291,20 +316,19 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
       // Never two rows for one run: a row left by the move on a different account is removed so the run holds exactly
       // one row, on the serving account. A row already on this account is the truth and is left alone; the run is only
       // re-marked ok.
-      const existing = await db.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, r.id));
-      const onSource = existing.filter((e) => e.fundingSourceId === served.id);
-      const stray = existing.filter((e) => e.fundingSourceId !== served.id);
-      // A row already on the serving account that is already priced: nothing to add, just mark the run ok.
-      const priced = onSource.some((e) => Number(e.costMicros) > 0);
-      if (priced) {
-        out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: served.id, costMicros: Number(onSource[0]!.costMicros) });
-        if (!opts.dryRun) await db.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
-        continue;
-      }
-      out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: served.id, costMicros });
-      if (opts.dryRun) continue;
-      await db.transaction(async (tx) => {
-        for (const row of [...onSource, ...stray]) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
+      const done = await db.transaction(async (tx) => {
+        if (!opts.dryRun && !(await lockUnpriced(tx, r.id))) return null;
+        const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, r.id));
+        const onSource = existing.filter((e) => e.fundingSourceId === served.id);
+        // A row already on the serving account that is already priced: nothing to add, just mark the run ok.
+        const priced = onSource.find((e) => Number(e.costMicros) > 0);
+        const settled = { runId: r.id, model: r.model ?? "unknown", fundingSourceId: served.id, costMicros: priced ? Number(priced.costMicros) : costMicros };
+        if (opts.dryRun) return settled;
+        if (priced) {
+          await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+          return settled;
+        }
+        for (const row of existing) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
         await tx.insert(costEvents).values({
           runId: r.id,
           fundingSourceId: served.id,
@@ -322,7 +346,10 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
           occurredAt: r.startedAt,
         });
         await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+        return settled;
       });
+      if (done) out.push(done);
+      else skipped++;
     }
   } catch (err) {
     console.warn(`source-change reprice failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -358,12 +385,16 @@ export const unpricedModelKey = (fundingSourceId: string, model: string) => `unp
 export type UnpricedFinding = { companyId: string; fundingSourceId: string; sourceKind: string; model: string; question: string };
 
 /**
- * The CEO's question for a model whose published price could not be read (BOS-3383, changed by BOS-3485: Boss Man now
- * tries to read the price itself first, so the card says what it tried and why that failed, and asks for nothing the
- * product could do itself).
+ * The CEO's question for a model whose price could not be found (BOS-3383, changed by BOS-3485: Boss Man now tries to
+ * read the price itself first, so the card says why that failed). A provider with no price list Boss Man can read gets
+ * its own ending, since no retry can help there.
  */
-export function unpricedQuestion(model: string, sourceName: string, agent: string | null | undefined, reason: string | null | undefined): string {
-  return `Boss Man could not read a price for the model ${model} on the funding source "${sourceName}", so its runs are counted as costing nothing: the Funding card, the spend figures and any spending cap for these agents show $0 for them. Reason: ${reason ?? "the lookup failed"}. Boss Man tried the provider's own published price list ${agent ? `when a run by ${agent} ended and then` : "and then"} again at 1 minute, 10 minutes, 1 hour and 6 hours, and it tries once a day after that. This is the last resort: when the price can be read it is applied to this and every earlier run by itself. If the provider publishes no price list Boss Man can read, show this source by tokens or allowance instead of dollars, or ask for the price to be added to the built-in list with the page it came from and the date. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the source changes kind.`;
+export function unpricedQuestion(model: string, sourceName: string, provider: string | null, agent: string | null | undefined, reason: string | null | undefined): string {
+  const listed = provider !== null && sourcesFor(provider).length > 0;
+  const head = `Boss Man ${listed ? "could not find a" : "has no"} price for the model ${model} on the funding source "${sourceName}"${agent ? ` (last used by ${agent})` : ""}, so the cost of its runs is not counted: spending figures leave it out and spending limits can't include it. Reason: ${reason ?? "the lookup failed"}.`;
+  return listed
+    ? `${head} Boss Man tried at least five times over about 7 hours, and now tries once a day. If the reason says a page could not be reached or did not answer, check this server's internet connection and firewall. If it says the list does not show the model, check the model name set on the agent. If spending must stay under a limit meanwhile, move the agent to a model that has a price. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, and the earlier runs are then counted too. It also closes if the funding source is removed or changes kind.`
+    : `${head} The provider's own usage page has the real cost. If spending must stay under a limit, move the agent to a model or funding source that has a price. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the funding source is removed or changes kind.`;
 }
 
 /**
@@ -397,7 +428,7 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
       fundingSourceId: run.sourceId,
       sourceKind: run.sourceKind,
       model: run.model,
-      question: unpricedQuestion(run.model, run.sourceName, run.agent, row.lastError),
+      question: unpricedQuestion(run.model, run.sourceName, priceProviderOf(run.sourceProvider, run.model), run.agent, row.lastError),
     };
   } catch (err) {
     console.warn(`unpriced model check failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -429,7 +460,7 @@ export async function unpricedFindingsFor(db: Db, price: { provider: string; key
     const dedupe = `${r.sourceId}|${r.model}`;
     if (seen.has(dedupe)) continue;
     seen.add(dedupe);
-    out.push({ companyId: r.companyId, fundingSourceId: r.sourceId, sourceKind: r.sourceKind, model: r.model, question: unpricedQuestion(r.model, r.sourceName, r.agent, reason) });
+    out.push({ companyId: r.companyId, fundingSourceId: r.sourceId, sourceKind: r.sourceKind, model: r.model, question: unpricedQuestion(r.model, r.sourceName, provider, r.agent, reason) });
   }
   return out;
 }
@@ -442,7 +473,7 @@ export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>)
       kind: "unpriced_model",
       question: a.question,
       from: "ceo",
-      why: "a model with no price makes every run on it look free, which the CEO fixes (adds the price or changes how the source is shown), not the owner",
+      why: "a model with no price is left out of every spending figure and limit, so the CEO checks the reason",
       dedupeKey: unpricedModelKey(a.fundingSourceId, a.model),
       clearWhen: [{ kind: "unpricedModelGone", fundingSourceId: a.fundingSourceId, model: a.model, sourceKind: a.sourceKind }],
       context: { type: "question" },

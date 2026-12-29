@@ -21,9 +21,10 @@ async function setup(page?: string) {
   // The provider's page cannot be reached unless a test gives one: every lookup fails like an offline host.
   const clock = { at: Date.now() };
   const reads = { n: 0 };
+  const site = { page };
   const fetchStub = (async (url: string | URL | Request) => {
     reads.n++;
-    if (page !== undefined && String(url) === "https://ollama.com/pricing") return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+    if (site.page !== undefined && String(url) === "https://ollama.com/pricing") return new Response(site.page, { status: 200, headers: { "content-type": "text/html" } });
     throw new Error("getaddrinfo ENOTFOUND");
   }) as unknown as typeof fetch;
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fetchStub, priceLookups: true, now: () => new Date(clock.at) });
@@ -51,7 +52,7 @@ async function setup(page?: string) {
     }
   }
   const faults = async () => (await db.select().from(decisions).where(eq(decisions.companyId, company.id))).filter((d) => (d.context as { fault?: { kind?: string } } | null)?.fault?.kind === "unpriced_model");
-  return { ...built, db, close, company, endRun, retryAll, faults, reads };
+  return { ...built, db, close, company, endRun, retryAll, faults, reads, site, clock, req };
 }
 
 describe("the unpriced-model fault, from a run's end", () => {
@@ -134,6 +135,27 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     // The model forms read this list, so they stop saying there is no price.
     const list = (await c.app.inject({ method: "GET", url: "/api/funding-sources", headers: { cookie: await cookieOf(c) } })).json() as Array<{ pricedModels?: string[] }>;
     expect(list[0]?.pricedModels).toEqual(["ollama/unpriced-model-one"]);
+  });
+
+  it("raises a CEO card when the list has been unreadable for a day, and closes it once it is read again", async () => {
+    const c = (ctx = await setup());
+    const [credit] = await c.db.insert(fundingSources).values({ name: "Ollama credit", kind: "api_credit", provider: "ollama" }).returning();
+    await c.endRun(credit!.id, "kimi-k3.1-pro");
+    const cards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === "price-unread:ollama");
+    for (let hour = 0; hour <= 24; hour++) {
+      await c.modelPrices.refreshIfDue();
+      c.clock.at += 3_600_000;
+    }
+    const raised = await cards();
+    expect(raised).toHaveLength(1);
+    expect(raised[0]).toMatchObject({ status: "open", companyId: c.company.id });
+    expect(raised[0]!.question).toContain("has not been able to read Ollama's price list since");
+
+    c.site.page = page;
+    await c.modelPrices.refreshIfDue();
+    await c.req("POST", "/api/sweep");
+    const [after] = await c.db.select().from(decisions).where(eq(decisions.id, raised[0]!.id));
+    expect(after!.status).not.toBe("open");
   });
 
   it("costs a run moved to an account whose price was fetched, when it ends (BOS-3970)", async () => {

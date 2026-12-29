@@ -13,7 +13,7 @@ import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 
 export const MODEL_PRICES_DESCRIPTION =
-  'CEO only: the prices Boss Man read from each provider\'s own price list that moved by more than 2x and were held, not applied. action "list" shows each held price (model, the price in use, the new price, where it was read). action "apply" (priceProvider, priceModel) puts the new price in use and costs the runs that had no price at it; action "keep" (priceProvider, priceModel) leaves the price in use and does not hold the same figure again. Use the provider and model exactly as "list" gives them (its "provider" and "model" fields). Check the provider\'s own page first: a jump of more than 2x is more often a misreading than a real change.';
+  'CEO only: the prices Boss Man read from published price lists that moved by more than 2x and were held, not applied. action "list" shows each held price (model, the price in use, the new price, where it was read). action "apply" (priceProvider, priceModel) puts the new price in use and costs the runs that had no price at it; action "keep" (priceProvider, priceModel) leaves the price in use and does not hold the same figure again. Use the provider and model exactly as "list" gives them (its "provider" and "model" fields). Check the page the price was read from, and the provider\'s own, first: a jump of more than 2x is more often a misreading than a real change.';
 
 export function registerModelPrices(server: Pick<McpServer, "registerTool">, db: Db, prices: Pick<ModelPrices, "listHeld" | "decideHeld">, scope: Scope) {
   server.registerTool(

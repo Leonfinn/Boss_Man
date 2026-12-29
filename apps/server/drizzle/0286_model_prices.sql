@@ -17,6 +17,7 @@ CREATE TABLE "model_prices" (
 	"held_cache_write_per_m" double precision,
 	"held_source_url" text,
 	"held_at" timestamp with time zone,
+	"held_told_at" timestamp with time zone,
 	"rejected_input_per_m" double precision,
 	"rejected_output_per_m" double precision,
 	"attempts" integer DEFAULT 0 NOT NULL,

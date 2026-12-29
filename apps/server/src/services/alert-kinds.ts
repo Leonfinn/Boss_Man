@@ -393,6 +393,11 @@ export const ALERT_KINDS = {
   price_change_held: {
     topRung: "ceo",
   },
+  // model-prices.ts (BOS-3485): a provider's price list has not been readable for a day. Stops at the CEO; one card per
+  // company and provider, closed by itself (priceSourceRead) once the list is read again.
+  price_source_unread: {
+    topRung: "ceo",
+  },
   // spend-reconcile.ts (BOS-3207): a month's recorded cost is outside 0.4 to 1.5 of its runs' tokens at list price.
   // Stops at the CEO, never the owner; one card per company and month, closed by itself (spendReconcileClosed) once
   // the month is back in band or a month after it ended.

@@ -63,6 +63,8 @@ const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
  */
 export const OLLAMA_PRICE_SOURCE =
   "ollama.com/pricing, read 7 Dec 2026 (off-peak not used: a run's time is not recorded per turn)";
+/** The day the built-in figures for a provider were last read from its page. */
+export const builtInReadOn = (provider: string): string => (provider === "ollama" ? "7 Dec 2026" : "1 Dec 2026");
 const OLLAMA_PRICES: Array<{ match: RegExp; price: ListPrice }> = [
   { match: /^beam$/, price: { input: p(0.125), output: p(0.4), cacheRead: p(0.015) } },
   { match: /^clef$/, price: { input: p(0.24), output: p(0.24) } },
@@ -320,12 +322,20 @@ export function unpricedModelWarning(
   if (priced && read?.includes(`${priced}/${priceKey(priced, model)}`)) return null;
   // BOS-3485: a provider with a published price list Boss Man can read gets the price when the model first runs; one with none
   // (Bedrock, Foundry, a gateway) really is uncounted, so the warning says so up front.
-  return provider && PRICE_SOURCE_PROVIDERS.includes(priced ?? provider)
-    ? "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then."
+  return priceReadOnFirstRun(model, provider)
+    ? "Boss Man has no price for this model yet. When an agent runs on it, Boss Man looks for the price in a published price list, then counts the cost, earlier runs included. If the list doesn't show the model, the cost isn't counted and spending limits can't include it."
     : "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
 }
 
-/** The funding providers whose own published price list Boss Man reads (apps/server price-sources.ts keeps the same list; a test checks they agree). */
+/** A price in dollars per million tokens, to at least two decimals: "$3.30", "$0.033". Zero reads "$0". */
+export const priceText = (n: number): string => (n === 0 ? "$0" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false })}`);
+
+/** Whether a model with no price yet gets one from a published list Boss Man reads. */
+export function priceReadOnFirstRun(model: string | null | undefined, provider: string | null | undefined): boolean {
+  return !!provider && PRICE_SOURCE_PROVIDERS.includes(priceProviderOf(provider, model) ?? provider);
+}
+
+/** The funding providers Boss Man reads a published price list for (apps/server price-sources.ts keeps the same list; a test checks they agree). */
 export const PRICE_SOURCE_PROVIDERS: readonly string[] = ["ollama", "openrouter", "anthropic", "openai"];
 
 /**

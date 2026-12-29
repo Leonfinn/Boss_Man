@@ -576,7 +576,7 @@ export type FundingStatus = {
    * (BOS-3377, BOS-3208): the card says so instead of showing a bare $0.00. Empty when every run was priced.
    */
   unpricedRuns?: { runs: number; models: string[]; tokens: number; /** BOS-3485: those models whose published price is being looked up now. */ lookingUp?: string[] };
-  /** BOS-3485: the prices Boss Man read from this provider's own price list, with where and when; absent when none were read. */
+  /** BOS-3485: the prices Boss Man read for this provider, with where and when; absent when none were read. */
   prices?: ModelPricesView;
   coverage: string;
 };
@@ -597,7 +597,7 @@ export type ModelPriceView = {
   lastError: string | null;
   nextTryAt: string | null;
 };
-export type ModelPricesView = { refreshedAt: string | null; prices: ModelPriceView[] };
+export type ModelPricesView = { prices: ModelPriceView[] };
 export type BudgetRow = {
   policy: { id: string; scopeKind: string; scopeId: string; windowKind: string; limitMicros: number; onLimit: string };
   status: {

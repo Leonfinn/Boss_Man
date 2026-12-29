@@ -9,12 +9,12 @@
 //   - Every price in use is read again once a day (refreshIfDue). A new price more than 2x above or below the one in
 //     use (or, for a model never read before, below or above the built-in list's) is held for the CEO, not applied.
 // Everything lives in the database (the retry time, the time of the last daily read), so a restart loses nothing.
-import { and, desc, eq, gte, inArray, isNotNull, lte } from "drizzle-orm";
-import { DOLLAR_KINDS, hasListPrice, isInfiniteModel, listPriceFor, ollamaPriceFor, priceKey, priceProviderOf, providerLabel, type ListPrice } from "@boss-man/shared";
+import { and, desc, eq, gte, inArray, isNotNull, lte, notExists, sql } from "drizzle-orm";
+import { builtInReadOn, DOLLAR_KINDS, hasListPrice, isInfiniteModel, listPriceFor, ollamaPriceFor, priceKey, priceProviderOf, priceText, providerLabel, type ListPrice } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { fundingSources, modelPrices, runs, settings } from "../db/schema.js";
+import { costEvents, fundingSources, modelPrices, runs, settings } from "../db/schema.js";
 import { NO_LIST_PRICE_CHECK, repriceUnpricedRuns } from "./cost-check.js";
-import { fetchedPriceFor } from "./model-price-read.js";
+import { fetchedPriceFor, PRICE_REFRESH_KEY, type PriceRefreshState } from "./model-price-read.js";
 import { fetchPage as defaultFetchPage, sourceLabel, sourcesFor, type Fetcher, type PriceSource, type SourcePrice } from "./price-sources.js";
 
 type Row = typeof modelPrices.$inferSelect;
@@ -25,15 +25,17 @@ export const MAX_ATTEMPTS = RETRY_DELAYS_MS.length + 1;
 /** A failed price is tried again once a day, so a later fix is picked up without anyone doing anything. */
 export const FAILED_RETRY_MS = 24 * 3_600_000;
 export const REFRESH_EVERY_MS = 24 * 3_600_000;
-/** After a daily read that reached no provider at all (no network), the next try is this much later, not a day later. */
+/** A provider whose list could not be read is tried again this much later, not a day later. */
 export const REFRESH_RETRY_MS = 3_600_000;
+/** A provider unreadable for this long is reported to the CEO. */
+export const UNREAD_ALERT_MS = 24 * 3_600_000;
 /** A new price more than this many times above or below the one in use is held for the CEO. */
 export const HOLD_FACTOR = 2;
 /** How long a run's end waits for the lookup it started, so the run is costed with the price in the same step. */
 export const LOOKUP_WAIT_MS = 5_000;
 /** The page is read again at most this often within one process: many runs of a new model end together. */
 const CATALOGUE_TTL_MS = 60_000;
-export const PRICE_REFRESH_KEY = "model_prices_refresh";
+export { PRICE_REFRESH_KEY };
 
 export type LookupState = "applied" | "pending" | "failed" | "held" | "none";
 export type PriceFailure = { provider: string; key: string; reason: string };
@@ -46,14 +48,17 @@ export type PriceHeld = {
   proposed: { input: number; output: number };
   sourceUrl: string;
 };
+export type PriceUnread = { provider: string; reason: string; since: Date };
 export type ModelPricesDeps = {
   fetchPage?: Fetcher;
   now?: () => Date;
   log?: (message: string) => void;
   /** Called once when a price becomes "failed" (the CEO's cards are raised by the caller). */
   onFailed?: (failure: PriceFailure) => Promise<unknown>;
-  /** Called when a price is newly held (or the held figure changed). */
-  onHeld?: (held: PriceHeld) => Promise<unknown>;
+  /** Called when a price is held, and on each later read until it resolves to something other than false (nobody told). */
+  onHeld?: (held: PriceHeld) => Promise<boolean | void>;
+  /** Called once a provider's list has been unreadable for a day; resolves false when nobody could be told. */
+  onUnread?: (unread: PriceUnread) => Promise<boolean | void>;
   lookupWaitMs?: number;
 };
 
@@ -69,6 +74,14 @@ const sideMoved = (base: { lo: number; hi: number }, next: number) => next > bas
 /** Whether a price is more than 2x above or below the baseline on either side. */
 export const movedBeyondFactor = (base: ListPrice, next: { input: number; output: number }): boolean => sideMoved(base.input, next.input) || sideMoved(base.output, next.output);
 
+const notListed = (source: PriceSource, key: string) => `${sourceLabel(source.url)} does not list ${key}`;
+
+const CONTRACT_PRICED: readonly string[] = ["bedrock", "foundry", "gateway"];
+const noPriceList = (provider: string) =>
+  CONTRACT_PRICED.includes(provider)
+    ? `${providerLabel(provider)}'s prices depend on your contract, so there is no price list Boss Man can read`
+    : `there is no price list Boss Man can read for ${providerLabel(provider)}`;
+
 export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   const fetchPage = deps.fetchPage ?? defaultFetchPage;
   const now = deps.now ?? (() => new Date());
@@ -83,7 +96,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     const cacheKey = `${source.provider}|${source.url}`;
     const cached = pages.get(cacheKey);
     if (cached && now().getTime() - cached.at < CATALOGUE_TTL_MS) return cached.read;
-    const read = fetchPage(source.url).then((body) => source.parse(body));
+    const read = fetchPage(source.url, source.maxBytes).then((body) => source.parse(body));
     pages.set(cacheKey, { at: now().getTime(), read });
     read.catch(() => {
       if (pages.get(cacheKey)?.read === read) pages.delete(cacheKey);
@@ -103,6 +116,16 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     return row ?? null;
   }
 
+  /** Raises a card through the caller. True when someone was told, so it is not raised again. */
+  async function tell(what: string, raise: () => Promise<boolean | void> | undefined): Promise<boolean> {
+    try {
+      return (await raise()) !== false;
+    } catch (err) {
+      log(`${what} failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
   /** Stores a price that was read, or holds it for the CEO when it moved by more than 2x. Returns what happened. */
   async function applyPrice(provider: string, key: string, p: SourcePrice, source: PriceSource, existing: Row | null): Promise<"applied" | "held" | "unchanged"> {
     const t = now();
@@ -115,26 +138,29 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         await write(provider, key, { lastCheckedAt: t, lastError: null });
         return "unchanged";
       }
-      // The same figure is already held: the daily reads that see it again raise nothing new.
-      if (existing?.heldInputPerM != null && existing.heldOutputPerM != null && same(proposed, { input: existing.heldInputPerM, output: existing.heldOutputPerM })) {
-        await write(provider, key, { lastCheckedAt: t, lastError: null });
-        return "held";
+      const alreadyHeld = existing?.heldInputPerM != null && existing.heldOutputPerM != null && same(proposed, { input: existing.heldInputPerM, output: existing.heldOutputPerM });
+      if (alreadyHeld) await write(provider, key, { lastCheckedAt: t, lastError: null });
+      else {
+        await write(provider, key, {
+          status: inUse ? "applied" : "held",
+          heldInputPerM: p.input,
+          heldOutputPerM: p.output,
+          heldCacheReadPerM: p.cacheRead,
+          heldCacheWritePerM: p.cacheWrite,
+          heldSourceUrl: source.url,
+          heldAt: t,
+          heldToldAt: null,
+          attempts: 0,
+          nextTryAt: null,
+          lastError: null,
+          lastCheckedAt: t,
+        });
       }
-      await write(provider, key, {
-        status: inUse ? "applied" : "held",
-        heldInputPerM: p.input,
-        heldOutputPerM: p.output,
-        heldCacheReadPerM: p.cacheRead,
-        heldCacheWritePerM: p.cacheWrite,
-        heldSourceUrl: source.url,
-        heldAt: t,
-        attempts: 0,
-        nextTryAt: null,
-        lastError: null,
-        lastCheckedAt: t,
-      });
-      const previous = inUse ?? (base ? { input: base.input.hi, output: base.output.hi } : null);
-      await deps.onHeld?.({ provider, key, previous, previousFrom: inUse ? "last read price" : "built-in list", proposed, sourceUrl: source.url })?.catch((err: unknown) => log(`price held card failed for ${provider}/${key}: ${err instanceof Error ? err.message : String(err)}`));
+      // Once the CEO has been told of this figure the later reads raise nothing, even after the card is closed.
+      if (alreadyHeld && existing?.heldToldAt) return "held";
+      const previous = inUse ?? { input: base.input.hi, output: base.output.hi };
+      const told = await tell(`price held card for ${provider}/${key}`, () => deps.onHeld?.({ provider, key, previous, previousFrom: inUse ? "last read price" : "built-in list", proposed, sourceUrl: source.url }));
+      if (told) await write(provider, key, { heldToldAt: now() });
       return "held";
     }
     const changed = !inUse || !same(proposed, inUse) || existing?.cacheReadPerM !== p.cacheRead || existing?.cacheWritePerM !== p.cacheWrite;
@@ -154,6 +180,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       heldCacheWritePerM: null,
       heldSourceUrl: null,
       heldAt: null,
+      heldToldAt: null,
       rejectedInputPerM: null,
       rejectedOutputPerM: null,
       attempts: 0,
@@ -182,13 +209,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   }
 
   /** Re-costs the earlier runs of a model whose price was just applied (one list_estimate row each, never a second). */
-  // One re-cost at a time: a lookup and the minute sweep overlapping could otherwise both add a run's cost row.
-  // not state: only orders this process's own writes
-  let recosting: Promise<unknown> = Promise.resolve();
   async function recost(provider: string, key: string): Promise<number> {
-    const pass = recosting.then(() => repriceUnpricedRuns(db, { only: { provider, key }, limit: 20_000 }));
-    recosting = pass;
-    const { runs: done } = await pass;
+    const { runs: done } = await repriceUnpricedRuns(db, { only: { provider, key } });
     if (done.length) log(`model prices (BOS-3485): costed ${done.length} earlier run${done.length === 1 ? "" : "s"} of ${provider}/${key} at the price just read.`);
     return done.length;
   }
@@ -199,7 +221,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       try {
         const hit = (await readCatalogue(source)).find((r) => r.key === key);
         if (hit) return { price: hit, source };
-        errors.push(`${sourceLabel(source.url)} does not list ${key}`);
+        errors.push(notListed(source, key));
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
       }
@@ -214,7 +236,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     if (existing && !force && existing.nextTryAt && existing.nextTryAt.getTime() > now().getTime()) return { state: existing.status as LookupState, reason: existing.lastError ?? undefined };
     const sources = sourcesFor(provider);
     if (sources.length === 0) {
-      return fail(provider, key, existing, `Boss Man knows no published price list it can read for ${providerLabel(provider)} (the price depends on the contract), so the price cannot be read automatically`, true);
+      return fail(provider, key, existing, noPriceList(provider), true);
     }
     const found = await lookup(provider, key, sources);
     if ("error" in found) return fail(provider, key, existing, found.error);
@@ -282,7 +304,14 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       .selectDistinct({ model: runs.model, provider: fundingSources.provider })
       .from(runs)
       .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
-      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(now().getTime() - 30 * 86_400_000))))
+      .where(and(
+        eq(runs.costCheck, NO_LIST_PRICE_CHECK),
+        inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>),
+        gte(runs.startedAt, new Date(now().getTime() - 30 * 86_400_000)),
+        // Only runs a re-cost could settle: ones that used tokens and have no cost recorded.
+        sql`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0) > 0`,
+        notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
+      ))
       .limit(200);
     let started = 0;
     for (const r of rows) {
@@ -307,12 +336,13 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
    * Reads every price in use again (the daily read): each provider's list once, every model with a stored price, and
    * every model a dollar-measured source used in the last 30 days. Writes the time of the check on each, applies a move
    * within 2x, holds a bigger one. A provider that cannot be read leaves its prices as they are, with the reason.
+   * `only` narrows the read to those providers.
    */
-  async function refreshAll(): Promise<{ providers: number; read: number; failedProviders: number }> {
+  async function refreshAll(only?: Set<string>): Promise<{ providers: number; read: number; failed: Map<string, string> }> {
     const t = now();
     const wanted = new Map<string, Set<string>>();
     const want = (provider: string | null, key: string) => {
-      if (!provider || sourcesFor(provider).length === 0) return;
+      if (!provider || sourcesFor(provider).length === 0 || (only && !only.has(provider))) return;
       if (!wanted.has(provider)) wanted.set(provider, new Set());
       wanted.get(provider)!.add(key);
     };
@@ -329,10 +359,12 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       if (provider) want(provider, priceKey(provider, u.model));
     }
     let read = 0;
-    let failedProviders = 0;
+    // not state: a local of this one call
+    const failed = new Map<string, string>();
     for (const [provider, keys] of wanted) {
       let left = new Set(keys);
-      const errors: string[] = [];
+      // Each source tried, with why it could not be read (none when it was read).
+      const tried: Array<{ source: PriceSource; error?: string }> = [];
       let reached = false;
       for (const source of sourcesFor(provider)) {
         if (left.size === 0) break;
@@ -340,9 +372,10 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         try {
           catalogue = await readCatalogue(source);
         } catch (err) {
-          errors.push(err instanceof Error ? err.message : String(err));
+          tried.push({ source, error: err instanceof Error ? err.message : String(err) });
           continue;
         }
+        tried.push({ source });
         reached = true;
         const byKey = new Map(catalogue.map((c) => [c.key, c]));
         for (const key of [...left]) {
@@ -357,8 +390,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         }
       }
       if (!reached) {
-        failedProviders++;
-        const reason = errors.join("; ");
+        const reason = tried.map((s) => s.error).join("; ").slice(0, 300);
+        failed.set(provider, reason);
         log(`model prices (BOS-3485): the daily read of ${providerLabel(provider)} prices failed: ${reason}`);
         await db.update(modelPrices).set({ lastError: reason }).where(and(eq(modelPrices.provider, provider), inArray(modelPrices.model, [...keys]), inArray(modelPrices.status, ["applied", "held"])));
         continue;
@@ -366,25 +399,38 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       // Models a source no longer lists keep their price; a model with no row and no built-in price is a failed lookup.
       for (const key of left) {
         const existing = await rowOf(provider, key);
+        const reason = tried.map((s) => s.error ?? notListed(s.source, key)).join("; ");
         if (existing) {
-          await db.update(modelPrices).set({ lastError: `${errors[0] ?? "the provider's price list"} no longer lists ${key}`.slice(0, 300) }).where(eq(modelPrices.id, existing.id));
+          await db.update(modelPrices).set({ lastError: reason.slice(0, 300) }).where(eq(modelPrices.id, existing.id));
         } else if (!builtInPrice(provider, key)) {
-          await fail(provider, key, null, `${sourcesFor(provider).map((s) => sourceLabel(s.url)).join(" and ")} does not list ${key}`);
+          await fail(provider, key, null, reason);
         }
       }
     }
-    return { providers: wanted.size, read, failedProviders };
+    return { providers: wanted.size, read, failed };
   }
 
-  /** The daily read, once the stored time of the last one is over a day old. Safe to call every minute and after a restart. */
+  /**
+   * The daily read, once the stored time of the last one is over a day old, and between those an hourly retry of each
+   * provider that could not be read. Safe to call every minute and after a restart.
+   */
   async function refreshIfDue(): Promise<boolean> {
     const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PRICE_REFRESH_KEY));
-    const v = last?.value as { at?: string; ok?: boolean } | undefined;
-    const at = v?.at ? Date.parse(v.at) : NaN;
-    const wait = v?.ok === false ? REFRESH_RETRY_MS : REFRESH_EVERY_MS;
-    if (Number.isFinite(at) && now().getTime() - at < wait) return false;
-    const result = await refreshAll();
-    const value = { at: now().toISOString(), ok: result.failedProviders === 0 || result.read > 0, providers: result.providers, read: result.read };
+    const state = last?.value as PriceRefreshState | undefined;
+    const t = now();
+    const daily = !state || t.getTime() - Date.parse(state.at) >= REFRESH_EVERY_MS;
+    const failing = Object.keys(state?.unread ?? {});
+    if (!daily && (failing.length === 0 || t.getTime() - Date.parse(state.triedAt) < REFRESH_RETRY_MS)) return false;
+    const { failed } = await refreshAll(daily ? undefined : new Set(failing));
+    const unread: PriceRefreshState["unread"] = {};
+    for (const [provider, reason] of failed) {
+      const was = state?.unread?.[provider];
+      const since = was?.since ?? t.toISOString();
+      let told = was?.told ?? false;
+      if (!told && t.getTime() - Date.parse(since) >= UNREAD_ALERT_MS) told = await tell(`unread price list card for ${provider}`, () => deps.onUnread?.({ provider, reason, since: new Date(since) }));
+      unread[provider] = { since, told };
+    }
+    const value: PriceRefreshState = { at: daily ? t.toISOString() : state.at, triedAt: t.toISOString(), unread };
     await db.insert(settings).values({ key: PRICE_REFRESH_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
     return true;
   }
@@ -400,7 +446,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   async function decideHeld(provider: string, key: string, decision: "apply" | "keep"): Promise<{ ok: boolean; message: string }> {
     const row = await rowOf(provider, key);
     if (!row || row.heldInputPerM === null || row.heldOutputPerM === null) return { ok: false, message: `${provider}/${key} has no held price` };
-    const cleared = { heldInputPerM: null, heldOutputPerM: null, heldCacheReadPerM: null, heldCacheWritePerM: null, heldSourceUrl: null, heldAt: null };
+    const cleared = { heldInputPerM: null, heldOutputPerM: null, heldCacheReadPerM: null, heldCacheWritePerM: null, heldSourceUrl: null, heldAt: null, heldToldAt: null };
     if (decision === "keep") {
       await write(provider, key, { ...cleared, rejectedInputPerM: row.heldInputPerM, rejectedOutputPerM: row.heldOutputPerM });
       return { ok: true, message: `Kept the price in use for ${provider}/${key}; the held figure will not be held again while the provider still lists it.` };
@@ -431,12 +477,10 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     return db.select().from(modelPrices).where(isNotNull(modelPrices.heldInputPerM)).orderBy(desc(modelPrices.heldAt));
   }
 
-  /** What the Funding page's "Prices used" fold shows: each price with its source and times, and when the daily read last ran. */
+  /** What the Funding page's "Prices used" fold shows: each price with its source and when it was last read. */
   async function view(provider?: string): Promise<ModelPricesView> {
-    const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PRICE_REFRESH_KEY));
-    const at = (last?.value as { at?: string } | undefined)?.at;
     const rows = provider ? await db.select().from(modelPrices).where(eq(modelPrices.provider, provider)).orderBy(modelPrices.model) : await list();
-    return { refreshedAt: at && Number.isFinite(Date.parse(at)) ? at : null, prices: rows.map(priceView) };
+    return { prices: rows.map(priceView) };
   }
 
   return { ensure, beforeRunEvent, retryDue, sweepUnpriced, refreshAll, refreshIfDue, tick, decideHeld, list, listHeld, view };
@@ -461,21 +505,24 @@ export type ModelPriceView = {
   lastError: string | null;
   nextTryAt: string | null;
 };
-export type ModelPricesView = { refreshedAt: string | null; prices: ModelPriceView[] };
+export type ModelPricesView = { prices: ModelPriceView[] };
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
 export function priceView(r: Row): ModelPriceView {
+  // A model never read whose first figure is held is costed from the built-in list meanwhile: that is the price in use.
+  const builtIn = r.status === "held" && r.inputPerM === null ? builtInPrice(r.provider, r.model) : null;
   return {
     provider: r.provider,
     providerName: providerLabel(r.provider),
     model: r.model,
     status: r.status as ModelPriceView["status"],
-    input: r.inputPerM,
-    output: r.outputPerM,
-    cacheRead: r.cacheReadPerM,
-    source: r.sourceUrl ? sourceLabel(r.sourceUrl) : null,
-    sourceKind: r.sourceKind,
+    input: builtIn ? builtIn.input.hi : r.inputPerM,
+    output: builtIn ? builtIn.output.hi : r.outputPerM,
+    // Without a cache-read price of its own a run is charged a tenth of input (standardCostMicros).
+    cacheRead: builtIn ? (builtIn.cacheRead?.hi ?? builtIn.input.hi * 0.1) : r.cacheReadPerM,
+    source: builtIn ? `Boss Man's built-in list, prices as of ${builtInReadOn(r.provider)}` : r.sourceUrl ? sourceLabel(r.sourceUrl) : null,
+    sourceKind: builtIn ? "built-in list" : r.sourceKind,
     fetchedAt: iso(r.fetchedAt),
     lastCheckedAt: iso(r.lastCheckedAt),
     held: r.heldInputPerM !== null && r.heldOutputPerM !== null ? { input: r.heldInputPerM, output: r.heldOutputPerM, source: r.heldSourceUrl ? sourceLabel(r.heldSourceUrl) : null, at: iso(r.heldAt) } : null,
@@ -486,8 +533,8 @@ export function priceView(r: Row): ModelPriceView {
 
 export type ModelPrices = ReturnType<typeof modelPricesService>;
 
-/** The companies whose runs in the last 30 days used this price's model on a dollar-measured source: the ones a held price concerns. */
-export async function companiesUsingPrice(db: Db, price: { provider: string; key: string }): Promise<string[]> {
+/** The companies whose runs in the last 30 days used this model (or, with no key, this provider) on a dollar-measured source. */
+export async function companiesUsingPrice(db: Db, price: { provider: string; key?: string }): Promise<string[]> {
   const rows = await db
     .selectDistinct({ companyId: runs.companyId, model: runs.model, provider: fundingSources.provider })
     .from(runs)
@@ -499,20 +546,34 @@ export async function companiesUsingPrice(db: Db, price: { provider: string; key
   for (const r of rows) {
     if (!r.model) continue;
     const provider = priceProviderOf(r.provider, r.model);
-    if (provider === price.provider && priceKey(provider, r.model) === price.key) out.add(r.companyId);
+    if (provider === price.provider && (price.key === undefined || priceKey(provider, r.model) === price.key)) out.add(r.companyId);
   }
   return [...out];
 }
 
-const perM = (n: number) => `$${Number(n.toFixed(4))}`;
+/** The CEO's card for a price list that has not been readable for a day (one per company and provider). */
+export function unreadPricesCard(companyId: string, u: PriceUnread): Record<string, unknown> {
+  const name = providerLabel(u.provider);
+  return {
+    companyId,
+    kind: "price_source_unread",
+    question: `Boss Man has not been able to read ${name}'s price list since ${u.since.toISOString().slice(0, 16).replace("T", " ")} UTC. Reason: ${u.reason}. Runs are still counted at the last prices Boss Man has, so a price change since then is not in the figures. Boss Man tries again every hour. If the reason says a page could not be reached or did not answer, check this server's internet connection and firewall. If it says the page has changed, Boss Man needs an update before it can read it again. No action is needed from the owner. This closes by itself once the list is read again.`,
+    from: "ceo",
+    why: "cost figures and spending limits rest on these prices, and nobody would otherwise see that they have stopped being checked",
+    dedupeKey: `price-unread:${u.provider}`,
+    clearWhen: [{ kind: "priceSourceRead", provider: u.provider }],
+    context: { type: "question" },
+  };
+}
 
 /** The CEO's card for a held price (one per company, provider and model; a repeat folds into it). */
 export function heldPriceCard(companyId: string, h: PriceHeld): Record<string, unknown> {
-  const was = h.previous ? `${perM(h.previous.input)} in / ${perM(h.previous.output)} out` : "no earlier figure";
+  const was = h.previous ? `${priceText(h.previous.input)} in / ${priceText(h.previous.output)} out` : "no earlier figure";
+  const from = h.previousFrom === "built-in list" ? "Boss Man's built-in list" : h.previousFrom;
   return {
     companyId,
     kind: "price_change_held",
-    question: `${providerLabel(h.provider)}'s published price for ${h.key} moved by more than 2x: it was ${was} per million tokens (${h.previousFrom}) and ${sourceLabel(h.sourceUrl)} now says ${perM(h.proposed.input)} in / ${perM(h.proposed.output)} out. Boss Man did not apply it: runs are still costed at the old price, so the figures stay as they were. Check the provider's page, then decide with the model_prices tool: action "apply" puts the new price in use and costs any unpriced runs at it, action "keep" leaves the old price (the same figure is not held again). No action is needed from the owner. This closes by itself once you have decided, or the provider's price comes back within 2x.`,
+    question: `${providerLabel(h.provider)}'s published price for ${h.key} is more than double, or less than half, the price Boss Man uses. In use (${from}): ${was} per million tokens. Now on ${sourceLabel(h.sourceUrl)}: ${priceText(h.proposed.input)} in / ${priceText(h.proposed.output)} out. Boss Man has not applied the new price, so runs are still costed at the one in use. Check the page, then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published price comes back to between half and double the one in use.`,
     from: "ceo",
     why: "a price that jumped by more than 2x is more likely a misreading of the page than a real change, so the CEO checks it before it changes any cost figure",
     dedupeKey: `price-held:${h.provider}:${h.key}`,

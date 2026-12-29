@@ -112,19 +112,52 @@ describe("the LiteLLM catalogue (the next-best source)", () => {
 
 describe("reading a page", () => {
   afterEach(() => vi.unstubAllGlobals());
-  const answer = ({ text = "ok", ...over }: Omit<Partial<Response>, "text"> & { text?: string }) => ({ ok: true, status: 200, url: "https://ollama.com/pricing", headers: new Headers(), text: async () => text, ...over }) as unknown as Response;
-
   it("returns the body of the page that was asked for", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => answer({ text: "<table/>" })));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<table/>")));
     await expect(fetchPage("https://ollama.com/pricing")).resolves.toBe("<table/>");
   });
 
-  it("refuses a redirect to another host, a plain-http address and an error status", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => answer({ url: "https://elsewhere.example.com/pricing" })));
-    await expect(fetchPage("https://ollama.com/pricing")).rejects.toThrow(/another host/);
+  it("never requests the address a redirect names", async () => {
+    const asked: string[] = [];
+    // A stand-in that behaves as fetch does: it goes on to the named address unless told not to follow.
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      asked.push(url);
+      if (url !== "https://ollama.com/pricing") return new Response("<table/>");
+      const redirect = new Response(null, { status: 302, headers: { location: "http://192.0.2.1/inside" } });
+      if (init?.redirect === "manual") return redirect;
+      asked.push(redirect.headers.get("location")!);
+      return new Response("<table/>");
+    }));
+    await expect(fetchPage("https://ollama.com/pricing")).rejects.toThrow(/another address/);
+    expect(asked).toEqual(["https://ollama.com/pricing"]);
+  });
+
+  it("refuses a plain-http address and an error status", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("no", { status: 503 })));
     await expect(fetchPage("http://ollama.com/pricing")).rejects.toThrow(/not https/);
-    vi.stubGlobal("fetch", vi.fn(async () => answer({ ok: false, status: 503 })));
     await expect(fetchPage("https://ollama.com/pricing")).rejects.toThrow(/answered 503/);
+  });
+
+  it("stops reading an answer that passes the size limit, without taking the rest", async () => {
+    let sent = 0;
+    let cancelled = false;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream({
+      pull: (c) => {
+        sent++;
+        c.enqueue(new Uint8Array(1024));
+      },
+      cancel: () => {
+        cancelled = true;
+      },
+    }))));
+    await expect(fetchPage("https://ollama.com/pricing", 4096)).rejects.toThrow(/more than a price list/);
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThan(10);
+  });
+
+  it("reads a page of unclosed tags in one pass", () => {
+    // Quadratic matching over this takes minutes, so the test's own time limit still catches it.
+    expect(() => parseOllamaPricing("<table><tr><td>".repeat(60_000))).toThrow(PriceSourceError);
   });
 
   it("says a host could not be reached, with its name, when the network fails", async () => {

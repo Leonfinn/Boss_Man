@@ -1153,6 +1153,8 @@ export const modelPrices = pgTable(
     heldCacheWritePerM: doublePrecision("held_cache_write_per_m"),
     heldSourceUrl: text("held_source_url"),
     heldAt: timestamp("held_at", { withTimezone: true }),
+    /** When the CEO was told about the held figure; null while nobody has been, so the next daily read tries again. */
+    heldToldAt: timestamp("held_told_at", { withTimezone: true }),
     /** A held price the CEO chose not to apply: the same figure is not held again by the next daily read. */
     rejectedInputPerM: doublePrecision("rejected_input_per_m"),
     rejectedOutputPerM: doublePrecision("rejected_output_per_m"),

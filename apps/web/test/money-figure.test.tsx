@@ -25,7 +25,7 @@ describe("moneyParts / moneyText (BOS-3381)", () => {
 
   it("says a price is being looked up, not 'no price known', while Boss Man reads it from the provider (BOS-3485)", () => {
     const looking = cov({ runs: 5, pricedRuns: 3, unpricedRuns: 2, unpricedModels: ["kimi-k3.1-pro"], lookingUp: ["kimi-k3.1-pro"] });
-    expect(moneyParts(12_340_000, looking).note).toBe("2 runs on kimi-k3.1-pro have a price being looked up: not counted yet");
+    expect(moneyParts(12_340_000, looking).note).toBe("2 runs on kimi-k3.1-pro not counted yet: price being looked up");
     expect(moneyText(0, cov({ runs: 4, unpricedRuns: 4, unpricedModels: ["m"], lookingUp: ["m"] }))).toBe("price being looked up: cost not counted yet");
     // A model whose lookup failed is the last resort and keeps the old words, even beside one still being looked up.
     expect(moneyText(0, cov({ runs: 4, unpricedRuns: 4, unpricedModels: ["m", "n"], lookingUp: ["m"] }))).toBe("no price known: cost not counted");
