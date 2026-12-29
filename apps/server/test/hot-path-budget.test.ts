@@ -24,6 +24,7 @@ import { runners, settings } from "../src/db/schema.js";
 import { pruneRunnerEvents } from "../src/services/housekeeping.js";
 import { planShareAccuracy } from "../src/services/plan-share.js";
 import { refundQuotaHolds, repairReadout } from "../src/services/cost-repair.js";
+import { monthsToCheck, reconcileMonths } from "../src/services/spend-reconcile.js";
 
 // 100 ms on the owner's host and at the merge gate. GitHub's shared runners read 2.5-5x slower (funding status 121 ms and
 // recent runs 127 ms there, 49 ms and 25 ms on a dev machine; board is 45 ms here), so CI gets 300 ms: still a tenth of
@@ -119,9 +120,12 @@ async function seed() {
       company_id: co,
       agent_id: `(select id from ag where rn = 1 + g % ${nAgents})`,
       ticket_id: `(select id from tk where rn = 1 + g % ${nTickets})`,
-      started_at: "now() - (g * 2 || ' minutes')::interval",
-      ended_at: "(case when g <= 5 then null else now() - (g * 2 || ' minutes')::interval + interval '5 minutes' end)",
-      last_event_at: "now() - (g * 2 || ' minutes')::interval",
+      // BOS-5066: 250 s spacing makes the 20k runs reach back as far as the 50k cost rows (every 100 s, 5,000,000 s in all),
+      // so a run lands in every month the cost rows do. Without that, late in the month the oldest cost rows fall in a month
+      // with no runs, the spend check flags it and raises a card, and every sweep pays for re-reading the month to close it.
+      started_at: "now() - (g * 250 || ' seconds')::interval",
+      ended_at: "(case when g <= 5 then null else now() - (g * 250 || ' seconds')::interval + interval '5 minutes' end)",
+      last_event_at: "now() - (g * 250 || ' seconds')::interval",
     },
     COUNTS.runs,
   );
@@ -413,6 +417,40 @@ describe("hot-path budget (BOS-653)", () => {
     expect(await n("decisions")).toBeGreaterThanOrEqual(COUNTS.decisions);
     expect(await n("tickets")).toBeGreaterThanOrEqual(COUNTS.tickets);
     expect(await n("wakes where status = 'queued'")).toBeGreaterThanOrEqual(COUNTS.wakes);
+    // BOS-5066: no seeded month may be flagged by the spend check on any date, or the first sweep raises a card and every
+    // later sweep re-reads that whole month to test closing it.
+    const now = new Date();
+    const months = monthsToCheck(now);
+    const found = await reconcileMonths(ctx.db, ctx.company.id, { since: months[0]!.since, until: now });
+    expect(found.filter((m) => m.flagged)).toEqual([]);
+  });
+
+  // BOS-5066: both grids start 5,000,000 s back, so at any date every month the cost rows reach has runs started in it; each
+  // such run's own newest cost row is newer than its start, so the spend check sees it unpriced and never flags the month.
+  it("seeded runs cover every month the cost rows reach, on any date", () => {
+    const spanMs = COUNTS.costEvents * 100_000;
+    expect(COUNTS.runs * 250_000).toBe(spanMs);
+    const hits = (nowMs: number, stepMs: number, count: number, aMs: number, bMs: number) =>
+      Math.max(1, Math.ceil((nowMs - bMs) / stepMs)) <= Math.min(count, Math.floor((nowMs - aMs) / stepMs));
+    for (const now of [
+      new Date("2026-12-01T00:00:00Z"),
+      new Date("2026-12-15T12:00:00Z"),
+      new Date("2026-12-28T18:41:00Z"),
+      new Date("2026-12-28T20:46:40Z"),
+      new Date("2026-12-31T23:59:00Z"),
+      new Date("2027-01-01T00:00:00Z"),
+      new Date("2027-01-15T12:00:00Z"),
+      new Date("2027-01-28T19:00:00Z"),
+      new Date("2027-01-31T23:59:00Z"),
+      new Date("2027-02-28T23:59:00Z"),
+    ]) {
+      const nowMs = now.getTime();
+      for (const m of monthsToCheck(now)) {
+        const a = Math.max(m.since.getTime(), nowMs - spanMs);
+        const b = Math.min(m.until.getTime() - 1, nowMs);
+        if (hits(nowMs, 100_000, COUNTS.costEvents, a, b)) expect(hits(nowMs, 250_000, COUNTS.runs, a, b), `${now.toISOString()} ${m.month}`).toBe(true);
+      }
+    }
   });
 
   // Proves the meter sees a block like the dateIn freeze (BOS-643): a loop 2.5x the limit (250 ms here) must read as over it,

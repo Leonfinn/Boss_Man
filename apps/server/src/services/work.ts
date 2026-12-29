@@ -45,6 +45,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
+import { markSystemTicket } from "./system-tickets.js";
 
 export { WorkError };
 
@@ -103,6 +104,8 @@ type TicketPatch = {
   projectId?: string;
   /** The agent that created it, so a repeated call after a resume returns the same task. */
   createdByAgentId?: string | null;
+  /** BOS-4987: Boss Man opened it by itself (brief upkeep, a scanner, CI), not the owner or an agent. Create only. */
+  createdBySystem?: boolean;
   /** Start in plan mode until a plan is approved (R40). */
   planFirst?: boolean;
   /** Acceptance criteria: 1 to 10 non-empty ones; empty means none. A plain string is checked before merge, `{ text, after: "merge" }` after it. */
@@ -788,6 +791,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           createdByAgentId: input.createdByAgentId ?? null,
         })
         .returning();
+      if (input.createdBySystem) await markSystemTicket(db, p.companyId, t!.id);
       if (t!.fixesLive && t!.systemState !== "done") {
         // work.createTicket is called by owner routes (or managers via admin tools); mark trusted for queue priority.
         await setLiveFixTrusted(db, t!.id, input.createdByAgentId ? "manager" : "owner", now());
@@ -1050,8 +1054,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (dest) Object.assign(fields, { projectId: dest.id });
       // Plan first follows the risk level (there's no checkbox): changing the risk before work
       // starts and before a plan is approved turns it on for high and critical, off otherwise.
+      // BOS-4900: an agent rating a plan-first ticket below high leaves planning on; only the owner can switch it off.
       if (patch.risk !== undefined && patch.planFirst === undefined && !t.planApprovedAt && (t.systemState === "backlog" || t.systemState === "ready"))
-        fields.planFirst = patch.risk ? planFirstByDefault(patch.risk) : false;
+        fields.planFirst = patch.byAgentId && t.planFirst ? true : patch.risk ? planFirstByDefault(patch.risk) : false;
       // Every state change, and the write of the other fields with it, goes through moveTicket (DR-047): the
       // column, the WIP limit, the no-code reopen rule (BOS-532), the history line, the merge line's "left"
       // event (BOS-769), and the done, review and feature steps after a real change.

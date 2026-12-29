@@ -16,6 +16,7 @@ type Reason = "permission" | "money" | "secret" | "sign-off" | "host step";
 const ALERTS: Partial<Record<AlertKind, Reason | null>> = {
   run_time_limit: "money",
   github_watch: "secret",
+  release_result_watch_unreadable: "secret",
   account_limit: "secret",
   account_used_up_owner: "money",
   no_progress: null,
