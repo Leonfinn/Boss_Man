@@ -28,10 +28,12 @@ export const START_HOLD_CODES = [
   "slots_agent",
   "next_up",
   "wip_agent",
+  "hand_agent",
   "slots_company",
   "slots_all",
   "slots_background",
   "wip_company",
+  "hand_company",
   "queue",
   "blocked",
   "quota",
@@ -279,6 +281,11 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
     short: "Waiting for {who}",
     full: "{who} already has as many tasks in progress as you allow. This starts when one of them finishes.",
   },
+  hand_agent: {
+    tone: "wait",
+    short: "Waiting for {who}",
+    full: "{who} already has as many started but unfinished tasks as you allow. This starts by itself when enough of them are merged, done or cancelled.",
+  },
   slots_company: {
     tone: "wait",
     short: "Waiting for a free place",
@@ -299,10 +306,15 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
     short: "Waiting for a free place",
     full: "{company} already has as many tasks in progress as you allow. This starts when one of them finishes.",
   },
+  hand_company: {
+    tone: "wait",
+    short: "Waiting for a free place",
+    full: "{company} already has as many started but unfinished tasks as you allow, apart from any places kept for urgent work. This starts by itself when enough of them are merged, done or cancelled.",
+  },
   queue: {
     tone: "wait",
     short: "Waiting: queue is long",
-    full: "Finished work is still waiting to be checked or merged. This starts when that queue is shorter.",
+    full: "Finished work is still waiting to be checked. This starts when that queue is shorter.",
     variants: {
       ownerQueue: {
         tone: "act",
@@ -314,7 +326,7 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
       ownerQueueBoth: {
         tone: "act",
         short: "Waiting: items need you",
-        full: "New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter.",
+        full: "New tasks wait because items need your answer and finished work is still waiting to be checked. This starts when both queues are shorter.",
         button: "Open Decisions",
         href: () => "#/decisions",
       },

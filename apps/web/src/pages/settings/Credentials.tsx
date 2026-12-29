@@ -88,8 +88,14 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const checkSaved = (g: Grant) =>
     void act.run(async () => {
       if (g.envName === CLAUDE_TOKEN_ENV) {
-        const r = await api<{ ok: boolean; message: string }>(`/api/companies/${company.id}/check-claude`, { method: "POST" });
-        if (!r.ok) throw new Error(`${g.secretName}: ${r.message}`);
+        const r = await api<{ ok: boolean; message: string; status?: string }>(`/api/companies/${company.id}/check-claude`, { method: "POST" });
+        if (!r.ok) {
+          if (r.status === "refused")
+            throw new Error(
+              `${g.secretName}: Claude didn't accept this token. It may have expired, or part of it may be missing. To make a new one, run claude setup-token on your own computer and copy the whole token. Then open ${g.secretName} under All stored secrets below, paste the token into "Rotate: new value" and press Rotate. After that, press Check with Claude again.`,
+            );
+          throw new Error(`${g.secretName}: ${r.message}`);
+        }
         return `${g.secretName}: ${r.message}`;
       }
       const r = await api<{ live: { ok: boolean; message: string } | null }>(`/api/secrets/${g.secretId}/check`, { method: "POST" });

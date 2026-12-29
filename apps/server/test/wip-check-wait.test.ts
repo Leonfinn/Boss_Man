@@ -89,6 +89,18 @@ describe("tickets waiting on a queued check and the company limit (BOS-1479)", (
     expect(await buildBrief(c.db, { companyId: c.company.id, agentId: null, role: "ceo", since: null, now: new Date() })).not.toContain("At company limit");
   });
 
+  it("the CEO brief says how many Ready tickets wait on the work-in-hand limit", async () => {
+    ctx = await setup();
+    const c = ctx;
+    await c.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 1, company: 40, kept: 3 } });
+    await c.ticket("in_progress");
+    await c.ticket("ready", { wipHeldAt: new Date() });
+    const brief = () => buildBrief(c.db, { companyId: c.company.id, agentId: null, role: "ceo", since: null, now: new Date() });
+    expect(await brief()).toContain("Work in hand at its limit: 1 Ready ticket waits to start.");
+    await c.db.update(settings).set({ value: { agent: 4, company: 40, kept: 3 } }).where(eq(settings.key, "work_in_hand_limits"));
+    expect(await brief()).not.toContain("Work in hand at its limit");
+  });
+
   it("an agent whose only Ready ticket the company limit holds is idle for the CEO, and the list names the limit", async () => {
     ctx = await setup();
     const c = ctx;

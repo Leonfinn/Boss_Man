@@ -213,7 +213,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     const { addTicketDependency } = await import("../src/services/ticket-links.js");
     const held10 = [];
     for (let i = 0; i < 10; i++) {
-      const b = await mk(`Held branch ${i}`, { systemState: "blocked", branch: `bossman/held-${i}` });
+      const b = await mk(`Held branch ${i}`, { systemState: "blocked", branch: `bossman/held-${i}`, firstStartedAt: new Date() });
       await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
       await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
       await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
@@ -233,7 +233,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     // A runner whose try fails with an error reply about this one ticket: it is not a silent runner, so the record says
     // try_failed and the queue is not tripped: the next held branch is still asked and goes back to review.
     answer = "error";
-    const c = await mk("Held branch error reply", { systemState: "blocked", branch: "bossman/held-error" });
+    const c = await mk("Held branch error reply", { systemState: "blocked", branch: "bossman/held-error", firstStartedAt: new Date() });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: c.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
     await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: c.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: c.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
@@ -245,7 +245,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     expect(why).toEqual(["try_failed"]);
 
     answer = "prepared";
-    const d = await mk("Held branch after error", { systemState: "blocked", branch: "bossman/held-after-error" });
+    const d = await mk("Held branch after error", { systemState: "blocked", branch: "bossman/held-after-error", firstStartedAt: new Date() });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: d.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
     await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: d.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: d.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });

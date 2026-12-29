@@ -33,6 +33,7 @@ import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
+import { keptMarkColumns } from "./kept-mark.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
 import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
@@ -131,6 +132,10 @@ type TicketPatch = {
   recurPaused?: boolean;
   /** BOS-1516: the urgent mark was set by the owner ("Priority 1"). Only the owner's routes pass it; clearing urgent clears it too. */
   urgentByOwner?: boolean;
+  /** BOS-4466: this write is the owner's (the owner's routes pass it, never an agent tool): its urgent or live-fix mark may take a kept place past the work-in-hand limit. The CEO's tools are known by `byAgentId`'s role. */
+  markedByOwner?: boolean;
+  /** BOS-4466: a ticket Boss Man opens itself that does real harm while it waits (main failing, a failed update, a leaked secret; kept-mark.ts): its urgent mark may take a kept place. */
+  keptBySystem?: boolean;
   /** Move past a full column anyway. */
   overLimit?: boolean;
   /** A move into review: "new" opens a review round (the owner's move), "keep" (the default here) leaves it to the caller (review.ts moves tickets into review itself). */
@@ -758,6 +763,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const col = await placement(projectId, { columnId: input.columnId, state: input.state }, { overLimit: input.overLimit });
       // BOS-1571: a feature's ticket, or one with owner setup steps, carries the usability gate from the start.
       const criteria = withUsabilityCriterion(input.acceptanceCriteria ?? [], { featureId, ownerSetup: input.ownerSetup, noCode: input.noCode, gateNoCode: input.noCode ? await purposeToggleOn(db, p.companyId, "usabilityGateNoCode") : false });
+      const ownerUrgent = (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1);
+      // BOS-4466: urgent that comes from the owner's Priority 1 feature is the owner's mark, whoever makes the ticket.
+      const keptColumns = featureP1 && ownerUrgent ? await keptMarkColumns(db, { owner: true }, now()) : ownerUrgent || input.urgent || input.fixesLive?.trim() ? await keptMarkColumns(db, { owner: ownerUrgent || !!input.markedByOwner, system: !!input.keptBySystem, agentId: input.createdByAgentId }, now()) : {};
       const [t] = await db
         .insert(tickets)
         .values({
@@ -781,6 +789,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           // BOS-1516: a ticket made in a Priority 1 feature carries the owner's mark from the start.
           urgent: input.urgent ?? featureP1,
           urgentByOwner: (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1),
+          // BOS-4466: the owner's Priority 1 mark (a feature's, or the owner's own) and the CEO's urgent or live-fix mark take a kept place; an agent's does not.
+          ...keptColumns,
           lastActivityAt: now(),
           risk: input.risk ?? null,
           size: input.size ?? null,
@@ -970,7 +980,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (patch.milestoneId) await assertLinkInCompany("milestone", patch.milestoneId, t.companyId);
       if (patch.keyResultId) await assertLinkInCompany("keyResult", patch.keyResultId, t.companyId);
       if (patch.featureId) await assertFeatureInCompany(patch.featureId, t.companyId);
-      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
+      const { markedByOwner: ownerMark, keptBySystem: _keptBySystem, overLimit: _ignored,internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
       const dest = patch.projectId && patch.projectId !== t.projectId ? await project(patch.projectId) : null;
       const kids = dest || newParent ? await db.select().from(tickets).where(eq(tickets.parentTicketId, t.id)) : [];
       if (dest) {
@@ -996,6 +1006,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const featureExceptionReason = patch.featureId && patch.featureId !== t.featureId ? await featureJoinCheck(patch.featureId, exceptionGiven, t.companyId) : null;
       // BOS-1516: switching urgent off (by anyone) drops the owner's mark too; turning it on keeps whatever the caller said (agents never set it).
       if (patch.urgent === false) fields.urgentByOwner = false;
+      // BOS-4466: who made the mark. Only the owner's write and the CEO's take a kept place; only a write that sets a mark stamps it,
+      // so switching one off never moves the kept mark onto what is left (the database clears it).
+      if (patch.urgent === true || patch.fixesLive?.trim()) Object.assign(fields, await keptMarkColumns(db, { owner: ownerMark, agentId: patch.byAgentId }, now()));
       // BOS-3263: a regular job's schedule. Setting one marks the ticket recurring and starts its clock now; clearing the
       // label clears the schedule; resuming counts the next time from now (paused time is not caught up).
       if (patch.recurSchedule !== undefined || patch.recurPaused !== undefined || patch.recurring === false) {
@@ -1054,8 +1067,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (dest) Object.assign(fields, { projectId: dest.id });
       // Plan first follows the risk level (there's no checkbox): changing the risk before work
       // starts and before a plan is approved turns it on for high and critical, off otherwise.
+      // BOS-4900: an agent rating a plan-first ticket below high leaves planning on; only the owner can switch it off.
       if (patch.risk !== undefined && patch.planFirst === undefined && !t.planApprovedAt && (t.systemState === "backlog" || t.systemState === "ready"))
-        fields.planFirst = patch.risk ? planFirstByDefault(patch.risk) : false;
+        fields.planFirst = patch.byAgentId && t.planFirst ? true : patch.risk ? planFirstByDefault(patch.risk) : false;
       // Every state change, and the write of the other fields with it, goes through moveTicket (DR-047): the
       // column, the WIP limit, the no-code reopen rule (BOS-532), the history line, the merge line's "left"
       // event (BOS-769), and the done, review and feature steps after a real change.
