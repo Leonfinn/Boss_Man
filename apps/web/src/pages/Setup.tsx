@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -725,9 +725,9 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
 function TicketStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
+  // BOS-2814 / BOS-5074: the tick says what will really happen, from the shared start holds (account, runner, fence choice, pauses).
   const block = useStartBlock(company.id);
-  const ready = block !== null && block.items.length === 0;
+  const promise = ceo ? startPromise({ block, assigneeId: ceo.id, assigneeName: ceo.name, companyName: company.name, companyId: company.id, mode: "wizard" }) : null;
   const [form, setForm] = useState({ title: "", body: "", toCeo: false });
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
   const bodyKey = `setup-ticket-body/${company.id}`;
@@ -761,10 +761,19 @@ function TicketStep({ company, onChanged }: { company: Company; onChanged: () =>
         <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={form.body} onChange={(text) => setForm({ ...form, body: text })} />
       </div>
       {ceo && (
-        <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
-          <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once an account is connected and the runner is running.`}
-        </label>
+        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+          <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2 }} checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+            <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
+              {promise?.text ?? `Give it to ${ceo.name === "CEO" ? "the CEO" : ceo.name}.`}
+            </label>
+            {promise?.link && (
+              <a className="linkish setup-ticket-choose" href={promise.link.href}>
+                {promise.link.label}
+              </a>
+            )}
+          </div>
+        </div>
       )}
       <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>
         Add the task to {project.name}
