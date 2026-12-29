@@ -208,7 +208,7 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
   const shownBefore = before ? (fits.find((f) => f.id === before) ?? null) : null;
   const line = fundingPickLine(fitting, picked, shownBefore, model);
   const payg = movesToPayAsYouGo(shownBefore, picked);
-  const charge = picked ? fundingChargeText(picked.kind) : null;
+  const charge = picked ? fundingChargeText(picked.kind, picked.provider) : null;
   return (
     <div className="field">
       <label htmlFor={id}>Paid from</label>
@@ -242,7 +242,7 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
 
 /** BOS-3590: the account's name, how it charges beside it, and a "no price known" mark for an unpriced model. */
 export function AgentChargeBeside({ a }: { a: Pick<AgentRow, "id" | "model" | "funding" | "fundingKind" | "fundingProvider"> }) {
-  const charge = fundingChargeBeside(a.fundingKind);
+  const charge = fundingChargeBeside(a.fundingKind, a.fundingProvider);
   const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider);
   return (
     <>

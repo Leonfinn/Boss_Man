@@ -90,6 +90,7 @@ import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
+import { ceoStartCauseService, type CeoStartCause } from "./services/ceo-start-cause.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { markStaleCards } from "./services/card-facts.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
@@ -1273,6 +1274,8 @@ export async function buildApp(opts: AppOptions) {
   // connecting, a deploy finishing.
   // Built after the ladder below (it raises through it); the closer asks it whether a rule is calm.
   let health: ServerHealth | null = null;
+  // BOS-5088: filled once the setup service exists, below; the ladder and closer read it through this.
+  let ceoStartCauseOf: (companyId: string) => Promise<CeoStartCause | null> = async () => null;
   const clearing = alertClearing(db, {
     isConnected: (runnerId) => runners.isConnected(runnerId),
     hasRoom: (fundingSourceId) => scheduler.hasRoom(fundingSourceId),
@@ -1281,6 +1284,7 @@ export async function buildApp(opts: AppOptions) {
     serverCalm: (rule) => health?.calmReason(rule) ?? null,
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
     ceoCanAct: (companyId) => ceoCanAct(db, companyId, (id) => scheduler.ceoCanRun(id)),
+    ceoStartCause: (companyId) => ceoStartCauseOf(companyId),
     landingTurnHeld: async (companyId, ticketId) => (await review.landingTurnStatus(companyId)).some((s) => s.holder?.ticketId === ticketId),
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
     // DR-085: an overdue update wait's fault closes when that wait is over; `currentUpdateWaits` is defined further down.
@@ -1558,6 +1562,7 @@ export async function buildApp(opts: AppOptions) {
     watchdog,
     nudge: (input) => scheduler.nudge(input),
     ceoCanRun: (companyId) => scheduler.ceoCanRun(companyId),
+    ceoStartCause: (companyId) => ceoStartCauseOf(companyId),
     hosts: () => hostFacts.hosts(),
     serverHost: () => hostFacts.serverHost(),
     clearExpired: async () => {
@@ -1737,6 +1742,11 @@ export async function buildApp(opts: AppOptions) {
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
   const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts), requireRunnerProof: opts.requireRunnerProof, now: opts.now });
+  const ceoStartCauses = ceoStartCauseService(db, {
+    ceoRunBlock: (companyId) => scheduler.ceoRunBlock(companyId),
+    startBlock: (companyId) => setup.startBlock(companyId),
+  });
+  ceoStartCauseOf = (companyId) => ceoStartCauses.forCompany(companyId);
   const startHoldDeps = () => ({ isConnected: (id: string) => runners.isConnected(id), requireProof: !!opts.requireRunnerProof, now: opts.now?.() ?? new Date() });
   const review = reviewService(db, {
     runners,

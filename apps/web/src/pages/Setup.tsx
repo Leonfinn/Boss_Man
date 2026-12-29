@@ -743,12 +743,20 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
   const sources = usePoll((signal) => api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
+  const [savedName, setSavedName] = useState<string | null>(null);
+  const hasAccounts = (sources.data?.length ?? 0) > 0;
   return (
     <>
       {/* Nothing saved from the connect step yet: say where it is set up, above the general form (BOS-2815). */}
       {goTo && !saved && !ceo?.fundingSourceId && (
         <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
-          <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Go back to the connect step</button>
+          {hasAccounts ? (
+            <span>An account is saved, but it isn't chosen for your CEO yet. Choose it in the list below.</span>
+          ) : (
+            <>
+              <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Connect an account</button>
+            </>
+          )}
         </p>
       )}
       <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />
@@ -775,20 +783,26 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
               void api(`/api/agents/${ceo.id}`, { method: "PATCH", body }).then(
                 () => {
                   setError(null);
+                  setSavedName(fundingSourceId && picked ? picked.name : null);
                   onChanged();
                   onPicked?.(fundingSourceId);
                 },
-                (err) => setError((err as Error).message),
+                (err) => {
+                  setSavedName(null);
+                  setError((err as Error).message);
+                },
               );
             }}
           >
-            <option value="">Not set</option>
+            <option value="">Choose an account</option>
             {(sources.data ?? []).map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
               </option>
             ))}
           </select>
+          {!ceo.fundingSourceId && <small className="muted">Choose the account your CEO should run on.</small>}
+          {savedName && <small role="status" className="muted">Saved. Your CEO now runs on {savedName}.</small>}
           {error && <small className="error">{error}</small>}
         </div>
       )}

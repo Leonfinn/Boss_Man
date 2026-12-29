@@ -79,6 +79,16 @@ describe("how each account charges on the forms and rows (BOS-3590)", () => {
     expect(await screen.findByText("Fixed monthly plan (nothing extra per run).")).toBeTruthy();
   });
 
+  it("says an Ollama Cloud plan uses its included credit first, then any credit bought (BOS-4796)", async () => {
+    const a = agent({ agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: "plan", funding: "Ollama Cloud", fundingKind: "subscription", fundingProvider: "ollama" });
+    stubAgents([a], [source("plan", "Ollama Cloud", "ollama", "subscription")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    const row = await screen.findByText(/Ollama Cloud · fixed monthly plan \(its included credit first, then any credit you have bought\)/);
+    expect(row).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Ada" }));
+    expect(await screen.findByText("Fixed monthly plan (its included credit first, then any credit you have bought).")).toBeTruthy();
+  });
+
   it("marks the agent's row 'no price known' for an unpriced model after saving", async () => {
     const a = agent({ model: "synthetic/kimi-k3.1-pro", agentKind: "opencode", fundingSourceId: "payg", funding: "Synthetic API", fundingKind: "api_payg", fundingProvider: "synthetic" });
     stubAgents([a], [source("payg", "Synthetic API", "synthetic", "api_payg")]);

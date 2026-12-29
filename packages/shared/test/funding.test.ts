@@ -38,7 +38,8 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     expect(ollamaPlan.secret).toEqual(ollamaKey.secret);
     expect(ollamaPlan.secret!.envName).toBe("OLLAMA_API_KEY");
     expect(ollamaPlan.steps!.url).toMatch(/^https:\/\//);
-    expect(ollamaPlan.billingNote).toMatch(/included credit is used first, then any purchased credit, which is real money/i);
+    expect(ollamaPlan.billingNote).toBe("Your plan's included credit is used first. After that, Ollama uses any credit you have bought, which is real money.");
+    expect(ollamaPlan.steps).toEqual(ollamaKey.steps);
     // Every option is either savable here, set up in its own tool, or (only "other") set in Settings → Secrets.
     for (const o of CONNECT_OPTIONS) expect(connectSaves(o) || connectSetsUpElsewhere(o) || o.id === "other", o.id).toBe(true);
   });

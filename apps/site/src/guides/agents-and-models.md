@@ -18,7 +18,7 @@ lead: Each agent runs one of four agent programs, with a model and a thinking le
 | OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, a Synthetic plan (through its API key), an Ollama Cloud plan (through its API key), or another OpenAI-compatible service. |
 | Antigravity (Google) | a Google AI subscription only, signed in on the runner (see [Google AI subscription](#google-ai-subscription-antigravity)) |
 
-You can start a company with any account in this table that is available today. If you have a ChatGPT plan, use an OpenAI API key for now. OpenAI bills its API key separately from a ChatGPT plan. For an Ollama Cloud plan, paste an Ollama Cloud API key: the plan's included credit is used first, then any purchased credit, which is real money.
+You can start a company with any account in this table that is available today. If you have a ChatGPT plan, use an OpenAI API key for now. OpenAI bills its API key separately from a ChatGPT plan. For an Ollama Cloud plan, paste an Ollama Cloud API key. Your plan's included credit is used first. After that, Ollama uses any credit you have bought, which is real money.
 
 **Another OpenAI-compatible service.** OpenCode can use any service that speaks the OpenAI API. Add it under **Settings → Secrets** with the kind **Other**, named `OPENCODE_CONFIG_CONTENT`, whose value describes the service. **Settings → Funding → What the provider controls** shows an example for Ollama on your own machine. (Unverified: this route was not tried end to end for this guide, and the runner's network guard may refuse a service on your home network.)
 
@@ -37,7 +37,7 @@ For a Claude plan, run `claude setup-token` on your own computer and paste the t
 
 ## When a plan is nearly used up
 
-A plan (Claude, Synthetic or Google AI today; ChatGPT is planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start. An Ollama Cloud plan has no pause either: Boss Man shows its balance on **Settings → Funding**, but routine work carries on and can use any purchased credit, which is real money. The hold settings on its card have no effect.
+A plan (Claude, Synthetic or Google AI today; ChatGPT is planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start. An Ollama Cloud plan has no pause either. Boss Man shows its balance on **Settings → Funding**, but routine work carries on after the included credit is used, and then spends any credit you have bought, which is real money.
 
 On a Claude, Synthetic or Google AI plan, the card on **Settings → Funding** has the hold settings, under **When the subscription is nearly used up**:
 
@@ -66,7 +66,7 @@ Agents on Synthetic's unlimited models (their names start `infinite:`) are never
 If you have more than one Claude plan, Boss Man can move new runs between them.
 
 1. Add each plan's setup-token under **Settings → Secrets** (kind **Claude setup-token**).
-2. On **Settings → Funding**, add a funding source for each plan with the kind **Subscription (setup-token)** and the provider **Anthropic**.
+2. On **Settings → Funding**, add a funding source for each plan with the kind **Monthly plan** and the provider **Anthropic**.
 3. On each plan's card, under **Switch between Claude accounts**, set **Order** (1 is used first) and choose its token under **Login for this account**. Save.
 
 Each new run then goes to:
@@ -81,7 +81,7 @@ A plan with an empty **Order** is left out of the list. An agent whose funding s
 
 ## Synthetic
 
-Synthetic (synthetic.new) is a model provider for OpenCode agents. Add its key as **Synthetic API key**. Its models are named `synthetic/<model>`. Add a funding source with the kind **Subscription (setup-token)** and the provider **Synthetic**.
+Synthetic (synthetic.new) is a model provider for OpenCode agents. Add its key as **Synthetic API key**. Its models are named `synthetic/<model>`. Add a funding source with the kind **Monthly plan** and the provider **Synthetic**.
 
 The Funding page shows how much of the plan's weekly credits are used. Credits come back 2% at a time. Boss Man reads this at most every 5 minutes. You get a notification at 60%, 80% and 92% used.
 

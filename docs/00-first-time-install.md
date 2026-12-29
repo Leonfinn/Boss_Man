@@ -314,7 +314,7 @@ Make each secret in your browser or on your own computer, then paste it into the
 
 - **A setup token (Claude plan).** It is shown once and lasts a year. If Claude Code isn't installed yet, install it first (the step links the page for a Mac and a Windows PC), then run `claude setup-token`, sign in, and paste the token; it starts `sk-ant-oat01-`.
 - **An API key.** Everything happens in the browser, on the site the step links (for Anthropic, platform.claude.com). Add credit, set a spending limit where the site offers one, create the key, and paste it.
-- **The Ollama Cloud plan** also takes an Ollama API key made on ollama.com (the step links the page and says where), pasted into **Ollama key** in the browser. The plan's included credit is used first, then any purchased credit, which is real money. Saving it makes a fixed monthly plan funding source and points the CEO at OpenCode with an Ollama Cloud model.
+- **The Ollama Cloud plan** takes an Ollama API key. Make it on ollama.com (the step links the page), then paste it into **Ollama key**. Your plan's included credit is used first. After that, Ollama uses any credit you have bought, which is real money. Saving the key adds the plan as a funding source. If nothing pays for the CEO yet, it also sets the CEO to run on OpenCode with an Ollama Cloud model.
 - **The ChatGPT plan** can't pay for agents yet, so its row can't be picked. Use OpenAI's API key instead. Don't sign in to Codex on the runner's computer: that sign-in doesn't reach an agent.
 
 Saving an API key or a setup token also makes the funding source and sets the CEO to run on it, so **"What pays for the CEO" is skipped**. The step then shows **Connected** once an API key or setup token is saved; to change it later, use **Settings → Money and access → Secrets**, in the section named after your company (for example "Acme's variables"). A key that starts the wrong way (for example an API key pasted as a setup token) is refused with what to copy and paste again.
@@ -365,7 +365,7 @@ If GitHub refuses the second account's token as suspended, blocked or revoked (a
 **Checks before merging.** Boss Man looks at the repo through the runner and proposes what runs before work merges. Under **Before merging, Boss Man will**, choose one. If the list is the standard one, choose **Re-detect** now that the runner and git token work.
 
 **What pays for the CEO.** If you saved anything in the connect step (step 9), the wizard skips this step: it already made the funding source. If nothing there was saved, the step says so above the form and sends you back to the connect step; the form below it is for a company that set its funding up by hand:
-1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Subscription (setup-token)** for a Pro or Max plan, or **API credit, monthly grant** for an API key (then give the monthly grant in USD).
+1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Monthly plan** for a Pro or Max plan, or **API key with a monthly credit** for an API key (then give the monthly grant in USD).
 2. Choose **Add**.
 3. Under "The CEO runs on", pick that source.
 
