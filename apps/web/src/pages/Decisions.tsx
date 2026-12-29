@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { actsNext, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, ASK_A_QUESTION, ATTACH_FIRST, DEPLOY, DEPLOY_AND_RUNNERS, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isActHold, isAskAQuestion, LEAVE_FOR_NOW, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, recommendDeploy, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -29,6 +29,8 @@ import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
 import { AttachFileButton, ImagePreviews, attachmentErrorMessage, uploadAttachmentFile, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
+import { plainText } from "../components/MessageText";
+import { linkContext, linkPieces } from "../links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
 // freeze or a reload must not cost the owner what they wrote. The cards arrive one at a time, so
@@ -122,6 +124,13 @@ const agentOf = (d: Decision) => d.agentName ?? "The agent";
  * The line under an answer button: what pressing it sets off (BOS-1236). Keyed on the option text and the kind
  * of card; an option with no known effect gets none, never a guess. A question's own options are their own effect.
  */
+/** BOS-3850: the second line under a Leave it for now recommendation, from the facts saved on the card. */
+export function asksAgainOf(d: Decision): string | null {
+  if (d.context?.type !== "self_deploy" || !d.context.ruleFacts) return null;
+  const rule = recommendDeploy(d.context.ruleFacts);
+  return rule.action === "leave" ? rule.asksAgain ?? null : null;
+}
+
 export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): string | null {
   const type = d.context?.type;
   const agent = agentOf(d);
@@ -146,6 +155,15 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
     const always = d.context?.always?.find((a) => a.label === option);
     if (always?.what) return `Always allow ${alwaysWho} to ${always.what}.`;
   }
+  if (type === "self_deploy") {
+    if (option === DEPLOY) return `Updates Boss Man, then runs its 15-minute trial.${d.options.includes(DEPLOY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
+    if (option === DEPLOY_AND_RUNNERS) return "Updates Boss Man. Once its 15-minute trial is over, Boss Man updates the runners for you.";
+    if (option === APPROVE_HAND_APPLY) return `Gives you the commands to run yourself. Nothing changes until you run them.${d.options.includes(APPROVE_HAND_APPLY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
+    if (option === APPROVE_HAND_APPLY_AND_RUNNERS) return "Gives you the commands to run yourself. Once the update is live, Boss Man updates the runners for you.";
+    if (option === LEAVE_FOR_NOW) {
+      return d.recommendedOption === LEAVE_FOR_NOW ? "Boss Man stays on the version it runs now." : "Boss Man stays on the version it runs now and asks again later.";
+    }
+  }
   const help = OPTION_HELP[option];
   if (help && d.evidence) return help.replace(/^[^:]+:\s*/, "").replace(/^./, (c) => c.toUpperCase());
   return null;
@@ -166,7 +184,7 @@ const ALREADY_LANDING = /already being checked and merged|merge is running now/i
 const PREVIEW_LINES = 8;
 
 /** Long text shows its first lines and opens in place, so a card stays short until it's read. */
-export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs, noun }: { text: string; label?: string; lines?: number; chars?: number; refs?: Decision["refs"]; /** Names what opens ("plan": "Show the whole plan (21 lines)"). */ noun?: string }) {
+export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs, companyId, noun }: { text: string; label?: string; lines?: number; chars?: number; refs?: Decision["refs"]; /** The card's company, for page links (BOS-4167). */ companyId?: string; /** Names what opens ("plan": "Show the whole plan (21 lines)"). */ noun?: string }) {
   const [open, setOpen] = useState(false);
   const lines = text.split("\n");
   const byLines = lines.length > keep + 2 ? lines.slice(0, keep).join("\n") : text;
@@ -175,7 +193,7 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
   return (
     <div>
       {label && <p style={{ fontWeight: 600, margin: "8px 0 4px" }}>{label}</p>}
-      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{long && !open ? <><Linked text={preview} refs={refs} />…</> : <Linked text={text} refs={refs} />}</p>
+      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{long && !open ? <><Linked text={preview} refs={refs} companyId={companyId} />…</> : <Linked text={text} refs={refs} companyId={companyId} />}</p>
       {long && (
         <button type="button" className="linkish" aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? "▾ Show less" : noun ? `▸ Show the whole ${noun} (${lines.length} line${lines.length === 1 ? "" : "s"})` : `▸ Show all${byLines !== text ? ` (${lines.length - keep} more lines)` : ""}`}
@@ -368,7 +386,7 @@ function ownerSetupQuestionParts(question: string, steps: string[]): OwnerSetupQ
  * The fences are read by the same parser as the server's card lint (BOS-550), so a step the lint accepts renders
  * its commands as blocks, labelled fence lines and indented list items included.
  */
-function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"]; stored?: StepSource | null }) {
+function StepText({ text, refs, companyId, stored }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links (BOS-4167). */ companyId?: string; stored?: StepSource | null }) {
   // BOS-1665: the server takes the R19 tag out once and keeps the step's source beside it (`stored`). A card raised
   // before that still has the tag in its text, so it is split here too; either way the owner reads a muted line.
   const split = splitStepSource(text);
@@ -378,7 +396,7 @@ function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"
   const parts: StepPiece[] = parsed.length ? parsed : [{ type: "text", text: shown }];
   return (
     <>
-      {parts.map((p, i) => (p.type === "command" ? <CommandBlock key={i} command={p.text} where={p.where} /> : <span key={i} style={{ display: "block", whiteSpace: "pre-wrap" }}><Linked text={p.text} refs={refs} /></span>))}
+      {parts.map((p, i) => (p.type === "command" ? <CommandBlock key={i} command={p.text} where={p.where} /> : <span key={i} style={{ display: "block", whiteSpace: "pre-wrap" }}><Linked text={p.text} refs={refs} companyId={companyId} /></span>))}
       {source?.kind === "seen" && (
         <span className="muted" data-step-source style={{ display: "block", fontSize: 12 }}>Written from <a href={`/api/ticket-images/${source.imageId}`} target="_blank" rel="noreferrer">your screenshot</a>{source.takenAt ? ` of ${source.takenAt}` : ""}</span>
       )}
@@ -389,13 +407,25 @@ function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"
   );
 }
 
-function Linked({ text, refs }: { text: string; refs?: Decision["refs"] }) {
-  if (!refs || !Object.keys(refs).length) return <>{text}</>;
+/**
+ * A card's text with its links made clickable (BOS-4167): the same shared builder chat, Markdown and the wiki use
+ * (links.ts), so a wiki page named on a card opens in one click and a ticket number inside a page address is never
+ * turned into a ticket. It reads the card's own resolved tickets (`refs`), which keep the server's wording exactly,
+ * and the company, so [[slug]] names a page in this company's wiki. A new report card writes each page as a
+ * Markdown link carrying the page's stored address, so that link opens it. Old cards that still carry the plain
+ * "(page <slug>)" text link that literal address too (BOS-4494); links are made when shown, never guessed from
+ * ordinary text into a slug.
+ */
+export function Linked({ text, refs, companyId }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links. */ companyId?: string }) {
+  const ctx = linkContext(companyId, refs ? Object.values(refs).find((t) => t.ref)?.ref.replace(/-\d+$/, "") : null, { tickets: refs ? Object.values(refs).map((t) => ({ id: t.ticketId, number: Number(t.ref.replace(/^.*-/, "")), prefix: t.ref.replace(/-\d+$/, "") })) : undefined });
   return (
     <>
-      {text.split(/\b([A-Za-z][A-Za-z0-9]{0,9}-\d{1,9})\b/).map((part, i) => {
-        const t = i % 2 ? refs[part.toUpperCase()] : undefined;
-        return t ? <a key={i} href={`#/tickets/${t.ticketId}`} title={t.title}>{part}</a> : part;
+      {linkPieces(text, ctx).map((p, i) => {
+        if (p.kind === "text") return <Fragment key={i}>{p.text}</Fragment>;
+        if (p.kind === "image") return <a key={i} href={p.src} target="_blank" rel="noreferrer"><img src={p.src} alt={p.alt} loading="lazy" style={{ maxWidth: "100%" }} /></a>;
+        if (p.kind === "file") return <a key={i} href={p.href} download>{p.text}</a>;
+        const title = refs?.[p.text.toUpperCase()]?.title;
+        return <a key={i} href={p.href} title={title}>{p.text}</a>;
       })}
     </>
   );
@@ -927,7 +957,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const answeredWaiting = answeredHere.filter((d) => !!d.waiting).length;
   // Until the first tally arrives, the cards themselves stand in, so the heading is never blank.
   // With a project chosen the server's tally (all projects) no longer fits, so the count comes from the visible cards.
-  const counted = projectFilter ?{ open: queueCards.length, waiting: waitingCards.length } : tally ?? tallyPoll.data ?? { open: queueCards.length, waiting: waitingCards.length };
+  // A malformed tally figure falls back to the cards too, never a NaN on screen.
+  const fallbackCounts = { open: queueCards.length, waiting: waitingCards.length };
+  const rawTally = projectFilter ? null : tally ?? tallyPoll.data;
+  const tallyNumber = (value: unknown, fallback: number) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
+  const counted = { open: tallyNumber(rawTally?.open, fallbackCounts.open), waiting: tallyNumber(rawTally?.waiting, fallbackCounts.waiting) };
   const counts = {
     open: Math.max(counted.open - answeredQueue, 0),
     waiting: Math.max(counted.waiting - answeredWaiting, 0),
@@ -1106,7 +1140,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter(teamAlertNeedsOwner).map((a) => (
               <li key={a.id} data-testid="with-team-row-owner">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}{a.staleReason ? ` · May be out of date: ${a.staleReason}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1120,7 +1154,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}{a.staleReason ? ` · May be out of date: ${a.staleReason}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1138,10 +1172,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
       {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
-        startBlock && startBlock.items.length > 0 && !startBlock.someCanStart ? (
+        startBlock && ((startBlock.items.length > 0 && !startBlock.someCanStart) || (startBlock.holds ?? []).some((h) => isActHold(h) && !h.agentId)) ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
-            <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>
+            <p>No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.</p>
           </section>
         ) : agentsWorking > 0 ? (
           <State img={art.busy} alt="Agents at work, nothing needs you" title="Nothing needs you yet">
@@ -1232,6 +1266,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         Do before: {d.doBefore.join("; ")}
                       </p>
                     ) : null}
+                    {/* BOS-5038: its ticket has moved on since the card was written, so say so before the question is read. */}
+                    {d.staleReason && !done && (
+                      <p data-testid="card-stale" className="card-stale" style={{ margin: "8px 0", padding: "8px 12px", borderRadius: 8, background: "var(--amber-soft)", color: "var(--amber-ink)", fontSize: 14, overflowWrap: "anywhere" }}>
+                        <strong>May be out of date:</strong> {d.staleReason}
+                      </p>
+                    )}
                     {/* A Boss Man update carrying the fix for a live problem (BOS-639) leads with it, above everything else on the card. */}
                     {d.context?.type === "self_deploy" && d.context.urgent && (
                       <p className="urgent-deploy" style={{ margin: "8px 0", padding: "8px 12px", borderRadius: 8, background: "var(--red-soft)", color: "var(--red-ink)", fontWeight: 700, fontSize: 16, overflowWrap: "anywhere" }}>
@@ -1274,18 +1314,18 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : d.context?.type === "instructions" && d.context.instructions ? (
                       <>
                         {/* The question holds only the start of the new text; the decision keeps all of it, and that is what's applied. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} /></h2>
-                        <MoreText label="New instructions" text={d.context.instructions} />
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <MoreText label="New instructions" text={d.context.instructions} companyId={d.companyId} />
                       </>
                     ) : d.context?.type === "standing_rules" ? (
                       <>
                         {/* The decision holds the exact text that will be saved, already stripped and capped; show all of it. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} /></h2>
-                        {d.context.text ? <MoreText label="New rules" text={d.context.text} /> : <p>This clears the standing rules.</p>}
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} companyId={d.companyId} /></h2>
+                        {d.context.text ? <MoreText label="New rules" text={d.context.text} companyId={d.companyId} /> : <p>This clears the standing rules.</p>}
                       </>
                     ) : d.context?.type === "owner_setup" && setup ? (
                       // The server's question repeats the steps as plain numbered text (raiseOwnerSetup), so any
@@ -1293,16 +1333,22 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592), and
                       // the notes the server adds after them show below them (BOS-4615).
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={setup.heading} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={setup.heading} refs={d.refs} companyId={d.companyId} /></h2>
                         {setup.opening.map((p, i) => (
-                          <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                          <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
+                      </>
+                    ) : d.context?.type === "fence_unavailable" || d.context?.type === "guard_unavailable" ? (
+                      // BOS-5076: what each answer does is read before it is pressed, so none of it folds away.
+                      <>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}>{d.question.split("\n\n")[0]}</h2>
+                        <p style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} /></p>
                       </>
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
                             one row below with its technical details folded, so the card is not read twice. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         {d.context.covered && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>Already covered: {d.context.covered}</p>}
                         {d.context.costLine && <p style={{ margin: 0, fontWeight: 600 }}>{d.context.costLine}</p>}
                         <p style={{ margin: 0 }}>
@@ -1311,28 +1357,28 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       </>
                     ) : !x && !rule && d.question.split("\n").length > PREVIEW_LINES + 2 ? (
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
-                        <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} />
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} />
                       </>
                     ) : x ? (
                       <h2 style={{ whiteSpace: "pre-wrap" }}>{d.agentName && !x.push ? `Let ${d.agentName} run a command that ${EFFECT_WORDS[x.effect]}?` : x.title}</h2>
                     ) : rule ? (
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : (
                       // (BOS-1236) The first sentence is the heading; whatever follows reads as a normal paragraph.
                       (() => {
                         const [head, rest] = firstSentence(d.question);
                         return (
                           <>
-                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} /></h2>
-                            {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} /></p>}
+                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} companyId={d.companyId} /></h2>
+                            {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} companyId={d.companyId} /></p>}
                           </>
                         );
                       })()
                     )}
                     {rule && (
                       <>
-                        <p style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} /></p>
+                        <p style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} /></p>
                         <details>
                           <summary>The exact rule</summary>
                           <ul style={{ paddingLeft: 18 }}>
@@ -1481,7 +1527,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         {d.context.handSteps && d.context.handSteps.length > 0 ? (
                           <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                             {d.context.handSteps.map((s, i) => (
-                              <li key={i}><StepText text={s} refs={d.refs} /></li>
+                              <li key={i}><StepText text={s} refs={d.refs} companyId={d.companyId} /></li>
                             ))}
                           </ol>
                         ) : (
@@ -1502,7 +1548,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>What to do</p>
                         <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                           {d.context.steps.map((s, i) => (
-                            <li key={i}><StepText text={s} refs={d.refs} stored={d.context?.stepSources?.[i]} /></li>
+                            <li key={i}><StepText text={s} refs={d.refs} companyId={d.companyId} stored={d.context?.stepSources?.[i]} /></li>
                           ))}
                         </ol>
                         {/* The lint's findings (BOS-417): small, under the steps, never the headline. */}
@@ -1525,20 +1571,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     {d.context?.type === "owner_setup" && setup && setup.afterSteps.length > 0 && (
                       <div data-owner-setup-after-steps style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                         {setup.afterSteps.map((p, i) => (
-                          <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                          <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
                       </div>
                     )}
                     {d.context?.check && (
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>How to check it worked</p>
-                        <div style={{ fontSize: 14 }}><StepText text={d.context.check} refs={d.refs} /></div>
+                        <div style={{ fontSize: 14 }}><StepText text={d.context.check} refs={d.refs} companyId={d.companyId} /></div>
                       </div>
                     )}
                     {d.context?.rollback && (
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>How to roll back</p>
-                        <div style={{ fontSize: 14 }}><StepText text={d.context.rollback} refs={d.refs} /></div>
+                        <div style={{ fontSize: 14 }}><StepText text={d.context.rollback} refs={d.refs} companyId={d.companyId} /></div>
                       </div>
                     )}
                     {d.context?.quiet && (
@@ -1563,13 +1609,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     {d.context?.triedFirst && (
                       <details className="plan">
                         <summary>What {d.agentName ?? "the agent"} tried first</summary>
-                        <p style={{ fontSize: 14 }}><Linked text={d.context.triedFirst} refs={d.refs} /></p>
+                        <p style={{ fontSize: 14 }}><Linked text={d.context.triedFirst} refs={d.refs} companyId={d.companyId} /></p>
                       </details>
                     )}
                     {d.context?.planText && (
                       // (BOS-1236) About four lines to start; "Show the whole plan" opens it in place.
                       <div className="plan-preview">
-                        <MoreText text={d.context.planText} chars={240} lines={4} noun="plan" refs={d.refs} />
+                        <MoreText text={d.context.planText} chars={240} lines={4} noun="plan" refs={d.refs} companyId={d.companyId} />
                       </div>
                     )}
                     {d.context?.output && (
@@ -1840,12 +1886,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     // BOS-3849: the reason for the recommended answer, as "Why: …" directly under its button.
                                     const why = rec ? whyUnderRecommended(d, eff.option) : null;
                                     const whyId = `why-${d.id}`;
+                                    // BOS-3850: when Leave it for now is recommended, a second line says when Boss Man asks again.
+                                    const recAgain = rec ? asksAgainOf(d) : null;
+                                    const againId = `again-${d.id}`;
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
                                     // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null, recAgain ? againId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
                                         {rec && !stacked && <> {recTag}</>}
                                       </button>
@@ -1855,11 +1904,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                         {button}
                                         {(effect || rec) && <p className="effect" id={effectId}>{effect}{rec && <> {recTag}</>}</p>}
                                         {why && <p className="rec-why" id={whyId}>{why}</p>}
+                                        {why && recAgain && <p className="rec-again" id={againId}>{recAgain}</p>}
                                       </div>
                                     ) : why ? (
                                       <div className="rec-wrap" key={o}>
                                         {button}
                                         <p className="rec-why" id={whyId}>{why}</p>
+                                        {recAgain && <p className="rec-again" id={againId}>{recAgain}</p>}
                                       </div>
                                     ) : button;
                                   })}
@@ -1969,6 +2020,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
+
           {waitingCards.length > 0 && (
             // (BOS-551) Cards whose ticket is back with an agent: not the owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
             // A link to one of these (BOS-1159) opens the fold and marks the card, so it is never hidden behind a closed group.
@@ -1979,8 +2031,9 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                   <li key={d.id} id={`decision-${d.id}`} className={d.id === linkedId ? "linked" : undefined} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 8 }}>
                     <ProjectLabel d={d} />
                     <TicketRefs about={d.about} />
-                    <strong>{d.question.split("\n")[0]}</strong>
+                    <strong>{plainText(d.question.split("\n")[0] ?? "")}</strong>
                     {d.waiting ? <div className="muted" style={{ fontSize: 13 }}>{d.waiting}</div> : null}
+                    {d.staleReason ? <div data-testid="waiting-stale" className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }}>May be out of date: {d.staleReason}</div> : null}
                   </li>
                 ))}
               </ul>
@@ -1997,7 +2050,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
             {recentNotices.map((n) => (
               <li key={n.id} className="strip stack-narrow strip-cols" style={{ fontSize: 14 }}>
-                <RolledTitle text={n.question.split("\n")[0] ?? ""} /> <span className="muted strip-when">· {atTime(n.notice.at)}</span>
+                <RolledTitle text={plainText(n.question.split("\n")[0] ?? "")} /> <span className="muted strip-when">· {atTime(n.notice.at)}</span>
                 <div>{n.notice.text}</div>
                 {n.notice.newer && <a href={`#/decisions/${n.notice.newer.decisionId}`}>Open the newer card ›</a>}
               </li>
@@ -2099,7 +2152,7 @@ export function answeredSummary(rows: AnsweredItem[]): string | null {
 export function answeredToCsv(rows: AnsweredItem[]): string {
   return buildCsv(
     ["Answered at", "Company", "Ticket", "Question", "Answer", "Note", "Answered by", "Waited (minutes)"],
-    rows.map((i) => [i.at, i.companyName ?? "", i.ticket?.ref ?? "", i.question, i.status === "answered" ? i.answer ?? "" : "(withdrawn)", i.note ?? "", i.by === "owner" ? "owner" : i.by === "ceo" ? i.byName ?? "CEO" : i.by === "auto" ? "automatic" : "withdrawn", String(waitedMinutes(i) ?? "")]),
+    rows.map((i) => [i.at, i.companyName ?? "", i.ticket?.ref ?? "", plainText(i.question), i.status === "answered" ? i.answer ?? "" : "(withdrawn)", i.note ?? "", i.by === "owner" ? "owner" : i.by === "ceo" ? i.byName ?? "CEO" : i.by === "auto" ? "automatic" : "withdrawn", String(waitedMinutes(i) ?? "")]),
   );
 }
 
@@ -2211,7 +2264,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened, companyId, companies.join(","), takeBackKey]);
   const takeBack = async (i: AnsweredItem) => {
-    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
+    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${plainText(i.question.split("\n")[0] ?? "")}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
     setTakingBack((t) => ({ ...t, [i.id]: true }));
     setTakeBackError(null);
     try {
@@ -2304,7 +2357,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
 export function AnsweredRow({ item: i, pinned, canTakeBack, takingBack, onTakeBack }: { item: AnsweredItem; pinned?: boolean; canTakeBack?: boolean; takingBack?: boolean; onTakeBack?: () => void }) {
   return (
     <li id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${pinned ? " linked" : ""}`} aria-current={pinned ? "true" : undefined} style={{ fontSize: 14 }} data-answered-row>
-      <RolledTitle text={i.question} />
+      <RolledTitle text={plainText(i.question)} />
       <div>
         {i.status === "answered" ? (
           <>
@@ -2381,7 +2434,7 @@ export function teamAlertNeedsOwner(a: Pick<TeamAlert, "ownerLine">): boolean {
 
 export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
   if (a.ownerLine?.trim()) return a.ownerLine.trim();
-  const first = a.question.replace(/\s+/g, " ").trim();
+  const first = plainText(a.question).replace(/\s+/g, " ").trim();
   const sentence = first.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? first;
   const matter = !sentence || /\bowner\b/i.test(sentence) ? "Boss Man raised a matter for the team." : sentence;
   return `${matter} Nothing for you to do yet.`;
@@ -2394,7 +2447,7 @@ export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): str
  * The tag and "covered by a newer card ›" beside it say why it closed; the notice inside says the rest.
  */
 export function closedLineFor(n: Pick<ClosedNoticeCard, "question" | "notice">): string {
-  const head = (n.question.split("\n")[0] ?? "").trim();
+  const head = plainText(n.question.split("\n")[0] ?? "");
   const own = (/^.*?[.?!](?=\s|$)/.exec(head)?.[0] ?? head).replace(/\.$/, "");
   const day = new Date(n.notice.at).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
   return `${own} (closed ${day})`;
@@ -2424,7 +2477,7 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
           <li key={a.id} id={`closed-${a.id}`} data-closed-card>
             <details>
               <summary className={`covered-line${newer ? " wraps" : ""}`}>
-                <span className="tag grey">{verb}</span> {a.question.split("\n")[0]}{" "}
+                <span className="tag grey">{verb}</span> {plainText(a.question.split("\n")[0] ?? "")}{" "}
                 <span className="muted">
                   ·{" "}
                   {newer
@@ -2503,19 +2556,19 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
                       <summary className="muted">These steps are kept to read; there is nothing to press.</summary>
                       <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                         {steps.map((s, i) => (
-                          <li key={i}><StepText text={s} /></li>
+                          <li key={i}><StepText text={s} companyId={n.companyId} /></li>
                         ))}
                       </ol>
                       {afterSteps.length > 0 && (
                         <div data-owner-setup-after-steps style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                           {afterSteps.map((p, i) => (
-                            <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} /></p>
+                            <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} companyId={n.companyId} /></p>
                           ))}
                         </div>
                       )}
                       {n.context.check && (
                         <p className="muted" style={{ fontSize: 13 }}>
-                          How to check it worked: <StepText text={n.context.check} />
+                          How to check it worked: <StepText text={n.context.check} companyId={n.companyId} />
                         </p>
                       )}
                     </details>

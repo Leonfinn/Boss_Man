@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
   bossCallerLabel,
@@ -253,6 +253,8 @@ export type ProviderQuotaView = {
    * request window, which the plan often doesn't spend and must never be shown as total usage.
    */
   measure: "weekly" | "requests";
+  /** Why no single key can be chosen, in plain words that name no company (BOS-4715): no request is made, so the hold and the warnings are off. */
+  noKey?: string;
   /** Seconds since the reading was taken from Synthetic; null when there is no reading. */
   ageSeconds: number | null;
   history: Array<{ used: number; limit: number; renewsAt: string | null; takenAt: string }>;
@@ -349,7 +351,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   /** Drops in-process guards for an account change; called before and after the database write so a refresh can't slip through the gap. */
   function bumpReadings(id: string) {
     readingsVersion.set(id, (readingsVersion.get(id) ?? 0) + 1);
-    refreshing.delete(id);
+    for (const key of refreshing.keys()) if (key.startsWith(`${id}:`)) refreshing.delete(key);
     lastFailed.delete(id);
     lastFailed.delete(usageFailedKey(id));
     lastFailed.delete(accountFailedKey(id));
@@ -478,8 +480,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * provider's env name (Settings → Secrets) to the companies whose runs used this source in the last 7 days, which is the
    * key those runs were given. Never another company's (BOS-3545): its account is not this source's. With no such key, or
    * when the companies hold different ones, there is no single account to read, and `why` says so for the card.
+   * Synthetic's quota also feeds the hold on new runs, so for it the companies whose agents are set to pay from the source
+   * always count too: the hold works before the first run and after a quiet week, and a company that hasn't run yet is
+   * never held on another's account, which would keep it from ever running (BOS-4715).
    */
-  async function providerSecret(source: FundingRow, at: Date, knownGrants?: ProviderGrant[]): Promise<{ secretId: string } | { why: string }> {
+  async function providerSecret(source: FundingRow, at: Date): Promise<{ secretId: string } | { why: string }> {
     if (source.secretId) return { secretId: source.secretId };
     const envName = PROVIDER_USAGE_ENV[source.provider];
     const label = providerLabel(source.provider);
@@ -487,13 +492,24 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const since = new Date(at.getTime() - 7 * 86_400_000);
     const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, since)));
     const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(and(eq(runs.fundingSourceId, source.id), gte(runs.endedAt, since)));
-    const users = [...new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null))];
-    if (!users.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
-    const userSet = new Set(users);
-    const grants = (knownGrants ?? (await grantsForEnv(envName))).filter((g) => g.envName === envName && !g.deployTargetId && userSet.has(g.companyId));
-    if (!grants.length) return { why: `no company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
-    if (grants.length < users.length) return { why: `not every company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
-    if (new Set(grants.map((g) => g.secretId)).size > 1) return { why: `the companies using this source have different ${label} API keys, so no one account's usage covers it` };
+    // A deleted company's cost rows are kept with no company (BOS-3869): it has no key left to read with.
+    const users = new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null));
+    const synthetic = source.provider === "synthetic";
+    const payers = [...new Set([...users, ...(await companiesSetToPay(source))])];
+    if (!payers.length && synthetic) return { why: `no agent is set to pay from this source and no run used it in the last 7 days, so there is no ${label} key to read it with. This only matters once an agent pays from it` };
+    if (!payers.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
+    const grants = await db.select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, payers), isNull(secretGrants.deployTargetId)));
+    const aKey = `${/^[aeiou]/i.test(label) ? "an" : "a"} ${label} API key (add it as ${envName} in Settings → Secrets)`;
+    const using = synthetic ? "using this source or set to pay from it" : "using this source";
+    if (!grants.length) return { why: `no company ${using} has ${aKey}` };
+    // A company that has only been set to pay from it and has no key can't spend on it, so it doesn't make the key unclear.
+    const keyed = new Set(grants.map((g) => g.companyId));
+    if ([...users].some((id) => !keyed.has(id))) return { why: `not every company using this source has ${aKey}` };
+    if (new Set(grants.map((g) => g.secretId)).size > 1) {
+      const differ = `the companies ${using} have different ${label} API keys, so`;
+      if (!synthetic) return { why: `${differ} no one account's usage covers it` };
+      return { why: `${differ} Boss Man can't tell which account to read. The key you pick counts for all of them. If they have separate ${label} accounts, give each company its own funding source and pick its key there` };
+    }
     return { secretId: grants[0]!.secretId };
   }
 
@@ -503,6 +519,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     return "secretId" in found ? deps.reveal(found.secretId) : null;
   }
 
+  /** The companies that count for a source's key by being set to pay from it now: only Synthetic's, whose reading feeds the hold (BOS-4715). */
+  async function companiesSetToPay(source: FundingRow): Promise<string[]> {
+    if (source.provider !== "synthetic") return [];
+    const rows = await db.selectDistinct({ id: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+    return rows.map((r) => r.id);
+  }
+
   /** Every company that ever used this source, skipping kept cost rows whose company has gone (BOS-3869). */
   async function companiesThatUsed(sourceId: string): Promise<Set<string>> {
     const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(eq(costEvents.fundingSourceId, sourceId));
@@ -510,42 +533,25 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     return new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null));
   }
 
-  /**
-   * Synthetic's key: the one attached to the source, else the company-wide grant (Settings → Secrets), used only when
-   * every grant under that name points to the same secret; with two companies on different keys it would be a guess
-   * whose account to show, so there is no figure until the owner attaches a key to the source (BOS-4260). Its quota also
-   * feeds the hold on new runs, so unlike `providerSecret` it doesn't wait for a run to have used the source.
-   */
-  function syntheticSecretId(source: FundingRow, grants: ProviderGrant[]): string | null {
-    if (source.secretId) return source.secretId;
-    const secretIds = [...new Set(grants.filter((g) => g.envName === "SYNTHETIC_API_KEY" && !g.deployTargetId).map((g) => g.secretId))];
-    return secretIds.length === 1 ? secretIds[0]! : null;
-  }
-
-  async function syntheticKey(source: FundingRow): Promise<string | null> {
-    if (!deps.reveal) return null;
-    if (source.secretId) return deps.reveal(source.secretId);
-    const id = syntheticSecretId(source, await grantsForEnv("SYNTHETIC_API_KEY"));
-    return id ? deps.reveal(id) : null;
+  /** The companies whose grant a source's key can resolve to: its users, plus Synthetic's agents set to pay from it (BOS-4715). */
+  async function keyUsersFor(source: FundingRow): Promise<Set<string>> {
+    const used = await companiesThatUsed(source.id);
+    if (source.provider !== "synthetic") return used;
+    return new Set([...used, ...(await companiesSetToPay(source))]);
   }
 
   /**
    * The distinct company-wide secret ids a no-key source's provider key can come from, for a before/after comparison.
-   * Synthetic resolves globally across all grants under its env name; Ollama and OpenRouter resolve only from
-   * companies that ever used the source (BOS-4729 review; BOS-3869). Comparing these sets detects real key changes even
-   * when a source has no single resolved key, while a same-key second-company, deploy-target or unrelated-company change
-   * leaves the set unchanged (and keeps the source's history and hold).
+   * Companies that used the source count (BOS-3869), and for Synthetic so do companies whose agents are set to pay from
+   * it (BOS-4715). Comparing these sets detects real key changes even when a source has no single resolved key, while a
+   * same-key second-company, deploy-target or unrelated-company change leaves the set unchanged (and keeps the source's
+   * history and hold).
    */
-  async function resolvedKeyIds(source: FundingRow, grants: ProviderGrant[], users?: Set<string>): Promise<Set<string>> {
+  function resolvedKeyIds(source: FundingRow, grants: ProviderGrant[], users: Set<string>): Set<string> {
     if (source.secretId) return new Set([source.secretId]);
     const envName = PROVIDER_KEY_ENV[source.provider];
     if (!envName) return new Set();
-    const eligible = source.provider === "synthetic" ? undefined : (users ?? (await companiesThatUsed(source.id)));
-    return new Set(
-      grants
-        .filter((g) => g.envName === envName && !g.deployTargetId && (eligible === undefined || eligible.has(g.companyId)))
-        .map((g) => g.secretId),
-    );
+    return new Set(grants.filter((g) => g.envName === envName && !g.deployTargetId && users.has(g.companyId)).map((g) => g.secretId));
   }
 
   const sameKeyIds = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((id) => b.has(id));
@@ -692,7 +698,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         const iso = (d: Date) => `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
         return { ok: true, from: prev.takenAt, until: at, usedMicros: reading.usedMicros - Number(prev.usedMicros), tokens: null, oneSided: reading.scope === "account", period: `${iso(prev.takenAt)} to ${iso(at)}`, account };
       }
-      return { ok: false, why: `Boss Man has no reader for ${mark.what}` };
+      return { ok: false, why: `Boss Man has no reader for ${mark.what}`, account };
     } catch {
       return { ok: false, why: `${source.provider === "ollama" ? "Ollama" : "the provider"} could not be reached`, account };
     }
@@ -706,7 +712,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     // A figure read with a key: no key of its own is no figure, said as soon as it is so and gone as soon as one is added.
     if (PROVIDER_USAGE_ENV[source.provider]) {
       const found = await providerSecret(source, now());
-      if ("why" in found) return none(found.why);
+      // Synthetic's card gives the whole reason above this line, beside the hold it switches off (BOS-4715).
+      if ("why" in found) return none(source.provider === "synthetic" ? "no key is picked to read this plan with" : found.why);
     }
     const [last] = await db.select({ day: fundingReadbacks.day, verdict: fundingReadbacks.verdict, words: fundingReadbacks.words }).from(fundingReadbacks).where(eq(fundingReadbacks.fundingSourceId, source.id)).orderBy(desc(fundingReadbacks.day)).limit(1);
     return { against: mark.what, none: null, last: last ?? null };
@@ -843,15 +850,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     };
   }
 
-  /** One call to Synthetic; never throws and never logs the request or the key. */
-  async function callProviderQuota(source: FundingRow, mark: AccountMark): Promise<ProviderQuota> {
+  /** One call to Synthetic with the key `providerSecret` chose; never throws and never logs the request or the key. */
+  async function callProviderQuota(secretId: string, mark: AccountMark): Promise<ProviderQuota> {
     // A failed or missing reading is unknown, never an error: it must not block a run.
     if (!deps.reveal) return unknown;
     try {
-      // A Synthetic source usually has no secret attached; the key is the one granted as SYNTHETIC_API_KEY from
-      // Settings > Secrets. Like the other providers, use it only when every grant points to one secret and ignore
-      // deploy-target grants, so two companies' keys are never guessed (BOS-4260 review).
-      const key = await syntheticKey(source);
+      const key = await deps.reveal(secretId);
       if (!key || !(await stillCurrentInDb(mark))) return unknown;
       // Synthetic's quota endpoint is free and doesn't count against the plan's limits.
       const res = await http("https://api.synthetic.new/v2/quotas", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
@@ -883,10 +887,27 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       });
   }
 
-  /** The newest stored reading for a source (not counting renewals synthetic never sends). */
-  async function newestReading(fundingSourceId: string, tx: Db = db) {
-    const [row] = await tx.select().from(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, fundingSourceId)).orderBy(desc(providerQuotaReadings.takenAt)).limit(1);
+  /** The newest stored reading for a source: taken with this key, or with any key when none is given (BOS-4715). */
+  async function newestReading(fundingSourceId: string, secretId?: string, tx: Db = db) {
+    const [row] = await tx
+      .select()
+      .from(providerQuotaReadings)
+      .where(and(eq(providerQuotaReadings.fundingSourceId, fundingSourceId), ...(secretId ? [eq(providerQuotaReadings.secretId, secretId)] : [])))
+      .orderBy(desc(providerQuotaReadings.takenAt))
+      .limit(1);
     return row ?? null;
+  }
+
+  /**
+   * Ends any hold resting on a reading that isn't this source's account (BOS-4715). The samples are ended, not deleted:
+   * the scheduler sends its "running again" notice only while a source still has samples.
+   */
+  async function endHoldSamples(fundingSourceId: string) {
+    const at = now();
+    await db
+      .update(quotaSamples)
+      .set({ resetsAt: at })
+      .where(and(eq(quotaSamples.fundingSourceId, fundingSourceId), inArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS)), gt(quotaSamples.resetsAt, at)));
   }
 
   /**
@@ -922,8 +943,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     else await tx.insert(quotaSamples).values({ fundingSourceId, window, utilization, resetsAt, observedAt: takenAt });
   }
 
-  async function refreshProviderQuota(source: FundingRow): Promise<ProviderQuota | null> {
-    const running = refreshing.get(source.id);
+  async function refreshProviderQuota(source: FundingRow, secretId: string): Promise<ProviderQuota | null> {
+    // Per key too: a refresh still under way with the old key must not answer for the new one.
+    const refreshKey = `${source.id}:${secretId}`;
+    const running = refreshing.get(refreshKey);
     if (running) return running;
     const id = source.id;
     let p!: Promise<ProviderQuota | null>;
@@ -934,7 +957,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       if (!fresh || fresh.provider !== "synthetic") return null;
       const mark = accountMark(fresh);
       const takenAt = now();
-      const q = await callProviderQuota(fresh, mark);
+      // The last reading was another account's (the key changed, or it was read with another company's): its hold ends
+      // and its readings and warnings go, whether or not this call answers. Removing the readings makes this happen once:
+      // left there through an outage, they would clear the warnings, and send them again, at every refresh.
+      const last = await newestReading(fresh.id);
+      if (last && last.secretId !== secretId) {
+        if (!(await stillCurrentInDb(mark))) return null;
+        await endHoldSamples(fresh.id);
+        await db.delete(providerQuotaWarnings).where(eq(providerQuotaWarnings.fundingSourceId, fresh.id));
+        await db.delete(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, fresh.id));
+      }
+      const q = await callProviderQuota(secretId, mark);
       if (!stillCurrent(mark)) return null;
       // A failure keeps the last good reading: nothing new is stored, so the age shows how old it is.
       if (q.used !== null && q.limit !== null) {
@@ -942,8 +975,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         const limit = q.limit;
         const wrote = await db.transaction(async (tx) => {
           if (!(await lockMatches(tx, mark))) return false;
-          const previous = await newestReading(fresh.id, tx);
-          await tx.insert(providerQuotaReadings).values({ fundingSourceId: fresh.id, used, limit, renewsAt: q.renewsAt ? new Date(q.renewsAt) : null, takenAt });
+          const previous = await newestReading(fresh.id, secretId, tx);
+          await tx.insert(providerQuotaReadings).values({ fundingSourceId: fresh.id, secretId, used, limit, renewsAt: q.renewsAt ? new Date(q.renewsAt) : null, takenAt });
           // Prune the history to the last 30 days (BOS-239).
           await tx.delete(providerQuotaReadings).where(and(eq(providerQuotaReadings.fundingSourceId, fresh.id), lt(providerQuotaReadings.takenAt, new Date(takenAt.getTime() - PROVIDER_QUOTA_HISTORY_MS))));
           // Weekly credits move 2% at a time, so a refresh between ticks repeats the same point; drop the
@@ -961,9 +994,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       }
       return q;
     })().finally(() => {
-      if (refreshing.get(id) === p) refreshing.delete(id);
+      if (refreshing.get(refreshKey) === p) refreshing.delete(refreshKey);
     });
-    refreshing.set(id, p);
+    refreshing.set(refreshKey, p);
     return p;
   }
 
@@ -974,22 +1007,29 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   async function providerQuota(source: FundingRow): Promise<ProviderQuotaView | null> {
     const fresh = await readSource(source.id);
     if (!fresh || fresh.provider !== "synthetic") return null;
-    const latest = await newestReading(fresh.id);
+    const found = await providerSecret(fresh, now());
+    if ("why" in found) {
+      // No key means no account to read: nothing is asked, nothing saved earlier is shown, and nothing is held on it (BOS-4715).
+      await endHoldSamples(fresh.id);
+      return { ...unknown, noKey: found.why, ageSeconds: null, history: [], warned: [] };
+    }
+    const { secretId } = found;
+    const latest = await newestReading(fresh.id, secretId);
     const stale = !latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_QUOTA_REFRESH_MS;
     // During an outage, don't make every load wait on Synthetic again: reuse the old reading until
     // the backoff passes. With no reading to fall back on, still try, so the card turns known
     // again as soon as Synthetic answers (BOS-239, review round 2).
     const failedAt = lastFailed.get(fresh.id);
     const backingOff = !!latest && failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
-    if (stale && !backingOff) await refreshProviderQuota(fresh);
+    if (stale && !backingOff) await refreshProviderQuota(fresh, secretId);
     const after = await readSource(fresh.id);
     if (!after || after.provider !== "synthetic") return null;
-    const at = await newestReading(fresh.id);
+    const at = await newestReading(fresh.id, secretId);
     if (!at) return { ...unknown, ageSeconds: null, history: [], warned: [] };
     const history = await db
       .select()
       .from(providerQuotaReadings)
-      .where(eq(providerQuotaReadings.fundingSourceId, fresh.id))
+      .where(and(eq(providerQuotaReadings.fundingSourceId, fresh.id), eq(providerQuotaReadings.secretId, secretId)))
       .orderBy(desc(providerQuotaReadings.takenAt))
       .limit(PROVIDER_QUOTA_HISTORY);
     const measure = isWeeklyReading(at.limit) ? ("weekly" as const) : ("requests" as const);
@@ -1301,9 +1341,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           .from(fundingSources)
           .where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
         for (const source of rows) {
-          const users = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
-          const beforeIds = await resolvedKeyIds(source, before, users);
-          const afterIds = await resolvedKeyIds(source, current, users);
+          const users = await keyUsersFor(source);
+          const beforeIds = resolvedKeyIds(source, before, users);
+          const afterIds = resolvedKeyIds(source, current, users);
           // Clear when the set of keys changed, or when this replaced or deleted secret is one of the source's keys.
           if (sameKeyIds(beforeIds, afterIds) && !beforeIds.has(secretId) && !afterIds.has(secretId)) continue;
           ids.add(source.id);
@@ -1332,7 +1372,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       action?: "grant" | "revoke" | "rotate" | "remove";
     }) {
       if (change.action !== "grant" && change.action !== "revoke") return [];
-      // A deploy-target grant is never the key providerSecret/syntheticKey resolve to.
+      // A deploy-target grant is never the key providerSecret resolves to.
       if (change.deployTargetId) return [];
       const provider = Object.entries(PROVIDER_KEY_ENV).find(([, env]) => env === change.envName)?.[0] as FundingRow["provider"] | undefined;
       if (!provider || !change.companyId || !change.secretId) return [];
@@ -1351,9 +1391,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
       const changed: string[] = [];
       for (const source of rows) {
-        const users = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
-        const beforeIds = await resolvedKeyIds(source, before, users);
-        const afterIds = await resolvedKeyIds(source, current, users);
+        const users = await keyUsersFor(source);
+        const beforeIds = resolvedKeyIds(source, before, users);
+        const afterIds = resolvedKeyIds(source, current, users);
         if (sameKeyIds(beforeIds, afterIds)) continue;
         changed.push(source.id);
         bumpReadings(source.id);
@@ -1369,9 +1409,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * source that read its provider key from those grants must forget the old account's readings and hold whenever
      * the set of keys it can read changes. The deleted company counts as a user before the delete only for the sources
      * it really used (recorded before the delete removed its runs and cleared its cost rows' company), and kept cost
-     * rows with no company are ignored. Synthetic resolves from every company's grant, not only its users; two
-     * different keys are ambiguous (no cached reading could have come from either), so an unrelated company's key
-     * counts there only when it was the single key in effect.
+     * rows with no company are ignored. For Synthetic the companies whose agents are set to pay from the source count
+     * too, as they do when its key is chosen (`providerSecret`, BOS-4715).
      * BOS-4729: the clear uses the same whole-account cleanup as any key change (recorded account change time and
      * revision bump), so late run events and refreshes from the old account cannot write it back.
      */
@@ -1379,28 +1418,29 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       companyId: string;
       grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId?: string | null }>;
       usedSourceIds: string[];
+      /** The sources its agents were set to pay from. */
+      setSourceIds: string[];
     }) {
       const removed = change.grants.filter((g) => g.companyId === change.companyId && !g.deployTargetId);
       const usedSources = new Set(change.usedSourceIds);
       const envNames = new Set(removed.map((g) => g.envName));
-      const providers = Object.entries(PROVIDER_KEY_ENV)
-        .filter(([, env]) => envNames.has(env))
+      const providers = Object.entries(PROVIDER_USAGE_ENV)
+        .filter(([, env]) => env !== undefined && envNames.has(env))
         .map(([provider]) => provider) as FundingRow["provider"][];
       const changed: string[] = [];
       for (const provider of providers) {
-        const envName = PROVIDER_KEY_ENV[provider]!;
+        const envName = PROVIDER_USAGE_ENV[provider]!;
         const current = await grantsForEnv(envName);
         const gone: ProviderGrant[] = removed.filter((g) => g.envName === envName).map((g) => ({ secretId: g.secretId, companyId: g.companyId, envName, deployTargetId: null }));
         const before = [...current, ...gone];
         const rows = await db.select().from(fundingSources).where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
         for (const source of rows) {
-          const used = usedSources.has(source.id);
-          const afterUsers = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
-          const beforeUsers = afterUsers ? new Set([...afterUsers, ...(used ? [change.companyId] : [])]) : undefined;
-          const beforeKeys = await resolvedKeyIds(source, before, beforeUsers);
-          const afterKeys = await resolvedKeyIds(source, current, afterUsers);
+          const afterUsers = await keyUsersFor(source);
+          const counted = usedSources.has(source.id) || (source.provider === "synthetic" && change.setSourceIds.includes(source.id));
+          const beforeUsers = new Set([...afterUsers, ...(counted ? [change.companyId] : [])]);
+          const beforeKeys = resolvedKeyIds(source, before, beforeUsers);
+          const afterKeys = resolvedKeyIds(source, current, afterUsers);
           if (sameKeyIds(beforeKeys, afterKeys)) continue;
-          if (source.provider === "synthetic" && !used && beforeKeys.size !== 1) continue;
           changed.push(source.id);
           bumpReadings(source.id);
           const changedAt = now();
@@ -1465,6 +1505,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         ...(source.provider === "google" ? { byGroup: await this.byGroup(id, now, 7, timeZone) } : {}),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
+        /** BOS-3590: agents currently set to be paid from this account, by name with a link, before any run has been charged. */
+        assignedAgents: await db
+          .select({ id: agents.id, name: agents.name, companyId: agents.companyId, companyName: companies.name })
+          .from(agents)
+          .innerJoin(companies, eq(companies.id, agents.companyId))
+          .where(and(eq(agents.fundingSourceId, id), isNull(agents.retiredAt)))
+          .orderBy(agents.name),
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
         notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),

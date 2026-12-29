@@ -9,12 +9,13 @@
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fencedCommand, fenceProfile, type FenceLevel } from "./fence.js";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 
 export const AGY_SERVER_ENV_NAME = "ANTIGRAVITY_SERVER_CSRF_TOKEN";
 /** 256 random bits, new for every agy process. It lives in that process's environment only: never in a file, argument, log or event. */
@@ -205,7 +206,7 @@ export async function checkAgyProgram(bin: string, root: string, baseEnv: (home:
     return verdict;
   } finally {
     kill();
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await retryRemoveFolder(dir);
   }
 }
 

@@ -415,6 +415,7 @@ describe("a funding source's account change drops the old account's readings (BO
     const two = await secret(c, "Synthetic two", "sk-syn-two");
     expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
     const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic deploy target", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
     expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600, limit: 10_000 });
     await c.refreshSyntheticQuota();
     await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source.id, window: "synthetic_weekly" });
@@ -447,6 +448,8 @@ describe("a funding source's account change drops the old account's readings (BO
     const two = await secret(c, "Synthetic two", "sk-syn-two");
     expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
     const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic different key", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
+    expect((await c.req("POST", `/api/companies/${b.id}/agents`, { name: "Builder", agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: source.id })).statusCode).toBeLessThan(300);
     expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600, limit: 10_000 });
     await c.refreshSyntheticQuota();
     await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source.id, window: "synthetic_weekly" });
@@ -566,6 +569,7 @@ describe("a funding source's account change drops the old account's readings (BO
     const one = await secret(c, "Synthetic only", "sk-syn-one");
     const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic deleted company", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
     expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
     await seedOldAccount(c, source.id, new Date(c.clock.at));
     await c.db.insert(providerQuotaReadings).values({ fundingSourceId: source.id, used: 10, limit: 100 });
     await c.db.insert(providerQuotaWarnings).values({ fundingSourceId: source.id, period: "p", threshold: 80 });
@@ -594,6 +598,7 @@ describe("a funding source's account change drops the old account's readings (BO
     const two = await secret(c, "Synthetic two", "sk-syn-two");
     const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic slow delete", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
     expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
 
     const pending = statusOf(c, source.id);
     await vi.waitFor(() => expect(c.calls.some((x) => x.authorization === "Bearer sk-syn-one")).toBe(true), { timeout: 15_000 });
@@ -603,6 +608,7 @@ describe("a funding source's account change drops the old account's readings (BO
     expect(await rowsFor.readings(c, source.id), "the old account's late reading was not stored").toHaveLength(0);
     expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
 
+    await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: b.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
     expect((await grant(c, two.id, b.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
     expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 1230 });
     expect(await rowsFor.readings(c, source.id)).toHaveLength(1);

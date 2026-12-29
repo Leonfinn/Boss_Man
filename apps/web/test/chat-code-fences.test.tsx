@@ -47,6 +47,24 @@ describe("a chat message with fenced commands", () => {
     expect(screen.getByRole("link", { name: "board" }).getAttribute("href")).toBe("#/board");
   });
 
+  it("BOS-4167: a thread preview shows a wiki page by its title, not raw Markdown", () => {
+    const text = "I wrote the report: [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-goes).";
+    expect(previewText(text)).toBe("I wrote the report: Where the 253 GB goes.");
+  });
+
+  it("BOS-4167: preview and plain text keep shell double brackets exactly as written, in inline code and fences", () => {
+    const lines = ["if [[ -f /etc/app.env ]]; then", "[[ $x == 1 ]]", "grep '[[:space:]]'"];
+    for (const line of lines) {
+      expect(previewText(line), line).toBe(line);
+      expect(plainText(line), line).toBe(line);
+      expect(previewText(`Run \`${line}\` now.`), line).toBe(`Run \`${line}\` now.`);
+      expect(plainText(`Run \`${line}\` now.`), line).toBe(`Run \`${line}\` now.`);
+      const fenced = `Run this:\n\n\`\`\`sh\n${line}\n\`\`\``;
+      expect(previewText(fenced), line).toBe(`Run this: ${line}`);
+      expect(plainText(fenced), line).toBe(`Run this:\n${line}`);
+    }
+  });
+
   it("preview and find text read the command, never the fence lines", () => {
     const preview = previewText(REPLY);
     expect(preview).toContain(SHORT);

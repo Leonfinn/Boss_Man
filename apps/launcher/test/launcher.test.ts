@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parsePackageImportMethod, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOpencodeTotalMaxGb, parsePackageImportMethod, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -227,6 +227,14 @@ describe("the runner launcher (R55)", () => {
     expect(() => parseOpencodeMaxDbGb("-1")).toThrow();
     expect(() => parseOpencodeMaxDbGb("2.5")).toThrow();
     expect(() => parseOpencodeMaxDbGb("1025")).toThrow();
+    // BOS-4776: the combined OpenCode database limit reaches the runner only when set; 0 (limit off) is passed on too.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_TOTAL_MAX_GB");
+    expect(containerSpec({ ...config(), opencodeTotalMaxGb: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_TOTAL_MAX_GB=0");
+    expect(containerSpec({ ...config(), opencodeTotalMaxGb: 35 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_TOTAL_MAX_GB=35");
+    expect([parseOpencodeTotalMaxGb(undefined), parseOpencodeTotalMaxGb(" "), parseOpencodeTotalMaxGb("0"), parseOpencodeTotalMaxGb("35")]).toEqual([undefined, undefined, 0, 35]);
+    expect(() => parseOpencodeTotalMaxGb("-1")).toThrow();
+    expect(() => parseOpencodeTotalMaxGb("2.5")).toThrow();
+    expect(() => parseOpencodeTotalMaxGb("1025")).toThrow();
     // BOS-3871: CPU lanes for queued checks reach the company runner only when switched on; a typo is refused, not read as off.
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_CHECK_CPU_LANES");
     expect(containerSpec({ ...config(), cpuLanes: "on" }, "app-co").Env).toContain("BOSSMAN_CHECK_CPU_LANES=on");
@@ -615,7 +623,15 @@ describe("the runner launcher (R55)", () => {
       expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 10 * GIB });
     });
 
-    it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
+    it("BOS-5070: reports whether Docker can apply memory limits", async () => {
+    const fake = fakeDocker();
+    const api = launcher(config(), { ...fake.docker, hostInfo: async () => ({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false }) });
+    expect((await api.checks()).memoryLimitSupported).toBe(false);
+    const unknown = launcher(config(), fake.docker);
+    expect((await unknown.checks()).memoryLimitSupported).toBeNull();
+  });
+
+  it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
       const s = await serve();
       const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };
       expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies })).status).toBe(200);
