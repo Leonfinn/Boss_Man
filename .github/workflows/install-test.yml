@@ -84,7 +84,7 @@ jobs:
             runner: ubuntu-24.04-arm
     name: install (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50 # 30 for the install, 20 for the Update press at the end (BOS-4805)
+    timeout-minutes: 60 # 30 for the install, 30 for the Update press at the end (BOS-4805) and the start commands after it
     # After a Release run, only a successful one that made a release has one to test (BOS-4006: see the gate job).
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && needs.gate.outputs.release_skipped != 'true' }}
     env:
@@ -227,7 +227,7 @@ jobs:
             echo "::notice::v$VERSION was made before the Update fix (BOS-4805): it installs, but its Update button cannot work. That is only noted here, and the Update press is left out."
           fi
           echo "BEFORE_UPDATER_FIX=$before" >> "$GITHUB_ENV"
-      # BOS-4985: a release made before the host password-reset tool (0.1.0-beta.7 and older) has no dist/reset-password.js.
+      # BOS-4985: a release made before the host password-reset tool (0.1.0-beta.8 and older) has no dist/reset-password.js.
       # Decided by the release's own tag, which has apps/server/src/reset-password.ts since the tool was added, and not by the
       # container alone: a later release that loses dist/reset-password.js must still fail. When GitHub gives no clear answer
       # the strict rule stays.
@@ -317,7 +317,10 @@ jobs:
           tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName,publishedAt,isDraft \
             | jq -r --arg v "v$VERSION" '[.[] | select(.isDraft | not)] | (map(select(.tagName == $v)) | first | .publishedAt) as $at
                 | map(select($at != null and .publishedAt < $at)) | sort_by(.publishedAt) | last | .tagName // empty')"
-          if [ -z "$tag" ] || ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -x 'install-images.sh'; then
+          # Read first: a GitHub fault here must fail the step, not look like a release with no updater.
+          assets=""
+          if [ -n "$tag" ]; then assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"; fi
+          if ! grep -qx 'install-images.sh' <<<"$assets"; then
             echo "::notice::No release before v$VERSION has an updater, so there is no Update to press."
             exit 0
           fi

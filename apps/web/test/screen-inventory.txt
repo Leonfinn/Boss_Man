@@ -62,9 +62,11 @@ reads:
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/projects/:id/board
   - /api/projects/:id/brief
   - /api/projects/:id/spend
@@ -476,6 +478,7 @@ reads:
   - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/secrets
   - /api/setup-progress
 

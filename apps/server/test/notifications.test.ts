@@ -211,6 +211,43 @@ describe("notification ladder (R44)", () => {
     expect(c.pushed[0]!.body.priority).toBe(3);
   });
 
+  it("refreshDecisionCard updates the row on an answer flip and sends no phone push, even in quiet hours (BOS-3850)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    const [d] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "approval",
+        tier: "owner",
+        question: "Update Boss Man now? 1 change is ready.",
+        options: ["Deploy", "Leave it for now"],
+        recommendedOption: "Deploy",
+        recommendedWhy: "Only 2 tickets are in the merge queue, so this is a good time to update.",
+        context: { type: "self_deploy", target: "server", commit: "b".repeat(40), fromCommit: "a".repeat(40) },
+      })
+      .returning();
+    await c.notes.syncDecisions();
+    expect(c.pushed).toHaveLength(1);
+    const [first] = await c.db.select().from(notifications).where(eq(notifications.decisionId, d!.id));
+    expect(first).toMatchObject({ level: "ask", pushedAt: expect.anything() });
+    // Make the existing row stale so the refresh's row update is visible.
+    await c.db.update(notifications).set({ title: "stale title", level: "note", demotedBy: "quiet hours" }).where(eq(notifications.id, first!.id));
+    await c.db.update(decisions).set({ recommendedOption: "Leave it for now", recommendedWhy: "Nothing in it is urgent (1 change) and 6 tickets are in the merge queue. Updating now would hold them up for at least 15 minutes." }).where(eq(decisions.id, d!.id));
+    expect(await c.notes.refreshDecisionCard(d!.id)).toBe(true);
+    expect(c.pushed).toHaveLength(1);
+    const [row] = await c.db.select().from(notifications).where(eq(notifications.id, first!.id));
+    expect(row).toMatchObject({ title: "App Co needs a decision", body: "Update Boss Man now? 1 change is ready.", link: "#/decisions", level: "ask", demotedBy: null });
+
+    // Inside quiet hours the row is still updated (demoted), and still no phone push goes out.
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: { start: "22:00", end: "07:00", timeZone: "Europe/London" } });
+    await c.db.update(decisions).set({ recommendedOption: "Deploy", recommendedWhy: "Only 2 tickets are in the merge queue, so this is a good time to update." }).where(eq(decisions.id, d!.id));
+    expect(await c.notes.refreshDecisionCard(d!.id)).toBe(true);
+    expect(c.pushed).toHaveLength(1);
+    const [quietRow] = await c.db.select().from(notifications).where(eq(notifications.id, first!.id));
+    expect(quietRow).toMatchObject({ level: "flag", demotedBy: "quiet hours" });
+  });
+
   it("keeps quiet hours unchanged: an urgent ask is not pushed while they last (BOS-1006)", async () => {
     const c = await setup();
     await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, quietHours: { start: "22:00", end: "07:00", timeZone: "Europe/London" } });

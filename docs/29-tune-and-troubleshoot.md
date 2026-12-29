@@ -200,7 +200,7 @@ Run the first command again: it should print nothing.
 
 ## Memory limits
 
-Every container Boss Man starts has a memory limit and a kill priority, so one runaway container (a headless browser, say) can't use up the whole host's memory. They are set in `.env`. All of these are optional; the defaults are below.
+Every container Boss Man starts has a memory limit and a kill priority, so one runaway container (a headless browser, say) can't use up the whole host's memory. They are set in `.env`. All of these are optional; the defaults are below. On a host with memory limits turned off, such as 64-bit Raspberry Pi OS, none of the container memory limits work. The kill priority, CPU and process settings do not depend on them. Boss Man's own stop for a single agent that uses too much memory then acts only at 12 GB, which a machine with less memory never reaches. To make it act sooner, set `BOSSMAN_AGENT_MEMORY` to a lower figure, such as `3g` (not tried on such a host). See [64-bit Raspberry Pi OS](35-install-from-images.md#64-bit-raspberry-pi-os).
 
 | Setting in `.env` | What it limits | Default |
 | --- | --- | --- |
@@ -259,7 +259,11 @@ A host with fewer than 6 threads stays off with `auto`. On a VM, give the guest 
 Synthetic (synthetic.new) is an OpenCode provider.
 
 1. Add its key under **Settings > Secrets > Add** as **Synthetic API key**. It reaches agents as `SYNTHETIC_API_KEY`, and OpenCode lists the models as `synthetic/<model>` (for example `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`).
-2. Under **Settings > Funding**, add a source with kind **Subscription (setup-token)** and provider **Synthetic** for a standard plan.
+2. Under **Settings > Funding**, add a source with kind **Monthly plan** and provider **Synthetic** for a standard plan.
+
+Boss Man reads the plan's usage with the key picked on the source (**Synthetic account key**). If none is picked, it looks at the companies that used the source in the last 7 days or have an agent set to pay from it. If they share one key, it uses that. It never uses any other company's key.
+
+If their keys differ, none of them has a key, or a company that used the source has none, Boss Man can't tell whose plan it is. The card says so, and the hold and usage warnings are off until you pick a key: **Settings > Funding > Funding sources**, then **Edit** beside the source. The key you pick counts for every company paying from the source. If they have separate Synthetic accounts, give each company its own source and pick its key there.
 
 The Funding page then shows **Weekly credits**: the percentage of this week's credits used and left, and how use has moved within the current period. Credits come back 2% at a time. If Synthetic reports no weekly credits for the account, the page shows its request window instead (requests used of the limit, and when it renews), labelled as such, because the weekly plan often doesn't spend it. Synthetic doesn't report the top-up credit balance, so the page can't show it; see it at synthetic.new.
 

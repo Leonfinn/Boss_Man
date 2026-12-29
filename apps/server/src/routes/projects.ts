@@ -5,10 +5,10 @@
 import type { FastifyInstance } from "fastify";
 import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGateOn, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGateOn, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type ClaudeCheckReason, type DetectResult, type GitCheckReason, type TokenCheckStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
-import type { gitHostService } from "../services/git-hosts.js";
+import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, secrets, settings, tickets } from "../db/schema.js";
+import { GitHostError, type gitHostService } from "../services/git-hosts.js";
 import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
@@ -22,7 +22,7 @@ import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, 
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
-import type { runnersService } from "../services/runners.js";
+import { RunnerGone, RunnerTimeout, type runnersService } from "../services/runners.js";
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
 import { importChecklist } from "../services/import-checklist.js";
@@ -429,20 +429,54 @@ export function projectRoutes(
   // BOS-2814: what keeps this company's agents from starting (a working account, who pays for the CEO, a running workspace).
   owner.get("/api/companies/:id/start-block", async (req, reply) => (await setup.startBlock(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
 
+  // The company-wide secret a check tested, so a pass only counts for the value it really tested (BOS-5087).
+  const checkSecretRef = async (companyId: string, envName: string) => {
+    const [g] = await db
+      .select({ secretId: secretGrants.secretId, version: secrets.version })
+      .from(secretGrants)
+      .innerJoin(secrets, eq(secrets.id, secretGrants.secretId))
+      .where(and(eq(secretGrants.companyId, companyId), eq(secretGrants.envName, envName), isNull(secretGrants.deployTargetId)));
+    return g ? { secretId: g.secretId, version: g.version } : null;
+  };
+
   // Is the company's git token good for this repo (R58, R56)? One read of the repo, with its permissions.
   owner.post("/api/projects/:id/check-git-token", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const [p] = await db.select().from(projects).where(eq(projects.id, id));
     if (!p) return reply.code(404).send({ error: "not_found" });
+    type CheckResult = { ok: boolean; canPush: boolean; defaultBranch?: string; message: string; status: TokenCheckStatus; reason?: GitCheckReason; detail?: string; host?: "github" | "gitea"; repo?: string; retryAt?: string; actionsRefused?: boolean };
+    const ref = await checkSecretRef(p.companyId, "GIT_TOKEN");
     const a = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-    if (!a || (p.gitHost !== "github" && p.gitHost !== "gitea") || !p.gitApiBase) return { ok: false, canPush: false, message: "Boss Man doesn't know this project's git host yet; save its repo address first." };
-    const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
-    if (!token) return { ok: false, canPush: false, message: "The company has no GIT_TOKEN yet." };
-    try {
-      return await gitHosts.checkAccess({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
-    } catch (err) {
-      return { ok: false, canPush: false, message: `Couldn't reach the host: ${(err as Error).message}` };
+    const kind: "github" | "gitea" | undefined = p.gitHost === "github" || p.gitHost === "gitea" ? p.gitHost : undefined;
+    const host = kind === "github" ? "GitHub" : kind === "gitea" ? "Gitea" : "The git site";
+    const repo = a ? `${a.owner}/${a.repo}` : undefined;
+    let result: CheckResult;
+    if (!a || !kind || !p.gitApiBase)
+      result = { ok: false, canPush: false, status: "not_tested", reason: "no_host", message: "Not tested yet. Boss Man doesn't recognise the git site at this repo address. Check the address in step 2, then test it again." };
+    else {
+      const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
+      const scrub = (s: string | undefined) => (token && token.length >= 4 && s ? s.split(token).join("[removed]") : s);
+      if (!token) result = { ok: false, canPush: false, status: "not_tested", reason: "no_token", host: kind, repo, message: "There is no git token saved yet. Add one first, then test it." };
+      else if (/[\u0000-\u001f\u007f-\u009f]/.test(token))
+        result = { ok: false, canPush: false, status: "refused", reason: "unauthorized", host: kind, repo, message: `${host} didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under "How do I get a token?" above.` };
+      else
+        try {
+          result = await gitHosts.checkAccess({ kind, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
+        } catch (err) {
+          // A rate-limit or host fault thrown as GitHostError is not a bad token; a network failure means the site couldn't be reached.
+          if (err instanceof GitHostError && err.rateLimited)
+            result = { ok: false, canPush: false, status: "not_tested", reason: "rate_limited", host: kind, repo, ...(err.retryAt ? { retryAt: err.retryAt.toISOString() } : {}), message: `${host} is limiting how often Boss Man can ask it things. Wait an hour, then test it again.` };
+          else if (err instanceof GitHostError)
+            result = { ok: false, canPush: false, status: "not_tested", reason: "host_fault", host: kind, repo, detail: err.message, message: `Not tested yet. ${host} had a problem of its own. Wait a few minutes, then test it again.` };
+          else
+            result = { ok: false, canPush: false, status: "not_tested", reason: "unreachable", host: kind, repo, detail: (err as Error).message, message: `Not tested yet. Boss Man couldn't reach ${host}. Check the repo address and your internet connection, then test it again.` };
+        }
+      // BOS-5087 security review: never store or show a token a host error quoted back.
+      if (result.detail) result.detail = scrub(result.detail);
     }
+    const stored = { status: result.status, message: result.message, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}), ...(result.host ? { host: result.host } : {}), ...(result.repo ? { repo: result.repo } : {}), ...(result.retryAt ? { retryAt: result.retryAt } : {}), ...(result.actionsRefused ? { actionsRefused: true } : {}) };
+    await setup.recordGitCheck(p.companyId, p.id, stored, ref);
+    return result;
   });
 
   // Does the company's Claude setup-token work (R58)? Only Claude Code can tell, so the runner
@@ -451,15 +485,32 @@ export function projectRoutes(
     const { id } = IdParam.parse(req.params);
     const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, id));
     if (!c) return reply.code(404).send({ error: "not_found" });
-    const [grant] = await db.select({ id: secretGrants.id }).from(secretGrants).where(and(eq(secretGrants.companyId, id), eq(secretGrants.envName, "CLAUDE_CODE_OAUTH_TOKEN")));
-    if (!grant) return { ok: false, message: "The company has no Claude setup-token yet." };
-    const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
-    if (!runner || !runners.isConnected(runner.id)) return { ok: false, message: "The company's runner isn't connected, and the check runs there." };
-    try {
-      return await runners.request<{ ok: boolean; message: string }>(runner.id, (requestId) => ({ type: "credential.check", requestId }), 2 * 60_000);
-    } catch (err) {
-      return { ok: false, message: `The runner couldn't run the check: ${(err as Error).message}` };
+    const ref = await checkSecretRef(id, "CLAUDE_CODE_OAUTH_TOKEN");
+    if (!ref) {
+      const result = { ok: false, status: "not_tested" as const, reason: "no_token" as const, message: "There is no Claude setup token saved yet. Add one first, then test it." };
+      await setup.recordClaudeCheck(id, { status: result.status, reason: result.reason, message: result.message }, null);
+      return result;
     }
+    const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
+    type ClaudeResult = { ok: boolean; message: string; status: TokenCheckStatus; reason?: ClaudeCheckReason; detail?: string };
+    const STOPPED = "The test stopped before Claude answered. Wait a minute, then test it again.";
+    const RUNNER_OLD = "Your agents' workspace needs an update before it can run this test. Update the runner in Settings → Server and runner → Updates, then test it again.";
+    let result: ClaudeResult;
+    if (!runner || !runners.isConnected(runner.id)) result = { ok: false, status: "not_tested", reason: "runner_offline", message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." };
+    else
+      try {
+        const data = await runners.request<{ ok: boolean; message: string; status?: TokenCheckStatus; reason?: ClaudeCheckReason; detail?: string }>(runner.id, (requestId) => ({ type: "credential.check", requestId }), 2 * 60_000);
+        // An older runner sends no status: treat only ok as a pass and anything else as not tested needing a runner update, never as a refused token.
+        if (!data.status) result = data.ok ? { ok: true, status: "passed", message: "Claude answered, so your token works." } : { ok: false, status: "not_tested", reason: "runner_old", message: RUNNER_OLD, ...(data.message ? { detail: data.message } : {}) };
+        else result = { ok: data.ok, status: data.status, ...(data.reason ? { reason: data.reason } : {}), message: data.ok ? "Claude answered, so your token works." : data.message, ...(data.detail ? { detail: data.detail } : {}) };
+      } catch (err) {
+        if (err instanceof RunnerGone) result = { ok: false, status: "not_tested", reason: "restarted", message: "Your agents' workspace restarted during the test. Wait a minute, then test it again." };
+        else if (err instanceof RunnerTimeout) result = { ok: false, status: "not_tested", reason: "timeout", message: "Claude didn't answer in time. Make sure the computer running Boss Man can reach the internet, then test it again." };
+        else if (/too old/i.test((err as Error).message)) result = { ok: false, status: "not_tested", reason: "runner_old", message: RUNNER_OLD };
+        else result = { ok: false, status: "not_tested", reason: "other", message: STOPPED, detail: (err as Error).message };
+      }
+    await setup.recordClaudeCheck(id, { status: result.status, message: result.message, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}) }, ref);
+    return result;
   });
 
   // Merge check presets (R57): the runner proposes checks from the repo, alongside the standard ones.
@@ -499,7 +550,7 @@ export function projectRoutes(
     if (open) return open;
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, b.p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     if (!ceo) throw new WorkError(400, "This company has no CEO to write the brief. Add one first.");
-    const ticket = await work.createTicket(b.p.id, { title: b.exists ? BRIEF_TITLES[1]! : BRIEF_TITLES[0]!, body: briefTicketBody(b.p, b.exists), assigneeAgentId: ceo.id, noCode: true });
+    const ticket = await work.createTicket(b.p.id, { title: b.exists ? BRIEF_TITLES[1]! : BRIEF_TITLES[0]!, body: briefTicketBody(b.p, b.exists), assigneeAgentId: ceo.id, noCode: true, createdBySystem: true });
     return reply.code(201).send(ticket);
   });
 }

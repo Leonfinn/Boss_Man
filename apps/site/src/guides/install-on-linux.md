@@ -7,6 +7,8 @@ order: 2
 lead: This page takes you from a 64-bit Linux machine to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
 ---
 
+{{> install/known-fault}}
+
 {{install-test}} A person has also installed it this way on plain x86 Linux (27 November 2026). On arm64 only the automatic test has run it so far: a person's install there is not yet confirmed. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
 ## Install from ready-made images
@@ -21,7 +23,7 @@ A terminal is a window where you paste a command and press Enter. To paste, righ
 - **A machine with a screen.** Open its Terminal app.
 - **From your laptop.** Open Terminal (macOS) or PowerShell (Windows). Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then type its password.
 
-Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence.
+Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence. Then type `cat /sys/kernel/security/lsm`. The list it prints should include `landlock`. If it doesn't, Boss Man still installs, but this machine has no agent fence. That is the case on 64-bit Raspberry Pi OS: read [what you get on a Raspberry Pi](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os) before you go on.
 
 ### 2. Install Docker
 

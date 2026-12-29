@@ -12,7 +12,7 @@ It shows your owner username, then asks for the new password twice. Use at least
 
 Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real host.
 
-**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.7` and earlier don't have it. Update first, from the same terminal. You don't need to sign in.
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. Update first, from the same terminal. You don't need to sign in.
 
 1. Look in [What's new](/whats-new) for the first release that has the password reset. If no release has it yet, wait for the next one.
 2. Open [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). Use it even if you never pressed **Install**. If you installed before `0.1.0-beta.5`, follow [Install a release by hand](/guides/install-a-release-by-hand) instead, then go to step 5 here.

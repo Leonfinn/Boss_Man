@@ -2,9 +2,10 @@
 // installs used a store under the node user's HOME, which is the container's root disk. The image's share
 // is about 1.3 GB of packages, so the runner's installs are pointed at the shared store instead.
 //
-// The merge gate (an unfenced check, run as the runner's own user) gets a store of its own (BOS-568 review):
-// fenced agents may write the shared store, so the gate must not install from it, or a poisoned package file
-// in it would run in the gate and could reach the runner token.
+// The merge gate had a store of its own (BOS-568 review), because its check ran unfenced as the runner's own user and
+// fenced agents may write the shared store. Since BOS-4700 every check runs as a check job does and installs from the
+// shared store, which agents can write to: the fence, where the runner has one, is what keeps a poisoned package file
+// from the runner token. Nothing installs from the gate's store any more.
 import path from "node:path";
 
 /**
@@ -25,7 +26,7 @@ export const gateStoreDir = (shared: string) => `${shared}-gate`;
 
 /**
  * Refuses a gate store the shared store contains (or that contains it): pnpm links files from the store, so a
- * folder reached through the fence's write grant would let an agent plant a package the gate then runs.
+ * folder reached through the fence's write grant would let an agent change what is in the gate's store.
  */
 export function assertSeparateStore(shared: string, gate: string) {
   const s = path.resolve(shared);

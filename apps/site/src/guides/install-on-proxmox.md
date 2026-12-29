@@ -7,6 +7,8 @@ order: 2
 lead: This page takes you from a Proxmox server to the Boss Man web page in your browser. Boss Man runs inside a new virtual machine, from ready-made images.
 ---
 
+{{> install/known-fault}}
+
 Not yet confirmed on a real Proxmox host. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
 A virtual machine (VM) is the better choice. Boss Man's network guard needs the VM's own kernel to keep agents off your home network, and most LXC containers do not have what it needs. An LXC container works too, with two Proxmox settings and a safe default for the guard: see [If you use an LXC container](#if-you-use-an-lxc-container) below. Why, and what to prove, is in [`docs/32-proxmox.md`](@repo/blob/main/docs/32-proxmox.md).
