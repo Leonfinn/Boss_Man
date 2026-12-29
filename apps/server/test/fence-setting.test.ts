@@ -189,7 +189,7 @@ describe("the fence stops being off by unspoken default (DR-049 point 3, BOS-940
     await c.report("unavailable");
     const r = await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: FENCE_TO_WATCH });
     expect(r.statusCode).toBe(422);
-    expect(JSON.stringify(r.json())).toMatch(/can't fence agents right now/);
+    expect(JSON.stringify(r.json())).toMatch(/agent fence isn't working on this machine/);
     expect((await cards(c))[0]!.status).toBe("open");
     expect(await mode(c)).toEqual({ m: "off", at: null });
   });

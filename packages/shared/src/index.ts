@@ -43,6 +43,7 @@ export * from "./check-memory.js";
 export * from "./check-log.js";
 export * from "./funding.js";
 export * from "./chatgpt-signin.js";
+export * from "./safety-words.js";
 export * from "./plan-share.js";
 export * from "./speakers.js";
 export * from "./review-policy.js";

@@ -52,6 +52,7 @@ export type ChatgptReading = z.infer<typeof ChatgptReading>;
 /** What the server keeps of a runner's last reading. `lost`: the runner was signed in and then had no saved login any more. */
 export type ChatgptSaved = Omit<ChatgptReading, "type"> & { lost?: boolean };
 export const CHATGPT_LOST = "The runner no longer has its saved sign-in.";
+export const hasChatgptLogin = (s: ChatgptSaved | null | undefined) => s?.state === "signed_in" || s?.state === "sign_in_again";
 
 /** Why a runner can't sign in right now, known before the owner tries. */
 export type ChatgptBlocked = "offline" | "old_runner" | "fence_off" | "no_fence";
