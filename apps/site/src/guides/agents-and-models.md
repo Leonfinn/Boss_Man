@@ -37,9 +37,9 @@ For a Claude plan, run `claude setup-token` on your own computer and paste the t
 
 ## When a plan is nearly used up
 
-A plan (Claude, Synthetic, Google AI or Ollama Cloud today; ChatGPT is planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
+A plan (Claude, Synthetic or Google AI today; ChatGPT is planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start. An Ollama Cloud plan has no pause either: Boss Man shows its balance on **Settings → Funding**, but routine work carries on and can use any purchased credit, which is real money. The hold settings on its card have no effect.
 
-Each plan's card on **Settings → Funding** has the hold settings, under **When the subscription is nearly used up**:
+On a Claude, Synthetic or Google AI plan, the card on **Settings → Funding** has the hold settings, under **When the subscription is nearly used up**:
 
 - **Hold routine work at**: a percentage from 80 to 100. The default is 95. At this level Boss Man pauses routine work on the plan and tells you. Chats and reviews keep running.
 - **I have extra usage** (on a Synthetic plan, **I have top-up credit**): what happens once the plan is at the hold level.

@@ -125,7 +125,7 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
           expect(m.count).toBe(m.expectCount);
           // BOS-4886 / BOS-4796: both the ChatGPT plan and the Ollama Cloud plan are switched on, so no row is unavailable.
           expect(m.unavailable).toEqual([]);
-          expect(m.unavailableText.every((t) => t.startsWith("Not available yet"))).toBe(true);
+          expect(m.unavailableText).toEqual([]);
           expect(m.heights.length, `rows differ in height at ${d.width} (${state.name})`).toBe(1);
           expect(m.widths.length, `rows differ in width at ${d.width} (${state.name})`).toBe(1);
           // A row is a 44 px tap target on a touch screen.

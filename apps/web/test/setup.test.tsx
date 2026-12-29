@@ -579,7 +579,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
   const TEST_SITE_STEPS = [
     { name: "Claude Pro or Max plan", meta: "Fixed monthly · One command on a computer" },
     { name: "Anthropic API key", meta: "Pay as you go · Browser only" },
-    // BOS-4886: ChatGPT plan is now switched on; only Ollama Cloud stays marked unavailable until its build lands.
+    // BOS-4886 / BOS-4796: both the ChatGPT plan and the Ollama Cloud plan are switched on.
     { name: "ChatGPT plan", meta: "Fixed monthly · Browser only" },
     { name: "OpenAI API key", meta: "Pay as you go · Browser only" },
     { name: "Ollama Cloud plan", meta: "Fixed monthly · Browser only" },
