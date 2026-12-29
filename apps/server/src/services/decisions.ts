@@ -1449,18 +1449,18 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   const allOpenChanges = await openChangeRequestsOnLatestRound(db, ticketId).catch(() => []);
   let head: string | null | undefined;
   if (typeof currentHead === "string") head = currentHead;
-  else if (typeof currentHead === "function") head = allOpenChanges.length ? await currentHead().catch(() => null) : undefined;
+  else if (typeof currentHead === "function") head = allOpenChanges.length && !own?.noCode ? await currentHead().catch(() => null) : undefined;
   else head = currentHead ?? undefined;
-  const openChanges = typeof head === "string" ? allOpenChanges.filter((r) => r.head === head) : allOpenChanges;
+  const openChanges = own?.noCode || typeof head !== "string" ? allOpenChanges : allOpenChanges.filter((r) => r.head === head);
   const wantedHeads = [...new Set(openChanges.flatMap((r) => (r.head ? [r.head.slice(0, 8)] : [])))];
-  const answerText = own?.noCode
-    ? "Answer them in words: when you move the ticket to review again, say in the summary why no code change is needed."
-    : "Fix them in the code and commit, or answer them in words: when moving to review with no code change needed, pass noCodeChangeReason saying why.";
-  const changeText = openChanges.length
-    ? typeof head === "string"
-      ? `Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:\n${openChangeRequestsNote(openChanges)}\n${answerText}\n\n`
-      : `Before anything else, a reviewer asked for changes on this ticket${wantedHeads.length ? ` (on head ${wantedHeads.join(", ")})` : ""}. Boss Man could not read the branch head to check whether the code has changed since: if the branch still points at that head, the request may still be open:\n${openChangeRequestsNote(openChanges)}\nIf you have already committed a fix on a new head, carry on; otherwise ${answerText.replace(/^./, (c) => c.toLowerCase())}\n\n`
-    : "";
+  const requestLines = openChangeRequestsNote(openChanges);
+  const changeText = !openChanges.length
+    ? ""
+    : own?.noCode
+      ? `Before anything else, check the changes asked for in the last review:\n${requestLines}\nMake them, then move the ticket to review again. If nothing needs changing, say why in the summary.\n\n`
+      : typeof head === "string"
+        ? `Before anything else, deal with the changes asked for in review. They have not been answered yet:\n${requestLines}\nChange the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.\n\n`
+        : `Before anything else, check the changes asked for in the last review${wantedHeads.length === 1 ? ` (on commit ${wantedHeads[0]})` : wantedHeads.length ? ` (on commits ${wantedHeads.join(", ")})` : ""}. Boss Man could not read your branch, so it does not know whether you have already made them:\n${requestLines}\nIf you have committed them, carry on. If not, change the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.\n\n`;
   if (!lines.length) return changeText ? changeText.trimEnd() : undefined;
   const foreign = blockers.some((b) => b.question && b.answer && byOther(b.raisedBy)) || (!!answered && byOther(answered.raisedByAgentId));
   const text = `${foreign ? "Not your card: you need to act on this answer only if it changes your work.\n" : ""}What you were waiting on:\n${lines.join("\n")}`;

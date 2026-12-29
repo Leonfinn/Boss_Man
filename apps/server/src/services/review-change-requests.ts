@@ -82,7 +82,7 @@ export async function recordChangesAnsweredInWords(
     agentId: input.agentId ?? null,
     ticketId: input.ticketId,
     kind: CHANGES_ANSWERED_IN_WORDS_KIND,
-    summary: `Answered in words on the same head (${input.head.slice(0, 8)}): ${reason}`,
+    summary: `Review answered without a code change (still at commit ${input.head.slice(0, 8)}): ${reason}`,
     detail: { head: input.head, reason, requestIds: input.requests.map((r) => r.id) },
     at: input.at,
   });
@@ -115,15 +115,27 @@ export async function dropQueuedUnblockedWakes(
   if (!drop.length) return { dropped: 0, carried: [] };
   const updated = await db
     .update(wakes)
-    .set({ status: "dropped", statusReason: "the ticket was sent back for changes; the newer wake says what to do" })
+    .set({ status: "dropped", statusReason: "a reviewer asked for changes, so this older message is out of date; the author's review message lists the changes" })
     .where(inArray(wakes.id, drop))
     .returning({ id: wakes.id });
   return { dropped: updated.length, carried: opts.carryAnswers ? answers.flatMap((r) => (r.note ? [r.note] : [])) : [] };
 }
 
-/** The open requests as lines for a refusal or note. */
+/** The fixed closing sentence formatReviewComments adds to every review note. */
+const REVIEW_REQUEST_CLOSING = "Address each comment, then move the ticket back to review with set_ticket_state.";
+
+/** The open requests as lines for a refusal or note (BOS-4580 final wording). */
 export function openChangeRequestsNote(requests: OpenChangeRequest[]): string {
   return requests
-    .map((r) => `- the ${r.kind} review${r.reviewer ? ` by ${r.reviewer}` : ""}${r.notes?.trim() ? `: ${r.notes.trim().slice(0, 300)}` : ""}`)
+    .map((r) => {
+      const kind = r.kind ? `${r.kind[0]!.toUpperCase()}${r.kind.slice(1)}` : r.kind;
+      let text = r.notes?.trim() ?? "";
+      if (text) {
+        if (r.reviewer) text = text.replace(/^Review from [^\n]+: changes requested\.\s*/, "").trim();
+        if (text.endsWith(REVIEW_REQUEST_CLOSING)) text = text.slice(0, -REVIEW_REQUEST_CLOSING.length).trim();
+        if (text.length > 300) text = `${text.slice(0, 300)} … (cut here; the full review is on the ticket)`;
+      }
+      return `- ${kind} review${r.reviewer ? ` by ${r.reviewer}` : ""}${text ? `: ${text}` : ""}`;
+    })
     .join("\n");
 }

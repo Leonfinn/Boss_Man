@@ -49,7 +49,7 @@ export const DECLINED_WHY = {
   no_runner: "no runner or project was found to try the merge with main",
   held_again: "it was held again behind another ticket while this release was still working, so the newer hold stands",
   move_lost: "the move to review was refused or lost (the ticket changed meanwhile)",
-  open_change_requests: "a reviewer's request for changes on this head is unanswered, so the reviews must not reopen over it",
+  open_change_requests: "a reviewer asked for changes and they have not been answered yet",
   error: "an error stopped the return",
 } as const;
 export type DeclinedWhy = keyof typeof DECLINED_WHY;
@@ -289,7 +289,7 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
       return declined(
         "open_change_requests",
         { head, requestIds, notes: openChangeRequestsNote(openChanges) },
-        `A reviewer asked for changes on head ${head.slice(0, 8)} and the request is unanswered.`,
+        `The code is still at commit ${head.slice(0, 8)}, the one the reviewer read. Next, the author changes the code or says why no change is needed.`,
       );
     }
     const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);

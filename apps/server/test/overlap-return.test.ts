@@ -142,8 +142,9 @@ describe("BOS-4580: a hold release does not reopen reviews over an unanswered re
     expect(await lineEvents(b.id)).toEqual([]);
     const rows = await declined(b.id);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.summary).toContain("request for changes");
-    expect(rows[0]!.summary).toContain(HEAD.slice(0, 8));
+    expect(rows[0]!.summary).toBe(
+      `Not put back in review by itself: a reviewer asked for changes and they have not been answered yet. The code is still at commit ${HEAD.slice(0, 8)}, the one the reviewer read. Next, the author changes the code or says why no change is needed.`,
+    );
     const detail = rows[0]!.detail as { why?: string; head?: string; requestIds?: string[]; notes?: string };
     expect(detail).toMatchObject({ why: "open_change_requests", head: HEAD });
     expect(detail.requestIds).toHaveLength(1);

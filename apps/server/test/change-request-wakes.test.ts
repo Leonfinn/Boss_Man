@@ -10,8 +10,9 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, reviewRequests, runs, runners, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { CHANGES_ANSWERED_IN_WORDS_KIND } from "../src/services/review-change-requests.js";
+import { CHANGES_ANSWERED_IN_WORDS_KIND, openChangeRequestsNote } from "../src/services/review-change-requests.js";
 import { OVERLAP_DECLINED_KIND } from "../src/services/overlap-return.js";
+import { unblockedNote } from "../src/services/decisions.js";
 
 const HEAD = "a".repeat(40);
 const NEW_HEAD = "b".repeat(40);
@@ -143,11 +144,13 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     const woke = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
     expect(woke).toHaveLength(1);
     expect(woke[0]!.reason).toBe("unblocked");
-    expect(woke[0]!.note ?? "").toContain("Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:");
+    expect(woke[0]!.note ?? "").toContain("Before anything else, deal with the changes asked for in review. They have not been answered yet:");
     expect(woke[0]!.note ?? "").toContain("Escape the filter.");
     const declined = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
     expect(declined.map((r) => (r.detail as { why: string }).why)).toEqual(["open_change_requests"]);
-    expect(declined[0]!.summary).toContain("A reviewer asked for changes on head");
+    expect(declined[0]!.summary).toBe(
+      `Not put back in review by itself: a reviewer asked for changes and they have not been answered yet. The code is still at commit ${HEAD.slice(0, 8)}, the one the reviewer read. Next, the author changes the code or says why no change is needed.`,
+    );
     expect((declined[0]!.detail as { notes?: string }).notes).toContain("Escape the filter.");
     // A second pass does no runner work and sends no second wake.
     const sentBefore = c.sent.length;
@@ -166,7 +169,7 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     expect((await c.row(t.id)).systemState).toBe("ready");
     const [wake] = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
     const note = wake?.note ?? "";
-    expect(note).not.toContain("Before anything else, a reviewer asked for changes");
+    expect(note).not.toContain("Before anything else");
     expect(note).not.toContain("Escape the filter.");
   });
 
@@ -184,6 +187,7 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     await c.review.submit(t.id, { verdict: "changes_requested", summary: "Escape the filter.", reviewer: "Sam", reviewerAgentId: c.senior.id });
     const dropped = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
     expect(dropped.map((w) => w.status)).toEqual(["dropped"]);
+    expect(dropped[0]!.statusReason).toBe("a reviewer asked for changes, so this older message is out of date; the author's review message lists the changes");
     now = new Date(T0 + 164 * MIN);
     await c.scheduler.tick();
     const starts = c.sent.filter((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start");
@@ -210,7 +214,7 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     expect(after.systemState).toBe("ready");
     const woke = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
     expect(woke).toHaveLength(1);
-    expect(woke[0]!.note ?? "").toContain("Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:");
+    expect(woke[0]!.note ?? "").toContain("Before anything else, deal with the changes asked for in review. They have not been answered yet:");
     expect(woke[0]!.note ?? "").toContain("Escape the filter.");
     const declined = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
     expect(declined.map((r) => (r.detail as { why: string }).why)).toEqual(["open_change_requests"]);
@@ -225,8 +229,10 @@ describe("BOS-4580: hold releases leave an unanswered request for changes in cha
     expect((await c.row(t.id)).systemState).toBe("ready");
     const [wake] = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
     const note = wake?.note ?? "";
-    expect(note.startsWith("Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:")).toBe(true);
-    expect(note).toContain("Escape the filter.");
+    expect(note.startsWith("Before anything else, deal with the changes asked for in review. They have not been answered yet:")).toBe(true);
+    expect(note).toContain("- Code review by Sam: Escape the filter.");
+    expect(note).not.toContain("Review from Sam");
+    expect(note).not.toContain("Address each comment");
     expect(note).toContain("noCodeChangeReason");
   });
 });
@@ -238,9 +244,9 @@ describe("BOS-4580: moving to review on the same head the changes were requested
     const mcp = await c.mcp(c.worker.id);
     const refused = textOf(await mcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Fixed the filter." } }));
     expect(refused).toContain("Not moved to review");
-    expect(refused).toContain(`the branch head (${HEAD.slice(0, 8)})`);
-    expect(refused).toContain("Escape the filter.");
-    expect(refused).toContain("Sam");
+    expect(refused).toContain(`the code has not changed since a review asked for changes (it is still at commit ${HEAD.slice(0, 8)}). Still to answer:`);
+    expect(refused).toContain("- Code review by Sam: Escape the filter.");
+    expect(refused).not.toContain("Address each comment");
     expect(refused).toContain("noCodeChangeReason");
     expect((await c.row(t.id)).systemState).toBe("in_progress");
     expect(new Set((await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).map((r) => r.round))).toEqual(new Set([1]));
@@ -254,6 +260,7 @@ describe("BOS-4580: moving to review on the same head the changes were requested
     expect(new Set((await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).map((r) => r.round))).toEqual(new Set([1, 2]));
     const answered = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, CHANGES_ANSWERED_IN_WORDS_KIND)));
     expect(answered).toHaveLength(1);
+    expect(answered[0]!.summary).toBe(`Review answered without a code change (still at commit ${HEAD.slice(0, 8)}): ${reason}`);
     expect(answered[0]!.detail).toMatchObject({ head: HEAD, reason });
     const [reviewerWake] = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.senior.id), eq(wakes.reason, "review requested"))).orderBy(desc(wakes.createdAt)).limit(1);
     expect(reviewerWake!.note).toContain(t.id);
@@ -270,5 +277,43 @@ describe("BOS-4580: moving to review on the same head the changes were requested
     expect((await c.row(t.id)).systemState).toBe("review");
     expect(new Set((await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).map((r) => r.round))).toEqual(new Set([1, 2]));
     expect(await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, CHANGES_ANSWERED_IN_WORDS_KIND)))).toEqual([]);
+  });
+});
+
+describe("BOS-4580: final wording", () => {
+  it("builds request lines with a capitalised kind, the review's fixed sentences removed, and long notes cut", () => {
+    const long = "x".repeat(301);
+    const closing = "Address each comment, then move the ticket back to review with set_ticket_state.";
+    expect(
+      openChangeRequestsNote([
+        { id: "1", kind: "code", reviewer: "Sam", reviewerAgentId: null, head: HEAD, notes: `Review from Sam: changes requested.\n\nEscape the filter.\n\n${closing}` },
+        { id: "2", kind: "infra", reviewer: "Dougal", reviewerAgentId: null, head: HEAD, notes: `Review from Dougal, infra review: changes requested.\n\nCheck the port.\n\n${closing}` },
+        { id: "3", kind: "security", reviewer: null, reviewerAgentId: null, head: HEAD, notes: "No login leaked." },
+        { id: "4", kind: "adversarial", reviewer: "Rex", reviewerAgentId: null, head: HEAD, notes: `Review from Rex: changes requested.\n\n${closing}` },
+        { id: "5", kind: "code", reviewer: "Sam", reviewerAgentId: null, head: HEAD, notes: `Review from Sam: changes requested.\n\n${long}\n\n${closing}` },
+      ]),
+    ).toBe(
+      [
+        "- Code review by Sam: Escape the filter.",
+        "- Infra review by Dougal: Check the port.",
+        "- Security review: No login leaked.",
+        "- Adversarial review by Rex",
+        `- Code review by Sam: ${"x".repeat(300)} … (cut here; the full review is on the ticket)`,
+      ].join("\n"),
+    );
+  });
+
+  it("uses the no-code and unreadable-branch wake versions", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    const unread = await unblockedNote(c.db, t.id, undefined, null);
+    expect(unread).toBe(
+      `Before anything else, check the changes asked for in the last review (on commit ${HEAD.slice(0, 8)}). Boss Man could not read your branch, so it does not know whether you have already made them:\n- Code review by Sam: Escape the filter.\nIf you have committed them, carry on. If not, change the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.`,
+    );
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    const noCode = await unblockedNote(c.db, t.id, undefined, null);
+    expect(noCode).toBe(
+      "Before anything else, check the changes asked for in the last review:\n- Code review by Sam: Escape the filter.\nMake them, then move the ticket to review again. If nothing needs changing, say why in the summary.",
+    );
   });
 });
