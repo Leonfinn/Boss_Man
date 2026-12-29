@@ -176,6 +176,7 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
             }),
           ),
         ).toBe(true);
+        await page.getByText("Give it to Maeve now. They start within a minute or so, if they are free.", { exact: true }).waitFor({ timeout: 15_000 });
         const text = await page.locator("body").innerText();
         expect(text).toContain("This adds a task to the Board, in your project Client reports.");
         expect(text).toContain("Give it to Maeve now. They start within a minute or so, if they are free.");
@@ -355,6 +356,7 @@ describe.skipIf(!can)("setup first-task step states, in a browser (BOS-5073)", (
     for (const v of variants) {
       const { page } = await openSetup(390, 844, { startBlock: v.startBlock, pendingStartBlock: v.pending });
       try {
+        await page.getByText(v.text, { exact: true }).waitFor({ timeout: 15_000 });
         expect(await page.locator("body").innerText()).toContain(v.text);
         await expectLayout(page);
         await page.locator("input[type='checkbox']").check();

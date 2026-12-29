@@ -70,8 +70,8 @@ describe("setup wizard first task step (BOS-5073)", () => {
     expect(await screen.findByText("Studio 42")).toBeTruthy();
     expect(screen.getByText(/adds a task to the Board, in your project/)).toBeTruthy();
     expect(screen.getByText(/You can skip this and add tasks later from the Board/)).toBeTruthy();
-    expect(screen.getByText("If you leave this unticked, the task waits on the Board until you give it to someone.")).toBeTruthy();
-    expect(screen.getByText("Give it to Priya now. They start within a minute or so, if they are free.")).toBeTruthy();
+    expect(await screen.findByText("If you leave this unticked, the task waits on the Board until you give it to someone.")).toBeTruthy();
+    expect(await screen.findByText("Give it to Priya now. They start within a minute or so, if they are free.")).toBeTruthy();
     expect(screen.queryByText(/A old project/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Add this task" })).toBeNull();
     expect(primaryButtons()).toEqual(["Skip for now"]);
