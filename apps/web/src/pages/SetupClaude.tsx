@@ -563,7 +563,7 @@ export function ClaudeStep({ company, onChanged, onSaved, checklist }: { company
               </div>
             ) : credentialItem?.done === true ? (
               <p role="status" style={{ margin: 0 }}>
-                <span className="tag green">Connected</span> {ceoLine}
+                <span className="tag green">Connected</span> Your Claude token is saved. {ceoLine}
               </p>
             ) : (
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>

@@ -1125,6 +1125,26 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
     expect(line.textContent).toBe('Connected Claude answered, so your token works. Your CEO still runs on App Co OpenAI. To change this, choose another account on the "What pays for the CEO" step.');
   });
 
+  it("a saved Claude plan token with no test on record says the token is saved before naming the CEO's account (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f2" } as Company["agents"][number]] };
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/funding-sources": [{ id: "f2", name: "App Co OpenAI", kind: "api_payg", provider: "openai", secretId: null }],
+      "/api/companies/c1/setup-checklist": () => items({ credential: { done: true } }),
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Your Claude token is saved/)).closest("p")!;
+    expect(line.textContent).toBe('Connected Your Claude token is saved. Your CEO still runs on App Co OpenAI. To change this, choose another account on the "What pays for the CEO" step.');
+    cleanup();
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () => items({ credential: { done: true } }),
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const none = (await screen.findByText(/Your Claude token is saved/)).closest("p")!;
+    expect(none.textContent).toBe('Connected Your Claude token is saved. Your CEO isn\'t using it yet, so the CEO can\'t start. Choose it on the "What pays for the CEO" step.');
+  });
+
   it("a Claude setup-token test that couldn't run is not tested yet, with the wizard reason and Test again", async () => {
     let reply: { ok: boolean; status: string; reason?: string; message: string } = {
       ok: false,
