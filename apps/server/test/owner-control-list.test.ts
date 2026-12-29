@@ -93,6 +93,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
   "components/DashboardPanels.tsx": "Any screen",
+  // BOS-5074: the one button for a start hold (fix link, or Resume for a paused company), shown on any screen.
+  "components/StartHoldAction.tsx": "Any screen",
   // Opened from a picture in any Markdown text.
   "components/Lightbox.tsx": "Any screen",
   "components/LoadError.tsx": "Any screen",

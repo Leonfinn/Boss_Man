@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
@@ -210,6 +210,34 @@ describe("ticket conversation (R65)", () => {
     expect((await c.req("POST", `/api/tickets/${t.id}/messages`, { text: "Hi", agentId: randomUUID() })).statusCode).toBe(404);
     const items = (await c.req("GET", `/api/tickets/${t.id}/messages`)).json().items as Array<{ agent: string | null }>;
     expect(items.map((m) => m.agent)).toEqual(["CEO", "Engineer"]);
+  });
+
+  it("queues a normal wake for a busy assignee's owner message so the task starts once they are free (BOS-5074)", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "First task", assigneeAgentId: c.ceo.id })).json() as { id: string };
+    const other = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Other work", assigneeAgentId: c.ceo.id })).json() as { id: string };
+    // Start clean: no waiting wake on the first task (its answer is "nothing is set to start it").
+    await c.db.delete(wakes);
+    const busyId = randomUUID();
+    await c.db.insert(runsTable).values({ id: busyId, companyId: c.company.id, agentId: c.ceo.id, ticketId: other.id, origin: "decision", startedAt: new Date() });
+    const sent = await c.req("POST", `/api/tickets/${t.id}/messages`, { text: "Please start this task" });
+    expect(sent.json()).toMatchObject({ delivery: "queued", agentId: c.ceo.id });
+    const queued = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    // The CEO's short reply lane gets a wake, and the normal message wake is queued as well.
+    expect(queued.map((w) => w.reason).sort()).toEqual(["ceo reply", "message"]);
+    // While the CEO is busy on the other task, the ticket stays in Backlog.
+    await c.scheduler.tick();
+    const state = async () => (await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, t.id)))[0]!.state;
+    expect(await state()).toBe("backlog");
+    // Finish the busy run; the reply run may answer first, then the queued message wake starts the task.
+    await c.db.update(runsTable).set({ endedAt: new Date() }).where(eq(runsTable.id, busyId));
+    for (let i = 0; i < 4 && (await state()) !== "in_progress"; i++) {
+      await c.scheduler.tick();
+      if ((await state()) === "in_progress") break;
+      const replies = await c.db.select().from(runsTable).where(and(eq(runsTable.companyId, c.company.id), eq(runsTable.purpose, "reply"), isNull(runsTable.endedAt)));
+      for (const r of replies) await c.db.update(runsTable).set({ endedAt: new Date() }).where(eq(runsTable.id, r.id));
+    }
+    expect(await state()).toBe("in_progress");
   });
 
   it("lets an agent reply on its company's tickets with ticket_reply", async () => {
