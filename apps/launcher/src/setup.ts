@@ -1,6 +1,6 @@
 // `docker compose run --rm setup` (BOS-974): makes the secrets a pull-only install needs, inside a volume, with nothing on the host.
 // Safe to run twice: a file that exists is never touched, because a new master key would make every stored secret unreadable.
-import { accessSync, chownSync, closeSync, constants,existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { socketModeProblem } from "./startup.js";
