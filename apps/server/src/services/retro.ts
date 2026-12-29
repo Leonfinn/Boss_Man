@@ -437,7 +437,7 @@ export function retroService(
       const asked = await db
         .select({ ticketId: sql<string>`${decisions.context}->>'ticketId'` })
         .from(decisions)
-        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), gte(decisions.answeredAt, since), lte(decisions.answeredAt, until), sql`${decisions.answer} is distinct from ${decisions.recommendedOption}`, inArray(sql`${decisions.context}->>'ticketId'`, ids)));
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), ne(decisions.recommendedOption, ""), gte(decisions.answeredAt, since), lte(decisions.answeredAt, until), sql`${decisions.answer} is distinct from ${decisions.recommendedOption}`, inArray(sql`${decisions.context}->>'ticketId'`, ids)));
       const cost = new Map(spent.map((s) => [s.ticketId, Number(s.micros)]));
       const scored = cands.flatMap((c) => {
         const mine = reviews.filter((r) => r.ticketId === c.id);

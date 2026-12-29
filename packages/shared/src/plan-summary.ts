@@ -245,6 +245,13 @@ export function outcomeReportWarning(outcome: string | null | undefined): string
   return `Check the Outcome line before approving: ${reasons.join(" and ")}. Does this remove the problem, or only report it?`;
 }
 
+/** The one-line Why for a plan card, from the same checks both plan-raise paths run (BOS-3855). */
+export function planRecommendedWhy(opts: { missingWalkthrough?: boolean; outcomeWarning?: string | null }): string {
+  if (opts.missingWalkthrough) return "the plan doesn't say how this works in real use (day 1, after updates, a week on)";
+  if (opts.outcomeWarning) return "the plan covers what Boss Man checks for, but read the warning above first. It has not judged the plan itself.";
+  return "Boss Man's plan checks found nothing missing. It has not judged the plan itself.";
+}
+
 /**
  * What both plan-raise paths use: the summary to put on the card, or the refusal the agent reads. `again` says how
  * to present the plan once more ("call submit_plan again", "present the plan again with ExitPlanMode"). `missing`

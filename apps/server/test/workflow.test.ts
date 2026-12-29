@@ -113,6 +113,8 @@ describe("scorecard", () => {
     await c.db.insert(decisions).values([
       { companyId: c.company.id, kind: "question", question: "A?", recommendedOption: "Yes", raisedByAgentId: dee.id, status: "answered", answer: "Yes", answeredAt: ago(D) },
       { companyId: c.company.id, kind: "question", question: "B?", recommendedOption: "Yes", raisedByAgentId: dee.id, status: "answered", answer: "No", answeredAt: ago(D) },
+      // BOS-3855: a card with no recommendation is not counted as the owner going against one.
+      { companyId: c.company.id, kind: "question", question: "C?", recommendedOption: "", raisedByAgentId: dee.id, status: "answered", answer: "Done", answeredAt: ago(D) },
     ]);
     // An assignment picked up half an hour later.
     await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t2.id, kind: "assigned", summary: "Assigned to Dee", at: ago(6 * D) });

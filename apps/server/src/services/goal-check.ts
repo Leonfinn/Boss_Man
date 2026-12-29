@@ -2,6 +2,7 @@
 // result is looked at again after a delay. The owner is asked once to Keep, Change or Drop it,
 // and the answer stays on the feature. Features with no linked key result are left alone.
 import { and, eq, inArray, isNotNull, isNull, lte, or } from "drizzle-orm";
+import { shortWhyTitle } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, features, keyResults, milestones, tickets } from "../db/schema.js";
 
@@ -59,7 +60,7 @@ export async function raiseDueGoalChecks(db: Db, at: Date) {
           question: `Did "${f.title}" move the goal? It was released ${Math.max(0, Math.round((at.getTime() - (f.releasedAt ?? f.goalCheckDueAt!).getTime()) / DAY))} days ago.\n${lines.join("\n")}\nKeep it as it is, change it, or drop it?`,
           options: GOAL_OPTIONS,
           recommendedOption: GOAL_KEEP,
-          recommendedWhy: `the safe choice. "${f.title}" and its goal stay as they are`,
+          recommendedWhy: `the safe choice. "${shortWhyTitle(f.title)}" and its goal stay as they are`,
           tier: "owner",
           dedupeKey: `goal-check:${f.id}`,
           context: { type: "goal_check", featureId: f.id },

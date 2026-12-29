@@ -199,6 +199,21 @@ describe("spend caps (R53)", () => {
     expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
   });
 
+  it("keeps the end of the ticket-cap Why line with a long ticket title (BOS-3855)", async () => {
+    const c = (ctx = await setup());
+    await c.db.update(tickets).set({ title: "A very long ticket title that keeps going ".repeat(4).trim().slice(0, 150) }).where(eq(tickets.id, c.ticket.id));
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { ticketCostCapUsd: 1 });
+    const fs = (await c.req("POST", "/api/funding-sources", { name: "API", kind: "api_payg", provider: "anthropic" })).json();
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: c.ticket.id, endedAt: new Date() });
+    await c.db.insert(costEvents).values({ fundingSourceId: fs.id, companyId: c.company.id, runId, costMicros: 2_000_000 });
+    await c.scheduler.wake({ agentId: c.worker.id, ticketId: c.ticket.id, reason: "assigned" });
+    await c.scheduler.tick();
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "budget"));
+    expect(d!.recommendedWhy!.length).toBeLessThanOrEqual(160);
+    expect(d!.recommendedWhy).toMatch(/other work carries on$/);
+  });
+
   it("asks about the ticket cap again a day after the card was answered, if the ticket is still at it (BOS-4788)", async () => {
     let clock = new Date("2026-10-20T10:00:00Z");
     const c = (ctx = await setup({}, () => clock));

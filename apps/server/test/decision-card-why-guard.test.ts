@@ -1,6 +1,7 @@
 // BOS-3855 (ticket F of six from BOS-3847, section 4): the guard over every card-raising place in the server.
-// It scans every object literal in src/ that carries options beside a recommended answer (recommendedOption or
-// recommended), and fails when:
+// It parses every TypeScript file and checks every object literal that carries options beside a recommended answer
+// (recommendedOption or recommended), however it is held (a call argument, an array element, a variable or a .map
+// return), with named exceptions for read-outs and schemas. It fails when:
 //   - a card with two or more buttons has no Why line (recommendedWhy), so adding a new card kind without one fails;
 //   - a recommended answer that can be read statically is not one of the buttons (recursively all branches of ?:);
 //   - a Why line is the bare words "the safe choice" without saying what stays unchanged.
@@ -8,6 +9,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { parseAst } from "vitest/node";
 
 const SRC = new URL("../src", import.meta.url).pathname;
 
@@ -58,27 +60,6 @@ function skipTemplateExpr(src: string, i: number): number {
   return j;
 }
 
-/** Every brace-delimited range in the file (comments and strings skipped). */
-function objectRanges(src: string): Array<{ start: number; end: number; body: string }> {
-  const stack: number[] = [];
-  const out: Array<{ start: number; end: number; body: string }> = [];
-  let i = 0;
-  while (i < src.length) {
-    const c = src[i]!;
-    if (c === '"' || c === "'" || c === "`" || (c === "/" && (src[i + 1] === "/" || src[i + 1] === "*"))) {
-      i = skip(src, i);
-      continue;
-    }
-    if (c === "{") stack.push(i);
-    else if (c === "}" && stack.length) {
-      const start = stack.pop()!;
-      out.push({ start, end: i + 1, body: src.slice(start + 1, i) });
-    }
-    i++;
-  }
-  return out;
-}
-
 /** Splits text at top-level commas, skipping strings/templates/comments and nested brackets. */
 function splitTop(text: string): string[] {
   const out: string[] = [];
@@ -101,81 +82,6 @@ function splitTop(text: string): string[] {
   }
   out.push(text.slice(start));
   return out.map((s) => s.trim()).filter(Boolean);
-}
-
-/** The top-level `key: value` properties of an object literal body. Shorthand `key` has value `key`. */
-function props(body: string): Map<string, string> {
-  const m = new Map<string, string>();
-  for (const raw of splitTop(body)) {
-    // A comment before a property belongs to the part splitTop cut at the previous comma; strip it.
-    const part = raw.replace(/^(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/g, "");
-    if (part.startsWith("...")) continue;
-    const keyMatch = /^([A-Za-z_$][\w$]*)\s*:/.exec(part);
-    if (keyMatch) {
-      m.set(keyMatch[1]!, part.slice(keyMatch[0].length).trim());
-      continue;
-    }
-    if (/^[A-Za-z_$][\w$]*$/.test(part)) m.set(part, part);
-  }
-  return m;
-}
-
-/**
- * The call that owns the object literal starting at `at`: the identifier before the enclosing `(` (JUST the last
- * dotted name, e.g. "alerts.raise", "decisions.raise", "values", "alert"). Empty when the object is not directly a call
- * argument (an array element, a variable, a return value).
- */
-function callOf(code: string, at: number): string {
-  let i = at - 1;
-  const skipWs = () => {
-    while (i >= 0 && /\s/.test(code[i]!)) i--;
-  };
-  const skipArg = () => {
-    let depth = 0;
-    for (; i >= 0; i--) {
-      const c = code[i]!;
-      if (c === ")" || c === "]" || c === "}") depth++;
-      else if (c === "(" || c === "[" || c === "{") {
-        if (depth === 0) return;
-        depth--;
-      } else if (c === "," && depth === 0) {
-        i--;
-        return;
-      }
-    }
-  };
-  skipWs();
-  // The object may be a later argument (e.g. `stale.set(key, { ... })`).
-  if (code[i] === ",") {
-    i--;
-    skipArg();
-    skipWs();
-  }
-  if (code[i] !== "(") return "";
-  i--;
-  skipWs();
-  const end = i + 1;
-  while (i >= 0 && /[A-Za-z0-9_$.]/.test(code[i]!)) i--;
-  const name = code.slice(i + 1, end).replace(/^\.+/, "");
-  return name;
-}
-
-/** Whether a call raises one of Boss Man's own alerts (its input's `why` is the ladder reason, not the Why line). */
-function isAlertCall(callee: string): boolean {
-  return /(?:^|\.)alerts\.raise$/.test(callee) || /\.alert$/.test(callee) || callee === "alert";
-}
-
-/** Whether a call raises or saves a card (and so is subject to the Why-line guard). */
-function isCardCall(callee: string): boolean {
-  return (
-    callee === "values" ||
-    callee === "set" ||
-    /(?:^|\.)raise$/.test(callee) ||
-    /(?:^|\.)raiseDecision$/.test(callee) ||
-    /(?:^|\.)raiseSkill$/.test(callee) ||
-    /\.alert$/.test(callee) ||
-    callee === "alert"
-  );
 }
 
 /** Finds the `?` and matching `:` of a ternary at top level, ignoring strings and nested brackets. */
@@ -212,7 +118,6 @@ for (const f of files(SRC)) {
     const at = m.index! + m[0].length;
     const c = code[at];
     if (c === "[" || c === "{") {
-      const end = code.indexOf(c === "[" ? "]" : "}", at);
       // Arrays/objects are short in this codebase; take the balanced range.
       let depth = 0;
       let j = at;
@@ -230,7 +135,6 @@ for (const f of files(SRC)) {
     } else if (c === '"' || c === "'" || c === "`") {
       const end = skip(code, at);
       consts.set(m[1]!, code.slice(at, end));
-      void end;
     }
   }
 }
@@ -299,8 +203,7 @@ function optionValues(expr: string, seen = new Set<string>()): Set<string> | nul
     }
     return out;
   }
-  const single = stringValues(e, seen);
-  return single;
+  return stringValues(e, seen);
 }
 
 /** A statically single-button options expression: `[X]` with one plain element, or a constant holding one. */
@@ -321,68 +224,119 @@ function isSingleOption(expr: string | undefined, seen = new Set<string>()): boo
   return true;
 }
 
+type Node = { type: string; start: number; end: number; [key: string]: any };
+
+/** Every object literal in the file with the chain of its parent nodes (nearest first). */
+function objectNodes(code: string): Array<{ node: Node; up: Node[] }> {
+  const out: Array<{ node: Node; up: Node[] }> = [];
+  const visit = (n: Node, up: Node[]) => {
+    if (n.type === "ObjectExpression") out.push({ node: n, up });
+    const next = [n, ...up];
+    for (const v of Object.values(n)) {
+      if (Array.isArray(v)) {
+        for (const x of v) if (x && typeof x === "object" && typeof (x as Node).type === "string") visit(x as Node, next);
+      } else if (v && typeof v === "object" && typeof (v as Node).type === "string") visit(v as Node, next);
+    }
+  };
+  visit(parseAst(code, { lang: "ts" }) as unknown as Node, []);
+  return out;
+}
+
+const keyOf = (p: Node): string | undefined => (p.computed ? undefined : (p.key?.name ?? p.key?.value));
+
+/** The top-level property values of an object literal, as source text, by key. */
+function propTexts(obj: Node, code: string): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const p of obj.properties as Node[]) {
+    if (p.type !== "Property") continue;
+    const k = keyOf(p);
+    if (k) m.set(k, code.slice(p.value.start, p.value.end).trim());
+  }
+  return m;
+}
+
+/** Whether an object literal, or an object spread into it, carries this property. */
+function hasKeyDeep(n: Node, key: string): boolean {
+  if (n.type === "ObjectExpression" && (n.properties as Node[]).some((p) => p.type === "Property" && keyOf(p) === key)) return true;
+  for (const v of Object.values(n)) {
+    if (Array.isArray(v)) {
+      if (v.some((x) => x && typeof x === "object" && typeof (x as Node).type === "string" && hasKeyDeep(x as Node, key))) return true;
+    } else if (v && typeof v === "object" && typeof (v as Node).type === "string" && hasKeyDeep(v as Node, key)) return true;
+  }
+  return false;
+}
+
+/** The nearest call around an object literal, as source text (without comments), or "". */
+function enclosingCallee(up: Node[], code: string): string {
+  for (const n of up) if (n.type === "CallExpression") return code.slice(n.callee.start, n.callee.end).replace(/\s+/g, " ").trim();
+  return "";
+}
+
+/** Whether a call raises one of Boss Man's own alerts (its input's `why` is the ladder reason, not the Why line). */
+function isAlertCall(callee: string): boolean {
+  return callee === "alert" || /(?:^|\.)alerts\.raise$/.test(callee) || /\.alert$/.test(callee);
+}
+
+/** Whether a call writes a card straight into the decisions table; there the column is recommendedWhy, never why. */
+function isDbWriteCall(callee: string): boolean {
+  return /\.values$/.test(callee) || (/\.set$/.test(callee) && /(?:^|\.)update\s*\(/.test(callee));
+}
+
+/** Named objects that carry options beside a recommendation but are read-outs, schemas or table columns, never a card. */
+const READ_OUTS: Array<{ file: string; name: string; match: (p: Map<string, string>) => boolean }> = [
+  { file: "db/schema.ts", name: "the decisions table columns", match: (p) => !!p.get("recommendedOption")?.includes("text(") },
+  { file: "mcp-decisions.ts", name: "the decisions tool input schema", match: (p) => !!p.get("options")?.startsWith("z.") },
+  { file: "mcp-watchdog.ts", name: "the watchdog tool input schema", match: (p) => !!p.get("options")?.startsWith("z.") },
+  { file: "mcp.ts", name: "the raise_decision input schema", match: (p) => !!p.get("options")?.startsWith("z.") },
+  { file: "services/decisions.ts", name: "the decisions tool card read-out", match: (p) => p.has("answeredAt") && p.has("status") && !!p.get("recommended")?.includes("d.recommendedOption") },
+  { file: "services/decisions.ts", name: "the duplicate-card select shape", match: (p) => p.get("options") === "decisions.options" && p.get("recommendedOption") === "decisions.recommendedOption" },
+  { file: "mcp-pa.ts", name: "the PA decisions list read-out", match: (p) => p.has("waitingOn") },
+];
+
 type Problem = { file: string; at: number; kind: "no-why" | "not-an-option" | "bare-safe" | "long-why"; text: string };
 
 function scan(file: string, code: string): { cards: number; problems: Problem[] } {
   const problems: Problem[] = [];
   let cards = 0;
-  for (const obj of objectRanges(code)) {
-    const callee = callOf(code, obj.start);
-    if (!isCardCall(callee)) continue;
-    const p = props(obj.body);
-    // BOS-3528 (in review) changes the stalled-run card, so its own Why line comes from that ticket; leave it out here.
-    if (isAlertCall(callee) && /\b(?:cardKind|kind):\s*"stalled_run"/.test(obj.body)) continue;
+  for (const { node, up } of objectNodes(code)) {
+    const p = propTexts(node, code);
     const recKey = p.has("recommendedOption") ? "recommendedOption" : p.has("recommended") ? "recommended" : null;
-    if (!recKey) continue;
-    const recExpr = p.get(recKey)!;
-    const optsExpr = p.get("options");
-    const alertCall = isAlertCall(callee);
-    // Alert inputs keep `why` for the ladder reason; a DB write/update has only `recommendedWhy`; a decisions.raise
-    // input (and watchdog's wrapper of it) names the reason `why`.
-    const allowWhyKey = !alertCall && callee !== "values" && callee !== "set";
-    const hasWhy =
-      p.has("recommendedWhy") ||
-      /\brecommendedWhy\b/.test(obj.body) ||
-      (allowWhyKey && (p.has("why") || /\bwhy\s*:/.test(obj.body)));
-    if (optsExpr === undefined) {
-      // A spread object such as `{ ...ask, recommended, recommendedWhy }`: the options live in `ask`.
-      if (!hasWhy) {
-        const around = code.slice(Math.max(0, obj.start - 1200), obj.start);
-        const lastOpts = /options\s*:\s*(\[[^\]]*\][^,\n]*)/g;
-        let m: RegExpExecArray | null;
-        let found: string | undefined;
-        while ((m = lastOpts.exec(around))) found = m[1];
-        if (!found || !isSingleOption(found)) {
-          cards++;
-          problems.push({ file, at: obj.start, kind: "no-why", text: obj.body.slice(0, 180) });
-        }
-      }
-      cards++;
-      continue;
-    }
+    if (!recKey || !p.has("options")) continue;
+    const callee = enclosingCallee(up, code);
+    // Arguments to the Why-line helpers and the host-check audit record are read-outs, not cards.
+    if (/(?:^|\.)recommendedWhyLine$/.test(callee) || /(?:^|\.)recommendedMissingFromOptions$/.test(callee) || /(?:^|\.)recordOwnerHostChecks$/.test(callee)) continue;
+    if (READ_OUTS.some((r) => file.endsWith(r.file) && r.match(p))) continue;
+    // BOS-3528 (in review) changes the stalled-run card, so its own Why line comes from that ticket; leave it out here.
+    const body = code.slice(node.start, node.end);
+    if (/\b(?:cardKind|kind):\s*"stalled_run"/.test(body)) continue;
     cards++;
+    const optsExpr = p.get("options")!;
+    const recExpr = p.get(recKey)!;
+    const alertCall = isAlertCall(callee);
+    const dbWrite = isDbWriteCall(callee);
+    const allowWhyKey = !alertCall && !dbWrite;
+    const hasWhy = hasKeyDeep(node, "recommendedWhy") || (allowWhyKey && hasKeyDeep(node, "why"));
     const single = isSingleOption(optsExpr);
     const opts = optionValues(optsExpr);
     // A recommended answer that is deliberately empty (NO_RECOMMENDATION) means no tag, so no Why is needed.
     const recVals = stringValues(recExpr);
     const warnsOnlyEmpty = recVals && [...recVals].every((x) => x === "");
     if (!single && !warnsOnlyEmpty && !hasWhy) {
-      problems.push({ file, at: obj.start, kind: "no-why", text: obj.body.slice(0, 180) });
+      problems.push({ file, at: node.start, kind: "no-why", text: body.slice(0, 180) });
     }
     if (opts && recVals) {
       for (const x of recVals) {
-        if (x && !opts.has(x)) problems.push({ file, at: obj.start, kind: "not-an-option", text: `${x} not in [${[...opts].join(", ")}]` });
+        if (x && !opts.has(x)) problems.push({ file, at: node.start, kind: "not-an-option", text: `${x} not in [${[...opts].join(", ")}]` });
       }
     }
     for (const key of allowWhyKey ? ["recommendedWhy", "why"] : ["recommendedWhy"]) {
       if (!p.has(key)) continue;
-      const whyExpr = p.get(key)!;
-      const values = stringValues(whyExpr);
+      const values = stringValues(p.get(key)!);
       if (!values) continue;
       for (const w of values) {
         const cleaned = w.replace(/\s+/g, " ").trim().toLowerCase();
-        if (cleaned === "the safe choice" || cleaned === "the safe choice.") problems.push({ file, at: obj.start, kind: "bare-safe", text: w });
-        if (key === "recommendedWhy" && w.length > 160) problems.push({ file, at: obj.start, kind: "long-why", text: w });
+        if (cleaned === "the safe choice" || cleaned === "the safe choice.") problems.push({ file, at: node.start, kind: "bare-safe", text: w });
+        if (key === "recommendedWhy" && w.length > 160) problems.push({ file, at: node.start, kind: "long-why", text: w });
       }
     }
   }
@@ -426,6 +380,15 @@ describe("the Why-line guard over every card-raising place (BOS-3855 / BOS-3847 
     expect(alertNoWhy.problems.map((p) => p.kind)).toContain("no-why");
     const decisionsWhy = scan("[decisions.raise]", `decisions.raise({ companyId, agentId, question: "Which?", options: ["Yes", "No"], recommended: "Yes", why: "yes keeps the work as it is" })`);
     expect(decisionsWhy.problems).toEqual([]);
+  });
+
+  it("scans cards held in a .map return, an array or a variable, not only a direct call argument", () => {
+    const mapBuilt = scan("[map]", `db.insert(decisions).values(items.map((f) => ({ companyId, question: "Which?", options: ["Keep", "Drop"], recommendedOption: "Keep" })))`);
+    expect(mapBuilt.problems.map((p) => p.kind)).toContain("no-why");
+    const mapBuiltOk = scan("[map ok]", `db.insert(decisions).values(items.map((f) => ({ companyId, question: "Which?", options: ["Keep", "Drop"], recommendedOption: "Keep", recommendedWhy: "keeping it leaves the work as it is" })))`);
+    expect(mapBuiltOk.problems).toEqual([]);
+    const inVariable = scan("[variable]", `const ask = { options: ["Yes", "No"], recommendedOption: "Yes" }; db.insert(decisions).values(ask);`);
+    expect(inVariable.problems.map((p) => p.kind)).toContain("no-why");
   });
 
   it("never saves a bare 'the safe choice' anywhere in the server source", () => {

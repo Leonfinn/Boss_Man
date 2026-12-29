@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { signedInOwner } from "./helpers/owner-session.js";
-import { decisions, tickets } from "../src/db/schema.js";
+import { decisions, reviewRequests, tickets } from "../src/db/schema.js";
 import { APPROVE_MERGE, APPROVE_WORK } from "../src/services/decisions.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -23,7 +23,7 @@ async function setup() {
   ctx = { close: async () => (await built.app.close(), await close()) };
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
-  const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json();
+  const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
   const noRepo = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Run & Maintain" })).json();
   const withRepo = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json();
@@ -37,7 +37,7 @@ async function setup() {
     await db.update(tickets).set({ systemState: "review", stateChangedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(tickets.id, t.id));
     return t;
   };
-  return { app: built.app, db, req, company, worker, noRepo, withRepo, rowOf, openCard, ticketNoReviewer };
+  return { app: built.app, db, req, company, ceo, worker, noRepo, withRepo, rowOf, openCard, ticketNoReviewer };
 }
 
 describe("the owner's sign-off card in a project with no code repo (BOS-4017)", () => {
@@ -77,6 +77,22 @@ describe("the owner's sign-off card in a project with no code repo (BOS-4017)", 
     expect(card.options).toEqual([APPROVE_MERGE, "Send it back"]);
     expect(card.question).toMatch(/^Merge "/);
     expect(card.question).toContain("land it");
+    // BOS-3855: nobody reviewed this ticket, so the Why line says so (it never claims a reviewer approved it).
+    expect(card.recommendedWhy).toBe("nobody has reviewed it yet, and the work is checked before it merges");
+  });
+
+  it("names a review still waiting for a reviewer, and never claims an approval nobody gave (BOS-3855)", async () => {
+    const c = await setup();
+    const t = await c.ticketNoReviewer(c.withRepo.id);
+    const row = await c.rowOf(t.id);
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "code", reviewerAgentId: c.ceo.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 3_600_000) },
+      { ticketId: t.id, kind: "security", reviewerAgentId: null, round: 1, seq: 1, status: "pending" },
+    ]);
+    const { restoreNoReviewerCard } = await import("../src/services/signoff.js");
+    expect(await restoreNoReviewerCard(c.db, row)).toBeTruthy();
+    const card = await c.openCard(t.id);
+    expect(card.recommendedWhy).toBe("1 review passed (code); the security review is still waiting for a reviewer, and the work is checked before it merges");
   });
 
   it("the ticket page's one press answers the card too: with no repo it finishes the work", async () => {

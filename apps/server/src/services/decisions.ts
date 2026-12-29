@@ -76,6 +76,7 @@ import {
   untrusted,
   PLAN_REAL_USE_MISSING,
   PLAN_OUTCOME_APPROVER_CHECK,
+  planRecommendedWhy,
   planSummaryCheck,
   realUseWalkthrough,
   usabilityGated,
@@ -2205,11 +2206,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${planMissingWalkthrough ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
         options: [APPROVE_PLAN, KEEP_PLANNING],
         recommendedOption: planMissingWalkthrough ? KEEP_PLANNING : APPROVE_PLAN,
-        recommendedWhy: planMissingWalkthrough
-          ? "the plan doesn't say how this works in real use (day 1, after updates, a week on)"
-          : summary.outcomeWarning
-            ? "the plan covers what Boss Man checks for, but read the warning above first. It has not judged the plan itself."
-            : "Boss Man's plan checks found nothing missing. It has not judged the plan itself.",
+        recommendedWhy: planRecommendedWhy({ missingWalkthrough: planMissingWalkthrough, outcomeWarning: summary.outcomeWarning }),
         raisedByAgentId: run?.agentId ?? null,
         tier,
         forAgentId,
@@ -3724,7 +3721,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const signoffFactsOf = new Map<string, SignoffFacts>();
       for (const { d } of open) {
         const c = d.context as DecisionContext;
-        if (c.type === "risk_review" && c.ticketId) signoffFactsOf.set(d.id, await signoffFacts(db, c.ticketId, typeof c.files === "number" ? c.files : null));
+        if (c.type === "risk_review" && c.ticketId) signoffFactsOf.set(d.id, await signoffFacts(db, c.ticketId, typeof c.files === "number" ? c.files : null, c.head ?? null));
       }
       // BOS-2085 (R54): a go-live card shows the high or critical repo alerts open now, read on every view (once per company).
       const openAlertsOf = new Map<string, string>();
@@ -4042,6 +4039,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const refusal = optionVerdictsRefusal(input.options, input.optionVerdicts);
           if (refusal) throw new AnswerError(refusal);
         }
+        const oldWhy = (d.context as { whyView?: string } | null)?.whyView;
+        const reissuedWhy = input.recommendedWhy !== undefined ? cleanRecommendedWhy(input.recommendedWhy) : input.recommended === d.recommendedOption ? d.recommendedWhy : null;
+        if (input.options.length >= 2 && !reissuedWhy) throw new AnswerError(`This card has ${input.options.length} buttons, so give recommendedWhy: one line saying why you recommend "${input.recommended}".`);
+        const [ceoName] = input.recommendedWhy !== undefined && input.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.agentId)).limit(1) : [];
+        const reissuedWhyView = input.recommendedWhy !== undefined ? ceoName?.name : oldWhy;
         const newId = randomUUID();
         const made = await db.transaction(async (tx) => {
           const [claimed] = await tx
@@ -4051,8 +4053,6 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             .returning({ id: decisions.id });
           if (!claimed) return false;
           await revokeApproveTokens(tx as unknown as Db, d.id, now());
-          const oldWhy = (d.context as { whyView?: string } | null)?.whyView;
-          const reissuedWhy = input.recommendedWhy !== undefined ? cleanRecommendedWhy(input.recommendedWhy) : input.recommended === d.recommendedOption ? d.recommendedWhy : null;
           await tx.insert(decisions).values({
             id: newId,
             companyId: d.companyId,
@@ -4064,7 +4064,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             raisedByAgentId: d.raisedByAgentId,
             // The card says the CEO wrote it and points back at the original (advice.replaces).
             // A card that held its ticket's merge still does once reworded (BOS-1078): the hold moves with the link below.
-            context: { type: "question", ...(oldWhy ? { whyView: oldWhy } : {}), ...(linked?.length ? { criterionIndexes: linked, optionVerdicts: input.optionVerdicts as OptionVerdicts } : {}), triedFirst: input.triedFirst.trim(), ...urgentMark, ...(needFlags.attachOptions?.length ? { attachOptions: needFlags.attachOptions } : {}), ...(needFlags.noteOptions?.length ? { noteOptions: needFlags.noteOptions } : {}),...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}), ...(input.opening ? { opening: input.opening } : {}) } : {}), ...(input.lint ? { lint: input.lint } : {}), ...((d.context as { holdsMerge?: boolean } | null)?.holdsMerge ? { holdsMerge: true as const, ...((d.context as { ticketId?: string }).ticketId ? { ticketId: (d.context as { ticketId?: string }).ticketId } : {}) } : {}), advice: { state: "replacement", replaces: d.id, at } satisfies Advice },
+            context: { type: "question", ...(reissuedWhyView ? { whyView: reissuedWhyView } : {}), ...(linked?.length ? { criterionIndexes: linked, optionVerdicts: input.optionVerdicts as OptionVerdicts } : {}), triedFirst: input.triedFirst.trim(), ...urgentMark, ...(needFlags.attachOptions?.length ? { attachOptions: needFlags.attachOptions } : {}), ...(needFlags.noteOptions?.length ? { noteOptions: needFlags.noteOptions } : {}),...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}), ...(input.opening ? { opening: input.opening } : {}) } : {}), ...(input.lint ? { lint: input.lint } : {}), ...((d.context as { holdsMerge?: boolean } | null)?.holdsMerge ? { holdsMerge: true as const, ...((d.context as { ticketId?: string }).ticketId ? { ticketId: (d.context as { ticketId?: string }).ticketId } : {}) } : {}), advice: { state: "replacement", replaces: d.id, at } satisfies Advice },
           });
           await tx.update(ticketDependencies).set({ blockerDecisionId: newId }).where(eq(ticketDependencies.blockerDecisionId, d.id));
           return true;

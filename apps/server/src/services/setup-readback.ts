@@ -5,14 +5,14 @@
 // the fact can't be read at all, the CEO gets a card instead, so it is never dropped quietly.
 //
 // The state lives on the answered card's own `context` (no new table, no in-memory list), so a restart loses nothing.
-import { reopenedSetupQuestion } from "@boss-man/shared";
+import { reopenedSetupQuestion, shortWhyTitle } from "@boss-man/shared";
 import { and, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { safeLoop } from "../background.js";
 import type { Db } from "../db/client.js";
 import { agents, decisions, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { mergeContext } from "./decision-context.js";
-import { HAND_BACK_MINUTES, HAND_BACK_NO_TICKET, HAND_BACK_TICKETED, OWNER_HAND_BACK, TODO_DONE, TODO_PARTLY, type DecisionContext } from "./decisions.js";
+import { HAND_BACK_MINUTES, HAND_BACK_NO_TICKET, HAND_BACK_TICKETED, NO_RECOMMENDATION, OWNER_HAND_BACK, TODO_DONE, TODO_PARTLY, type DecisionContext } from "./decisions.js";
 import { allMergeOrder, liveServerRecord, serverHas } from "./go-live-wait.js";
 import { setupWhyLines } from "./owner-setup-check.js";
 import { READBACK_FACTS, type ReadbackSources } from "./setup-readback-facts.js";
@@ -60,7 +60,7 @@ export function setupReadbackService(db: Db, deps: { sources: ReadbackSources; n
           question: `${said}\n${todo} Then answer this card. If neither happens within ${HAND_BACK_MINUTES / 60} hours it reaches the owner as an alert.`,
           options: [HAND_BACK_TICKETED, HAND_BACK_NO_TICKET],
           recommendedOption: HAND_BACK_TICKETED,
-          recommendedWhy: `the read-back after the owner pressed Done didn't confirm the setup for "${title}"; a follow-up ticket keeps it tracked`,
+          recommendedWhy: `the read-back after the owner pressed Done didn't confirm the setup for "${shortWhyTitle(title, 45)}"; a follow-up ticket keeps it tracked`,
           tier: "ceo",
           dedupeKey: `owner-setup-reread-ceo:${card.id}`,
           context: { type: "question", ticketId: ctx.ticketId, triedFirst: "Boss Man read the machine back after the owner pressed Done.", ladder: { rung: "ceo", since, minutes: HAND_BACK_MINUTES, ticketId: ctx.ticketId, about: [] as string[], hops: [{ to: "ceo", at: since, why: "a setup step that didn't take is the CEO's to follow up" }] } } as DecisionContext,
@@ -117,7 +117,7 @@ export function setupReadbackService(db: Db, deps: { sources: ReadbackSources; n
               kind: "question",
               question: reopenedSetupQuestion({ title, readings: failed, why: setupWhyLines(ctx.tickets ?? [{ title }]), steps: ctx.steps }),
               options: [TODO_DONE, TODO_PARTLY],
-              recommendedOption: "",
+              recommendedOption: NO_RECOMMENDATION,
               tier: "owner",
               dedupeKey: `owner-setup-reread:${card.id}`,
               context: { type: "owner_setup", ticketId: ctx.ticketId, tickets: ctx.tickets, steps: ctx.steps, commit: ctx.commit, readbacks: ctx.readbacks, reopenedFrom: card.id, reopens: reopens + 1 } satisfies SetupCtx,

@@ -1789,7 +1789,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${ticket.systemState.replace("_", " ")}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
         options: [REASSIGN, "Got it"],
         recommended: "Got it",
-        recommendedWhy: `the safe choice. "${ticket.title}" stays as it is for now; work elsewhere carries on`,
+        recommendedWhy: `the safe choice. "${shortWhyTitle(ticket.title)}" stays as it is for now; work elsewhere carries on`,
         dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
         clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
       });

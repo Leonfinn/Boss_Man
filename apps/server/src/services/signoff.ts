@@ -22,6 +22,7 @@ import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
 export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">, opts?: { noRepo?: boolean }): string {
   const passed = f.reviews.filter((r) => r.verdict === "passed");
   const overruled = f.reviews.filter((r) => r.verdict === "overruled");
+  const waiting = f.reviews.filter((r) => r.verdict === "waiting");
   const kindsOf = (rows: typeof passed) => [...new Set(rows.map((r) => r.kind))];
   const phrases: string[] = [];
   if (passed.length) {
@@ -32,9 +33,13 @@ export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">, opts
     const kinds = kindsOf(overruled);
     phrases.push(`${overruled.length}${passed.length ? "" : ` review${overruled.length === 1 ? "" : "s"}`} ${overruled.length === 1 ? "was" : "were"} overruled${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
   }
-  const reviews = phrases.length ? phrases.join(" and ") : "the reviewer approved it";
+  const waitingKinds = kindsOf(waiting);
+  const waitingPhrase = waitingKinds.length ? `the ${waitingKinds.join(" and ")} review${waitingKinds.length === 1 ? " is" : "s are"} still waiting for a reviewer` : null;
+  const reviews = phrases.length
+    ? waitingPhrase ? `${phrases.join(" and ")}; ${waitingPhrase}` : phrases.join(" and ")
+    : waitingPhrase ? `nobody has reviewed it yet; ${waitingPhrase}` : "nobody has reviewed it yet";
   if (opts?.noRepo) return reviews;
-  if (f.quickCheck?.result === "passed") return `${reviews}${overruled.length ? "," : ""} and the quick check passed`;
+  if (f.quickCheck?.result === "passed") return waitingPhrase ? `${reviews}, and the quick check passed` : `${reviews}${overruled.length ? "," : ""} and the quick check passed`;
   if (f.quickCheck?.result === "failed") return `${reviews}. The last quick check failed, but the work is checked again before it merges`;
   return `${reviews}, and the work is checked before it merges`;
 }
@@ -212,7 +217,7 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
   const question = o.question ?? (words && words.noRepo
     ? `${words.question(t.title)} ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`
     : `Merge "${t.title}"? ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`);
-  const why = signoffWhy(await signoffFacts(db, t.id, o.files ?? null), { noRepo: repo.noRepo });
+  const why = signoffWhy(await signoffFacts(db, t.id, o.files ?? null, o.head ?? null), { noRepo: repo.noRepo });
   const id = await db.transaction(async (txn) => {
     const tx = txn as unknown as Db;
     await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() }, deferred);

@@ -285,6 +285,8 @@ describe("the retro agent's tools", () => {
     const bad = rows[0]!;
     for (const body of ["Missing the null case", "Still missing the null case in the importer"])
       await c.db.insert(ticketReviews).values({ ticketId: bad.id, reviewer: "Ed", verdict: "changes_requested", comments: [{ path: "src/a.ts", line: 3, body }] });
+    // BOS-3855: a card with no recommendation is not counted as the owner going against one (Done 1 stays out).
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "No recommendation?", recommendedOption: "", raisedByAgentId: c.eng.id, status: "answered", answer: "Done", answeredAt: ago(D), context: { type: "question", ticketId: rows[1]!.id } });
     await c.retro.start(c.company.id);
     const pm = await c.mcp(c.pm!.id);
     const out = textOf(await tool(pm, "workflow_scorecard"));

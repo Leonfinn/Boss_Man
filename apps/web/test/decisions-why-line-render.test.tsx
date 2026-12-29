@@ -8,8 +8,9 @@ import { Decisions } from "../src/pages/Decisions";
 // BOS-3849: the "Why: …" line a decision card shows directly under its recommended button. This renders the real
 // Decisions page with the real styles.css in a headless browser at a 390 px phone and the owner's 1550 px Safari, for the
 // two shapes of answer row (a question's full-width buttons, and a permission card's buttons with an effect line each),
-// with the longest line a card may save (160 characters), and checks it wraps to at most 3 lines on the phone, stays
-// inside the card, sits right under the recommended button, leaves every button fully on screen and clear of it, that its
+// with the longest line a card may save (160 characters), and checks it wraps to a few lines (at most 3 for words, 4 for
+// a 160-character unbroken run on the phone), stays inside the card, sits right under the recommended button, leaves every
+// button fully on screen and clear of it, that its
 // text is at least 4.5:1 against what is behind it, and that nothing makes the page scroll sideways.
 //
 // Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
@@ -83,7 +84,7 @@ const cases: Array<{ name: string; card: Decision }> = [
 // The same two cards with a reason of 160 letters and no space to break at.
 const unbroken = "x".repeat(160);
 
-const html = (d: Decision) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} />)}</main></body></html>`;
+const html = (d: Decision) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} />)}</main></body></html>`;
 
 /** Everything the checks need, read from the rendered page. */
 const read = () => {
@@ -141,7 +142,7 @@ describe.skipIf(!browser)("the Why line under the recommended button, in a real 
   for (const d of devices) {
     for (const c of cases) {
       for (const [variant, why] of [["words", c.card.recommendedWhy!], ["no spaces", unbroken]] as const) {
-        it(`${d.name}, ${c.name} card, 160 characters (${variant}): wraps to at most ${d.maxLines} lines, inside the card, buttons all visible, contrast 4.5 or more`, async () => {
+        it(`${d.name}, ${c.name} card, 160 characters (${variant}): wraps without clipping, inside the card, buttons all visible, contrast 4.5 or more`, async () => {
           expect(why).toHaveLength(160);
           const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
           try {
@@ -150,8 +151,9 @@ describe.skipIf(!browser)("the Why line under the recommended button, in a real 
             expect(got).not.toBeNull();
             const g = got!;
             expect(g.text).toBe(`Why: ${why}`);
-            // At most 3 lines.
-            expect(g.why.height).toBeLessThanOrEqual(g.line * d.maxLines + 1);
+            expect(g.viewportWidth).toBe(d.viewport.width);
+            // Words wrap to at most 3 lines; a 160-character run without spaces needs 4 on a 390 px phone.
+            expect(g.why.height).toBeLessThanOrEqual(g.line * (variant === "no spaces" ? d.maxLines + 1 : d.maxLines) + 1);
             // Inside the card, and not wider than the screen.
             expect(g.why.left).toBeGreaterThanOrEqual(g.card.left - 0.5);
             expect(g.why.right).toBeLessThanOrEqual(g.card.right + 0.5);
@@ -246,6 +248,7 @@ describe.skipIf(!browser)("three BOS-3855 cards: Why line fully visible and ever
           expect(got).not.toBeNull();
           const g = got!;
           expect(g.text).toBe(`Why: ${c.card.recommendedWhy}`);
+          expect(g.viewportWidth).toBe(d.viewport.width);
           // The Why line is fully visible inside the card: within its edges and not clipped.
           expect(g.why.height).toBeGreaterThan(0);
           expect(g.why.top).toBeGreaterThanOrEqual(g.card.top - 0.5);

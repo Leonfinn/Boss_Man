@@ -405,6 +405,7 @@ describe("submit_plan (BOS-531)", () => {
     expect(mid!.planApprovedAt).toBeNull();
     const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
     expect(card!.question).toContain("Step 1: do the thing.");
+    expect(card!.recommendedWhy).toBe("Boss Man's plan checks found nothing missing. It has not judged the plan itself.");
     await c.decisions.answer(card!.id, "Keep planning");
     expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.planApprovedAt).toBeNull();
     const plan2 = `${SUMMARY_PARA}\n\nOutcome: no visible change; the check is easier to read.\n\nStep 1 revised.`;
@@ -449,6 +450,19 @@ describe("submit_plan (BOS-531)", () => {
     const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
     expect((card!.context as { ownerSummary?: string; outcomeLine?: string }).ownerSummary).toBe(SUMMARY_PARA.replace("For the owner: ", ""));
     expect((card!.context as { outcomeLine?: string }).outcomeLine).toBe(OUTCOME_LINE.replace("Outcome: ", ""));
+  });
+
+  it("says the plan warning above and gives the matching Why line on submit_plan cards (BOS-3855)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Plan me", c.worker.id);
+    await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
+    const warningOutcome = 'Outcome: When this works, the owner sees, on the Agents page and in one CEO card per affected agent, "this model is paid from X, which can\'t run it: pick Y".';
+    const plan = `${SUMMARY_PARA}\n\n${warningOutcome}\n\n${DESIGNS_BLOCK}\n\nStep 1: do the thing.`;
+    const r = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan } });
+    expect(isError(r), textOf(r)).toBe(false);
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
+    expect(card!.question).toContain("Check the Outcome line before approving");
+    expect(card!.recommendedWhy).toBe("the plan covers what Boss Man checks for, but read the warning above first. It has not judged the plan itself.");
   });
   it("leaves a plan stored before the Outcome line rule alone: its open card is still approved as before (BOS-3491)", async () => {
     const c = (ctx = await setup());

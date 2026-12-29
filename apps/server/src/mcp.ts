@@ -8,7 +8,7 @@ import { failureSignatureFor, KNOWN_FAILURE_TEXT_MAX, KNOWN_FAILURES_MAX, record
 import { toolCallsOfRun } from "./services/run-trace.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated, settledFactRefusal } from "@boss-man/shared";
+import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planRecommendedWhy, planSummaryCheck, realUseWalkthrough, usabilityGated, settledFactRefusal } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -763,7 +763,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           question: `Plan for "${t.title}": approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}\n\n${plan}`.slice(0, 4000),
           options: [APPROVE_PLAN, KEEP_PLANNING],
           recommended: APPROVE_PLAN,
-          why: "Boss Man's plan checks found nothing missing. It has not judged the plan itself.",
+          why: planRecommendedWhy({ outcomeWarning: summary.outcomeWarning }),
           blocksTicketId: ticketId,
           plan,
           ownerSummary: summary.summary,

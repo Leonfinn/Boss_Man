@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 const MIN = 60_000;
@@ -50,7 +50,7 @@ async function setup() {
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
 const row = async (c: NonNullable<typeof ctx>, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
-const reissue = { outcome: "reissue", question: "Which payment provider: Stripe or Mollie?", options: ["Stripe", "Mollie"], recommended: "Stripe", triedFirst: "Compared fees and checked that neither needs a secret from us" };
+const reissue = { outcome: "reissue", question: "Which payment provider: Stripe or Mollie?", options: ["Stripe", "Mollie"], recommended: "Stripe", recommendedWhy: "Stripe has the lower fees for this work", triedFirst: "Compared fees and checked that neither needs a secret from us" };
 
 describe("lessons the CEO raised itself", () => {
   it("the CEO can answer a lesson decision from its own review, but not its other own requests", async () => {
@@ -149,6 +149,41 @@ describe("ask the CEO for advice", () => {
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue, triedFirst: "n/a" } }))).toBe(true);
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue, ownerMustDo: true } }))).toBe(true);
     expect((await row(c, d.id)).status).toBe("open");
+  });
+
+  it("requires a Why line when the CEO changes the recommended answer, and names the CEO when the CEO writes it (BOS-3855)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const { recommendedWhy: _why, ...withoutWhy } = reissue;
+    const refused = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...withoutWhy } });
+    expect(isError(refused)).toBe(true);
+    expect(textOf(refused)).toContain("give recommendedWhy");
+    expect((await row(c, d.id)).status).toBe("open");
+
+    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue } });
+    expect(isError(ok), textOf(ok)).toBe(false);
+    const old = await row(c, d.id);
+    const newId = (old.context as { advice: { replacedBy: string } }).advice.replacedBy;
+    const fresh = await row(c, newId);
+    const [ceoRow] = await c.db.select().from(agents).where(eq(agents.id, c.ceo.id));
+    expect(fresh.recommendedWhy).toBe(reissue.recommendedWhy);
+    expect((fresh.context as { whyView?: string }).whyView).toBe(ceoRow!.name);
+  });
+
+  it("keeps the original agent's name on the Why line when the CEO keeps the old reason (BOS-3855)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.db.update(decisions).set({ recommendedWhy: "A is already the running choice" }).where(eq(decisions.id, d.id));
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, outcome: "reissue", question: "Which one now?", options: ["A", "B"], recommended: "A", triedFirst: "Looked at both and could not choose" } });
+    expect(isError(ok), textOf(ok)).toBe(false);
+    const old = await row(c, d.id);
+    const fresh = await row(c, (old.context as { advice: { replacedBy: string } }).advice.replacedBy);
+    expect(fresh.recommendedWhy).toBe("A is already the running choice");
+    expect((fresh.context as { whyView?: string }).whyView).toBe("Engineer");
   });
 
   // BOS-4666: a setup card's old steps must not survive under "nothing to press", and leaving steps out must say so.
