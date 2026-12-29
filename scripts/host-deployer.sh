@@ -230,7 +230,7 @@ STAGING_MANUAL_IDLE_SECONDS=$((10#$STAGING_MANUAL_IDLE_SECONDS))
 if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
 # Same rule as needs_runner in scripts/deploy.sh (scripts/host-deployer.test.sh keeps them equal) and RUNNER_CODE_PATHS in
 # packages/shared/src/go-live.ts: what the runner, launcher and netguard images COPY in, read from their Dockerfiles (BOS-1648).
-RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/src/|apps/runner/claude-pack/|apps/launcher/Dockerfile$|apps/launcher/package\.json$|apps/launcher/tsconfig\.json$|apps/launcher/tsconfig\.build\.json$|apps/launcher/src/|apps/netguard/Dockerfile$|apps/netguard/netguard\.sh$|packages/shared/package\.json$|packages/shared/src/|packages/shared/src/secret-rules\.mjs$|scripts/check-slot\.sh$|scripts/scan-added-lines\.mjs$|scripts/scan-allow\.txt$|package\.json$|pnpm-workspace\.yaml$|pnpm-lock\.yaml$|tsconfig\.base\.json$|NOTICE$)'
+RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/src/|apps/runner/claude-pack/|apps/runner/managed-policy/claude-managed-settings\.json$|apps/runner/managed-policy/codex-requirements\.toml$|apps/launcher/Dockerfile$|apps/launcher/package\.json$|apps/launcher/tsconfig\.json$|apps/launcher/tsconfig\.build\.json$|apps/launcher/src/|apps/netguard/Dockerfile$|apps/netguard/netguard\.sh$|packages/shared/package\.json$|packages/shared/src/|packages/shared/src/secret-rules\.mjs$|scripts/check-slot\.sh$|scripts/scan-added-lines\.mjs$|scripts/scan-allow\.txt$|package\.json$|pnpm-workspace\.yaml$|pnpm-lock\.yaml$|tsconfig\.base\.json$|NOTICE$)'
 
 # Git as root must not run hooks from a checkout that agents' commits land in; deploy.sh inherits this.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_TERMINAL_PROMPT=0
@@ -433,6 +433,7 @@ tighten_backup_modes() {
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
+REPLAYED=0 # 1 while a replay refusal is recorded (BOS-5101): write_status writes replayed.json, leaving status.json and refused.json alone
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
 HEALTH_KV=() # the latest whole-stack checklist as key=value pairs (stack, check_*), merged into the status file
 REQ_KV=()    # what the request asked for when it differs from what runs (BOS-753): requested_commit, runner_changed
@@ -445,8 +446,10 @@ write_status() { # result message [backup]
   local soak=0 # the standby window this host really uses (BOS-401): the server holds the runner update for it
   if bluegreen_enabled; then soak="$SOAK_SECONDS"; fi
   # BOS-1469: a rate-limit refusal goes to refused.json, never over status.json, so it can't replace the result of the run that really happened.
+  # BOS-5101: a replay refusal has its own file too, so it can't replace a rate-limit refusal's countdown or the last real run.
   local out=status.json
   ((REFUSAL)) && out=refused.json
+  ((REPLAYED)) && out=replayed.json
   json id="$REQ_ID" target="$TARGET" result="$1" message="$2" from_commit="$FROM" to_commit="$COMMIT" started="$STARTED" ended="$ended" at="${ended:-$STARTED}" backup="${3:-}" soak_seconds="$soak" ${REQ_KV[@]+"${REQ_KV[@]}"} ${HEALTH_KV[@]+"${HEALTH_KV[@]}"} >"$OUTBOX/$out.tmp"
   chmod 644 "$OUTBOX/$out.tmp"
   mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
@@ -465,7 +468,8 @@ finish() { # result message [backup]: record the outcome, tell the owner, stop
   local msg="$2${PICK_NOTE:+ $PICK_NOTE}"
   log "$1: $msg"
   write_status "$1" "$msg" "${3:-}"
-  post_webhook "$1" "$msg"
+  # BOS-5101: a replay refusal is not a failed update, so it must not tell the owner's webhook that one failed.
+  if ((!REPLAYED)); then post_webhook "$1" "$msg"; fi
   exit 0
 }
 
@@ -3158,7 +3162,10 @@ main() {
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
+  # BOS-5101: a refused replay is a refusal, not a real run: it goes to its own replayed.json and never overwrites the last result or a rate-limit refusal.
   if [[ -s $OUTBOX/history.jsonl ]] && grep -qE "\"id\":[[:space:]]*\"$REQ_ID\"" "$OUTBOX/history.jsonl"; then
+    REPLAYED=1
+    REQ_KV=(replayed="true")
     finish rejected "Rejected: this request was already handled."
   fi
 

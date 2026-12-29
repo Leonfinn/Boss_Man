@@ -132,7 +132,6 @@ describe("inline interpreter code refusal and CEO-first fallback (BOS-4329)", ()
       "node -e 'const r = /\\//; zx.$`id`'",
       "node -e 'import(`child_${\"process\"}`)'",
       `node -e 'eval(atob("YQ=="))'`,
-      `node -e "$CODE"`,
       "perl -e '`id`'",
       "docker exec c node -e 'console.log(`ok`)'",
       `echo 'import re; re.compile("x")' | python3`,

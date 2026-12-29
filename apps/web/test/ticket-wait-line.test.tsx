@@ -112,6 +112,17 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(w.text).not.toContain("queued or running");
   });
 
+  // BOS-3681: a later wait means later commits still need merging; no server update or update card is involved.
+  it("waitLine gives a 'later' go-live wait its own words, with no update card", () => {
+    const w = waitLine({ systemState: "watching", goLiveWait: "later" }, false)!;
+    expect(w.kind).toBe("go-live");
+    expect(w.text).toContain("later commits on its branch still need merging");
+    expect(w.text).toContain("recorded merge is already live");
+    expect(w.ownerAction).toContain("Its agent still has to merge the later commits");
+    expect(w.ownerAction).toContain("no server update or update card");
+    expect(w.ownerAction).not.toContain("The update card, if one is open, is the only step");
+  });
+
   it("an ordinary in-progress ticket has no wait line", async () => {
     show({});
     await screen.findByText("Fix typo");
@@ -135,6 +146,50 @@ describe("ticket page wait line (BOS-3077)", () => {
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toContain("asks anything of you");
     expect(within(line).queryByTestId("ticket-wait-line-card-link")).toBeNull();
+  });
+
+  it("a page link in the open card's question shows as words, never raw Markdown or the page address (BOS-4167)", async () => {
+    const slug = "engineering/bos-3455-where-the-253-gb-goes";
+    show(
+      { systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [
+        {
+          dependencyId: "d1",
+          kind: "decision",
+          id: "card-1",
+          title: `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/c1/${slug}).`,
+          state: "open",
+          open: true,
+          link: "#/decisions/card-1",
+        },
+      ],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain('One question needs your answer: BOS-3455 "Where the 253 GB goes" is done. The report: Where the 253 GB goes.');
+    expect(line.textContent).not.toContain("#/wiki");
+    expect(line.textContent).not.toContain("[Where");
+    expect(line.textContent).not.toContain("](http");
+  });
+
+  it("a [[]] page name in the open card's question shows as its slug words, never the brackets (BOS-4167)", async () => {
+    show(
+      { systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [
+        {
+          dependencyId: "d1",
+          kind: "decision",
+          id: "card-1",
+          title: "Plan written up on [[engineering/architecture/plans]]. Shall I go ahead?",
+          state: "open",
+          open: true,
+          link: "#/decisions/card-1",
+        },
+      ],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain("One question needs your answer: Plan written up on engineering/architecture/plans. Shall I go ahead?.");
+    expect(line.textContent).not.toContain("[[");
+    expect(line.textContent).not.toContain("]]");
   });
 });
 

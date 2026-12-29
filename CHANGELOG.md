@@ -127,6 +127,36 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
 
+## 28 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Ready-made images install: Claude Code now installs as it should, so your first task can start. In versions 0.1.0-beta.3 to beta.7 it might not install. The first task then failed, and **Settings → Server and runner → Runner** said "Claude Code isn't installed on this runner". If the page still says so once the update has finished, press **Reconnect runner**. Installs built from source were not affected.
+- Memory messages: the setup wizard's "The runner is connected" step now says in plain words how much memory there is, whether that may be too little and what could go wrong, and that you can carry on. It no longer says "Has 0 GB now". Settings → Server and runner → Limits and checks and the card about runner memory are clearer too. Where Docker can't limit memory, such as on 64-bit Raspberry Pi OS, they now say so instead of naming a limit that isn't there.
+- Settings → **Delete a company** is new: you can now delete a company you no longer want. Choose it, type its name to confirm and press **Delete**. This removes its tasks, wiki pages, runs, agents, projects and settings, its runner and its folder on the server, for good. Your other companies, shared accounts and secrets, database backups and GitHub repositories are not touched. You can't delete the company you are in, or your only one.
+- Agents: when you hire or edit an agent, a line under **Paid from** now says how the account charges: **Fixed monthly plan** or **Pay as you go**. The agent's row says the same. If you change the model or account while the agent is working, the form says the change applies from its next run.
+- Settings → Funding: each account's card now lists the agents that are set to be paid from it, with a link to each one.
+- Settings → Funding: you can now sign in to a ChatGPT plan with **Continue with ChatGPT** on the plan's card. Agents can't use the plan yet, and the card says so. This takes effect after you update the runners.
+- Ready-made images install: **Server health** now shows how much memory each part of Boss Man is using, and names any container whose log has no size limit. Only the size of the logs isn't measured there. If the reading is old, the card says when it was last read.
+- Agents that use OpenCode: the session history of all of a company's agents together now has a limit of 35 GB, as well as 10 GB for each agent. Above it, Boss Man clears the oldest sessions first. It never clears a session that is in use or was used in the last 24 hours. If the total is still over the limit, you get a card at most once a day, and nothing is stopped. This takes effect after you update the runners.
+- Disk space: the 30 GB limit on kept working files now counts all your companies on the same disk together. Before, each company had its own 30 GB. You get one card a day at most, in the company that holds the most.
+- Agents' logins: when Claude runs on an API key, the key is now kept out of the commands and hooks the agent starts. This takes effect after you update the runners.
+- Agents' permission files: at the start of each run, Boss Man now puts back or clears files that could change what an agent may do, if an earlier run left them. If an agent asks to change one, the CEO is asked first. A task can still change such a file in its project, but the change isn't used until it is merged. This takes effect after you update the runners.
+- Agents' commands: when Boss Man can't read part of a command, it now refuses it and tells the agent how to type it out in full. Before, you got a card. Commands with a risky part that Boss Man can read, such as deleting files, still follow your permission rules.
+- Cards: when you attach a picture or text file to your answer with **Attach file**, the file is now added again. It had stopped working.
+- Cards: when a card names a wiki page, it now shows the page's title as a link.
+- Go-live cards: a card no longer asks you to update runners that already have the change. If that was all it asked for, it closes by itself. If other steps are left, it shows the runner step as done.
+- Task page: a task that is held or blocked now lists everything it is waiting on, to the end. If you have approved it and it still has to wait, the page says that your approval did not put the work live, and what comes first.
+- Merge queue: when three or more finished tasks wait on the same unfinished one, Boss Man now marks that one urgent. It is shown at the top, under **Finished work waiting on one ticket**.
+- Reopened tasks: when part of a task is live and later changes on it still need merging, its go-live line now says so. This takes effect after you update the runners.
+- GitHub CI before review: when a finished task is held because GitHub refused Boss Man or couldn't be reached, the task now also gives GitHub's own reason.
+- Release window: when a release was only half made, the note above the merge queue now says clearly when the window closes.
+- Settings → Server and runner → Updates: when a runner update you queued can't start, the page now says what is holding it up, and your agents carry on working in the meantime. If a pause for an update is lifted because the update didn't start, the notice says why.
+- "Stuck task" cards: you no longer get one while the task in the way has a plan from the CEO that is still within its deadline.
+- Agents who also review: new reviews no longer keep pushing back the agent's own work. Its own work goes first once it has waited an hour, unless a review is urgent.
+- New tasks that wait on another task now stay in **Backlog** and start by themselves when that task is finished. Before, they sat in **Blocked**.
+- Installing: if the installer can't be downloaded, the install command now says that nothing was installed and to try again in a few minutes.
+
 ## 27 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
@@ -166,7 +196,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Agents → Hire: an agent on Claude Code, Codex or Antigravity that is left on the default model is now paid from a plan you have connected. Lists of accounts show only those the company can use. If there is nothing to pay from, **No account to run on yet** comes with a button that fixes it: **Choose one** or **Connect one**.
 - Settings → Funding: each account's card now has a daily check that compares the provider's own usage figure with Boss Man's count. If they don't match, the CEO is told. Where the provider gives no figure to compare, the card says so and why. This covers Claude, Synthetic and Google plans, OpenRouter and Ollama Cloud.
 - Settings → Funding: the example for your own Ollama server now uses the address of the computer it runs on, and lists the two settings it needs. Before, it used an address that agents can't reach.
-- Settings → Server and runner → Updates: **Server health** now shows how much memory each part of Boss Man is using, and names any container whose log has no size limit. On a ready-made images install, it says these aren't measured there yet.
+- Settings → Server and runner → Updates: **Server health** now shows how much memory each part of Boss Man is using, and names any container whose log has no size limit. This works on a ready-made images install too. Only the size of the logs isn't measured there, and the card says so.
 - Projects → **Edit settings** → **GitHub CI**: whether to wait for GitHub CI (GitHub's own automatic checks) is now set for each project, in one place. There is a new choice, **Only before review of CI and image changes**. The company-wide switch **Wait for GitHub CI before merging** is gone. Your projects keep working as they did.
 - Roadmap: when a milestone's date no longer fits, the product manager or the CEO can suggest a new one, with a reason. You get a card with **Approve** and **Keep the old date**. If you approve, Boss Man changes the date for you.
 - Projects with their own Codex or OpenCode settings: agents no longer load those settings from the project's folder, so a project can't add a tool or let one run without asking. Notes for agents in AGENTS.md are still read. Boss Man won't start an agent on a project that has its own OpenCode add-on, and the message names the file. The run says which settings were not loaded. This takes effect after you update the runners.
