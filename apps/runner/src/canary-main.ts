@@ -6,11 +6,12 @@
 import "./sigusr1.js";
 import { existsSync } from "node:fs";
 import { addonList, canaryAddons } from "./addons.js";
-import { runCanary, type CanaryKind } from "./canary.js";
+import { runCanary, verifyManagedPolicies, type CanaryKind } from "./canary.js";
 import { sandboxSelfTest } from "./fence.js";
 import { programLaunchFromEnv } from "./program-launch.js";
 
 const sandbox = sandboxSelfTest();
+const managedPolicies = verifyManagedPolicies();
 // Claude is present only when an executable is pointed at (the pack installer sets CLAUDE_CODE_EXECUTABLE).
 const claudeBin = process.env.CLAUDE_CODE_EXECUTABLE;
 const claudePresent = !!claudeBin && existsSync(claudeBin);
@@ -24,7 +25,7 @@ for (const kind of kinds) sessions[kind] = await runCanary({ agentKind: kind, fe
 const fenceOff: Partial<Record<CanaryKind, Awaited<ReturnType<typeof runCanary>>>> = {};
 if (programLaunchFromEnv() && sandbox.level !== "unavailable") for (const kind of kinds) fenceOff[kind] = await runCanary({ agentKind: kind, fence: "unavailable" });
 const addons = await canaryAddons(addonList());
-const ok = Object.values(sessions).every((r) => r.ok) && Object.values(fenceOff).every((r) => r.ok) && addons.ok;
+const ok = managedPolicies.ok && Object.values(sessions).every((r) => r.ok) && Object.values(fenceOff).every((r) => r.ok) && addons.ok;
 const note = claudePresent ? undefined : "no Claude executable (DR-050: the pack installs it)";
-console.log(JSON.stringify({ ok, sandbox, sessions, ...(Object.keys(fenceOff).length ? { fenceOff } : {}), skipped, ...(note ? { claudeSkippedBecause: note } : {}), addons }));
+console.log(JSON.stringify({ ok, sandbox, managedPolicies, sessions, ...(Object.keys(fenceOff).length ? { fenceOff } : {}), skipped, ...(note ? { claudeSkippedBecause: note } : {}), addons }));
 process.exit(ok ? 0 : 1);

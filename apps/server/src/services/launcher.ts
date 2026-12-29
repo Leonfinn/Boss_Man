@@ -47,6 +47,8 @@ export type LauncherChecks = {
   why?: string;
   /** BOS-2802: the most memory a runner can be given here; null when nothing limits it. Absent from an older launcher. */
   ceilingBytes?: number | null;
+  /** BOS-5070: whether Docker on this host can apply memory limits (false on a kernel with them turned off); null when unknown or from an older launcher. */
+  memoryLimitSupported?: boolean | null;
 };
 
 /** BOS-4032: the launcher's GET /checks `budget` (apps/launcher/src/spec.ts MemoryBudget). */
@@ -72,8 +74,12 @@ export type LauncherBudget = {
    * (one busy runner beside idle others fits), not a share that adds up to the budget. Absent from an older launcher.
    */
   peerIdleBytes?: number;
+  /** BOS-5070: how many this launcher's runners it plans for. Absent from an older launcher. */
+  runnerCount?: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent). Absent from an older launcher. */
   short?: string[];
+  /** BOS-5070: true when a short company can run 2 or more agents at once, so lowering Agents at once can help. Absent from an older launcher. */
+  shortCanLowerAgents?: boolean;
   /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), null when not set; absent from an older launcher that doesn't report it. */
   envMemoryCap?: number | null;
   needBytes: number;
@@ -534,6 +540,7 @@ export function launcherService(
           ...(typeof r.agents === "number" || r.agents === null ? { agents: r.agents } : {}),
           ...(typeof r.why === "string" ? { why: r.why } : {}),
           ...(typeof r.ceilingBytes === "number" || r.ceilingBytes === null ? { ceilingBytes: r.ceilingBytes } : {}),
+          ...(typeof r.memoryLimitSupported === "boolean" || r.memoryLimitSupported === null ? { memoryLimitSupported: r.memoryLimitSupported } : {}),
           ...(r.budget === null || (r.budget && typeof r.budget === "object" && typeof r.budget.hostBytes === "number") ? { budget: r.budget } : {}),
           ...(r.companies && typeof r.companies === "object" ? { companies: r.companies } : {}),
         };

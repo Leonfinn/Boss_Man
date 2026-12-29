@@ -78,10 +78,15 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       return r.status === 200 && r.json ? r.json : fail(r, "Inspecting the container failed");
     },
     /** The daemon's version and OS type, for the runner's platform fingerprint (DR-049); null if it won't say. */
-    async hostInfo(): Promise<{ dockerVersion: string; osType: string } | null> {
-      const r = await call<{ ServerVersion?: string; OSType?: string }>("GET", "/info");
+    async hostInfo(): Promise<{ dockerVersion: string; osType: string; memoryLimit?: boolean } | null> {
+      const r = await call<{ ServerVersion?: string; OSType?: string; MemoryLimit?: boolean; Warnings?: string[] }>("GET", "/info");
       if (r.status !== 200 || !r.json) return null;
-      return { dockerVersion: r.json.ServerVersion ?? "unknown", osType: r.json.OSType ?? "unknown" };
+      const j = r.json;
+      // BOS-5070: Docker reports whether this host can apply memory limits (the kernel may have them turned off). A host
+      // without them discards every limit it is given, so the launcher can say that instead of promising a size next restart.
+      const warned = Array.isArray(j.Warnings) && j.Warnings.some((w) => typeof w === "string" && /memory limit/i.test(w) && /no memory limit|not support|does not|discard/i.test(w));
+      const memoryLimit = typeof j.MemoryLimit === "boolean" ? j.MemoryLimit : warned ? false : undefined;
+      return { dockerVersion: j.ServerVersion ?? "unknown", osType: j.OSType ?? "unknown", ...(memoryLimit !== undefined ? { memoryLimit } : {}) };
     },
     /** The id an image tag points at now, or null if there is no such image. */
     async imageId(ref: string): Promise<string | null> {

@@ -20,6 +20,8 @@ import type { Eligible, IneligibleWorker } from "./check-workers.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { blocksClass, type WaitKind } from "./update-waits.js";
 import { tellOnce } from "./tell-once.js";
+import { record } from "./activity.js";
+import { checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
 /** scripts/install-packages.sh (used by check-quick.sh and check-all.sh) prints this and exits 75 when the install stopped on a machine error. */
 export const MACHINE_FAULT_MARKER = "check-quick: install stopped on a machine fault";
@@ -83,7 +85,13 @@ export const FULL_TIMEOUT = 90 * 60_000;
 /** The limit a job runs under (check-dispatcher sends it with the job): a full scope, and every merge job, gets the full one. */
 export const checkLimitMs = (j: { scope: string }): number => (j.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT);
 const verdict = (j: CheckJob) =>
-  j.state === "passed" ? `The ${j.scope} check of your ticket passed.` : j.state === "failed" ? `The ${j.scope} check of your ticket FAILED: ${j.reason ?? ""}` : `Your ${j.scope} check did not finish (${j.state}): ${j.reason ?? "no reason recorded"}`;
+  j.state === "passed"
+    ? `The ${j.scope} check of your ticket passed.`
+    : j.state === "failed"
+      ? checkTimedOutForSlot({ exitCode: j.exitCode, output: j.logTail ?? "" })
+        ? `The ${j.scope} check of your ticket never ran: it gave up waiting for a check slot after ${SLOT_RETRY_ATTEMPTS} tries, so nothing was tested.`
+        : `The ${j.scope} check of your ticket FAILED: ${j.reason ?? ""}`
+      : `Your ${j.scope} check did not finish (${j.state}): ${j.reason ?? "no reason recorded"}`;
 
 export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   const queue = checkQueue(db);
@@ -127,6 +135,9 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   /** BOS-1628: how many times a job went back in line after a machine fault (the counter is lost on a server restart, which only allows a few more tries). */
   // shortcut: lost on restart, harmless because a restart only allows a few more tries of a job that is capped at MACHINE_FAULT_RETRIES.
   const machineFaults = new Map<string, number>();
+  /** BOS-4902: how many times a pre-review check went back in line after it only timed out waiting for a slot (lost on restart, same as above: at most a few more tries). */
+  // shortcut: lost on restart, harmless because a restart only allows a few more tries of a job capped at SLOT_RETRY_ATTEMPTS.
+  const slotTimeouts = new Map<string, number>();
 
   /** A job ended, was cancelled or went back in line: its bundle and its fetch state go. */
   function forgetCode(jobId: string, alsoExclusions: boolean) {
@@ -193,7 +204,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     return !!(await tellOnce(`fix first ${p.ticketId}`, async () => wake(ceo.id, { ticketId: p.ticketId, reason: FIX_FIRST_WAKE, note: fixFirstNote(p), priority: 2 }), deps.log));
   }
 
-  async function ended(job: CheckJob) {
+  async function ended(job: CheckJob, opts: { toldSlotCeo?: boolean } = {}) {
     const kept = job.state === "failed" || job.state === "stuck" ? await queue.logChars(job.id).catch(() => null) : null;
     // BOS-4234: if prioritise_merge or setting fixesLive booked a CEO wake for this ticket's next check, consume it on
     // pass/fail/stuck and wake the CEO immediately. Cancelled/superseded checks keep the booking for the real next check.
@@ -219,7 +230,8 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         }
       }
     }
-    if (job.requestedBy && deps.wake && job.requestedBy !== wokenCeoId) {
+    // BOS-4902: when the failed check only timed out for a slot and the CEO was told, the author is not woken as well.
+    if (job.requestedBy && deps.wake && job.requestedBy !== wokenCeoId && !opts.toldSlotCeo) {
       const where = kept ? `\n\n${fullLogPointer(job.id, job.ticketId, kept)}` : "";
       const tail = (job.logTail ? `\n\nEnd of the log:\n${job.logTail.slice(-1500)}` : "") + where;
       // BOS-2632: a failed result wake is logged, not retried: the job keeps its result (check_log, the ticket's checks), a held
@@ -436,14 +448,72 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         }
       }
     }
+    // BOS-4902: a pre-review check that gave up only waiting for a check slot ran no step, so nothing about the code failed.
+    // Queue it again at its old place (the same job keeps its queue time) a stated number of tries, then let it end: a held
+    // ticket's check-hold keeps it in review and tells the CEO the check never ran, instead of sending the author back.
+    let slotPre: { companyId: string; ticketId: string; scope: string } | null = null;
+    if (!msg.timedOut && checkTimedOutForSlot({ exitCode: msg.exitCode, output: msg.tail })) {
+      const [pre] = await db.select({ kind: checkJobs.kind, companyId: checkJobs.companyId, ticketId: checkJobs.ticketId, scope: checkJobs.scope }).from(checkJobs).where(eq(checkJobs.id, msg.jobId));
+      if (pre?.kind === "pre_review") {
+        slotPre = pre;
+        const tries = (slotTimeouts.get(msg.jobId) ?? 0) + 1;
+        if (tries < SLOT_RETRY_ATTEMPTS) {
+          const back = await queue.requeue(msg.jobId, `The ${pre.scope === "full" ? "full" : "quick"} check only waited for a check slot and never ran (try ${tries} of ${SLOT_RETRY_ATTEMPTS}), so it went back in line. Nothing failed.`, machine);
+          if (back) {
+            slotTimeouts.set(msg.jobId, tries);
+            const ack = { type: "check.ack" as const, jobId: msg.jobId };
+            if (typeof machine === "string") deps.send(machine, ack);
+            else deps.workers?.send(machine.workerId, ack);
+            forgetCode(msg.jobId, false);
+            const label = pre.scope === "full" ? "full check" : "quick check";
+            await record(db, {
+              companyId: pre.companyId,
+              ticketId: pre.ticketId,
+              kind: "quick_check_lock_wait",
+              summary: `The ${label} only waited for a check slot and never ran (try ${tries} of ${SLOT_RETRY_ATTEMPTS}), so it went back in line at its old place. Nothing failed; no need to run it by hand.`,
+            }).catch(() => {});
+            await pump();
+            return;
+          }
+        }
+      }
+    }
+    slotTimeouts.delete(msg.jobId);
     const job = await queue.complete(msg.jobId, { runnerId: machine, commit: msg.commit, exitCode: msg.exitCode, logTail: msg.tail, timedOut: msg.timedOut, fullLog: msg.fullLog, stages: msg.stages, ranFull: msg.ranFull, squeeze: msg.squeeze });
     // The machine may forget the result once the server has seen the job end, whether or not this answer counted.
     const ack = { type: "check.ack" as const, jobId: msg.jobId };
     if (typeof machine === "string") deps.send(machine, ack);
     else deps.workers?.send(machine.workerId, ack);
     if (job) forgetCode(job.id, true);
-    if (job) await ended(job);
+    const toldSlotCeo = job && slotPre ? await tellSlotTimeoutCeo(job, slotPre).catch(() => false) : false;
+    if (job) await ended(job, { toldSlotCeo });
     await pump();
+  }
+
+  /**
+   * BOS-4902: after its tries, a quick check that never ran is told to the CEO. A held ticket is told by check-hold's
+   * settle, which keeps it in review. Returns true when the CEO (or the hold's settle) is the one told, so ended() does
+   * not also wake the author.
+   */
+  async function tellSlotTimeoutCeo(job: CheckJob, pre: { companyId: string; ticketId: string }): Promise<boolean> {
+    const [t] = await db.select({ title: tickets.title, systemState: tickets.systemState, checkHoldAt: tickets.checkHoldAt }).from(tickets).where(eq(tickets.id, pre.ticketId));
+    if (!t) return false;
+    if (t.systemState === "review" && t.checkHoldAt) return true;
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, pre.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    if (!ceo || !deps.wake) return false;
+    const wake = deps.wake;
+    const told = await tellOnce(
+      `slot timeout ceo ${job.id}`,
+      async () =>
+        wake(ceo.id, {
+          ticketId: pre.ticketId,
+          reason: "decision",
+          priority: 2,
+          note: `The ${job.scope === "full" ? "full" : "quick"} check of ticket "${t.title}" (${job.commit.slice(0, 8)}) never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries, so nothing in the code was tested or failed. Its author was not sent back. Ask the author to request the check again once the check line has room.`,
+        }),
+      deps.log,
+    );
+    return told !== null;
   }
 
   /** Cancel one job with its reason, stop it on the machine running it, and start the next in the freed slot. */
@@ -481,16 +551,33 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       await queue.progress(msg.jobId, runnerId, msg.tail);
     },
 
-    /** A runner said hello with the jobs it is running: any this runner was given but does not list are gone (it restarted). */
     /** The checks at once this runner reported in hello, or undefined (older runner, or none said yet). Settings → Checks shows the smaller of this and check_slots. */
     runnerSlots: (runnerId: string): number | undefined => runnerSlots.get(runnerId),
 
-    async onHello(runnerId: string, running: string[] | undefined, slots?: number) {
+    /**
+     * A runner said hello with the jobs it is running. Jobs it was given before `helloAt` that it no longer lists go back
+     * in line (it restarted); jobs it lists that the server does not have running on this runner (stopped while it was
+     * disconnected, or given to another machine) are cancelled on it so they cannot run on beside a new job (BOS-4839).
+     * `helloAt` is taken right before the runner is marked connected: a pump in between may already have sent it a job its
+     * hello couldn't list, and that job (started at or after `helloAt`) must neither be re-queued nor cancelled.
+     */
+    async onHello(runnerId: string, running: string[] | undefined, slots?: number, helloAt?: Date) {
       if (slots) runnerSlots.set(runnerId, slots);
       else runnerSlots.delete(runnerId);
-      const mine = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.state, "running"), eq(checkJobs.runnerId, runnerId)));
+      const mine = await db
+        .select({ id: checkJobs.id, startedAt: checkJobs.startedAt })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.state, "running"), eq(checkJobs.runnerId, runnerId)));
+      const mineIds = new Set(mine.map((r) => r.id));
       const alive = new Set(running ?? []);
-      for (const { id } of mine) if (!alive.has(id)) await queue.requeue(id, "The runner restarted or lost this check, so it was put back in line.");
+      for (const { id, startedAt } of mine) {
+        if (!alive.has(id) && (!helloAt || (startedAt && startedAt < helloAt))) {
+          await queue.requeue(id, "The runner restarted or lost this check, so it was put back in line.");
+        }
+      }
+      for (const id of alive) {
+        if (!mineIds.has(id)) deps.send(runnerId, { type: "check.cancel", jobId: id });
+      }
       await pump();
     },
 

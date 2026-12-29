@@ -23,6 +23,8 @@ Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and cha
 
 **What you see:** new installs cap the server at 3 GB and the database at 2 GB, and Boss Man warns you when either gets close. An install set up before these limits may still have none on one or both.
 
+**What Boss Man already does:** each runner has its own memory limit, and runners are the first thing stopped if the machine runs out, never the server or the database. An agent run that uses too much memory is stopped on its own, and its work is picked up again on the next run. The memory limits do not work on a system that has them turned off, such as [64-bit Raspberry Pi OS](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os). There, one agent can use all the machine's memory.
+
 **Who it affects:** installs set up before the limits were added.
 
 **What to do:**
