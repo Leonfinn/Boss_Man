@@ -13,6 +13,7 @@ import { Funding } from "./settings/Funding";
 import { ProjectRow } from "./settings/Projects";
 import { ClaudeStep, fundingHint, RunnerStep } from "./SetupClaude";
 import { useStartBlock } from "../components/StartBlock";
+import { StartHoldAction } from "../components/StartHoldAction";
 import { GuideLink, type GuideSlug } from "../guide-links";
 
 type Progress = { dismissed: boolean; left?: boolean; step: number; companyId: string | null; firstMerge?: { ref: string; minutes: number } | null; work?: "docs" | "code" };
@@ -771,6 +772,9 @@ function TicketStep({ company, onChanged }: { company: Company; onChanged: () =>
               <a className="linkish setup-ticket-choose" href={promise.link.href}>
                 {promise.link.label}
               </a>
+            )}
+            {promise?.hold && (
+              <StartHoldAction hold={promise.hold} companyId={company.id} className="linkish setup-ticket-choose" onDone={() => (block?.reload?.(), onChanged())} />
             )}
           </div>
         </div>

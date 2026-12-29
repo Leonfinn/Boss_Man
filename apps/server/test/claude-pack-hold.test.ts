@@ -32,6 +32,7 @@ async function setup() {
   let packInstalling = false;
   let retryResult: Record<string, unknown> = { ok: true };
   const retryCalls: string[] = [];
+  let clockOffset = 0;
   const { db, close } = await openPglite();
   const built = await buildApp({
     db,
@@ -40,6 +41,7 @@ async function setup() {
     tickOnWake: false,
     limits: { quickBatchMs: 0 },
     workspaceRoot: "/ws",
+    now: () => new Date(Date.now() + clockOffset),
     launcher: { url: "http://launcher:3105", keyFile: path.join(dir, "key") },
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -89,6 +91,7 @@ async function setup() {
     noClaudePack,
     readyPack,
     retryCalls,
+    advance: (ms: number) => (clockOffset += ms),
     setPackFault: (f: Record<string, unknown> | null) => (packFault = f),
     setPackInstalling: (v: boolean) => (packInstalling = v),
     setRetryResult: (r: Record<string, unknown>) => (retryResult = r),
@@ -124,6 +127,49 @@ describe("BOS-5077: Claude Code missing on a connected runner", () => {
     await c.setPack(c.readyPack);
     await c.scheduler.tick();
     expect(c.starts().some((s) => s.agentId === c.ceo.id && s.cwd === `/ws/${claudeTicket.id}`)).toBe(true);
+  });
+
+  it("setup, the Board card and the task page carry the Claude Code hold with reason and retry state, only for Claude agents", async () => {
+    const c = (ctx = await setup());
+    await c.setPack(c.noClaudePack);
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "CEO Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: c.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${c.ceo.id}`, { fundingSourceId: plan.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    const soon = new Date(Date.now() + 5 * 60_000).toISOString();
+    c.setPackFault({ reason: "the installer couldn't download Claude Code", kind: "network", since: new Date().toISOString(), attempt: 2, nextTryAt: soon });
+    const ticket = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Claude work", assigneeAgentId: c.ceo.id })).json() as { id: string };
+    type Hold = { code: string; agentId?: string | null; kind?: string | null; attempt?: number | null; nextTryAt?: string | null; installing?: boolean | null; variant?: string | null };
+    const block = async () => (await c.req("GET", `/api/companies/${c.company.id}/start-block`)).json() as { holds: Hold[]; someCanStart?: boolean };
+    const b1 = await block();
+    const hold = b1.holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id);
+    expect(hold).toMatchObject({ kind: "network", attempt: 2, nextTryAt: soon, installing: false });
+    expect(hold?.variant ?? null).toBeNull();
+    // Codex and OpenCode agents are not held by it, so the company still has agents that can start.
+    expect(b1.holds.some((h) => h.code === "claude_code" && h.agentId === c.codex.id)).toBe(false);
+    expect(b1.someCanStart).toBe(true);
+    // The Board card and the task page show the same shared answer.
+    const board = (await c.req("GET", `/api/projects/${c.project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; startHold?: Hold }> }> };
+    const cardHold = board.columns.flatMap((col) => col.tickets).find((t) => t.id === ticket.id)?.startHold;
+    expect(cardHold).toMatchObject({ code: "claude_code", agentId: c.ceo.id, kind: "network", attempt: 2, nextTryAt: soon });
+    expect(((await c.req("GET", `/api/tickets/${ticket.id}`)).json() as { startHold?: Hold }).startHold).toMatchObject({ code: "claude_code", kind: "network", attempt: 2 });
+
+    c.setPackInstalling(true);
+    c.advance(4_000);
+    const b2 = await block();
+    expect(b2.holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id)).toMatchObject({ variant: "installing", installing: true });
+
+    c.setPackInstalling(false);
+    c.setPackFault({ reason: "the installer couldn't start", kind: "installer", since: new Date().toISOString(), attempt: 1, gaveUp: true });
+    c.advance(4_000);
+    const b3 = await block();
+    expect(b3.holds.find((h) => h.code === "claude_code" && h.agentId === c.ceo.id)).toMatchObject({ variant: "gaveUp", kind: "installer", attempt: 1 });
+
+    // Once the runner reports a ready pack the hold clears by itself.
+    await c.setPack(c.readyPack);
+    c.advance(4_000);
+    const b4 = await block();
+    expect(b4.holds.some((h) => h.code === "claude_code")).toBe(false);
   });
 
   it("the retry button calls the launcher beside the runner and returns its answer", async () => {

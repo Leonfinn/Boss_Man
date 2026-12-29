@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CHATGPT_FENCE_OFF_WARNING, RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, RUNNER_ADDONS, claudePackFaultSentence, nextTryWords as nextTryWordsShared, type AddonReport } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
@@ -216,37 +216,14 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
   );
 }
 
-/** BOS-5077: Soo's one-sentence reason per failed-install kind (section H of the BOS-5074 words page). */
+/** BOS-5077: Soo's one-sentence reason per failed-install kind (shared with the start holds). */
 export function packReasonSentence(kind: string | undefined, reason: string): string {
-  switch (kind) {
-    case "installer":
-      return "The installer couldn't start.";
-    case "timeout":
-      return "The install didn't finish in 15 minutes. A slow internet connection can cause this.";
-    case "network":
-      return "The download failed. Check that this machine can reach the internet.";
-    case "memory":
-      return "The install ran out of memory.";
-    case "canary":
-      return "It was installed, but didn't pass Boss Man's check.";
-    case "version":
-      return "The version installed wasn't the one Boss Man expected.";
-    case "error":
-      return "The install stopped with an error.";
-    default: {
-      const r = reason.trim();
-      return r ? `${r.charAt(0).toUpperCase()}${r.slice(1)}${/[.!?]$/.test(r) ? "" : "."}` : "";
-    }
-  }
+  return claudePackFaultSentence(kind, reason);
 }
 
 /** BOS-5077: "in 5 minutes", "in 1 minute" or "in less than a minute", as section H words it. */
 export function nextTryWords(nextTryAt: string | undefined, nowMs = Date.now()): string | null {
-  if (!nextTryAt) return null;
-  const ms = Date.parse(nextTryAt) - nowMs;
-  if (Number.isNaN(ms) || ms < 60_000) return "in less than a minute";
-  const minutes = Math.round(ms / 60_000);
-  return minutes <= 1 ? "in 1 minute" : `in ${minutes} minutes`;
+  return nextTryAt ? nextTryWordsShared(nextTryAt, nowMs) : null;
 }
 
 /** BOS-5077: runs the installer beside the runner now (no restart), used by the Settings line's Try again button. */

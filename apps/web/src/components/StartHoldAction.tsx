@@ -1,14 +1,19 @@
 // BOS-5074: the button for one shared hold: a link to the place that fixes it, or (company paused) Resume there and then.
+// BOS-5077: or (Claude Code missing) try the install again now, showing Soo's section H words for each result.
 import { useState } from "react";
-import { resumeFailWords, startHoldAction, startHoldButton, startHoldHref, type StartHold } from "@boss-man/shared";
+import { claudePackFaultSentence, nextTryWords, resumeFailWords, startHoldAction, startHoldButton, startHoldHref, type StartHold } from "@boss-man/shared";
 import { api, ApiError } from "../api";
+
+type RetryAnswer = { ok: true; installing?: true } | { ok: false; reason: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
 
 export function StartHoldAction({ hold, companyId, className = "btn primary", ariaLabel, onDone }: { hold: StartHold; companyId: string; className?: string; ariaLabel?: string; onDone?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const label = startHoldButton(hold);
   if (!label) return null;
-  if (startHoldAction(hold) === "resume_company") {
+  const action = startHoldAction(hold);
+  if (action === "resume_company") {
     return (
       <span className="start-hold-resume">
         <button
@@ -27,6 +32,46 @@ export function StartHoldAction({ hold, companyId, className = "btn primary", ar
         >
           {busy ? "Resuming…" : label}
         </button>
+        {error && <span className="error" role="alert">{error}</span>}
+      </span>
+    );
+  }
+  if (action === "retry_pack") {
+    return (
+      <span className="start-hold-retry">
+        <button
+          type="button"
+          className={className}
+          disabled={busy}
+          aria-label={ariaLabel}
+          onClick={() => {
+            setBusy(true);
+            setError(null);
+            setNote(null);
+            void api<RetryAnswer>(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" })
+              .then((r) => {
+                if (r.ok) {
+                  if (r.installing) {
+                    setNote("Trying…");
+                    onDone?.();
+                    return;
+                  }
+                  setNote("Claude Code is installed. Waiting tasks start by themselves.");
+                  onDone?.();
+                  return;
+                }
+                const why = claudePackFaultSentence(r.kind, r.reason);
+                const tail = r.gaveUp ? "" : ` Boss Man tries again ${nextTryWords(r.nextTryAt)}.`;
+                setNote(`That didn't work.${why ? ` ${why}` : ""}${tail}`);
+                onDone?.();
+              })
+              .catch((err: unknown) => setError((err as Error).message || "That didn't work."))
+              .finally(() => setBusy(false));
+          }}
+        >
+          {busy ? "Trying…" : label}
+        </button>
+        {note && <span role="status" className="muted">{note}</span>}
         {error && <span className="error" role="alert">{error}</span>}
       </span>
     );

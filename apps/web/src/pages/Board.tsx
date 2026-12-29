@@ -493,6 +493,7 @@ function AddForm({ companyId, companyName, projectId, initial, agents, features,
       {agentChosen && startText && (
         <p role="note" style={{ fontSize: 14, margin: 0 }}>
           {startText.text} {startText.link && <a href={startText.link.href}>{startText.link.label}</a>}
+          {startText.hold && <StartHoldAction hold={startText.hold} companyId={companyId} className="linkish" onDone={() => startBlock?.reload?.()} />}
         </p>
       )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>

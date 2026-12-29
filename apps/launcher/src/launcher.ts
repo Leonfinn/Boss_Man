@@ -696,7 +696,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         recordPackOutcome(slug, result, { reset: true });
         if (result.ok) return { ok: true as const };
         const state = readPackRetryState(cfg.dataRoot);
-        return { ok: false as const, reason: result.reason, ...(state ? { attempt: state.attempt, ...(state.gaveUp ? { gaveUp: true } : { nextTryAt: state.nextTryAt }) } : {}) };
+        return { ok: false as const, reason: result.reason, kind: result.kind, ...(state ? { attempt: state.attempt, ...(state.gaveUp ? { gaveUp: true } : { nextTryAt: state.nextTryAt }) } : {}) };
       }),
 
     /**

@@ -9,6 +9,7 @@ export const START_HOLD_CODES = [
   "funding",
   "google_signin",
   "runner",
+  "claude_code",
   "fence",
   "guard",
   "all_paused",
@@ -49,7 +50,7 @@ export type StartHoldCode = (typeof START_HOLD_CODES)[number];
 export type StartHoldTone = "act" | "wait" | "starting";
 
 /** Variants Soo's words give for the same hold code. */
-export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset";
+export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset" | "gaveUp" | "installing";
 
 export type StartHold = {
   code: StartHoldCode;
@@ -75,6 +76,8 @@ export type StartHold = {
   attempt?: number | null;
   nextTryAt?: string | null;
   installing?: boolean | null;
+  /** BOS-5077: true when some agents in the company run on another program, for the red bar's second form. */
+  otherPrograms?: boolean | null;
 };
 
 export type StartHoldLink = { companyId: string };
@@ -89,10 +92,10 @@ type Words = {
   button?: string | ((h: StartHold) => string);
   /** Where the button goes; absent means no link button. */
   href?: (h: StartHold, c: StartHoldLink) => string;
-  /** A button that does the fix on the spot (resume company) instead of opening a link. */
-  action?: "resume_company";
+  /** A button that does the fix on the spot (resume company, retry the Claude Code install) instead of opening a link. */
+  action?: "resume_company" | "retry_pack";
   /** The red bar's own words (it is not about one task, so it never uses the full form). */
-  bar?: { heading: string; text?: string; button?: string; action?: "resume_company" };
+  bar?: { heading: string | ((h: StartHold) => string); text?: string | ((h: StartHold) => string); button?: string; action?: "resume_company" | "retry_pack" };
   /** The Dashboard Right now usage line when this hold stops every agent (Soo's section I). */
   usage?: { state: string; text: string; pill: string; linkText?: string | ((h: StartHold) => string); href?: (h: StartHold, c: StartHoldLink) => string };
   variants?: Partial<Record<StartHoldVariant, Partial<Words>>>;
@@ -129,6 +132,35 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
     full: "{who} can't start this yet: the runner, where agents work, isn't connected.",
     button: "Open the runner page",
     href: runnerPage,
+  },
+  claude_code: {
+    tone: "wait",
+    short: "Waiting for Claude Code",
+    full: "{who} can't start this yet: Claude Code, the program {who} runs on, isn't installed. {reason} Boss Man tries again {next}. This starts by itself once it is installed.",
+    button: "Try again now",
+    action: "retry_pack",
+    variants: {
+      installing: {
+        tone: "wait",
+        short: "Installing Claude Code",
+        full: "Boss Man is installing Claude Code, the program {who} runs on. This can take up to 15 minutes. This starts by itself afterwards.",
+        button: undefined,
+        action: undefined,
+      },
+      gaveUp: {
+        tone: "act",
+        short: "Not started: Claude Code missing",
+        full: "{who} can't start this yet: Claude Code, the program {who} runs on, isn't installed. {reason} {triedSentence}Press Try again. {installerHint}This starts by itself once it is installed.",
+        button: "Try again",
+        action: "retry_pack",
+        bar: {
+          heading: (h) => (h.otherPrograms ? "Some of your agents can't start yet." : "Your agents can't start yet."),
+          text: (h) => (h.otherPrograms ? " Claude Code, the program they run on, isn't installed. Agents on other programs carry on." : " Claude Code, the program they run on, isn't installed."),
+          button: "Try again",
+          action: "retry_pack",
+        },
+      },
+    },
   },
   fence: {
     tone: "act",
@@ -392,37 +424,85 @@ function resolved(hold: Pick<StartHold, "code" | "variant">): Words {
   return v ? { ...base, ...v } : base;
 }
 
-type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing">;
+type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing" | "otherPrograms">;
 type HoldSourced = Pick<StartHold, "code" | "variant"> & HoldFields;
 
-function fill(template: string, hold: HoldFields, who?: string): string {
+/** Soo's plain one-sentence reason per kind of failed Claude Code install (section H of the BOS-5074 words page). */
+export const CLAUDE_PACK_REASONS: Record<string, string> = {
+  installer: "The installer couldn't start.",
+  timeout: "The install didn't finish in 15 minutes. A slow internet connection can cause this.",
+  network: "The download failed. Check that this machine can reach the internet.",
+  memory: "The install ran out of memory.",
+  canary: "It was installed, but didn't pass Boss Man's check.",
+  version: "The version installed wasn't the one Boss Man expected.",
+  error: "The install stopped with an error.",
+};
+
+/** The owner-facing sentence for a failed install kind; an unknown kind falls back to a sentence from the raw reason, or nothing. */
+export function claudePackFaultSentence(kind: string | null | undefined, reason?: string | null): string {
+  const known = kind ? CLAUDE_PACK_REASONS[kind] : undefined;
+  if (known) return known;
+  const raw = (reason ?? "").trim();
+  if (!raw) return "";
+  const sentence = `${raw.charAt(0).toUpperCase()}${raw.slice(1)}`;
+  return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+
+/** Soo's {next}: "in 5 minutes", "in 1 minute" or "in less than a minute". */
+export function nextTryWords(nextTryAt: string | null | undefined, nowMs = Date.now()): string {
+  if (!nextTryAt) return "in less than a minute";
+  const ms = Date.parse(nextTryAt) - nowMs;
+  if (Number.isNaN(ms) || ms < 60_000) return "in less than a minute";
+  const minutes = Math.round(ms / 60_000);
+  return minutes <= 1 ? "in 1 minute" : `in ${minutes} minutes`;
+}
+
+function fill(template: string, hold: HoldFields & { code?: StartHoldCode; variant?: StartHoldVariant | null }, who?: string, nowMs?: number): string {
   const atStart = template.startsWith("{who}");
-  const whoText = who ? (atStart ? who.charAt(0).toUpperCase() + who.slice(1) : who) : holdWho(hold.agentName, atStart);
+  const baseWho = who ?? holdWho(hold.agentName);
+  let whoUsed = false;
   const company = hold.companyName?.trim() || "The company";
   const project = hold.projectName?.trim() || "this project";
-  return template
-    .replace(/\{who\}/g, whoText)
+  const isClaudeCode = hold.code === "claude_code";
+  const reason = isClaudeCode ? claudePackFaultSentence(hold.kind, hold.reason) : (hold.reason?.trim() || "no reason recorded");
+  const attempt = typeof hold.attempt === "number" && hold.attempt >= 2 ? hold.attempt : null;
+  const triedSentence = isClaudeCode && attempt ? `Boss Man tried ${attempt} times and has stopped. ` : "";
+  const installerHint = isClaudeCode && hold.variant === "gaveUp" && hold.kind === "installer" ? "If that fails too, look for a Boss Man update in Settings → Server and runner → Updates. " : "";
+  const lead = template.startsWith(" ") ? " " : "";
+  const trail = template.endsWith(" ") ? " " : "";
+  const filled = template
+    .replace(/\{who\}/g, () => {
+      if (!whoUsed) {
+        whoUsed = true;
+        return atStart ? baseWho.charAt(0).toUpperCase() + baseWho.slice(1) : baseWho;
+      }
+      return baseWho;
+    })
     .replace(/\{company\}/g, company)
     .replace(/\{project\}/g, project)
-    .replace(/\{reason\}/g, hold.reason?.trim() || "no reason recorded")
-    .replace(/\{until\}/g, hold.until ?? "");
+    .replace(/\{reason\}/g, reason)
+    .replace(/\{until\}/g, hold.until ?? "")
+    .replace(/\{next\}/g, nextTryWords(hold.nextTryAt, nowMs))
+    .replace(/\{triedSentence\}/g, triedSentence)
+    .replace(/\{installerHint\}/g, installerHint);
+  return lead + filled.replace(/[ \t]{2,}/g, " ").trim() + trail;
 }
 
-export function startHoldShort(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields): string {
-  return fill(resolved(hold).short, hold);
+export function startHoldShort(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, nowMs?: number): string {
+  return fill(resolved(hold).short, hold, undefined, nowMs);
 }
 
-export function startHoldFull(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, who?: string): string {
-  return fill(resolved(hold).full, hold, who);
+export function startHoldFull(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, who?: string, nowMs?: number): string {
+  return fill(resolved(hold).full, hold, who, nowMs);
 }
 
-export function startHoldButton(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields): string | null {
+export function startHoldButton(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, nowMs?: number): string | null {
   const b = resolved(hold).button;
   if (!b) return null;
-  return typeof b === "function" ? fill(b(hold as StartHold), hold) : fill(b, hold);
+  return typeof b === "function" ? fill(b(hold as StartHold), hold, undefined, nowMs) : fill(b, hold, undefined, nowMs);
 }
 
-export function startHoldAction(hold: Pick<StartHold, "code" | "variant">): "resume_company" | undefined {
+export function startHoldAction(hold: Pick<StartHold, "code" | "variant">): "resume_company" | "retry_pack" | undefined {
   return resolved(hold).action;
 }
 
@@ -439,10 +519,12 @@ export function startHoldTone(hold: Pick<StartHold, "code" | "variant"> | StartH
 export const isActHold = (hold: Pick<StartHold, "code" | "variant"> | StartHoldCode): boolean => startHoldTone(hold) === "act";
 
 /** The red bar's words for one hold, or null when the bar says nothing for it (all work stopped has its own banner). */
-export function startHoldBar(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, companyId: string): { heading: string; text?: string; button?: string; href?: string; action?: "resume_company" } | null {
+export function startHoldBar(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, companyId: string, nowMs?: number): { heading: string; text?: string; button?: string; href?: string; action?: "resume_company" | "retry_pack" } | null {
   const w = resolved(hold);
   if (!w.bar) return null;
-  return { heading: fill(w.bar.heading, hold), text: w.bar.text ? fill(w.bar.text, hold) : undefined, button: w.bar.button, href: w.href ? w.href(hold as StartHold, { companyId }) : undefined, action: w.bar.action };
+  const heading = typeof w.bar.heading === "function" ? fill(w.bar.heading(hold as StartHold), hold, undefined, nowMs) : fill(w.bar.heading, hold, undefined, nowMs);
+  const text = w.bar.text ? (typeof w.bar.text === "function" ? fill(w.bar.text(hold as StartHold), hold, undefined, nowMs) : fill(w.bar.text, hold, undefined, nowMs)) : undefined;
+  return { heading, text, button: w.bar.button, href: w.href ? w.href(hold as StartHold, { companyId }) : undefined, action: w.bar.action };
 }
 
 /** The Dashboard Right now usage line for a hold that stops every agent, or null when section I gives none. */
@@ -471,7 +553,7 @@ export function resumeFailWords(companyName: string | null | undefined, status: 
 export type StartPromiseBlock = { items?: Array<{ id: string }>; holds?: StartHold[]; noFunding?: string[]; ceoBlocked?: boolean; companyId?: string };
 
 /** The wizard's tick and the Board's new-task form (section C of Soo's page). */
-export function startPromise(input: { block: StartPromiseBlock | null; assigneeId: string; assigneeName: string; companyName: string; companyId: string; mode: "wizard" | "board" }): { text: string; link?: { href: string; label: string } } | null {
+export function startPromise(input: { block: StartPromiseBlock | null; assigneeId: string; assigneeName: string; companyName: string; companyId: string; mode: "wizard" | "board" }): { text: string; link?: { href: string; label: string }; hold?: StartHold } | null {
   const { block, assigneeId, assigneeName, companyName, mode } = input;
   const who = assigneeName === "CEO" ? "the CEO" : assigneeName;
   const capWho = who.charAt(0).toUpperCase() + who.slice(1);
@@ -487,7 +569,8 @@ export function startPromise(input: { block: StartPromiseBlock | null; assigneeI
   const allPaused = holds.some((h) => h.code === "all_paused");
   const companyPaused = holds.some((h) => h.code === "company_paused");
   const agentPaused = holds.some((h) => h.code === "agent_paused");
-  const others = holds.filter((h) => !["account", "funding", "runner", "fence", "guard", "all_paused", "company_paused", "agent_paused"].includes(h.code));
+  const claude = holds.find((h) => h.code === "claude_code");
+  const others = holds.filter((h) => !["account", "funding", "runner", "claude_code", "fence", "guard", "all_paused", "company_paused", "agent_paused"].includes(h.code));
   if (choice) {
     const href = startHoldHref(choice, block.companyId ?? input.companyId);
     return { text: say("They can't start until you choose how agents may work on this machine.", "can't start until you choose how agents may work on this machine."), ...(href ? { link: { href, label: "Choose now" } } : {}) };
@@ -502,6 +585,12 @@ export function startPromise(input: { block: StartPromiseBlock | null; assigneeI
   if (noAccount && noRunner) return { text: say("They start once an account and the runner are connected.", "starts once an account and the runner are connected.") };
   if (noAccount) return { text: say("They start once an account is connected.", "starts once an account is connected.") };
   if (noRunner) return { text: say("They start once the runner is connected.", "starts once the runner is connected.") };
+  if (claude) {
+    if (claude.variant !== "gaveUp") return { text: say("They start once Claude Code is installed. Boss Man is still trying.", "starts once Claude Code is installed. Boss Man is still trying.") };
+    const why = claudePackFaultSentence(claude.kind, claude.reason);
+    const tail = why ? ` ${why}` : "";
+    return { text: say(`They can't start until Claude Code is installed.${tail}`, `can't start until Claude Code is installed.${tail}`), hold: claude };
+  }
   if (others.length) return { text: say("They start when they can; the task says what it is waiting for.", "starts when they can; the task says what it is waiting for.") };
   return { text: mode === "wizard" ? `Give it to ${who} now. They start within a minute or so, if they are free.` : `${capWho} starts within a minute or so, if they are free.` };
 }

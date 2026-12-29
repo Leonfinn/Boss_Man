@@ -222,7 +222,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     const boardToolsOnly = person?.duty === "assistant";
     const gateHit = gate.find((h) => (!h.agentId || h.agentId === t.assigneeAgentId) && !(boardToolsOnly && (h.code === "fence" || h.code === "guard" || h.code === "unproven")));
     if (gateHit) {
-      out.set(t.id, hold(gateHit.code, { cardId: gateHit.cardId ?? null, variant: gateHit.variant ?? null }));
+      out.set(t.id, hold(gateHit.code, { cardId: gateHit.cardId ?? null, variant: gateHit.variant ?? null, kind: gateHit.kind ?? null, reason: gateHit.reason ?? null, attempt: gateHit.attempt ?? null, nextTryAt: gateHit.nextTryAt ?? null, installing: gateHit.installing ?? null, otherPrograms: gateHit.otherPrograms ?? null }));
       continue;
     }
     if (person?.paused) {
