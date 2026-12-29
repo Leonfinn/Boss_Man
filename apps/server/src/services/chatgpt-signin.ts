@@ -62,6 +62,8 @@ export function chatgptSigninService(
     clear: () => Promise<unknown>;
     /** Tells the owner about new and closed cards. */
     sync: () => Promise<unknown>;
+    /** BOS-4886: starts wakes that were waiting for a ChatGPT sign-in or token renewal once the runner reports signed_in. */
+    onSignedIn?: (companyId: string, healthy: boolean) => Promise<unknown>;
   },
 ) {
   const { runners } = deps;
@@ -88,7 +90,7 @@ export function chatgptSigninService(
         companyId,
         kind: "chatgpt_signin",
         from: "owner",
-        question: `Boss Man is no longer signed in with ChatGPT for ${r.account} (${r.company}). ${chatgptWords(r.saved) ?? ""} Sign in again: open Settings → Funding and press Continue with ChatGPT on the ${r.account} card. No work is waiting for this, because agents can't use this plan yet. This card closes by itself once you are signed in.`,
+        question: `Boss Man is no longer signed in with ChatGPT for ${r.account} (${r.company}). ${chatgptWords(r.saved) ?? ""} Sign in again: open Settings → Funding and press Continue with ChatGPT on the ${r.account} card. Work paid from this plan is paused until you sign in again (Boss Man won't switch to a paid key by itself). This card closes by itself once you are signed in.`,
         why: "only the owner can sign in to their own ChatGPT account",
         dedupeKey: `chatgpt-signin:${companyId}`,
         clearWhen: [{ kind: "chatgptSignedIn", companyId }],
@@ -96,6 +98,7 @@ export function chatgptSigninService(
       });
     } else await deps.clear();
     await deps.sync();
+    if (!lapsed && r?.saved?.state === "signed_in") await deps.onSignedIn?.(companyId, !r.saved.reason);
   }
 
   /** The account and the runner a request is about, or why it can't be done. */

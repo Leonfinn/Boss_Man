@@ -47,7 +47,7 @@ const ENV_PROVIDERS: Record<string, string> = {
 type GrantRow = { secretId: string; envName: string };
 type AccountContext = {
   usable: Awaited<ReturnType<typeof usableFundingSources>>;
-  runner: { state: string | null; stop: string | null } | null;
+  runner: { state: string | null; stop: string | null; chatgpt: typeof runners.$inferSelect["chatgptSignin"]; chatgptSourceId: string | null } | null;
 };
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
@@ -71,11 +71,18 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const source = usable.find((s) => s.id === agent.fundingSourceId);
       if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
       if (source.provider === "google") {
-        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
+        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
         if (r?.state === "signed_in" && !r.stop) return { ok: true };
         if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
         const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
         return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
+      }
+      // BOS-4886: a ChatGPT plan (OpenAI subscription) runs only on the runner's ChatGPT sign-in for this account, never on a granted OpenAI API key.
+      if (source.provider === "openai" && source.kind === "subscription") {
+        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
+        if (r?.chatgptSourceId === source.id && r.chatgpt?.state === "signed_in") return { ok: true };
+        const state = r?.chatgptSourceId === source.id && r.chatgpt?.state === "sign_in_again" ? "needs a new sign-in" : "not signed in";
+        return { ok: false, label: "a ChatGPT sign-in under Settings → Funding", reason: `ChatGPT sign-in needed: ${source.name} ${state === "not signed in" ? "is not signed in" : state} on this company's runner (press Continue with ChatGPT under Settings → Funding)` };
       }
       // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
       // counts for Claude Code even when its token is granted to the company that owns it.
@@ -136,9 +143,9 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     async startBlock(companyId: string) {
       const [c] = await db.select({ id: companies.id, name: companies.name }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
-      const [[runner], [runnerAgy], grants, usable] = await Promise.all([
+      const [[runner], [runnerSignins], grants, usable] = await Promise.all([
         db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
-        db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
         usableFundingSources(db, companyId),
       ]);
@@ -149,7 +156,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // BOS-4794 review: work out the account for each agent, not from the CEO alone, so a working worker isn't
       // told it has no account when only the CEO's sign-in is bad. Paused agents aren't expected to start.
       const active = team.filter((a) => !a.paused);
-      const accountDeps: AccountContext = { usable, runner: runnerAgy ?? null };
+      const accountDeps: AccountContext = { usable, runner: runnerSignins ?? null };
       const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants, accountDeps) })));
       const blocked = accounts.filter(({ account }) => !account.ok);
       const runnerMissing = !runner || !deps.isConnected(runner.id);
