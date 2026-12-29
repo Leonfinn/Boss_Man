@@ -658,7 +658,7 @@ export function BulkBar({ count, agents, busy, result, onRun, onClear }: { count
         Move to
         {(["backlog", "ready", "blocked"] as const).map((s) => (
           <button key={s} type="button" className="btn" disabled={off} onClick={() => onRun({ type: "move", state: s })}>
-            {s === "backlog" ? "Backlog" : s === "ready" ? "Ready" : "Blocked"}
+            {stateWords(s)}
           </button>
         ))}
       </span>

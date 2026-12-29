@@ -294,7 +294,8 @@ const NOT_FROM_BUTTONS: Partial<Record<OwnerScreen, string[]>> = {
   Settings: ["Server and runner"],
   // The Board's filters panel (BOS-1194): Working now is the panel's switch, labelled by a heading span, so its
   // text is not a <button>'s. The test checks the switch is still in FilterPanel.tsx instead.
-  Board: ["Working now"],
+  // BOS-3711: the bulk bar's Move-to labels come from the shared stateWords(), so no <button> holds a literal for them.
+  Board: ["Working now", "Backlog", "Ready", "Blocked"],
   // The Unread and Read filter chips are drawn by one helper (chip) that adds the count, so their text is a variable (BOS-1277).
   Notifications: ["Unread", "Read"],
   // The Updates card's buttons come from updateStatus() in settings/updates.tsx as `label:` values and are drawn by
@@ -425,7 +426,9 @@ describe("OWNER_CONTROLS matches the web app", () => {
   const listedSections = Object.values(OWNER_SECTIONS).flat() as string[];
 
   it("lists no section heading the app no longer shows", () => {
-    const stale = listedSections.filter((h) => !pageText.includes(`"${h}"`) && !pageText.includes(`>${h}<`) && !pageText.includes(`>${h}\n`));
+    // BOS-3711: a Board stage heading (e.g. "Backlog") is drawn through the shared stateWords(), not a literal in pages.
+    const sharedStageWords = new Set([...SYSTEM_STATES].map((s) => stateWords(s)));
+    const stale = listedSections.filter((h) => !sharedStageWords.has(h) && !pageText.includes(`"${h}"`) && !pageText.includes(`>${h}<`) && !pageText.includes(`>${h}\n`));
     expect(stale, `remove from OWNER_SECTIONS in packages/shared/src/owner-controls.ts (or fix its spelling): ${stale.join(" | ")}`).toEqual([]);
   });
 
@@ -522,6 +525,7 @@ describe("OWNER_CONTROLS matches the web app", () => {
     // column reads "In review" (not its stored default name "Review") and every default column has a shared word.
     const defaults = [...SYSTEM_STATES].map((s) => stateWords(s));
     expect(boardSrc, "Board's default column words come from the shared stateWords()").toContain("stateWords(");
+    expect(boardSrc, "BulkBar's Move-to labels come from the shared stateWords()").toMatch(/\{\(\["backlog", "ready", "blocked"\] as const\)\.map[\s\S]{0,400}stateWords\(s\)/);
     expect([...new Set(DEFAULT_COLUMNS.map((c) => c.systemState))].sort(), "every default column state has a shared word").toEqual([...SYSTEM_STATES].sort());
     const labelSrc = /const label = \([^)]*\) => ([^;]+);/.exec(boardSrc)?.[1] ?? "";
     expect(labelSrc, "label() shows the shared state word for an untouched default column").toContain("STATE_WORD");

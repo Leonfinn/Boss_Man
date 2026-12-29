@@ -10,7 +10,7 @@
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
-import { actionClaim, isInfiniteModel, isShareHeldReason, linkWords, WORKING_HOURS_REASON } from "@boss-man/shared";
+import { actionClaim, boardLane, isInfiniteModel, isShareHeldReason, linkWords, stateWords, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
 import { softHold } from "./deploy-wait-hold.js";
@@ -48,7 +48,7 @@ async function titleOf(db: Db, id: string | null | undefined): Promise<string> {
   const t = await ticketOf(db, id);
   return t ? `"${t.title}"` : "a ticket";
 }
-const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" ? "the ticket is in Done" : t.systemState === "watching" ? "the ticket is in Watching" : null);
+const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" || t.systemState === "watching" ? `the ticket is in ${stateWords(t.systemState)}` : null);
 async function runSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
   const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, ticketId), sql`(${runs.startedAt} >= ${since} or ${runs.endedAt} is null)`)).limit(1);
   return !!r;
@@ -159,7 +159,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
       if (s) return s;
-      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is ${boardLane({ systemState: t!.systemState }).words}`;
       if (!t!.assigneeAgentId) return "nobody is assigned to the ticket";
       if (!t!.planApprovedAt || t!.planApprovedAt.getTime() !== row.startedAt.getTime()) return "the plan was approved again later (a newer deadline covers it)";
       if ((await openBlockers(db, t!.id)).some((b) => b.kind !== "decision")) return "the ticket waits on another ticket";
@@ -199,7 +199,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, run.ticketId);
       const s = standing(t);
       if (s) return s;
-      if (t!.systemState !== "in_progress") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.systemState !== "in_progress") return `the ticket is ${boardLane({ systemState: t!.systemState }).words}`;
       if (t!.assigneeAgentId !== run.agentId) return "the ticket was handed to someone else";
       if (t!.stateChangedAt.getTime() > row.startedAt.getTime()) return "the ticket moved after the run ended";
       if (t!.monitorAt) return "a schedule_check is booked on the ticket";
@@ -278,7 +278,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
       if (s) return s;
-      if (t!.systemState !== "ready") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.systemState !== "ready") return `the ticket is ${boardLane({ systemState: t!.systemState }).words}`;
       if (await runSince(db, t!.id, row.startedAt)) return "a run started on the ticket";
       // After Boss Man's own wake the ticket has a queued wake, which canStartNow reads as "being started": that is the step
       // being judged, so only a run (above) or a move meets it then.

@@ -4,7 +4,7 @@
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { linkWords, type EstimateUnreliable, type ReviewStage, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { linkWords, stateWords, type EstimateUnreliable, type ReviewStage, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
@@ -173,7 +173,7 @@ async function heldBehindFixOf(
       stateText = `assigned to ${name}, ${a?.paused ? "who is paused" : "not started yet"}`;
       stalled = { reason: a?.paused ? `${name} has it but is paused, so nobody will start it` : `${name} has it but has not started a run on it yet` };
     } else {
-      stateText = f.state === "blocked" ? "blocked" : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
+      stateText = f.state === "blocked" ? stateWords("blocked").toLowerCase() : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
       stalled = { reason: `it is ${stateText}, so nobody is working on it` };
     }
     const ownerUpdate = !!f.mergeCommit && !!goLive && goLive !== "own";

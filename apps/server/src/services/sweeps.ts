@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
+import { ageWords, boardLane, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, stateWords, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { attributeLegacyHoldLinks, releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
@@ -1772,7 +1772,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         duty: true,
         ticketId: ticket.id,
         about: ticket.assigneeAgentId ? [ticket.assigneeAgentId] : [],
-        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${ticket.systemState.replace("_", " ")}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
+        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${stateWords(ticket.systemState).toLowerCase()}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
         options: [REASSIGN, "Got it"],
         recommended: "Got it",
         dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
@@ -2496,23 +2496,24 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       return wait ? `merged, ${goLiveWaitWords(wait)}` : b.systemState === "done" ? "done" : "merged and live, not marked done yet";
     }
     const who = owner ? ` with ${owner}` : ", unassigned";
+    const base = stateWords(b.systemState).toLowerCase();
     switch (b.systemState) {
       case "review": {
         const rows = await latestRows(db, b.id);
         const approved = rows.length > 0 && evaluate(rows) === "passed";
         const behind = approved ? await mergeWaits(db, b) : [];
-        if (!behind.length) return approved ? "approved, waiting to merge" : `in review${who}`;
+        if (!behind.length) return approved ? boardLane({ systemState: "review", reviewStage: "held" }).words : `${base}${who}`;
         const refs = await db.select({ number: tickets.number, prefix: companies.ticketPrefix, id: tickets.id }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inArray(tickets.id, behind));
-        return `approved, its merge held behind ${refs.map((r) => ticketRef(r.prefix, r.number) ?? r.id).join(", ")}`;
+        return `${boardLane({ systemState: "review", reviewStage: "held" }).words}, its merge held behind ${refs.map((r) => ticketRef(r.prefix, r.number) ?? r.id).join(", ")}`;
       }
       case "in_progress":
-        return `in progress${who}`;
+        return `${base}${who}`;
       case "ready":
-        return `ready${who}, not started`;
+        return `${base}${who}, not started`;
       case "blocked":
-        return `blocked itself${who}`;
+        return `${base} itself${who}`;
       case "backlog":
-        return `in the backlog${who}`;
+        return `in the ${base}${who}`;
       default:
         return b.systemState;
     }
