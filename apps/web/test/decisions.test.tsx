@@ -148,6 +148,13 @@ describe("decision queue", () => {
     expect(onAnswered).toHaveBeenCalled();
   });
 
+  it("uses the visible cards when a tally figure is missing or not a number (BOS-5074)", async () => {
+    stubFetchByUrl({ "/api/decisions/tally": { open: null, waiting: "x" } });
+    render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(document.body.textContent).not.toContain("NaN"));
+    expect(screen.getByText(`1 needs you in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
+  });
+
   it("the to-do an approved update leaves is tagged Waiting for you, not Question (BOS-3074)", () => {
     expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo", target: "server" } })).toBe("owner_todo");
     expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo" } })).toBe("question");

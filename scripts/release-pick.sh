@@ -37,6 +37,7 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
 DEPTH="${RELEASE_PICK_DEPTH:-30}"
 CAND="${RELEASE_CANDIDATE_SH:-$HERE/release-candidate.sh}"
 GATE="${RELEASE_DOCS_GATE_SH:-$HERE/release-docs-gate.sh}"
+QA="${RELEASE_QA_GATE_SH:-$HERE/release-qa-gate.sh}"
 # BOS-4141: every GitHub API and registry read goes through the shared retry (429, 5xx, timeouts retried; a refusal at
 # once). A registry or API that kept failing ends the run with a reason (exit 75 from the helper), never a quiet skip of a
 # good commit.
@@ -143,12 +144,20 @@ cmd_pick() {
   # and comes first, so GitHub's API is asked about CI only for covered commits and until the newest green uncovered one
   # is known: a walk of hundreds of commits costs no more API calls than before.
   list="$("$GATE" candidates "$DEPTH")" || die "could not list main's commits"
+  # BOS-5090: QA's record lands on main after the commit QA walked, so a real run that walked newest first would always
+  # take a commit QA never saw. With a pass for this version, only the passed commit is judged; a rehearsal ignores it.
+  local walked="" why_not=""
+  if [ "$REHEARSAL" != 1 ] && walked="$("$QA" commit "$version")"; then
+    say "QA passed ${walked:0:12} for $version, so only that commit is looked at"
+    list="$walked"
+  fi
   while read -r sha; do
     [ -n "$sha" ] || continue
     # BOS-2666: only a commit whose docs were checked (every commit since the recorded check touches docs only).
     # The newest green commit that fails it is remembered.
     if ! why="$("$GATE" covered "$sha" 2>&1)"; then
       say "${sha:0:12}: $why"
+      why_not="$why"
       if [ -z "$uncovered" ] && ci_passed "$sha"; then uncovered="$sha"; fi
       continue
     fi
@@ -157,6 +166,7 @@ cmd_pick() {
     # the workflow check below says so.
     if [ "$rc" = 1 ] || { [ "$rc" = 3 ] && git diff --quiet "$sha" origin/main -- .github/workflows/; }; then
       say "${sha:0:12}: main CI has not passed on it: $CI_WHY"
+      why_not="main CI has not passed on it: $CI_WHY"
       # A commit with no finished green run is waited for, as before. The newest other one is remembered for the end of the
       # walk: someone must act when its tests really failed (or never really ran), and it is waited for when nothing failed.
       case "$CI_WHY" in
@@ -174,7 +184,7 @@ cmd_pick() {
       [ -n "$wf_old" ] || wf_old="$sha"
       continue
     fi
-    images_ready "$sha" || continue
+    images_ready "$sha" || { why_not="its images are not all published and signed"; continue; }
     chosen="$sha"
     break
   done <<< "$list"
@@ -208,6 +218,19 @@ cmd_pick() {
   fi
 
   if [ -z "$chosen" ]; then
+    # BOS-5090: with a QA pass no other commit will do, so the advice is about that one.
+    if [ -n "$walked" ] && [ "$uncovered" = "$walked" ]; then
+      if ! git diff --quiet "$walked" origin/main -- .github/workflows/; then
+        echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but main's workflow files changed after it, and GitHub refuses a release there. QA must walk a newer commit and record that pass."
+      else
+        echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but no docs check covers it. The Release Manager must compare the docs with that commit itself, record it in the \"Docs checked up to\" line in CHANGELOG.md and land that on main."
+      fi
+      return 0
+    fi
+    if [ -n "$walked" ]; then
+      echo "refuse=Weekly release refused: QA passed ${walked:0:12} for $version, but it cannot be released: ${why_not%.}."
+      return 0
+    fi
     # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow
     # files differ from main's), not a blanket "no commit has a recorded docs check" that hid why run #11 (10 Dec 2026)
     # refused. release-candidate.sh is the one command that judges a commit the way Release needs; it runs here over the
