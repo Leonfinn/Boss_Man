@@ -167,7 +167,7 @@ describe("a start is refused when the agent's work in hand is at the limit", () 
     await c.limits({ agent: 50, company: 5, kept: 2 });
     for (let i = 0; i < 3; i++) await c.parked("blocked", { assigneeAgentId: i % 2 ? c.other.id : c.worker.id });
     const r = await c.start((await c.ticket("ready")).id);
-    expect(r.held).toBe("Waiting: the company has 3 tickets in hand (limit 5, with the last 2 places kept for work the owner or the CEO marks urgent and for tickets that started work is waiting on); this starts when enough of them are merged, done or cancelled.");
+    expect(r.held).toBe("Waiting: the company has 3 tickets in hand (limit 5, with the last 2 places kept for work the owner or the CEO marks urgent, for a failing check on the main branch, a failed update or a leaked secret, and for tickets that started work is waiting on); this starts when enough of them are merged, done or cancelled.");
     expect(r.ticket.systemState).toBe("ready");
   });
 });

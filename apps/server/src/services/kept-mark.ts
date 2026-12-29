@@ -12,8 +12,8 @@ export type KeptMarkBy = "owner" | "ceo" | "system";
 
 /**
  * The columns to write with one of those marks, or `{}` when this writer's mark takes no kept place. `system` is only for three
- * tickets Boss Man opens itself, which do real harm while they wait (the CEO's rulings on BOS-4466): main is failing
- * (main-ci.ts), a server or runner update failed (self-deploy.ts) and a secret leaked (github-watch.ts). Their code passes
+ * tickets Boss Man opens itself, which do real harm while they wait (the CEO's rulings on BOS-4466): a check on main is failing
+ * (main-ci.ts, the daily test of the website's install command included),a server or runner update failed (self-deploy.ts) and a secret leaked (github-watch.ts). Their code passes
  * `keptBySystem` to createTicket; no agent, tool input or route may.
  */
 export async function keptMarkColumns(db: Db, who: { owner?: boolean; system?: boolean; agentId?: string | null }, at: Date): Promise<Pick<typeof tickets.$inferInsert, "keptMarkBy" | "keptMarkAt">> {

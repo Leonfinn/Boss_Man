@@ -506,7 +506,7 @@ export async function inHandHold(db: Db, t: typeof tickets.$inferSelect, reads =
     const limit = hand.company - hand.kept;
     const why = !hand.kept ? "" : kept
       ? `, and ${allTaken}`
-      : `, with the last ${one ? "place" : `${hand.kept} places`} kept for work the owner or the CEO marks urgent and for tickets that started work is waiting on`;
+      : `, with the last ${one ? "place" : `${hand.kept} places`} kept for work the owner or the CEO marks urgent, for a failing check on the main branch, a failed update or a leaked secret, and for tickets that started work is waiting on`;
     const place = kept && hand.kept ? (one ? "the" : "a") : null;
     return { hold: { scope: "in_hand", inHandFull: "company", limit, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company}${why}); ${inHandStarts(all, place)}` }, keptPlace: false };
   }
