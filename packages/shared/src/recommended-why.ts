@@ -23,6 +23,12 @@ export function cleanRecommendedWhy(raw: unknown): string | null {
   return `${cut}…`;
 }
 
+/** BOS-3855: how a card's recommended answer reads in agent-facing text: its button text, or "none" when the card recommends nothing. */
+export function recommendedAnswerText(option: string | null | undefined): string {
+  const text = typeof option === "string" ? option.trim() : "";
+  return text || "none";
+}
+
 /** BOS-3855: a quoted title or note kept short inside a Why line: at most max characters, ending "…" when cut. */
 export function shortWhyTitle(raw: string, max = 60): string {
   const one = raw.replace(/\s+/g, " ").trim();

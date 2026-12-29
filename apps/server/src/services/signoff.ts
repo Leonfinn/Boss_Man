@@ -72,6 +72,31 @@ export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">, opts
   return build(false);
 }
 
+/**
+ * BOS-3855: rebuilds the saved Why line on a ticket's open sign-off cards when its reviews change, so a card
+ * that stays open (for example the "No agent can review it" card while an agent's review is still pending)
+ * never keeps saying a review is unfinished after it passed, or that an overruled review still waits.
+ */
+export async function refreshSignoffWhy(db: Db, ticketId: string): Promise<void> {
+  const cards = await db
+    .select({ id: decisions.id, question: decisions.question, context: decisions.context })
+    .from(decisions)
+    .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
+  if (!cards.length) return;
+  const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return;
+  const repo = await noRepoSignoff(db, t);
+  for (const card of cards) {
+    const c = card.context as { files?: unknown; head?: unknown; noReviewer?: boolean };
+    const noReviewer = c.noReviewer === true || card.question.includes("No agent can review it");
+    const why = signoffWhy(
+      await signoffFacts(db, ticketId, typeof c.files === "number" ? c.files : null, typeof c.head === "string" ? c.head : null),
+      { noRepo: repo.noRepo, noReviewer },
+    );
+    await db.update(decisions).set({ recommendedWhy: why }).where(and(eq(decisions.id, card.id), eq(decisions.status, "open")));
+  }
+}
+
 type Ticket = typeof tickets.$inferSelect;
 export type SignedOff = { head: string; risk: string | null; at: string };
 /** The runner's answer to "does the owner's sign-off on an earlier commit still cover the branch head?" (BOS-734, DR-038). */
@@ -261,7 +286,7 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
         raisedByAgentId: o.reviewerAgentId,
         tier: "owner",
         dedupeKey: `risk-review:${t.id}:${Date.now()}`,
-        context: { type: "risk_review", ticketId: t.id, reviewer: o.reviewer, ...(o.head ? { head: o.head, risk: riskOf(t.risk) } : {}), ...(o.files !== undefined ? { files: o.files } : {}), ...(o.conflictsBecause ? { conflictsBecause: o.conflictsBecause } : {}), clearWhen: o.clearWhen ?? [{ kind: "signoffNotWaiting", ticketId: t.id }] },
+        context: { type: "risk_review", ticketId: t.id, reviewer: o.reviewer, ...(o.head ? { head: o.head, risk: riskOf(t.risk) } : {}), ...(o.files !== undefined ? { files: o.files } : {}), ...(o.conflictsBecause ? { conflictsBecause: o.conflictsBecause } : {}), ...(o.noReviewer ? { noReviewer: true } : {}), clearWhen: o.clearWhen ?? [{ kind: "signoffNotWaiting", ticketId: t.id }] },
       })
       .returning({ id: decisions.id });
     await addTicketDependency(tx, { companyId: t.companyId, blockedTicketId: t.id, blockerDecisionId: d!.id, actor: { type: "system" } });

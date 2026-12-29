@@ -90,6 +90,7 @@ import {
   type OptionNeedFlags,
   actsNext,
   cleanRecommendedWhy,
+  recommendedAnswerText,
   recommendedMissingFromOptions,
   recommendedWhyLine,
   shortWhyTitle,
@@ -348,7 +349,7 @@ export type DecisionContext =
    * The owner's sign-off (R48). `head` and `risk` are what was reviewed when the card was raised; "Approve and merge"
    * by the owner copies them into `signedOff`, so a later round on the same commit reuses it (DR-013).
    */
-  | ({ type: "risk_review"; ticketId: string; reviewer: string; head?: string; risk?: string; signedOff?: { head: string; risk: string | null; at: string; by: "owner" }; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line, never a hold. */ conflictsBecause?: string } & Partial<SignoffFacts>)
+  | ({ type: "risk_review"; ticketId: string; reviewer: string; head?: string; risk?: string; signedOff?: { head: string; risk: string | null; at: string; by: "owner" }; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line, never a hold. */ conflictsBecause?: string; /** BOS-3855: the "No agent can review it" card, whose Why line must not claim a reviewer approved it. */ noReviewer?: boolean } & Partial<SignoffFacts>)
   /** The merge check was killed or timed out: the owner's call, not the agent's. */
   | { type: "check_stuck"; ticketId: string; command: string; output: string }
   /** A lesson learned from a sent-back review (R-review-lessons), awaiting the owner's call. */
@@ -3912,7 +3913,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             `Command: ${permission.explain?.command ?? "the request didn't include one"}`,
             `Boss Man's plain reading: ${permission.explain?.summary ?? "Boss Man couldn't read this request"}`,
             ...(permission.explain?.reason ? [`The agent says it is for: ${permission.explain.reason}`] : []),
-            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${recommendedAnswerText(d.recommendedOption)})`,
             ...(why ? [untrusted("decision card why", why)] : []),
             ...(held ? [`The ticket it belongs to: "${held.title}" (${held.ticketId}).`] : []),
             note ? `What's unclear, in the owner's words: ${note}` : "The owner wants to know what the command does and whether to allow it.",
@@ -3921,7 +3922,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         : [
             "The owner asked for your advice on a decision that arrived without enough detail. It stays open and the owner can still answer it.",
             `Decision ${d.id}: ${d.question}`,
-            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${recommendedAnswerText(d.recommendedOption)})`,
             ...(why ? [untrusted("decision card why", why)] : []),
             ...(ctx.type === "question" && ctx.triedFirst ? [`What was tried first: ${ctx.triedFirst}`] : []),
             ...(ctx.type === "question" && ctx.steps?.length ? [`Steps given: ${ctx.steps.join(" / ")}`] : []),

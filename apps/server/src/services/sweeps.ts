@@ -932,6 +932,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `${r.agentName ?? "An agent"} has sent nothing for ${ago(r.idle)}${r.ticketTitle ? ` while working on "${r.ticketTitle}"` : ""}. ${busy.get(runId) ? `It is still inside ${busy.get(runId)}, so it may just be a long command.` : "It may be stuck, or busy with a long command."}`,
             options: [KEEP_WAITING, CANCEL_RUN],
             recommended: KEEP_WAITING,
+            recommendedWhy: "the safe choice. This changes nothing and work carries on",
             from: "scrum_master",
             duty: true,
             ticketId: r.run.ticketId,

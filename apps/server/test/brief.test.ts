@@ -202,12 +202,17 @@ describe("ticket agent brief (R84)", () => {
       { companyId: cid(), kind: "question", question: "Use deSEC for DNS?", options: ["Yes", "No"], recommendedOption: "Yes", recommendedWhy: "It is the cheaper of the two.", tier: "ceo" },
       { companyId: cid(), kind: "question", question: "Which colour?", options: ["Red", "Blue"], recommendedOption: "Red", tier: "ceo" },
       { companyId: cid(), kind: "question", question: "Disk is filling.", options: ["Got it"], recommendedOption: "Got it", recommendedWhy: "A one-button card tags nothing.", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Which browser?", options: ["Chrome", "Safari"], recommendedOption: "", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Which editor?", options: ["Vim", "Emacs"], recommendedOption: "", raisedByAgentId: ctx.dev.id },
     ]);
     const ceoBrief = await brief(ctx.co.ceo.id, "ceo");
     expect(ceoBrief).toContain('Decision: "Use deSEC for DNS?" (recommended: Yes; Why: It is the cheaper of the two.)');
     expect(ceoBrief).toContain('Decision: "Which colour?" (recommended: Red)');
     expect(ceoBrief).toContain('Decision: "Disk is filling." (recommended: Got it)');
+    expect(ceoBrief).toContain('Decision: "Which browser?" (recommended: none)');
+    expect(ceoBrief).not.toContain("(recommended: )");
     expect(ceoBrief).not.toContain("A one-button card tags nothing.");
+    expect(await brief(ctx.dev.id, "worker")).toContain('"Which editor?" (recommended: none)');
   });
 
   it("lists changes that touch my tickets, their blockers and dependents, and leaves out the rest and my own", async () => {

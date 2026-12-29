@@ -301,18 +301,17 @@ function scan(file: string, code: string): { cards: number; problems: Problem[] 
   for (const { node, up } of objectNodes(code)) {
     const p = propTexts(node, code);
     const recKey = p.has("recommendedOption") ? "recommendedOption" : p.has("recommended") ? "recommended" : null;
-    if (!recKey || !p.has("options")) continue;
     const callee = enclosingCallee(up, code);
+    const alertCall = isAlertCall(callee);
+    if (!p.has("options") || (!recKey && !alertCall)) continue;
     // Arguments to the Why-line helpers and the host-check audit record are read-outs, not cards.
     if (/(?:^|\.)recommendedWhyLine$/.test(callee) || /(?:^|\.)recommendedMissingFromOptions$/.test(callee) || /(?:^|\.)recordOwnerHostChecks$/.test(callee)) continue;
     if (READ_OUTS.some((r) => file.endsWith(r.file) && r.match(p))) continue;
-    // BOS-3528 (in review) changes the stalled-run card, so its own Why line comes from that ticket; leave it out here.
     const body = code.slice(node.start, node.end);
-    if (/\b(?:cardKind|kind):\s*"stalled_run"/.test(body)) continue;
     cards++;
     const optsExpr = p.get("options")!;
-    const recExpr = p.get(recKey)!;
-    const alertCall = isAlertCall(callee);
+    // alert-ladder.ts fills in "Got it" as the recommended answer when an alert call gives none.
+    const recExpr = recKey ? p.get(recKey)! : '"Got it"';
     const dbWrite = isDbWriteCall(callee);
     const allowWhyKey = !alertCall && !dbWrite;
     const hasWhy = hasKeyDeep(node, "recommendedWhy") || (allowWhyKey && hasKeyDeep(node, "why"));
@@ -378,6 +377,13 @@ describe("the Why-line guard over every card-raising place (BOS-3855 / BOS-3847 
     // An alert card's `why` is its ladder reason, never the Why line; a decisions.raise input names its Why line `why`.
     const alertNoWhy = scan("[alert]", `alerts.raise({ companyId, question: "Which?", options: ["Yes", "No"], recommended: "Yes", why: "only the owner can act" })`);
     expect(alertNoWhy.problems.map((p) => p.kind)).toContain("no-why");
+    // An alert call that omits `recommended` gets "Got it" from the ladder, so two other buttons fail both rules unless it gives that answer and a Why line.
+    const alertDefault = scan("[alert default]", `alerts.raise({ companyId, question: "Which?", options: ["Yes", "No"], why: "only the owner can act" })`);
+    expect(alertDefault.problems.map((p) => p.kind)).toEqual(expect.arrayContaining(["no-why", "not-an-option"]));
+    const alertGotIt = scan("[alert got it]", `alerts.raise({ companyId, question: "Noted?", options: ["Got it"] })`);
+    expect(alertGotIt.problems).toEqual([]);
+    const alertGotItWithReason = scan("[alert got it with reason]", `alerts.raise({ companyId, question: "Which?", options: ["Got it", "Other"], recommendedWhy: "Got it changes nothing" })`);
+    expect(alertGotItWithReason.problems).toEqual([]);
     const decisionsWhy = scan("[decisions.raise]", `decisions.raise({ companyId, agentId, question: "Which?", options: ["Yes", "No"], recommended: "Yes", why: "yes keeps the work as it is" })`);
     expect(decisionsWhy.problems).toEqual([]);
   });

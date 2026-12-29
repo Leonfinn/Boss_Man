@@ -14,7 +14,7 @@ import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
-import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
+import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, refreshSignoffWhy, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
@@ -385,6 +385,9 @@ export async function submit(
     const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
   }
+  // BOS-3855: an open sign-off card still waiting on the owner (such as "No agent can review it" while another
+  // review was pending) gets its Why line rebuilt from the reviews as they stand now.
+  await refreshSignoffWhy(db, t.id);
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
   await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
@@ -662,6 +665,7 @@ export async function overrule(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if (!input.reason.trim()) throw new ReviewError(422, "Give the reason you're overruling it.");
   const before = activeRows(rows);
   await decide(db, row.id, { status: "overruled", overruledByAgentId: input.byAgentId, overruleReason: input.reason.trim() });
+  await refreshSignoffWhy(db, t.id);
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "review_overruled", summary: `The CEO overruled the ${input.kind} review's changes requested: ${input.reason.trim()}` });
   await reviveSkipped(db, rows);
   const after = await latestRows(db, ticketId);

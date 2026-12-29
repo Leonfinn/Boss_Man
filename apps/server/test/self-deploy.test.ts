@@ -334,6 +334,30 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(await c.open()).toHaveLength(0);
   });
 
+  it("gives the server and runner update cards Why lines that stay true while an approved update waits (BOS-3855)", async () => {
+    const one = (ctx = await setup());
+    await one.available();
+    await one.selfDeploy.sync();
+    expect((await one.open())[0]!.recommendedWhy).toBe("the latest checked work is ready (1 change); approving sends it once the machine is quiet");
+
+    const two = (ctx = await setup());
+    await two.available({ commits: [{ sha: B, subject: "First fix" }, { sha: C, subject: "Second fix" }], paths: ["apps/server/src/a.ts", "apps/server/src/b.ts"] });
+    await two.selfDeploy.sync();
+    expect((await two.open())[0]!.recommendedWhy).toBe("the latest checked work is ready (2 changes); approving sends it once the machine is quiet");
+
+    const plain = (ctx = await setup());
+    await plain.available({ commits: [], paths: ["apps/server/src/x.ts"] });
+    await plain.selfDeploy.sync();
+    expect((await plain.open())[0]!.recommendedWhy).toBe("the latest checked work is ready; approving sends it once the machine is quiet");
+
+    const runner = (ctx = await setup());
+    await runner.available({ deployed: B, tip: B });
+    await runner.selfDeploy.updateRunners();
+    const [card] = await runner.open();
+    expect(card).toMatchObject({ context: { target: "runner" }, recommendedWhy: "the runners are on older code; the new image is checked first" });
+    expect(card!.recommendedWhy).not.toContain("get time to finish");
+  });
+
   it("lists only the cards a restart would reset on the update card, not every owner to-do (BOS-551)", async () => {
     const c = (ctx = await setup());
     const [co] = await c.db.select().from(companies);

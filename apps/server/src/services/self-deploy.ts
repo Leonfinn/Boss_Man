@@ -1285,12 +1285,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
           held?.notNow
             ? "the last update did not finish, so leaving this one for now lets you check before another goes out"
             : target === "runner"
-              ? "the runners are on older code; the new image is checked first, and runs in progress get time to finish"
+              ? "the runners are on older code; the new image is checked first"
               : infra
                 ? "the latest checked work is ready; approving puts the steps on your queue and changes nothing yet"
                 : changeCount > 0
-                  ? `the latest checked work is ready (${changeCount} ${changeCount === 1 ? "change" : "changes"}); approving sends it now`
-                  : "the latest checked work is ready; approving sends it now",
+                  ? `the latest checked work is ready (${changeCount} ${changeCount === 1 ? "change" : "changes"}); approving sends it once the machine is quiet`
+                  : "the latest checked work is ready; approving sends it once the machine is quiet",
         ),
         // BOS-2554: after a hold the commit is often the one whose (answered) card still holds the plain key, so that
         // key would silently drop the offer. Each hold and outcome gets a key of its own: the card appears once, and an

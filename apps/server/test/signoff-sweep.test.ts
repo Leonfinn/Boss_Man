@@ -734,6 +734,24 @@ describe('no "no agent can review" card while a review asks for changes (BOS-457
     expect(rows.find((r) => r.kind === "code")!.status).toBe("changes_requested");
   });
 
+  it("rebuilds the Why line on the open 'No agent can review it' card when an agent's review passes (BOS-3855)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Infra passes while security waits for the owner");
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "infra", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "pending" },
+      { ticketId: t.id, kind: "security", reviewerAgentId: null, round: 1, seq: 1, status: "pending" },
+    ]);
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db, undefined, async () => "b".repeat(40))).toBe(1);
+    const [card] = await c.cards(t.id, "open");
+    expect(card!.recommendedWhy).toBe("your approval is the only security review it gets. The infra review isn't finished, so nothing merges yet");
+    const result = await c.review.submit(t.id, { verdict: "approved", reviewer: "Sam", reviewerAgentId: c.senior.id, kind: "infra" });
+    expect(result).toMatchObject({ outcome: "waiting" });
+    const [after] = await c.cards(t.id, "open");
+    expect(after!.id).toBe(card!.id);
+    expect(after!.recommendedWhy).toBe("1 review passed (infra). Your approval is the only security review it gets, and the work is checked before it merges");
+  });
+
   it("sends the ticket back when a review asks for changes while the only other open review has no reviewer (mixed round through submit)", async () => {
     const c = await setup();
     const t = await mkReviewTicket(c, "Security asks, code review has no reviewer");
