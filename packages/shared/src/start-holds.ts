@@ -50,7 +50,7 @@ export type StartHoldCode = (typeof START_HOLD_CODES)[number];
 export type StartHoldTone = "act" | "wait" | "starting";
 
 /** Variants Soo's words give for the same hold code. */
-export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset" | "gaveUp" | "installing" | "waiting";
+export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset" | "gaveUp" | "installing" | "waiting" | "manual" | "manualRestart" | "restartRunner";
 
 export type StartHold = {
   code: StartHoldCode;
@@ -165,6 +165,44 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
           text: (h) => (h.otherPrograms ? " Claude Code, the program they run on, isn't installed. Agents on other programs carry on." : " Claude Code, the program they run on, isn't installed."),
           button: "Try again",
           action: "retry_pack",
+        },
+      },
+      manual: {
+        tone: "act",
+        short: "Not started: Claude Code missing",
+        full: "{who} can't start this yet: Claude Code, the program {who} runs on, isn't installed, and Boss Man can't install it by itself on this setup. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. When it says \"is ready\", this starts by itself. If it says \"install did not finish\", check that the machine can reach the internet, then run it again.",
+        button: undefined,
+        action: undefined,
+        bar: {
+          heading: (h) => (h.otherPrograms ? "Some of your agents can't start yet." : "Your agents can't start yet."),
+          text: (h) => ` Claude Code, the program they run on, isn't installed. On the machine the runner is on, run \`docker compose up --no-deps claude-pack\` in the folder that holds docker-compose.yml.${h.otherPrograms ? " Agents on other programs carry on." : ""}`,
+          button: undefined,
+        },
+      },
+      manualRestart: {
+        tone: "act",
+        short: "Not started: Claude Code missing",
+        full: "{who} can't start this yet: Claude Code, the program {who} runs on, isn't installed, and Boss Man can't install it by itself on this setup. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. When it says \"is ready\", restart the runner's container. This then starts by itself. If it says \"install did not finish\", check that the machine can reach the internet, then run it again.",
+        button: undefined,
+        action: undefined,
+        bar: {
+          heading: (h) => (h.otherPrograms ? "Some of your agents can't start yet." : "Your agents can't start yet."),
+          text: (h) => ` Claude Code, the program they run on, isn't installed. On the machine the runner is on, run \`docker compose up --no-deps claude-pack\` in the folder that holds docker-compose.yml. Then restart the runner's container.${h.otherPrograms ? " Agents on other programs carry on." : ""}`,
+          button: undefined,
+        },
+      },
+      restartRunner: {
+        tone: "act",
+        short: "Not started: runner needs a restart",
+        full: "{who} can't start this yet: Claude Code, the program {who} runs on, is installed, but the runner, where agents work, has to restart before it can use it. Press Restart on the runner page. This then starts by itself.",
+        button: "Open the runner page",
+        href: runnerPage,
+        action: undefined,
+        bar: {
+          heading: (h) => (h.otherPrograms ? "Some of your agents can't start yet." : "Your agents can't start yet."),
+          text: (h) => ` Claude Code is installed, but the runner has to restart before they can use it. Press Restart on the runner page.${h.otherPrograms ? " Agents on other programs carry on." : ""}`,
+          button: "Open the runner page",
+          action: undefined,
         },
       },
     },
@@ -607,6 +645,18 @@ export function startPromise(input: { block: StartPromiseBlock | null; assigneeI
   if (noRunner) return { text: say("They start once the runner is connected.", "starts once the runner is connected.") };
   if (claude) {
     if (claude.installing === true) return { text: say("They start once Claude Code is installed. Boss Man is still trying.", "starts once Claude Code is installed. Boss Man is still trying.") };
+    if (claude.variant === "manual") {
+      return { text: say("They can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. The task then starts by itself.", "can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. The task then starts by itself.") };
+    }
+    if (claude.variant === "manualRestart") {
+      return { text: say("They can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. Then restart the runner's container, and the task starts by itself.", "can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. Then restart the runner's container, and the task starts by itself.") };
+    }
+    if (claude.variant === "restartRunner") {
+      return {
+        text: say("They can't start until the runner restarts, because it can't use Claude Code before then. Press Restart on the runner page. The task then starts by itself.", "can't start until the runner restarts, because it can't use Claude Code before then. Press Restart on the runner page. The task then starts by itself."),
+        link: { href: `#/settings/${input.companyId}/runner`, label: "Open the runner page" },
+      };
+    }
     if (claude.variant === "waiting" || (!claude.variant && !claude.nextTryAt)) {
       return { text: say("They start once Claude Code is ready. If nothing changes in a few minutes, press Try again.", "starts once Claude Code is ready. If nothing changes in a few minutes, press Try again."), hold: claude };
     }

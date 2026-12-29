@@ -132,6 +132,28 @@ export function clearPackRetryState(dataRoot: string): void {
   rmSync(path.join(dataRoot, PACK_RETRY_FILE), { force: true });
 }
 
+/**
+ * BOS-5077 (review): the last install on this stack succeeded, so the pack volume has a ready pack. Kept beside the retry
+ * state so the server can tell an older runner (which doesn't notice a new pack while running) that it needs a restart.
+ */
+export const PACK_INSTALLED_FILE = "claude-pack-installed.json";
+export function markPackInstalled(dataRoot: string, now: Date = new Date()): void {
+  const file = path.join(dataRoot, PACK_INSTALLED_FILE);
+  writeFileSync(`${file}.tmp`, JSON.stringify({ at: now.toISOString() }), { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
+}
+export function clearPackInstalled(dataRoot: string): void {
+  rmSync(path.join(dataRoot, PACK_INSTALLED_FILE), { force: true });
+}
+export function readPackInstalled(dataRoot: string): boolean {
+  try {
+    const v = JSON.parse(readFileSync(path.join(dataRoot, PACK_INSTALLED_FILE), "utf8")) as { at?: unknown };
+    return typeof v.at === "string" && !Number.isNaN(Date.parse(v.at));
+  } catch {
+    return false;
+  }
+}
+
 /** BOS-5077: plain words for each kind of failed install; the owner can act on them. */
 export function packFailureReason(kind: PackFailureKind): string {
   switch (kind) {

@@ -227,6 +227,8 @@ p { margin: 0; }
 .ticket .state-line.start-hold .btn.small { flex: none; align-self: flex-start; max-width: 100%; white-space: normal; }
 .start-hold-resume { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; }
 .ticket .state-line.start-hold .start-hold-resume { align-self: flex-start; }
+/* BOS-5077: the Settings install line's button sits after the sentence with a clean gap, and wraps with its note. */
+.claude-pack-retry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 6px; max-width: 100%; }
 /* BOS-5074 wizard tick: the link sits under the text, indented to match it, and is 44px tall on touch. */
 .setup-ticket-choose { align-self: flex-start; }
 @media (pointer: coarse), (max-width: 640px) {

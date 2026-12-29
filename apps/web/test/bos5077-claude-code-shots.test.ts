@@ -114,7 +114,7 @@ describe.skipIf(!can)("Claude Code missing screens (BOS-5077)", () => {
           await page.goto(`${server!.resolvedUrls.local[0]}${s.hash}`, { waitUntil: "domcontentloaded" });
           const target = page.locator(s.selector).first();
           await target.waitFor({ timeout: 20_000 });
-          await page.waitForTimeout(300);
+          await page.getByText(s.words[0]).first().waitFor({ timeout: 20_000 });
           const text = (await page.locator("body").innerText()) as string;
           for (const word of s.words) expect(text).toContain(word);
           for (const word of s.absent) expect(text).not.toContain(word);

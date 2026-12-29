@@ -6,6 +6,7 @@ import { WORKING_HOURS_REASON, SHARE_HELD_PREFIX, readShareHold, shareHoldEnds, 
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, runners, settings, tickets, wakes } from "../db/schema.js";
 import { USED_UP_NO_RESET, USED_UP_PREFIX } from "./account-used-up.js";
+import { CLAUDE_PACK_HELD_PREFIX } from "./claude-pack-state.js";
 import { agentWipHolds, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { CEO_BATCH_BUSY_WHY } from "./ceo-batch.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
@@ -54,6 +55,7 @@ export function holdFromWakeReason(reason: string | null | undefined): StartHold
   if (r === "runner offline") return "runner";
   if (r === WIP_REFUSED_REASON) return "wip_agent";
   if (r === HOLD_RELEASED_REASON) return "starting";
+  if (r.startsWith(CLAUDE_PACK_HELD_PREFIX)) return "claude_code";
   if (r === "budget limit reached") return "budget";
   if (r === "budget check failed") return "budget_check";
   if (r === "project monthly cap reached") return "project_cap";
@@ -230,7 +232,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     const wakeCode = holdFromWakeReason(wake.statusReason);
     // A stored gate reason can outlive the state it named (an owner's choice or a working fence clears the gate at once,
     // before the scheduler rewrites the wake): the live company answer above wins, so show the task starting instead.
-    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "update", "wrapup"];
+    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "update", "wrapup", "claude_code"];
     if (wakeCode && gateCodes.includes(wakeCode)) {
       out.set(t.id, hold("starting"));
       continue;

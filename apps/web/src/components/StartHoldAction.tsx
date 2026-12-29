@@ -4,7 +4,7 @@ import { useState } from "react";
 import { claudePackFaultSentence, nextTryWords, resumeFailWords, startHoldAction, startHoldButton, startHoldHref, type StartHold } from "@boss-man/shared";
 import { api, ApiError } from "../api";
 
-type RetryAnswer = { ok: true; installing?: true } | { ok: false; reason: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
+type RetryAnswer = { ok: true; installing?: true; restartNeeded?: true } | { ok: false; reason: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
 
 export function StartHoldAction({ hold, companyId, className = "btn primary", ariaLabel, briefNote = false, onDone }: { hold: StartHold; companyId: string; className?: string; ariaLabel?: string; briefNote?: boolean; onDone?: () => void }) {
   const [busy, setBusy] = useState(false);
@@ -51,6 +51,11 @@ export function StartHoldAction({ hold, companyId, className = "btn primary", ar
             void api<RetryAnswer>(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" })
               .then((r) => {
                 if (r.ok) {
+                  if (r.restartNeeded) {
+                    setNote("Claude Code is installed. Now press Restart on the runner page. Waiting tasks then start by themselves.");
+                    onDone?.();
+                    return;
+                  }
                   if (r.installing) {
                     setNote("Trying…");
                     onDone?.();

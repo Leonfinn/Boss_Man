@@ -18,7 +18,7 @@ type Launched = { slug: string; container: { state: string; status: string; imag
 type RunnerLiveState = "connected" | "updating" | "paused" | "failed" | "offline" | "none";
 type CompanyReport = { live: { ok: boolean; text: string; state?: RunnerLiveState }; last: UpdateRow | null };
 const liveTag = (l: CompanyReport["live"]) => (l.state === "updating" ? "tag amber" : l.ok ? undefined : "tag red");
-type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; connection?: ConnectionHistory; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; safety?: Safety; report?: CompanyReport | null }) & { launcher?: Launched };
+type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; connection?: ConnectionHistory; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; safety?: Safety; report?: CompanyReport | null }) & { launcher?: Launched; /** BOS-5077 (review): installed, but this runner image needs a restart before it uses the pack. */ packRestartNeeded?: boolean };
 
 /** BOS-1583: what the host knows of the add-on choice: the owner's saved ticks, and what the last build held (null = no file). */
 type AddonSelection = { enabled: boolean; saved: string[] | null; built: string[] | null; /** BOS-2935: an install from published images, where the choice is all or nothing and applies at the next installed release. */ imageInstall?: boolean };
@@ -242,9 +242,10 @@ function RetryClaudeButton({ companyId, onDone }: { companyId: string; onDone?: 
           setBusy(true);
           setNote(null);
           setError(null);
-          void api<{ ok: boolean }>(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" })
+          void api<{ ok: boolean; restartNeeded?: boolean }>(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" })
             .then((r) => {
               if (!r.ok) setNote("That didn't work.");
+              else if (r.restartNeeded) setNote("Claude Code is installed. Now press Restart below. Waiting tasks then start by themselves.");
               onDone?.();
             })
             .catch(() => setError("Boss Man couldn't start the install. Wait a minute, then try again."))
@@ -271,6 +272,7 @@ export function ClaudeInstallLine({
   nextTryAt,
   gaveUp = false,
   installing = false,
+  restartNeeded = false,
   companyId,
   onRetried,
 }: {
@@ -280,6 +282,7 @@ export function ClaudeInstallLine({
   nextTryAt?: string;
   gaveUp?: boolean;
   installing?: boolean;
+  restartNeeded?: boolean;
   companyId?: string;
   onRetried?: () => void;
 }) {
@@ -287,6 +290,13 @@ export function ClaudeInstallLine({
     return (
       <div className="error" role="alert" data-testid="runner-pack-fault">
         <span>Claude Code isn't installed on this runner yet. Boss Man is installing it now. This can take up to 15 minutes. Claude agents wait until then. Agents on other programs carry on.</span>
+      </div>
+    );
+  }
+  if (restartNeeded) {
+    return (
+      <div className="error" role="alert" data-testid="runner-pack-fault">
+        <span>Claude Code is installed. Now press Restart below. Waiting tasks then start by themselves.</span>
       </div>
     );
   }
@@ -472,14 +482,15 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
         </div>
         {/* The guard panel says this better, and offers the choice. */}
         {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && !(connected && s?.registered && s.safety && !s.safety.guard.proven) && <GuardWarning guard={c.guard} />}
-        {c?.packFault && (
+        {(c?.packFault || s?.packRestartNeeded) && (
           <ClaudeInstallLine
-            reason={c.packFault.reason}
-            kind={c.packFault.kind}
-            attempt={c.packFault.attempt}
-            nextTryAt={c.packFault.nextTryAt}
-            gaveUp={c.packFault.gaveUp}
-            installing={c.packInstalling === true}
+            reason={c?.packFault?.reason ?? ""}
+            kind={c?.packFault?.kind}
+            attempt={c?.packFault?.attempt}
+            nextTryAt={c?.packFault?.nextTryAt}
+            gaveUp={c?.packFault?.gaveUp}
+            installing={c?.packInstalling === true}
+            restartNeeded={c?.packFault ? false : s?.packRestartNeeded === true}
             companyId={company.id}
             onRetried={() => {
               status.reload();

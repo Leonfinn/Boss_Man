@@ -21,7 +21,7 @@ function fakeDocker() {
   const byId = (id: string) => [...containers.values()].find((c) => c.id === id);
   const guardReadyFor = (runnerId: string) => [...containers.values()].some((g) => g.labels["boss-man.netguard"] && g.state === "running" && g.health === "healthy" && (g.spec as { HostConfig: { NetworkMode: string } }).HostConfig.NetworkMode === `container:${runnerId}`);
   let clock = 0;
-  const image = { current: "img1" };
+  const image = { current: "img1", previous: "img0" };
   const calls: string[] = [];
   let n = 0;
   const docker: Docker = {
@@ -35,7 +35,7 @@ function fakeDocker() {
     async inspect(name) {
       calls.push(`inspect ${name}`);
       const c = containers.get(name);
-      return c ? ({ Id: c.id, Name: `/${name}`, Config: { Image: (c.spec as { Image?: string }).Image, Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
+      return c ? ({ Id: c.id, Name: `/${name}`, Image: c.imageId, Config: { Image: (c.spec as { Image?: string }).Image, Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
     },
     async createVolume() {},
     async unusedVolumes() {
@@ -52,7 +52,7 @@ function fakeDocker() {
     },
     async imageId(ref) {
       if (fail.guardImage && ref.includes("netguard")) return null;
-      if (fail.noPrevious && ref.endsWith(":previous")) return null;
+      if (ref.endsWith(":previous")) return fail.noPrevious ? null : image.previous;
       return image.current;
     },
     async pause(id) {
@@ -75,7 +75,8 @@ function fakeDocker() {
       if (containers.has(name)) throw new Error(`409 name conflict: ${name}`);
       const id = `id${++n}`;
       const mode = (spec as { HostConfig: { NetworkMode: string } }).HostConfig.NetworkMode;
-      containers.set(name, { id, labels: (spec as { Labels: Record<string, string> }).Labels, spec, state: "created", imageId: image.current, startedAt: 0, networks: new Set(mode.startsWith("container:") ? [] : [mode]) });
+      const specImage = (spec as { Image?: string }).Image;
+      containers.set(name, { id, labels: (spec as { Labels: Record<string, string> }).Labels, spec, state: "created", imageId: specImage?.endsWith(":previous") ? image.previous : image.current, startedAt: 0, networks: new Set(mode.startsWith("container:") ? [] : [mode]) });
       return id;
     },
     async start(id) {
@@ -286,7 +287,7 @@ describe("the runner launcher (R55)", () => {
 
     await s.call("PUT", "/runners/app-co", { token: TOKEN });
     expect(s.calls.slice(18)).toEqual(["inspect boss-man-claude-pack-app-co", "create boss-man-claude-pack-app-co", "start id4", "wait id4", "remove id4", "inspect boss-man-runner-app-co", "remove id2", "list boss-man.launcher=1", "create boss-man-runner-app-co", "disconnect id5", "start id5", "inspect boss-man-netguard-app-co", "remove id3", "create boss-man-netguard-app-co", "start id6", "inspect boss-man-netguard-app-co", "inspect boss-man-runner-app-co", "connect id5", "inspect boss-man-netguard-app-co", "signal id6 USR1"]);
-    expect(await (await s.call("GET", "/runners")).json()).toEqual([{ slug: "app-co", state: "running", status: "running", image: "boss-man-runner:current", current: true, guard: "on" }]);
+    expect(await (await s.call("GET", "/runners")).json()).toEqual([{ slug: "app-co", state: "running", status: "running", image: "boss-man-runner:current", current: true, guard: "on", packInstalled: true }]);
 
     // Every call is logged, never the token.
     expect(s.log.map((e) => [e.method, e.path, e.status])).toContainEqual(["PUT", "/runners/app-co", 200]);
@@ -460,11 +461,13 @@ describe("the runner launcher (R55)", () => {
     s.fail.pack = false;
     await s.call("POST", "/runners/app-co/recreate");
     expect((await list())[0]).not.toHaveProperty("packFault");
+    expect((await list())[0]).toMatchObject({ packInstalled: true });
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
-    // A failed one again, then Stop: the note goes with the runner.
+    // A failed one again clears the installed mark and records the fault; Stop takes the note with the runner.
     s.fail.pack = true;
     await s.call("POST", "/runners/app-co/recreate");
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(true);
+    expect((await list())[0]).not.toHaveProperty("packInstalled");
     await s.call("DELETE", "/runners/app-co");
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
   });
@@ -616,16 +619,73 @@ describe("the runner launcher (R55)", () => {
     const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
     expect(packImages).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
     expect(fault()).toMatchObject({ attempt: 1 });
-    // Try again and the automatic retry both install from the previous image the runner is on.
+    // Try again and the automatic retry both install from the previous image the runner is on (its image ID, not the tag).
     fake.fail.pack = false;
     expect(await api.retryPack("app-co")).toEqual({ ok: true });
-    expect(packImages.at(-1)).toBe("boss-man-runner:previous");
+    expect(packImages.at(-1)).toBe("img0");
     fake.fail.pack = true;
     await api.retryPack("app-co");
     const due = Date.parse(fault()!.nextTryAt!);
     fake.fail.pack = false;
     expect(await api.retryPackInstalls(due + 1)).toBe(true);
-    expect(packImages.at(-1)).toBe("boss-man-runner:previous");
+    expect(packImages.at(-1)).toBe("img0");
+  });
+
+  it("BOS-5077 (infra review): a retry uses the running container's image ID, not a tag that has since moved", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const packImages: string[] = [];
+    const create = fake.docker.create;
+    fake.docker.create = async (name, spec) => {
+      if (name.includes("claude-pack")) packImages.push((spec as { Image: string }).Image);
+      return create(name, spec);
+    };
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    expect(fake.containers.get("boss-man-runner-app-co")!.imageId).toBe("img1");
+    fake.image.current = "img2"; // the current tag now points at a new build; the runner is still on img1
+    fake.fail.pack = false;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(packImages.at(-1)).toBe("img1");
+  });
+
+  it("BOS-5077 (reviews): a held-open install doesn't hold a company lock; guard repair, restart, allow-list and Stop finish during it", async () => {
+    for (const mode of ["automatic", "try-again"] as const) {
+      const cfg = config();
+      const fake = fakeDocker();
+      fake.fail.pack = true;
+      const api = launcher(cfg, fake.docker);
+      await api.put("app-co", TOKEN);
+      await api.put("homelab", TOKEN);
+      const fault = readPackFault(path.join(cfg.dataRoot, "companies/app-co"))!;
+      let release: (() => void) | undefined;
+      const held = new Promise<void>((r) => (release = r));
+      fake.docker.wait = async () => {
+        await held;
+        return { stopped: true, exitCode: 0 };
+      };
+      const pending = mode === "automatic" ? api.retryPackInstalls(Date.parse(fault.nextTryAt!) + 1) : api.retryPack("app-co");
+      let installing = false;
+      for (let i = 0; i < 100 && !installing; i++) {
+        installing = (await api.list())[0]?.packInstalling === true;
+        if (!installing) await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(installing).toBe(true);
+      expect(api.busy().busy).toBe(true);
+      // Both runners restart by themselves while the installer is still held open.
+      await fake.docker.restart(fake.containers.get("boss-man-runner-app-co")!.id);
+      await fake.docker.restart(fake.containers.get("boss-man-runner-homelab")!.id);
+      const deadline = <T>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for work that should not need the install lock (${mode})`)), 2_000))]);
+      expect((await deadline(api.reconcileGuards())).sort()).toEqual(["app-co", "homelab"]);
+      await deadline(api.restart("app-co"));
+      expect((await deadline(api.setAllow("app-co", ["example.com:443"]))).allow).toEqual(["example.com:443"]);
+      await deadline(api.remove("homelab"));
+      expect(fake.containers.has("boss-man-runner-homelab")).toBe(false);
+      release!();
+      expect(await pending).toEqual(mode === "automatic" ? true : { ok: true });
+      expect(api.busy().busy).toBe(false);
+    }
   });
 
   it("BOS-3777: a fault file that is unreadable or isn't ours is no line", async () => {

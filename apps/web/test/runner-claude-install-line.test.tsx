@@ -117,6 +117,30 @@ describe("the Claude Code install line on Settings → Server and runner (BOS-37
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 
+  it("says to restart an older runner after a successful Try again", async () => {
+    stubFetchByUrl({
+      ...answer({ packFault: { reason: "the installer ran out of memory", kind: "memory", attempt: 1, since: "2026-12-06T07:00:00.000Z" } }),
+      "/api/companies/c1/runner/pack/retry": { ok: true, restartNeeded: true },
+    });
+    render(<Runner company={company} />);
+    await screen.findByTestId("runner-pack-fault");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const note = await screen.findByText("Claude Code is installed. Now press Restart below. Waiting tasks then start by themselves.");
+    expect(note.getAttribute("role")).toBe("status");
+  });
+
+  it("keeps the Restart below line on screen for an older runner after the fault clears", async () => {
+    const base = answer({});
+    stubFetchByUrl({
+      ...base,
+      "/api/companies/c1/runner": { ...(base["/api/companies/c1/runner"] as object), packRestartNeeded: true },
+    });
+    render(<Runner company={company} />);
+    const line = await screen.findByTestId("runner-pack-fault");
+    expect(line.textContent).toBe("Claude Code is installed. Now press Restart below. Waiting tasks then start by themselves.");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
   it("shows no line when the launcher reports no failure (the install worked, or an older launcher)", async () => {
     stubFetchByUrl(answer({}));
     render(<Runner company={company} />);

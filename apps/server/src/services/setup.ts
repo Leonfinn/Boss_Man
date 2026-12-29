@@ -53,7 +53,7 @@ type AccountContext = {
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date; /** BOS-5077: the launcher's failed Claude Code install reason and retry state, if any. */ packFault?: (companyId: string) => Promise<ClaudePackSnap> }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date; /** BOS-5077: the launcher's failed Claude Code install reason and retry state, if any. */ packFault?: (companyId: string) => Promise<ClaudePackSnap>; /** BOS-5077 (review): plain compose installs have no launcher retry route, so the hold gives the owner the compose action. */ launcherOn?: () => boolean; /** BOS-5077 (review): whether this runner image picks up a newly installed pack without a restart. */ runnerSupportsPackWatch?: (runnerId: string) => boolean }) {
   /**
    * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
@@ -185,7 +185,10 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         const snap = await deps.packFault?.(companyId).catch(() => null);
         const fault = snap?.fault ?? null;
         const installing = snap?.installing === true;
+        const installed = snap?.installed === true;
         const gaveUp = claudePackGaveUp(fault);
+        const launcherOn = deps.launcherOn?.() ?? true;
+        const watchesPack = deps.runnerSupportsPackWatch?.(runner.id) ?? true;
         const otherPrograms = active.some((a) => a.agentKind !== "claude");
         const claudeAgents = active.filter((a) => a.agentKind === "claude");
         for (const a of claudeAgents) {
@@ -200,7 +203,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
             nextTryAt: fault?.nextTryAt ?? null,
             installing,
             otherPrograms,
-            variant: installing ? "installing" : gaveUp ? "gaveUp" : fault?.nextTryAt ? null : "waiting",
+            variant: installing ? "installing" : gaveUp ? "gaveUp" : !launcherOn ? (watchesPack ? "manual" : "manualRestart") : installed && !fault && !watchesPack ? "restartRunner" : fault?.nextTryAt ? null : "waiting",
           });
         }
         if (claudeAgents.length && active.every((a) => a.agentKind === "claude")) someCanStart = false;

@@ -55,7 +55,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <Section id="runner-h" title="Runner">
-    <ClaudeInstallLine reason="the install didn't finish in 15 minutes" kind="timeout" nextTryAt={new Date(Date.now() + 5 * 60_000).toISOString()} />
+    <ClaudeInstallLine reason="the install didn't finish in 15 minutes" kind="timeout" nextTryAt={new Date(Date.now() + 5 * 60_000).toISOString()} companyId="c1" />
     <p data-testid="after">Next thing on the page.</p>
   </Section>,
 )}</main></body></html>`;
@@ -64,8 +64,14 @@ const read = () => {
   const line = document.querySelector('[data-testid="runner-pack-fault"]') as HTMLElement;
   const after = document.querySelector('[data-testid="after"]') as HTMLElement;
   const section = line.closest("section") as HTMLElement;
+  const sentence = line.querySelector("span") as HTMLElement;
+  const button = line.querySelector('[data-testid="claude-pack-retry"]') as HTMLElement;
   const r = line.getBoundingClientRect();
   const s = section.getBoundingClientRect();
+  const rects = [...sentence.getClientRects()];
+  const last = rects[rects.length - 1] ?? sentence.getBoundingClientRect();
+  const br = button.getBoundingClientRect();
+  const sameLine = br.top < last.bottom - 1 && last.top < br.bottom - 1;
   return {
     text: line.innerText,
     visible: r.width > 0 && r.height > 0,
@@ -74,6 +80,11 @@ const read = () => {
     // The next line starts below this one: the sentence doesn't run over it.
     above: r.bottom <= after.getBoundingClientRect().top + 0.5,
     pageScroll: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    buttonText: button?.innerText ?? "",
+    buttonVisible: !!button && br.width > 0 && br.height > 0,
+    buttonInside: !!button && br.left >= s.left - 0.5 && br.right <= s.right + 0.5,
+    // When the button sits on the sentence's last line it must leave a clear gap after the full stop.
+    buttonGap: sameLine ? br.left - last.right : 8,
   };
 };
 
@@ -99,6 +110,10 @@ describe.skipIf(!browser)("the Claude Code install line in a real browser (BOS-3
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.above).toBe(true);
         expect(got.pageScroll).toBeLessThanOrEqual(1);
+        expect(got.buttonText).toBe("Try again");
+        expect(got.buttonVisible).toBe(true);
+        expect(got.buttonInside).toBe(true);
+        expect(got.buttonGap).toBeGreaterThanOrEqual(4);
         expect(await page.evaluate(contentEdgeProblems, { boxSelector: '[data-testid="runner-pack-fault"]' })).toEqual([]);
         const path = await shotPath(d.name);
         if (path) await page.screenshot({ path, fullPage: true });

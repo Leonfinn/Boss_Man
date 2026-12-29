@@ -81,11 +81,11 @@ describe("R6: the agent's program couldn't start", () => {
 });
 
 describe("R7: Claude isn't installed / no program for an agent kind", () => {
-  it("Claude missing names Reconnect runner (the button that retries the install, as the Runner page says); no pack or npm", () => {
+  it("Claude missing says why the run didn't start without the old Reconnect runner or internet sentences; no pack or npm", () => {
     const text = thrown(() => defaultBin("claude"));
-    expect(plainPart(text)).toBe(
-      "Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected. Press Reconnect runner in Settings → Server and runner → Runner to try the install again. It needs this host to reach the internet.",
-    );
+    expect(plainPart(text)).toBe("Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected.");
+    expect(text).not.toContain("Reconnect runner");
+    expect(text).not.toContain("It needs this host to reach the internet");
     // Restart only restarts the container; the install runs when the runner is made again.
     expect(text).not.toContain("Press Restart");
     expect(text).not.toContain("there's no ready Claude pack yet (the runner installs it on first start");

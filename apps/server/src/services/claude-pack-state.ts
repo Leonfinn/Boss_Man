@@ -4,8 +4,8 @@
 // `claude-agent-acp` nor `claude-code`. The launcher's `packFault` only says why the last install failed and where
 // its automatic retry has got to, so a stale fault can never hold work on a runner where Claude Code works.
 export type ClaudePackFault = { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
-/** The launcher's Claude Code install facts: the last fault (if any) and whether an install is running right now. */
-export type ClaudePackSnap = { fault: ClaudePackFault | null; installing: boolean };
+/** The launcher's Claude Code install facts: the last fault (if any), whether an install is running right now, and whether its last install succeeded. */
+export type ClaudePackSnap = { fault: ClaudePackFault | null; installing: boolean; installed: boolean };
 
 /**
  * Whether a runner reports that Claude Code is missing. A runner with no harness report (an older runner) is not
@@ -21,7 +21,7 @@ export function claudePackMissing(harnessVersions: Record<string, string> | null
  * per company every few seconds instead of for every wake.
  */
 export function claudePackFaultReader(
-  readStatus: (companyId: string) => Promise<{ container?: { packFault?: ClaudePackFault; packInstalling?: boolean } | null } | null>,
+  readStatus: (companyId: string) => Promise<{ container?: { packFault?: ClaudePackFault; packInstalling?: boolean; packInstalled?: boolean } | null } | null>,
   opts: { ttlMs?: number; now?: () => Date } = {},
 ): (companyId: string) => Promise<ClaudePackSnap> {
   const ttlMs = opts.ttlMs ?? 3_000;
@@ -31,12 +31,12 @@ export function claudePackFaultReader(
   return async (companyId: string) => {
     const hit = cache.get(companyId);
     if (hit && now().getTime() - hit.at < ttlMs) return hit.snap;
-    let snap: ClaudePackSnap = { fault: null, installing: false };
+    let snap: ClaudePackSnap = { fault: null, installing: false, installed: false };
     try {
       const status = await readStatus(companyId);
-      snap = { fault: status?.container?.packFault ?? null, installing: status?.container?.packInstalling === true };
+      snap = { fault: status?.container?.packFault ?? null, installing: status?.container?.packInstalling === true, installed: status?.container?.packInstalled === true };
     } catch {
-      snap = { fault: null, installing: false };
+      snap = { fault: null, installing: false, installed: false };
     }
     cache.set(companyId, { at: now().getTime(), snap });
     return snap;
@@ -54,6 +54,9 @@ export function claudePackReason(fault: ClaudePackFault | null): string {
   const tail = claudePackGaveUp(fault) ? "" : " Boss Man is trying again.";
   return `Claude Code isn't installed on this runner yet (${fault.reason}).${tail}`;
 }
+
+/** Shared with start-holds so a held wake's reason maps back to the claude_code hold (BOS-5077 review). */
+export const CLAUDE_PACK_HELD_PREFIX = "held: Claude Code isn't installed on this runner yet";
 
 /** The reason kept on a held wake (and shown in internal views). */
 export function claudePackHoldReason(fault: ClaudePackFault | null): string {

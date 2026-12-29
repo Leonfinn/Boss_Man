@@ -14,6 +14,7 @@ import { ProjectRow } from "./settings/Projects";
 import { ClaudeStep, fundingHint, RunnerStep } from "./SetupClaude";
 import { useStartBlock } from "../components/StartBlock";
 import { StartHoldAction } from "../components/StartHoldAction";
+import { HoldWords } from "../components/HoldWords";
 import { GuideLink, type GuideSlug } from "../guide-links";
 
 type Progress = { dismissed: boolean; left?: boolean; step: number; companyId: string | null; firstMerge?: { ref: string; minutes: number } | null; work?: "docs" | "code" };
@@ -830,7 +831,7 @@ function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onB
               <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2, minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
               <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                 <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
-                  {promise?.text ?? `Give it to ${who}.`}
+                  <HoldWords text={promise?.text ?? `Give it to ${who}.`} />
                 </label>
                 {promise?.link && (
                   <a className="linkish setup-ticket-choose" href={promise.link.href}>
