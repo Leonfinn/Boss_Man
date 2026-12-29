@@ -3,7 +3,7 @@
 // and asks it to initialize (a local control request); no model request is made until a prompt
 // is sent. Like the setup-token check, it runs in a throwaway folder, with no Boss Man tools.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -12,6 +12,7 @@ import { BASE_ENV_KEYS, adapterArgs, defaultBin, killGroup, modelChoices, openco
 import { refreshSyntheticModels } from "./synthetic-models.js";
 import { INFINITE_MODEL_CHOICE, isInfiniteModel } from "@boss-man/shared";
 import { prepareOpencodeConfigHome, reopenOpencodeConfigHome } from "./opencode-config-home.js";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 import { newRunMark, RUN_MARK_ENV } from "./run-procs.js";
 import { adapterCommand, programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
 
@@ -66,7 +67,7 @@ export async function probeModels(
       env.XDG_CONFIG_HOME = probeXdg;
       prepareOpencodeConfigHome(probeXdg);
     } catch (err) {
-      rmSync(home, { recursive: true, force: true });
+      await retryRemoveFolder(home);
       throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
     }
   }
@@ -79,7 +80,7 @@ export async function probeModels(
     launch = adapterCommand(agentKind, opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch);
   } catch (err) {
     if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
-    rmSync(home, { recursive: true, force: true });
+    await retryRemoveFolder(home);
     throw err;
   }
   // Codex's adapter starts Codex's native program directly (CODEX_PATH), never a second Node the debugger signal opens.
@@ -122,7 +123,7 @@ export async function probeModels(
     killGroup(child, 5000, mark);
     try {
       if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
-      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      await retryRemoveFolder(home);
     } catch {
       // A leftover temp folder doesn't change the result.
     }
