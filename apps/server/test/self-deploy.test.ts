@@ -2246,6 +2246,41 @@ describe("an approved server update that leaves the live commit unchanged (BOS-1
     await c.selfDeploy.sync();
     expect((await c.db.select().from(wakes)).filter((w) => w.reason === DEPLOY_UNCHANGED_REASON)).toHaveLength(0);
   });
+
+  // BOS-5101: "nothing new" because the approved commit is already live (even inside a later commit) is not an update
+  // that left the server as it was, so it wakes nobody.
+  it("nothing new when the live server already contains the approved commit wakes nobody", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Approved", number: 4001, mergeCommit: B, mergedAt: new Date("2026-10-20T11:00:00Z") });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Later", number: 4002, mergeCommit: C, mergedAt: new Date("2026-10-20T11:30:00Z") });
+    await c.available({ deployed: A, tip: B });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.available({ deployed: C, tip: C });
+    await c.status({ id: d!.id, result: "nothing_new", message: "Nothing new: cccccccc is already deployed.", from_commit: C, to_commit: C });
+    await c.selfDeploy.sync();
+    expect((await c.db.select().from(wakes)).filter((w) => w.reason === DEPLOY_UNCHANGED_REASON)).toHaveLength(0);
+  });
+
+  it("BOS-5101: a replay refusal is read by lastReplay() from replayed.json (new host) or status.json (old host) and left out of status()", async () => {
+    const c = (ctx = await setup());
+    const svc = selfDeployService(c.db, { dir: c.dir, notify: async () => ({}) });
+    const id = randomUUID();
+    const replay = { id, target: "server", result: "rejected", message: "Rejected: this request was already handled.", from_commit: A, to_commit: B, started: "2026-11-14T17:00:00Z", ended: "2026-11-14T17:00:01Z", backup: "" };
+    await c.status({ id: B, result: "deployed", message: "Deployed.", ended: "2026-11-14T16:55:00Z" });
+    await c.outbox("replayed.json", { ...replay, replayed: "true" });
+    expect(await svc.status()).toMatchObject({ id: B, result: "deployed" });
+    expect(await svc.lastReplay()).toMatchObject({ id, result: "rejected", replayed: "true" });
+    // Old host script wrote the replay refusal over status.json.
+    await rm(path.join(c.dir, "outbox", "replayed.json"));
+    await c.status(replay);
+    expect(await svc.status()).toBeNull();
+    expect(await svc.lastReplay()).toMatchObject({ id, result: "rejected" });
+  });
 });
 
 // BOS-2554 (24 Nov 22:25): the update to f30c4e2f failed at "Building green"; Boss Man at once offered a new card with

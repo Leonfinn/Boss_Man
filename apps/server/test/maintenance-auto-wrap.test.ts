@@ -81,6 +81,8 @@ async function setup() {
   const queueRunner = (trialEnd: Date) => put("self_deploy_runner_due", { commit: "b".repeat(40), fromCommit: "a".repeat(40), after: trialEnd.toISOString(), offer: true, pressed: clock().toISOString() });
   const report = (s: { id: string; target: string; result: string; message?: string; replayed?: string }) =>
     writeFile(path.join(dir, "outbox", "status.json"), JSON.stringify({ ...s, message: s.message ?? "", from_commit: "a".repeat(40), to_commit: "b".repeat(40), started: clock().toISOString(), ended: s.result === "running" ? "" : clock().toISOString() }));
+  const replayedFile = (s: { id: string; target: string; result: string; message?: string; replayed?: string }) =>
+    writeFile(path.join(dir, "outbox", "replayed.json"), JSON.stringify({ ...s, message: s.message ?? "", from_commit: "a".repeat(40), to_commit: "b".repeat(40), started: clock().toISOString(), ended: clock().toISOString() }));
   const drainFile = (reason?: string) => writeFile(path.join(dir, "inbox", "drain.json"), JSON.stringify({ by: "update-runner.sh", ...(reason ? { reason } : {}) }));
   /** A drain pass after the auto-wrap read interval, so the chain is read on it. */
   const pass = async () => {
@@ -95,7 +97,7 @@ async function setup() {
     await db.insert(tickets).values({ companyId: co.id, projectId: p!.id, title: "Fix update-runner.sh", number, mergeCommit: fixCommit, mergedAt: clock(), touchesRunnerUpdate: true });
     await put(`live_release:${co.id}`, { old: liveCommit, new: liveCommit });
   };
-  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, drainFile, pass, restart, runnerFixMerged, now: clock };
+  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, replayedFile, drainFile, pass, restart, runnerFixMerged, now: clock };
 }
 
 describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-2786)", () => {
@@ -229,6 +231,30 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.maintenance.step();
     expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", tie: { runner: { stage: "building" } } });
     expect(await updateHoldHistory(c.db, c.now).list(10)).toHaveLength(1);
+  });
+
+  it("new host shape: status.json keeps the real deployed result and replayed.json holds the replay refusal: one wrap-up and no false failure", async () => {
+    const c = (ctx = await setup());
+    const trialEnd = new Date(c.now().getTime() + 14 * MIN);
+    await c.onTrial(trialEnd);
+    await c.queueRunner(trialEnd);
+    const avail = { checkedAt: c.now().toISOString(), deployed: "b".repeat(40), tip: "b".repeat(40), commits: [], paths: [], infraPaths: [], runnerChanged: false, changedServices: [], pendingServices: [] };
+    await writeFile(path.join(c.dir, "outbox", "available.json"), JSON.stringify(avail));
+    await c.db.insert(decisions).values({ id: ID, companyId: c.co.id, kind: "approval", question: "Deploy Boss Man?", options: ["Deploy"], recommendedOption: "Deploy", status: "answered", answer: "Deploy", answeredAt: c.now(), context: { type: "self_deploy", target: "server", commit: "b".repeat(40), fromCommit: "a".repeat(40) } } as never);
+    // The real result is the deployed update; the later re-send was refused into its own replayed.json.
+    await c.report({ id: ID, target: "server", result: "deployed", message: "Deployed aaaaaaaa to bbbbbbbb." });
+    await c.replayedFile({ id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled.", replayed: "true" });
+    await c.pass();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", auto: expect.any(Object), forUpdate: "runner" });
+    await c.selfDeploy.sync();
+    const wakesNow = await c.db.select().from(wakes);
+    expect(wakesNow.filter((w) => /did not change/.test(w.note ?? ""))).toHaveLength(0);
+    await c.pass();
+    await c.pass();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup" });
+    expect(await updateHoldHistory(c.db, c.now).list(10)).toHaveLength(1);
+    const notices = await c.db.select().from(notifications);
+    expect(notices.filter((n) => /update failed/i.test(n.title ?? "") || /still on the earlier version/i.test(n.body ?? "") || /update refused/i.test(n.title ?? ""))).toHaveLength(0);
   });
 
   it("drain cap: the runner update is still only queued well after the trial's end, so the wrap-up gives up and work restarts", async () => {

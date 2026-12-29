@@ -647,6 +647,45 @@ describe("deploy wait (BOS-420)", () => {
     expect(w.sent).toHaveLength(1);
   });
 
+  // BOS-5101: a replay refusal of the wait's own id still answers the wait. It is not a failure, but it must end the
+  // wait and never re-send that id (otherwise the "sent" phase sends it every LOST_SEND_MS for ever).
+  it("a replay refusal of the wait's own id ends the wait without a second request or a failed notice (new and old host shapes)", async () => {
+    for (const shape of ["new", "old"] as const) {
+      const { w, deps } = world();
+      const dir = await mkdtemp(path.join(tmpdir(), "bm-wait-replay-"));
+      try {
+        await mkdir(path.join(dir, "inbox"));
+        await mkdir(path.join(dir, "outbox"));
+        const sd = selfDeployService(db, { dir, notify: async () => {} });
+        const svc = deployWaitService(db, { ...deps, status: () => sd.status(), replay: () => sd.lastReplay() });
+        // Quiet machine: the update is sent at once, and the live commit already has the approved one in the first shape.
+        w.deployed = shape === "new" ? B : A;
+        await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+        expect(w.sent).toHaveLength(1);
+        w.inbox = null; // the host took the request
+        const replay = { id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled.", from_commit: A, to_commit: B, started: clock().toISOString(), ended: clock().toISOString(), backup: "" };
+        if (shape === "new") {
+          // Current host: status.json keeps the real result of another run, replayed.json holds the replay refusal.
+          const other = { id: "22222222-2222-4222-8222-222222222222", target: "runner", result: "deployed", message: "Image built.", from_commit: B, to_commit: B, started: clock().toISOString(), ended: clock().toISOString(), backup: "" };
+          await writeFile(path.join(dir, "outbox", "status.json"), JSON.stringify(other));
+          await writeFile(path.join(dir, "outbox", "replayed.json"), JSON.stringify({ ...replay, replayed: "true" }));
+        } else {
+          // Old host: the replay refusal overwrote status.json.
+          await writeFile(path.join(dir, "outbox", "status.json"), JSON.stringify(replay));
+        }
+        offset += 5 * MIN; // past LOST_SEND_MS, which used to send it again
+        expect(await svc.step()).toBeNull();
+        expect(w.sent).toHaveLength(1); // never re-sent
+        expect(w.inbox).toBeNull();
+        expect(w.notes).toEqual([]); // no "failed" notice
+        expect(await svc.get()).toBeNull();
+        await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("a hand wait on a leaking server recommends stopping the wait and applying the update", async () => {
     const { w, deps } = world();
     w.headroom = { version: 1, writtenAt: "", availableMb: 9216, needMb: 9500, newServerMb: 4096, liveServerMb: 17920 };
