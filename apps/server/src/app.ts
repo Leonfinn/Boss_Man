@@ -89,6 +89,7 @@ import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
 import { closeInvalidCards } from "./services/card-validity.js";
+import { markStaleCards } from "./services/card-facts.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
 import { alertLadder, GOT_IT } from "./services/alert-ladder.js";
 import { EngagementError, engagementsService } from "./services/engagements.js";
@@ -170,7 +171,7 @@ import { SecondOpinionSettings, secondOpinionService } from "./services/second-o
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
-import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
+import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, checkImportPreconditions, fetchPointedSkills, ImportError, previewPackage, readPackage } from "./services/company-import.js";
 import { importChecklist } from "./services/import-checklist.js";
@@ -544,7 +545,7 @@ export async function buildApp(opts: AppOptions) {
   // The live commit each company's server runs (BOS-284): a deploy, a switch-back, a rollback or a
   // restart after a hand-apply wakes the Release Manager. Its deps are filled in further down.
   const releaseLog = releaseLogService(db, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
@@ -577,7 +578,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-1648: the CEO is woken once when Boss Man can't tell whether a runner update is needed.
     wake: (agentId, input) => scheduler.notify(agentId, input),
     // BOS-2609: a failed update opens its own diagnosis ticket.
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     // Both colours, the same probe Settings shows: the runner trial ends as soon as the standby is stopped (BOS-953). `build` is defined further down; this only runs per request.
     colours: () => probeColours(colour(), build),
     // Quiet = no agent run in flight (an owner chat doesn't count) and no merge landing: a few seconds' outage of the database or proxy would cut them short (BOS-487).
@@ -1384,6 +1385,8 @@ export async function buildApp(opts: AppOptions) {
       let closed = await clearing.check();
       // BOS-1193: the validity table runs over every open agent card: a dead one closes by itself.
       closed += await closeInvalidCards(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now, notify: (n) => notes.notify(n) }).catch((err) => { app.log.error({ err }, "closing dead cards failed"); return 0; });
+      // BOS-5038: what is left open is marked when the tickets it is about have moved on.
+      await markStaleCards(db, { now: opts.now, log: (line) => app.log.error(line) }).catch((err) => app.log.error({ err }, "marking cards that may be out of date failed"));
       return closed;
     },
     // A feature the roadmap commits to but nothing is working on (BOS-595): the sweep raises one CEO
@@ -1480,7 +1483,7 @@ export async function buildApp(opts: AppOptions) {
   const starterJobs = starterJobsService(db, { work, wiki });
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     raiseRemovalDecision: (input) => decisionsSvc.raiseSkillRemoval(input),
     raiseDecision: (input, tx) => decisionsSvc.raiseSkill(input, tx),
     withdrawDecision: (id) => decisionsSvc.withdrawSkill(id),
@@ -1627,7 +1630,7 @@ export async function buildApp(opts: AppOptions) {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     alert: (input) => alerts.raise(input),
     clearCard: (key, summary) => clearOwnerTodo(db, key, summary),
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     closeTicket: (ticketId, note) => work.updateTicket(ticketId, { state: "done", outcome: "completed", stateNote: note }),
     onCall: (event) => githubCalls.record(event),
     rateLimit: githubRateLimit,
@@ -1775,7 +1778,7 @@ export async function buildApp(opts: AppOptions) {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     // BOS-3247: main failing at the same workflow, job and step as an open shared-check fault joins that fault.
     joinFault: (p) => joinMainCiFailure(db, { fault: (kind, f) => ledger.found(kind, f) }, p),
     notify: (agentId, input) => scheduler.notify(agentId, input),
@@ -1793,7 +1796,7 @@ export async function buildApp(opts: AppOptions) {
   const releaseResultWatch = releaseResultWatchService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -1801,7 +1804,7 @@ export async function buildApp(opts: AppOptions) {
   // The nightly whole-repo secrets pass (BOS-1932): one ticket per key-shaped match on main, for the security reviewer.
   const secretScan = secretScanService(db, {
     runners,
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -2744,8 +2747,8 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const [r] = await db.select().from(runnersTable).where(eq(runnersTable.companyId, id));
       const launcher = await launch.status(id);
-      // BOS-1498: what this company's runner is given and why, for the wizard's runner step.
-      const memory = launcher ? memoryLine(await launch.checks(), launcher.slug, await checksRunHere(db, id)) : null;
+      // BOS-1498: what this company's runner is given and why, for the wizard's runner step. BOS-5070: one short message.
+      const memory = launcher ? wizardMemoryLine(await launch.checks(), launcher.slug) : null;
       if (!r) return { registered: false, launcher, memoryLine: memory };
       const report = await runnerReport.companyPanel(id);
       // One entry per safety feature for Settings' cards (DR-049 point 1): proven, or the owner chose to run without it on this platform.

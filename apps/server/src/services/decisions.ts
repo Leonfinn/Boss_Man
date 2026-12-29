@@ -3433,7 +3433,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     /** Boss Man's alerts the team is still handling (BOS-64), for the owner's collapsed "being handled" line. */
     async withTeam() {
       const rows = await db
-        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, holder: agents.name })
+        .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, staleReason: decisions.staleReason, holder: agents.name })
         .from(decisions)
         .leftJoin(agents, eq(agents.id, decisions.forAgentId))
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'rung' in ('scrum_master', 'ceo')`))
@@ -3447,7 +3447,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // An alert may bring an `ownerLine` written to the owner, which the page shows; otherwise the page shows what
         // the matter is from the first line, sent whole (no cut mid-sentence), see teamAlertLine in Decisions.tsx.
         const ownerLine = typeof ctx.ownerLine === "string" && ctx.ownerLine.trim() ? ctx.ownerLine.trim() : null;
-        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since };
+        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since, staleReason: r.staleReason };
       });
     },
 
@@ -3476,6 +3476,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         kind: d.kind,
         status: d.status,
         question: d.question,
+        /** BOS-5038: only an open card can be out of date; an answered one keeps the words it had. */
+        staleReason: d.status === "open" ? d.staleReason : null,
         options: d.options as string[],
         recommended: d.recommendedOption,
         recommendedWhy: d.recommendedWhy,

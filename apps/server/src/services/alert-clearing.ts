@@ -10,7 +10,7 @@ import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes, watchdogFlags } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
@@ -161,7 +161,9 @@ export type ClearWhen =
    */
   | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string }
   /** BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen; each member drops off when met, and the card closes when none are left. */
-  | { kind: "undeliveredGroupCleared" };
+  | { kind: "undeliveredGroupCleared" }
+  /** BOS-5038: none of the watchdog flags the card lists (context.ruleCard.flagIds) is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -338,6 +340,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
+        break;
+      case "watchdogFlagsClosed":
+        out.push({ kind: "watchdogFlagsClosed" });
         break;
       default:
         break;
@@ -646,6 +651,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!f) return "the feature is no longer on record";
         if (f.portalVisible && !f.keepOffPortal) return `"${f.title}" was put on the portal`;
         return null;
+      }
+      case "watchdogFlagsClosed": {
+        // The list changes while the card is open (watchdog.ts refreshRuleCards), so it is read from the card itself.
+        const ids = (card.context as { ruleCard?: { flagIds?: unknown } }).ruleCard?.flagIds;
+        if (!Array.isArray(ids) || !ids.length) return null;
+        const [open] = await db.select({ id: watchdogFlags.id }).from(watchdogFlags).where(and(eq(watchdogFlags.companyId, card.companyId), inArray(watchdogFlags.id, ids as string[]), eq(watchdogFlags.status, "open"))).limit(1);
+        return open ? null : "none of the tickets on it is stuck any more";
       }
       default:
         return null;

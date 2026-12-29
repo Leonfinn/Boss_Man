@@ -191,7 +191,17 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
         .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
         .filter((id): id is string => !!id);
-      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(jobTicketIds.length ? and(eq(tickets.companyId, companyId), notInArray(tickets.id, jobTicketIds)) : eq(tickets.companyId, companyId));
+      // BOS-4987: neither are the other tickets Boss Man opens by itself (a project brief, a scanner or CI ticket),
+      // nor a task an agent made on its own: only a ticket the owner asked for ticks "Write a first ticket".
+      // The system markers are matched with NOT EXISTS so the query does not grow with every ticket Boss Man opens.
+      const systemPrefix = `system-ticket:${companyId}:`;
+      const ownerMade = and(
+        eq(tickets.companyId, companyId),
+        isNull(tickets.createdByAgentId),
+        jobTicketIds.length ? notInArray(tickets.id, jobTicketIds) : undefined,
+        sql`not exists (select 1 from ${settings} where ${settings.key} = ${systemPrefix} || ${tickets.id})`,
+      );
+      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(ownerMade);
       const { firstMerge, work } = await this.progress();
       const [anyProject] = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId)).limit(1);
       const base = [
