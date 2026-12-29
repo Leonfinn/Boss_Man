@@ -592,7 +592,8 @@ describe("the runner launcher (R55)", () => {
     const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
     expect(fault()).toMatchObject({ reason: "the installer couldn't start", kind: "installer", attempt: 1, gaveUp: true });
     expect(fault()!.nextTryAt).toBeUndefined();
-    expect(await api.retryPackInstalls(Date.now() + 24 * 60 * 60_000)).toBe(false);
+    const now = Date.now();
+    expect(await api.retryPackInstalls(now + 24 * 60 * 60_000)).toBe(false);
     // The button still tries there and then; with the image there it works and clears the fault.
     fake.docker.create = create;
     expect(await api.retryPack("app-co")).toEqual({ ok: true });

@@ -50,7 +50,7 @@ describe("Soo's wording fixes for the shared holds", () => {
 
 describe("Claude Code isn't installed (BOS-5077, Soo's section H)", () => {
   const base = { agentName: "CEO", companyName: "App Co" };
-  const at = Date.parse("2026-12-29T10:00:00Z");
+  const at = Date.parse("2026-12-29T10:00:00Z"); // test-clock-ok: fixed "now" argument passed into the wording helper, never compared with the clock
   const next = new Date(at + 5 * 60_000).toISOString();
   const claude = (extra: Partial<StartHold> = {}): StartHold => ({ code: "claude_code", ...base, ...extra });
 

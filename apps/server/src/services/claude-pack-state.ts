@@ -26,6 +26,7 @@ export function claudePackFaultReader(
 ): (companyId: string) => Promise<ClaudePackSnap> {
   const ttlMs = opts.ttlMs ?? 3_000;
   const now = opts.now ?? (() => new Date());
+  // shortcut: per-process 3-second cache only; lost on restart, harmless because the next call re-reads the launcher.
   const cache = new Map<string, { at: number; snap: ClaudePackSnap }>();
   return async (companyId: string) => {
     const hit = cache.get(companyId);
