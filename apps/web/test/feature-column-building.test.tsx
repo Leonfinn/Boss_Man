@@ -46,13 +46,13 @@ function stub(initial: Record<string, unknown>) {
 }
 
 describe("Features page: Roadmap column for a feature being built (BOS-3632)", () => {
-  it("shows Now, disables the other columns, and says a feature being built is always in Now", async () => {
+  it("shows Now, disables the other columns, and explains why the status locks the column", async () => {
     const s = stub({ status: "in_progress", horizon: "next" });
     render(<Features companies={[company]} companyId="c1" featureId="f1" go={() => {}} />);
     const select = (await screen.findByLabelText("Roadmap column")) as HTMLSelectElement;
     expect(select.disabled).toBe(true);
     expect(select.value).toBe("now");
-    const note = screen.getByText("A feature being built is always in Now.");
+    const note = screen.getByText("This feature's status is In progress, so it stays in Now. To use another column, change its status first.");
     expect(note.id).toBe("f-column-note");
     expect(select.getAttribute("aria-describedby")).toBe("f-column-note");
     // Showing Now did not write the stored pin.
@@ -65,7 +65,7 @@ describe("Features page: Roadmap column for a feature being built (BOS-3632)", (
     const select = (await screen.findByLabelText("Roadmap column")) as HTMLSelectElement;
     expect(select.disabled).toBe(false);
     expect(select.value).toBe("next");
-    expect(screen.queryByText("A feature being built is always in Now.")).toBeNull();
+    expect(screen.queryByText("This feature's status is In progress, so it stays in Now. To use another column, change its status first.")).toBeNull();
     fireEvent.change(select, { target: { value: "later" } });
     await waitFor(() => expect(s.patches).toEqual([{ url: "/api/features/f1", body: { horizon: "later" } }]));
   });
@@ -77,7 +77,7 @@ describe("Features page: Roadmap column for a feature being built (BOS-3632)", (
     fireEvent.change(screen.getByLabelText("Status"), { target: { value: "planned" } });
     await waitFor(() => expect((screen.getByLabelText("Roadmap column") as HTMLSelectElement).disabled).toBe(false));
     expect((screen.getByLabelText("Roadmap column") as HTMLSelectElement).value).toBe("next");
-    expect(screen.queryByText("A feature being built is always in Now.")).toBeNull();
+    expect(screen.queryByText("This feature's status is In progress, so it stays in Now. To use another column, change its status first.")).toBeNull();
     expect(s.patches).toEqual([{ url: "/api/features/f1", body: { status: "planned" } }]);
   });
 });

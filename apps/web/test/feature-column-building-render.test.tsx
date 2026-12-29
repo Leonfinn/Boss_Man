@@ -6,8 +6,9 @@ import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 // BOS-3632: the Roadmap column control on the real Features page for a feature being built (status In progress,
 // pinned to Next). The real component and styles.css run in headless Chromium through Playwright (the real-page
-// harness). The select shows Now, is disabled, and carries the one-line reason "A feature being built is always in
-// Now."; the note sits inside its field's content edge and nothing scrolls sideways. With BOSSMAN_SCRATCH set it
+// harness). The select shows Now, is disabled, and carries the reason "This feature's status is In progress, so it
+// stays in Now. To use another column, change its status first."; the note sits inside its field's content edge and
+// nothing scrolls sideways. With BOSSMAN_SCRATCH set it
 // saves before and after screenshots at a desktop and a phone width: "before" puts the old control back (enabled,
 // showing the stored Next pin, no note) on the same page.
 
@@ -77,14 +78,14 @@ const shot = async (page: Page, name: string) => {
 
 describe.skipIf(skip)("Features page Roadmap column for a feature being built (BOS-3632)", () => {
   for (const [label, width, height] of [["1550", 1550, 1000], ["390", 390, 844]] as const) {
-    it(`${label}px: the column shows Now, is disabled, and says a feature being built is always in Now`, async () => {
+    it(`${label}px: the column shows Now, is disabled, and explains why the status locks the column`, async () => {
       const page = await open(width, height);
       try {
         const r = await read(page);
         expect(r.disabled).toBe(true);
         expect(r.value).toBe("now");
         expect(r.shown).toBe("Now");
-        expect(r.note).toBe("A feature being built is always in Now.");
+        expect(r.note).toBe("This feature's status is In progress, so it stays in Now. To use another column, change its status first.");
         expect(r.describedBy).toBe("f-column-note");
         expect(r.selectInside).toBe(true);
         expect(r.noteInside).toBe(true);
@@ -93,6 +94,8 @@ describe.skipIf(skip)("Features page Roadmap column for a feature being built (B
         expect(css).toContain(".field { display: flex; flex-direction: column");
         expect(r.selectHeight).toBeGreaterThanOrEqual(40);
         expect(r.noteHeight).toBeGreaterThan(10);
+        // The longer sentence wraps onto more than one line in the phone field, staying inside its content edge.
+        if (width < 700) expect(r.noteHeight).toBeGreaterThan(24);
         expect(await page.evaluate(contentEdgeProblems, { boxSelector: ".field" })).toEqual([]);
         expect(r.overflow).toBeLessThanOrEqual(1);
         await shot(page, `after-${label}`);

@@ -1302,7 +1302,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
             </select>
             {building && (
               <p id="f-column-note" className="muted" style={{ fontSize: 12, margin: 0 }}>
-                A feature being built is always in Now.
+                This feature's status is In progress, so it stays in Now. To use another column, change its status first.
               </p>
             )}
           </div>
