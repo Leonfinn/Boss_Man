@@ -165,6 +165,68 @@ describeInBrowsers("Linux and Proxmox install removal steps render as one number
               await shot.screenshot({ path: path.join(shotsDir, `removal-${pageName}-${engineName}-${width}.png`), clip });
             }
           }
+          // BOS-4492: TrueNAS has its own removal section ("Remove Boss Man completely"); check its layout and code boxes too.
+          await page.goto(`${base}/guides/install-on-truenas.html`, { waitUntil: "load" });
+          const truenas = await page.evaluate(() => {
+            const heading = Array.from(document.querySelectorAll(".g-main h2")).find(
+              (el) => (el.textContent ?? "").trim() === "Remove Boss Man completely",
+            );
+            if (!heading) return null;
+            const section: Element[] = [];
+            let next = heading.nextElementSibling;
+            while (next && next.tagName !== "H2") {
+              section.push(next);
+              next = next.nextElementSibling;
+            }
+            const codes = section.flatMap((el) => (el.matches(".g-code") ? [el] : Array.from(el.querySelectorAll(".g-code"))));
+            return {
+              codes: codes.length,
+              text: codes.map((c) => c.textContent ?? "").join("\n"),
+              boxes: codes.map((code) => {
+                const r = code.getBoundingClientRect();
+                return { left: r.left, right: r.right, width: r.width, height: r.height };
+              }),
+              scrollOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            };
+          });
+          expect(truenas, "install-on-truenas: no 'Remove Boss Man completely' section").not.toBeNull();
+          expect(truenas!.codes, "install-on-truenas: expected 3 code blocks in removal section").toBe(3);
+          expect(truenas!.text, "install-on-truenas: removal must pass -v to docker rm -f").toContain("docker rm -f -v");
+          expect(truenas!.scrollOverflow, `install-on-truenas: the page scrolls sideways at ${width}px`).toBeLessThanOrEqual(1);
+          for (const box of truenas!.boxes) {
+            expect(box.width, "install-on-truenas: a code box has no width").toBeGreaterThan(0);
+            expect(box.height, "install-on-truenas: a code box has no height").toBeGreaterThan(0);
+            expect(box.left, "install-on-truenas: a code box starts off screen").toBeGreaterThanOrEqual(-1);
+            expect(box.right, "install-on-truenas: a code box runs off screen").toBeLessThanOrEqual(width + 1);
+          }
+          if (process.env.BOSSMAN_SCRATCH) {
+            const shotsDir = path.join(process.env.BOSSMAN_SCRATCH, "shots");
+            mkdirSync(shotsDir, { recursive: true });
+            await page.evaluate(() => {
+              const heading = Array.from(document.querySelectorAll(".g-main h2")).find(
+                (el) => (el.textContent ?? "").trim() === "Remove Boss Man completely",
+              );
+              if (heading) window.scrollTo(0, Math.max(0, heading.getBoundingClientRect().top + window.scrollY - 16));
+            });
+            const clip = await page.evaluate(() => {
+              const heading = Array.from(document.querySelectorAll(".g-main h2")).find(
+                (el) => (el.textContent ?? "").trim() === "Remove Boss Man completely",
+              );
+              if (!heading) return null;
+              const section: Element[] = [heading];
+              let next = heading.nextElementSibling;
+              while (next && next.tagName !== "H2") {
+                section.push(next);
+                next = next.nextElementSibling;
+              }
+              const rects = section.map((el) => el.getBoundingClientRect()).filter((r) => r.width > 0 || r.height > 0);
+              const top = Math.max(0, Math.min(...rects.map((r) => r.top)) - 8);
+              const bottom = Math.min(window.innerHeight, Math.max(...rects.map((r) => r.bottom)) + 8);
+              return { x: 0, y: top, width: window.innerWidth, height: bottom - top };
+            });
+            const shot = page as unknown as { screenshot: (opts: { path: string; clip: typeof clip }) => Promise<unknown> };
+            await shot.screenshot({ path: path.join(shotsDir, `removal-install-on-truenas-${engineName}-${width}.png`), clip });
+          }
         } finally {
           await page.close();
         }

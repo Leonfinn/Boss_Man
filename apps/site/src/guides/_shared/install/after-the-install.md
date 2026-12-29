@@ -24,26 +24,26 @@ This deletes everything this install made, including your company data, your key
 
 The order matters: the updater and launcher started some containers that Compose does not know, and they hold your volumes (your stored data), so they go first.
 
-1. Remove every container this install owns:
+1. Remove every container this install owns (`-v` also removes any unnamed volume a container's image made on its own, such as the unused database folder on the backup container):
 
    ```sh Run in the folder with images.env
-   docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f
+   docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f -v
    ```
 
    The database's daily backup container carries the install label only in newer releases. One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
 
    ```sh Run in the folder with images.env
-   docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f
+   docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f -v
    ```
 
 2. Remove this install's runners, then its network guards, found by the install label:
 
    ```sh Run in the folder with images.env
-   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs -r docker rm -f
+   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs -r docker rm -f -v
    ```
 
    ```sh Run in the folder with images.env
-   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs -r docker rm -f
+   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs -r docker rm -f -v
    ```
 
    A runner or guard made before the install label existed (an older release) has no label, so step 1 does not catch it, and Docker has no filter for "no label". Only if you first installed from an older release that had no label, remove those unlabelled ones by hand: this lists them, then you remove the ones that belong to this install (a second install's older containers carry no label either, so leave those). The listing prints each container's id and install label; the removal takes only the ids you pass:
@@ -56,7 +56,7 @@ The order matters: the updater and launcher started some containers that Compose
    docker ps -aq --filter label=boss-man.netguard=1 | xargs -r docker inspect -f '{{.Id}} {{index .Config.Labels "com.bossman.install"}}'
    ```
 
-   For each id whose install label is empty, run `docker rm -f <id>`.
+   For each id whose install label is empty, run `docker rm -f -v <id>`.
 
 3. Remove what Compose knows, with its stored data (volumes):
 
@@ -104,6 +104,6 @@ The order matters: the updater and launcher started some containers that Compose
    docker network ls -q --filter label=com.docker.compose.project=boss-man
    ```
 
-If any command prints a name, run `docker ps -a` and remove that container with `docker rm -f` and its name, then repeat steps 3 to 5.
+If any command prints a name, run `docker ps -a` and remove that container with `docker rm -f -v` and its name, then repeat steps 3 to 5.
 
-Not yet confirmed on a real host as of 2026-12-22 (the container and network commands by project label are new); the release install test runs these same steps after each real install.
+Not yet confirmed on a real host as of 2026-12-29 (the project-label commands and `-v` for unnamed volumes are new); the release install test runs these same steps after each real install.

@@ -63,7 +63,7 @@ dc() { docker compose -p "$P" -f "$T/app.yml" "$@"; }
 cleanup() {
   cd "$T" || true
   {
-    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
+    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f -v
     dc down -v --remove-orphans
     docker volume ls -q --filter "label=com.bossman.install=$P" | xargs -r docker volume rm
     docker volume ls -q --filter "name=^${P}_" | xargs -r docker volume rm

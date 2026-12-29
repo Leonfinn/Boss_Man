@@ -641,8 +641,8 @@ Not yet confirmed on a real TrueNAS machine (22 Dec 2026). The install test that
 **This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough: the server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed):
 
 ```
-docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker rm -f
-docker ps -aq --filter label=com.docker.compose.project=ix-boss-man | xargs -r docker rm -f
+docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker rm -f -v
+docker ps -aq --filter label=com.docker.compose.project=ix-boss-man | xargs -r docker rm -f -v
 ```
 
 Now delete the `boss-man` app on the Apps screen. Then remove its storage and networks:
@@ -709,26 +709,26 @@ This deletes everything this install made, including your company data, your key
 
 The order matters. The updater made the server and the launcher, and the launcher made the runners and guards, so Compose does not know them. They hold your volumes, and Docker will not delete a volume a container still uses. Containers go first, then the volumes. The examples use `boss-man`, the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command from the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.
 
-1. Remove every container this install owns (the database, proxy, updater, server and launcher), found by their label:
+1. Remove every container this install owns (the database, proxy, updater, server and launcher), found by their label (`-v` also removes any unnamed volume a container's image made on its own, such as the unused database folder on the backup container):
 
    ```
-   docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f
+   docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f -v
    ```
 
-   The database's daily backup container carries the install label only since BOS-4492. One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
+   The database's daily backup container carries the install label only in newer releases (0.1.0-beta.8 and later). One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
 
    ```
-   docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f
+   docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f -v
    ```
 
 2. Remove this install's launcher runners, then its network guards, found by the install label:
 
    ```
-   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs -r docker rm -f
+   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs -r docker rm -f -v
    ```
 
    ```
-   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs -r docker rm -f
+   docker ps -aq --filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs -r docker rm -f -v
    ```
 
    A runner or guard made before BOS-2803 has no install label, so step 1 does not catch it, and Docker has no filter for "no label". Only if you first installed from an older release that had no label, remove those unlabelled ones by hand: this lists them, then you remove the ones that belong to this install (a second install's older containers carry no label either, so leave those). The listing prints each container's id and install label; the removal takes only the ids you pass:
@@ -741,7 +741,7 @@ The order matters. The updater made the server and the launcher, and the launche
    docker ps -aq --filter label=boss-man.netguard=1 | xargs -r docker inspect -f '{{.Id}} {{index .Config.Labels "com.bossman.install"}}'
    ```
 
-   For each id whose install label is empty, run `docker rm -f <id>`.
+   For each id whose install label is empty, run `docker rm -f -v <id>`.
 
 3. Let Compose remove what it knows, with the volumes and any container it lost track of:
 
@@ -789,7 +789,7 @@ The order matters. The updater made the server and the launcher, and the launche
    docker network ls -q --filter label=com.docker.compose.project=boss-man
    ```
 
-If any command prints a name, something is still holding it: run `docker ps -a` and remove that container with `docker rm -f <name>`, then repeat steps 3 to 5. Not yet confirmed on a real host after this change; the release install test runs these same steps after each real install (scripts/install-images.test.sh).
+If any command prints a name, something is still holding it: run `docker ps -a` and remove that container with `docker rm -f -v <name>`, then repeat steps 3 to 5. Not yet confirmed on a real host as of 2026-12-29 after this change; the release install test runs these same steps after each real install (scripts/install-images.test.sh).
 
 ## What the install changes on your machine
 

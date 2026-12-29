@@ -127,8 +127,8 @@ docker start ix-boss-man-backup-1
 **This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough, because Boss Man's server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed), remove the containers:
 
 ```sh Run in the TrueNAS shell
-docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker rm -f
-docker ps -aq --filter label=com.docker.compose.project=ix-boss-man | xargs -r docker rm -f
+docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker rm -f -v
+docker ps -aq --filter label=com.docker.compose.project=ix-boss-man | xargs -r docker rm -f -v
 ```
 
 Now delete the `boss-man` app on the Apps screen. Then remove its storage and networks:

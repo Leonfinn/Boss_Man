@@ -144,7 +144,7 @@ if grep -qF -- "$want" "$bk/sql" && grep -qF 'FAILED: The database dump failed o
 # BOS-2851: the runners and guards are found by the install label; for older unlabelled ones (made before BOS-2803) the guide lists
 # them by inspecting each container's install label, because Docker has no "no label" filter — `--filter label=com.bossman.install`
 # (with no value) would match every labelled container, including a second install's. Checked in both guides: the docs and the website's.
-guide_cmds=('--filter label=com.bossman.install=boss-man | xargs -r docker rm -f' '--filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs' '--filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs' 'docker ps -aq --filter label=boss-man.launcher=1 | xargs -r docker inspect -f' 'docker ps -aq --filter label=boss-man.netguard=1 | xargs -r docker inspect -f' 'down -v --remove-orphans' 'docker volume ls -q --filter label=com.bossman.install=boss-man' 'docker volume ls -q --filter name=boss-man-claude-pack' 'docker volume ls -q --filter name=^boss-man_ | xargs')
+guide_cmds=('--filter label=com.bossman.install=boss-man | xargs -r docker rm -f -v' '--filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs -r docker rm -f -v' '--filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs -r docker rm -f -v' 'docker ps -aq --filter label=boss-man.launcher=1 | xargs -r docker inspect -f' 'docker ps -aq --filter label=boss-man.netguard=1 | xargs -r docker inspect -f' 'down -v --remove-orphans' 'docker volume ls -q --filter label=com.bossman.install=boss-man' 'docker volume ls -q --filter name=boss-man-claude-pack' 'docker volume ls -q --filter name=^boss-man_ | xargs')
 # BOS-3067: the website's removal steps are one shared block, put into each host page.
 for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install/after-the-install.md; do
   [ -f "$guide" ] || { bad "$guide is missing"; continue; }
@@ -161,12 +161,45 @@ for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install
   if grep -qF 'runs only this install' "$guide" || grep -qF 'runs just this install' "$guide"; then bad "$guide still says to remove only from a host that runs only this install"; else ok "$guide drops the 'runs only this install' caveat"; fi
 done
 # BOS-4492: both guides (docs/35 and the website's shared block, which every host page is built from) also remove containers and
-# networks by Compose's own project label, and check for leftovers of both kinds.
+# networks by Compose's own project label, drop unnamed volumes (-v), and check for leftovers of both kinds.
 for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install/after-the-install.md; do
-  for c in 'docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f' 'docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm' "docker ps -a --format '{{.Names}}' --filter label=com.docker.compose.project=boss-man" 'docker network ls -q --filter label=com.docker.compose.project=boss-man'; do
+  for c in 'docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f -v' 'docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm' "docker ps -a --format '{{.Names}}' --filter label=com.docker.compose.project=boss-man" 'docker network ls -q --filter label=com.docker.compose.project=boss-man'; do
     grep -qF -- "$c" "$guide" && ok "$guide has the removal command: $c" || bad "$guide lacks the removal command: $c"
   done
 done
+# BOS-4492: every removal `docker rm -f` in docs/35 and the website install guides must pass `-v` so unnamed volumes
+# (such as the backup container's unused Postgres data folder) are removed with their container.
+removal_rm_without_v() {
+  awk -v start="$2" -v stop="$3" '
+    $0 ~ start { in_sec = 1; next }
+    in_sec && $0 ~ stop { in_sec = 0 }
+    in_sec {
+      line = $0
+      while (match(line, /docker rm -f/)) {
+        rest = substr(line, RSTART + RLENGTH)
+        if (rest !~ /^( -v|v)([^[:alnum:]_-]|$)/) {
+          print NR ":" $0
+          break
+        }
+        line = rest
+      }
+    }
+  ' "$1"
+}
+for spec in \
+  'docs/35-install-from-images.md|^## Start again from nothing$|^## ' \
+  'docs/35-install-from-images.md|^#### TrueNAS: remove Boss Man completely$|^#### ' \
+  'apps/site/src/guides/_shared/install/after-the-install.md|^### Start again from nothing$|^##+ ' \
+  'apps/site/src/guides/install-on-truenas.md|^## Remove Boss Man completely$|^## '; do
+  IFS='|' read -r rfile rstart rstop <<< "$spec"
+  rm_miss="$(removal_rm_without_v "$rfile" "$rstart" "$rstop")"
+  [ -z "$rm_miss" ] && ok "$rfile ($rstart): every removal docker rm -f passes -v" || bad "$rfile ($rstart) has removal docker rm -f without -v: ${rm_miss//$'\n'/; }"
+done
+# Self-test: dropping -v from a removal command must make the check catch it.
+sed '0,/docker rm -f -v/s/docker rm -f -v/docker rm -f/' apps/site/src/guides/_shared/install/after-the-install.md > "$T/after-no-v.md"
+[ -n "$(removal_rm_without_v "$T/after-no-v.md" '^### Start again from nothing$' '^##+ ')" ] \
+  && ok "the removal -v check catches a removal docker rm -f without -v" \
+  || bad "the removal -v check missed a removal docker rm -f without -v"
 echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep '^BOSSMAN_INSTALL_LABEL=com.bossman.install=' >/dev/null && ok "the launcher gets the install label to stamp on runners, guards and the pack volume" || bad "UPDATER_LAUNCHER_ENV lacks BOSSMAN_INSTALL_LABEL"
 # BOS-2788: docker-compose.images.yml is not a default Compose file name, so every guide step that runs compose with images.env must
 # pass -f docker-compose.images.yml, as this test does. Both guides are read; a step with --env-file images.env and no -f fails.
@@ -318,35 +351,67 @@ unlabelled_ids() { docker ps -aq --filter "label=$1" | xargs -r docker inspect -
 if [ -z "${INSTALL_ALLOW_SHARED_HOST:-}" ] && [ -n "$(unlabelled_ids boss-man.launcher=1; unlabelled_ids boss-man.netguard=1)" ]; then
   bad "this host already has unlabelled Boss Man runners or guards (made before the install label), and the guide's removal lists them as this install's (set INSTALL_ALLOW_SHARED_HOST=1 to allow)"; exit 1
 fi
-# A second install's runner survives this install's removal: make two fake labelled containers, remove only this project's, and check
-# the other is still there. Uses the guide's own label filter, so it fails if the filter ever widens to every labelled container.
-# Output is logged, not hidden, so a failure here says what docker said.
+# BOS-4492: Docker gives a container an unnamed (64-hex) volume for each VOLUME its image declares when nothing is mounted there
+# (the backup service gets one from Postgres's image). No name ties it to the project after the container goes, so record them
+# while the containers still exist and fail if any survive removal.
+project_unnamed_volumes() {
+  local proj="$1" ids
+  ids="$({
+    docker ps -aq --filter "label=com.bossman.install=$proj"
+    docker ps -aq --filter "label=com.docker.compose.project=$proj"
+  } | sort -u)"
+  [ -n "$ids" ] || return 0
+  printf '%s\n' "$ids" \
+    | xargs -r docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' \
+    | grep -xE '[0-9a-f]{64}' | sort -u || true
+}
+unnamed_volumes_left() {
+  local f="$1"
+  [ -s "$f" ] || return 0
+  docker volume ls -q > "$T/all-volumes.txt" || return 0
+  grep -xF -f "$f" "$T/all-volumes.txt" || true
+}
+# A second install's runner survives this install's removal, and removing this install's container with -v drops its unnamed volume:
+# make two fake labelled containers (ours with an unnamed volume), remove only this project's with the guide's filter and -v, and
+# check the other container survives while our unnamed volume is gone. Output is logged, not hidden, so a failure says what docker said.
 if docker image inspect busybox >"$T/second.log" 2>&1 || docker pull -q busybox >>"$T/second.log" 2>&1; then
   other="${P}_other"
+  mine_anon=""
   if docker run -d --name "${P}_keep" --label com.bossman.install="$other" --label boss-man.launcher=1 busybox sleep 60 >>"$T/second.log" 2>&1 \
-    && docker run -d --name "${P}_mine" --label com.bossman.install="$P" --label boss-man.launcher=1 busybox sleep 60 >>"$T/second.log" 2>&1; then
-    docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.launcher=1 | xargs -r docker rm -f >>"$T/second.log" 2>&1
+    && docker run -d -v /anon --name "${P}_mine" --label com.bossman.install="$P" --label boss-man.launcher=1 busybox sleep 60 >>"$T/second.log" 2>&1; then
+    mine_anon="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "${P}_mine" | grep -xE '[0-9a-f]{64}' || true)"
+    docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.launcher=1 | xargs -r docker rm -f -v >>"$T/second.log" 2>&1
   fi
   keep="$(docker ps -aq --filter name="${P}_keep")"
   mine="$(docker ps -aq --filter name="${P}_mine")"
   if [ -n "$keep" ] && [ -z "$mine" ]; then
     ok "removal by the install label leaves a second install's runner and removes only this install's"
   else bad "removal by the install label did not leave a second install's runner alone"; fi
-  docker rm -f "${P}_keep" "${P}_mine" >>"$T/second.log" 2>&1 || true
+  if [ -n "$mine_anon" ]; then
+    printf '%s\n' "$mine_anon" > "$T/mine-anon.txt"
+    left_anon="$(unnamed_volumes_left "$T/mine-anon.txt")"
+    if [ -z "$left_anon" ]; then
+      ok "removal with docker rm -f -v drops a container's unnamed volume"
+    else
+      bad "removal left the container's unnamed volume behind: ${left_anon//$'\n'/ }"
+      printf '%s\n' "$left_anon" | xargs -r docker volume rm >>"$T/second.log" 2>&1 || true
+    fi
+  else bad "second-install survival container did not create an unnamed volume to test -v"; fi
+  docker rm -f -v "${P}_keep" "${P}_mine" >>"$T/second.log" 2>&1 || true
 else ok "second-install survival test skipped (no busybox image and could not pull one)"; fi
 guide_removal() {
   # Output goes to a log file, not away: the listings after this step are what fail the test, and the log says why.
   {
-    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
-    docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.launcher=1 | xargs -r docker rm -f
-    docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.netguard=1 | xargs -r docker rm -f
+    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.launcher=1 | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.bossman.install=$P" --filter label=boss-man.netguard=1 | xargs -r docker rm -f -v
     # BOS-4492: the guide's second container command, by Compose's own project label (catches a backup container made before it had the install label).
-    docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs -r docker rm -f
+    docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs -r docker rm -f -v
     # The guide's handling of older unlabelled runners and guards: list them by inspecting each one's install label, then the operator
     # removes the ones that are this install's. Here every unlabelled one on the host is this install's (the guard above refused to start
     # otherwise, unless INSTALL_ALLOW_SHARED_HOST was set), so the test removes the unlabelled ones it listed.
-    unlabelled_ids boss-man.launcher=1 | xargs -r docker rm -f
-    unlabelled_ids boss-man.netguard=1 | xargs -r docker rm -f
+    unlabelled_ids boss-man.launcher=1 | xargs -r docker rm -f -v
+    unlabelled_ids boss-man.netguard=1 | xargs -r docker rm -f -v
   } >> "$T/removal.log" 2>&1
   dc down -v --remove-orphans > "$T/down.log" 2>&1
   {
@@ -361,32 +426,38 @@ guide_removal() {
 # Remove the second install by its label, then its compose project and volumes (the same order as the guide, scoped to one install).
 # Defined before the exit trap and before second_up is set, so an early stop in the second install's setup can still clean it up.
 remove_second() {
+  project_unnamed_volumes "$P2" > "$T/unnamed2.txt"
   # The updater and the launcher go first, in that order: they make containers (the launcher re-makes a runner's guard when it is
   # removed), so removing everything at once lets a live launcher bring back a guard after the sweep. Then everything left by label,
   # then a second sweep for anything made while the first ran.
   {
-    docker rm -f "${P2}-updater" "${P2}-launcher"
-    docker ps -aq --filter "label=com.bossman.install=$P2" | xargs -r docker rm -f
-    docker ps -aq --filter "label=com.bossman.install=$P2" | xargs -r docker rm -f
+    docker rm -f -v "${P2}-updater" "${P2}-launcher"
+    docker ps -aq --filter "label=com.bossman.install=$P2" | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.bossman.install=$P2" | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.docker.compose.project=$P2" | xargs -r docker rm -f -v
   } >> "$T/removal2.log" 2>&1 || true
   dc2 down -v --remove-orphans > "$T/down2.log" 2>&1
   {
     docker volume ls -q --filter "label=com.bossman.install=$P2" | xargs -r docker volume rm
     docker volume ls -q --filter "name=^${P2}_" | xargs -r docker volume rm
+    docker network ls -q --filter "label=com.docker.compose.project=$P2" | xargs -r docker network rm
   } >> "$T/removal2.log" 2>&1
   second_up=0
 }
 # BOS-3838: the restore drill's install, removed the same way as the second (updater and launcher first, then the rest by label).
 remove_third() {
+  project_unnamed_volumes "$P3" > "$T/unnamed3.txt"
   {
-    docker rm -f "${P3}-updater" "${P3}-launcher"
-    docker ps -aq --filter "label=com.bossman.install=$P3" | xargs -r docker rm -f
-    docker ps -aq --filter "label=com.bossman.install=$P3" | xargs -r docker rm -f
+    docker rm -f -v "${P3}-updater" "${P3}-launcher"
+    docker ps -aq --filter "label=com.bossman.install=$P3" | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.bossman.install=$P3" | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.docker.compose.project=$P3" | xargs -r docker rm -f -v
   } >> "$T/removal3.log" 2>&1 || true
   dc3 down -v --remove-orphans > "$T/down3.log" 2>&1
   {
     docker volume ls -q --filter "label=com.bossman.install=$P3" | xargs -r docker volume rm
     docker volume ls -q --filter "name=^${P3}_" | xargs -r docker volume rm
+    docker network ls -q --filter "label=com.docker.compose.project=$P3" | xargs -r docker network rm
   } >> "$T/removal3.log" 2>&1
   third_up=0
 }
@@ -395,11 +466,31 @@ cleanup() {
   # A second or third install that was started and not yet removed (the test stopped early) goes first, by its own label.
   [ "$second_up" = 1 ] && remove_second
   [ "$third_up" = 1 ] && remove_third
+  project_unnamed_volumes "$P" > "$T/unnamed1.txt"
   guide_removal
   # The guide's two look-only listings, plus this install's runners and guards (by its label), plus any unlabelled one: all must be empty.
   # The second install (BOS-2804) is counted by its own label too.
   left_c="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker ps -a --format '{{.Names}}' --filter label=boss-man.launcher=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.launcher=1; docker ps -a --format '{{.Names}}' --filter label=boss-man.netguard=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.netguard=1)"
   left_v="$(docker volume ls -q --filter "name=${P}_"; docker volume ls -q --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P3}_"; docker volume ls -q --filter "label=com.bossman.install=$P"; docker volume ls -q --filter name=boss-man-claude-pack)"
+  # BOS-4492: any unnamed (64-hex) volume that survived removal of P, P2 or P3 is a failure too.
+  # Exception for P when BOS-4100 recreated backup with `compose up -d`: Compose carries the backup container's old anonymous volume
+  # forward as a named bind (seen in BOS-4805), so `docker rm -f -v` cannot delete that one volume; clean it up explicitly below and
+  # fail if it still survives. P2 and P3 never run that recreate, so their unnamed-volume checks strictly verify `docker rm -f -v`.
+  if [ -s "$T/logcap-carried.txt" ]; then
+    grep -vxF -f "$T/logcap-carried.txt" "$T/unnamed1.txt" > "$T/unnamed1-strict.txt" || true
+  else
+    cp "$T/unnamed1.txt" "$T/unnamed1-strict.txt"
+  fi
+  left_uv="$(unnamed_volumes_left "$T/unnamed1-strict.txt"; unnamed_volumes_left "$T/unnamed2.txt"; unnamed_volumes_left "$T/unnamed3.txt")"
+  if [ -s "$T/logcap-carried.txt" ]; then
+    carried_left="$(unnamed_volumes_left "$T/logcap-carried.txt")"
+    if [ -n "$carried_left" ]; then
+      printf '%s\n' "$carried_left" | xargs -r docker volume rm >> "$T/removal.log" 2>&1 || true
+      carried_still="$(unnamed_volumes_left "$T/logcap-carried.txt")"
+      [ -z "$carried_still" ] || left_uv="${left_uv}${left_uv:+$'\n'}${carried_still}"
+    fi
+  fi
+  [ -z "$left_uv" ] || left_v="${left_v}${left_v:+$'\n'}${left_uv}"
   # BOS-4492: the project's networks too, and any container Compose started for the project that carries no install label.
   left_n="$(docker network ls -q --filter "label=com.docker.compose.project=$P")"
   left_pc="$(docker ps -a --format '{{.Names}}' --filter "label=com.docker.compose.project=$P")"
@@ -410,7 +501,7 @@ cleanup() {
     echo "--- down -v said: $(tail -n 12 "$T/down.log" 2>&1 | tr '\n' ';' | cut -c1-600)"
     echo "--- containers left: $(docker ps -a --format '{{.Names}} {{.Status}} {{.Label "com.bossman.install"}}' | tr '\n' ';' | cut -c1-600)"
     for v in $left_v; do echo "--- volume $v used by: $(docker ps -a --filter "volume=$v" --format '{{.Names}}' | tr '\n' ' ')"; done
-  else ok "the guide's removal left no container and no volume behind"; fi
+  else ok "the guide's removal left no container, volume or network behind"; fi
   rm -rf "$T"
   # CI shows only the last 15 lines of a failed test, so repeat every failure here, last (BOS-2804).
   [ -z "$fails" ] || { echo "--- failures, repeated so they show last:"; printf '%s' "$fails"; }
@@ -591,8 +682,8 @@ case " $mounts2" in *" ${P2}_claude-pack "*) ok "the second install's runner mou
 case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the shared boss-man-claude-pack (first: $mounts1; second: $mounts2)" ;; *) ok "no runner mounts a shared boss-man-claude-pack" ;; esac
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && [ -n "$(docker volume ls -q --filter "name=^${P2}_claude-pack\$")" ] && ok "each install has its own pack volume" || bad "pack volumes: ${P}_claude-pack and ${P2}_claude-pack must both exist (volumes now: $(docker volume ls -q | grep -i pack | tr '\n' ' '))"
 remove_second
-left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2")"
-[ -z "$left2" ] && ok "removing the second install left nothing of it behind" || bad "second install left: ${left2//$'\n'/ }"
+left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2"; unnamed_volumes_left "$T/unnamed2.txt")"
+[ -z "$left2" ] && ok "removing the second install left nothing of it behind (including unnamed volumes)" || bad "second install left: ${left2//$'\n'/ }"
 wait_first_idle || true
 p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
 p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
@@ -652,6 +743,9 @@ echo "--- container log limit: the guide's command for an install made before it
 log_of() { docker inspect --format '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$1" 2>&1; }
 logs_of_three() { local s id out=""; for s in db backup proxy; do id="$(dc ps -q "$s")"; out="${out}${s}=$(log_of "${id:-none}"); "; done; echo "$out"; }
 updater_id_before="$(docker inspect --format '{{.Id}}' "${P}-updater")"
+# BOS-4492: recreating backup via `compose up -d` makes Compose carry its anonymous 64-hex volume forward by name (BOS-4805).
+backup_id_before="$(dc ps -q backup)"
+[ -z "$backup_id_before" ] || docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "$backup_id_before" | grep -xE '[0-9a-f]{64}' | sort -u > "$T/logcap-carried.txt" || true
 ( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" BOSSMAN_LOG_MAX_SIZE=50m BOSSMAN_LOG_MAX_FILE=5 docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy ) > "$T/logcap-old.log" 2>&1 \
   || { cat "$T/logcap-old.log"; bad "log limit: could not give db, backup and proxy the older cap"; exit 1; }
 older="$(logs_of_three)"
@@ -775,7 +869,8 @@ marker_final="$(psql_in dc3 "$marker_sum" | tr -d '[:space:]')"
 echo "restore drill: ${drill_steps}"
 echo "::notice title=restore drill (BOS-3838)::${drill_steps}backup file $(wc -c < "$bk_file") bytes; database ready ${db_wait}s after step 3; step 4 ${load_s}s; steps 1 to 5 plus wait ${restore_s}s; $(uname -m)"
 remove_third
-[ -z "$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker volume ls -q --filter "name=^${P3}_")" ] && ok "restore drill: the third install was removed, nothing of it left" || bad "restore drill: the third install left something behind"
+left3="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker volume ls -q --filter "name=^${P3}_"; unnamed_volumes_left "$T/unnamed3.txt")"
+[ -z "$left3" ] && ok "restore drill: the third install was removed, nothing of it left (including unnamed volumes)" || bad "restore drill: the third install left something behind: ${left3//$'\n'/ }"
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
 
