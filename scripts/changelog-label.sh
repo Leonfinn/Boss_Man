@@ -12,9 +12,14 @@
 #   changelog-label.sh check <version> <previous commit> <commit being released>
 #       Release gate (.github/workflows/release.yml). The entries that release will list (the added list lines, as
 #       scripts/release-notes.sh reads them) must each sit under "**In image <version>**" on main (RELEASE_DOCS_RECORD_REF,
-#       default origin/main), not in the commit being released. Otherwise the page would say "not in an image yet" about
-#       an image that has them. Prints file:line lines and a last plain line, and exits 1. An empty previous commit means
-#       every entry counts, as in release-notes.sh.
+#       default origin/main), not in the commit being released, or under the image label of a version already released (a
+#       git tag v<version>). Otherwise the page would say "not in an image yet" about an image that has them. Prints
+#       file:line lines and a last plain line, and exits 1. An empty previous commit means every entry counts, as in
+#       release-notes.sh.
+#       BOS-5158: a line that reaches main after its release's commit is labelled for that release on main (for example
+#       beta.8's 29 December lines, added after beta.8's commit). It is not new in the next release: the gate accepts a
+#       label for any image whose public release tag v<version> exists, and scripts/release-notes.sh leaves it out. A new
+#       line with no label, under "Not in an image yet", or labelled for an image with no release tag is still refused.
 #       BOS-3203: labels are read from main's newest commit, not the released commit, for the same reason the docs-check
 #       line is (release-docs-gate.sh): the release takes the newest commit whose docs were checked, and any code merged
 #       after the docs-check sha pushes that back before this week's labels. The website that reads them is built from
@@ -40,6 +45,23 @@ need_version() { [[ "${1:-}" =~ $VERSION_RE ]] || die "version '${1:-}' is not l
 record_ref() {
   local ref="${RELEASE_DOCS_RECORD_REF:-origin/main}"
   if git rev-parse --verify -q "$ref^{commit}" >/dev/null; then echo "$ref"; else echo "$1"; fi
+}
+
+# The image labels the gate accepts for a release of version $1 (BOS-5158): this release's own label, and the label of
+# every image already released. A public release makes the git tag v<version> (scripts/release-publish.sh), and only a
+# published release makes it: a rehearsal's draft makes no tag. So a tag is the record of what users can already run, with
+# no network call and no list of versions kept in this script. Read from the repository's tags, which the Release workflow
+# fetches (actions/checkout with fetch-depth: 0).
+accepted_labels() {
+  local v="$1" t
+  printf '**In image %s**\n' "$v"
+  while IFS= read -r t; do
+    t="${t#v}"
+    [[ "$t" =~ $VERSION_RE ]] || continue
+    [ "$t" != "$v" ] || continue
+    git rev-parse --verify -q "refs/tags/v$t^{commit}" >/dev/null 2>&1 || continue
+    printf '**In image %s**\n' "$t"
+  done < <(git for-each-ref --format='%(refname:short)' 'refs/tags/v*' 2>/dev/null || true)
 }
 
 cmd_label() {
@@ -84,19 +106,24 @@ cmd_check() {
     added="$(printf '%s\n' "$text" | grep '^- ' || true)"
   fi
   [ -n "$added" ] || return 0 # nothing to label; the docs gate refuses an empty release
+  local accepted; accepted="$(accepted_labels "$v")"
   local tmp; tmp="$(mktemp)"; printf '%s\n' "$added" > "$tmp"
   local bad
-  bad="$(printf '%s\n' "$text" | awk -v want="**In image $v**" -v f="$FILE" '
+  bad="$(printf '%s\n' "$text" | awk -v accepted="$accepted" -v f="$FILE" '
+    BEGIN {
+      n = split(accepted, a, "\n")
+      for (i = 1; i <= n; i++) if (a[i] != "") ok[a[i]] = 1
+    }
     FNR == NR { set[$0] = 1; next }
     /^## / { label = ""; next }
-    /^\*\*(Not in an image yet:|In image )/ { label = ($0 == want) ? "ok" : $0; next }
-    ($0 in set) && label != "ok" {
+    /^\*\*(Not in an image yet:|In image )/ { label = $0; next }
+    ($0 in set) && !(label in ok) {
       printf "%s:%d: %s\n", f, FNR,(label == "" ? "no image label above this entry" : "under \"" substr(label, 1, 60) "\"")
     }' "$tmp" -)"
   rm -f "$tmp"
   if [ -n "$bad" ]; then
     printf '%s\n' "$bad" | head -n 5
-    echo "The What's new entries of $v are not all labelled \"In image $v\" in $FILE on main (${ref:0:12}), so the page would say they are not in an image yet. Label them on main (scripts/changelog-label.sh label $v) and land that on main before the release; then run the release again."
+    echo "The What's new entries of $v are not all labelled \"In image $v\" or for an image already released in $FILE on main (${ref:0:12}), so the page would say they are not in an image yet. Label them on main (scripts/changelog-label.sh label $v) and land that on main before the release; then run the release again."
     return 1
   fi
 }

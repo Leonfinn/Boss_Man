@@ -19,8 +19,10 @@ Release step: adding to this file is part of every release (Release Manager, on 
    A new heading's first line, before its bullets, is the image label "**Not in an image yet:** comes with the next
    weekly image (Tuesdays)." with the bold part exactly so. On release day the dates the new image covers change to
    "**In image 0.1.0-beta.N**" (the full version, as the GitHub release title has it). A line counts as in an image when
-   that release's commit already holds it, the same rule scripts/release-notes.sh uses. A day the weekly cut falls
-   inside gets both labels: the not-yet label above the newer lines, then the image label above the older ones.
+   that release's commit already holds it, or when main labels it for that image after its release commit; the image
+   label gate and scripts/release-notes.sh use the same rule (BOS-5158), and the next release's notes leave the line out.
+   A day the weekly cut falls inside gets both labels: the not-yet label above the newer lines, then the image label
+   above the older ones.
 3. One line per change, written for an owner who is not a developer: what they will see or can now do, and "off by default"
    or "after you update the runners" when that applies. Leave out tests, CI, internal tooling, our own server's details,
    agent names and ticket numbers (the site build refuses a ticket number such as BOS-123).
@@ -271,6 +273,8 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Runner disk: Boss Man now warns about large files that agents keep. When one task's kept files pass 5 GiB, its agent is told on its next run. When a runner's kept files pass 30 GiB together, you get a **Got it** card that names the two biggest, at most once a day. Nothing is deleted because of its size.
 - Permission cards: you now get a card when an agent types a `sed` script that runs another program, or one Boss Man cannot read as safe. A script that `sed` reads from a file is not checked this way.
 - Roadmap: when a milestone is at risk or late, its plan now says when a card it names has closed, for example "Out of date: card … closed 3 Dec." The CEO can no longer save a plan that names a closed card.
+
+**In image 0.1.0-beta.7**
 
 - Agents that use OpenCode: on a very large history, giving the freed space back to the disk could run past its time limit and fail. It now works in smaller steps. This takes effect after you update the runners.
 - Agents that use OpenCode: when all your OpenCode agents share one history (**Agent fence** is off), the warning about a history over its size limit now says that the clean-up can briefly hold new runs for all of them. Before, it said only one agent's runs would wait.
