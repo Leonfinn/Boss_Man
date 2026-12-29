@@ -426,7 +426,8 @@ describe("setup wizard refresh", () => {
     const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
-    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Choose an account", "Our Claude"]));
+    expect(screen.getByText("Choose the account your CEO should run on.")).toBeTruthy();
     expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
   });
 
@@ -577,21 +578,21 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
   const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
   // The owner's list (the card's answer): plans and keys by provider, nothing favoured; the rows come from funding.ts.
   const TEST_SITE_STEPS = [
-    { name: "Claude Pro or Max plan", meta: "Fixed monthly · One command on a computer" },
-    { name: "Anthropic API key", meta: "Pay as you go · Browser only" },
-    // BOS-4886: ChatGPT plan is now switched on; only Ollama Cloud stays marked unavailable until its build lands.
-    { name: "ChatGPT plan", meta: "Fixed monthly · Browser only" },
-    { name: "OpenAI API key", meta: "Pay as you go · Browser only" },
+    { name: "Claude Pro or Max plan", meta: "Fixed monthly · You run one command on your computer" },
+    { name: "Anthropic API key", meta: "Pay as you go · You only need a browser" },
+    // BOS-4886: ChatGPT plan is switched on; only Ollama Cloud stays marked unavailable until its build lands.
+    { name: "ChatGPT plan", meta: "Fixed monthly · You only need a browser" },
+    { name: "OpenAI API key", meta: "Pay as you go · You only need a browser" },
     { name: "Ollama Cloud plan", meta: "Not available yet · Fixed monthly" },
-    { name: "Ollama Cloud API key", meta: "Pay as you go · Browser only" },
-    { name: "Synthetic", meta: "Pay as you go, or a fixed monthly plan · Browser only" },
-    { name: "OpenRouter", meta: "Pay as you go · Browser only" },
+    { name: "Ollama Cloud API key", meta: "Pay as you go · You only need a browser" },
+    { name: "Synthetic", meta: "Pay as you go, or a fixed monthly plan · You only need a browser" },
+    { name: "OpenRouter", meta: "Pay as you go · You only need a browser" },
     // BOS-3379: the sign-in runs in the browser (Google's page, then the code pasted on the Funding card).
-    { name: "Google AI plan", meta: "Fixed monthly · Browser only" },
-    { name: "Other API provider", meta: "Pay as you go · Browser only" },
+    { name: "Google AI plan", meta: "Fixed monthly · You only need a browser" },
+    { name: "Other API provider", meta: "Pay as you go · You only need a browser" },
   ];
 
-  const stub = (opts: { grants?: unknown; sources?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
+  const stub = (opts: { grants?: unknown; sources?: unknown; secrets?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -601,6 +602,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
           url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
           : url.endsWith("/grants") ? (opts.grants ?? [])
           : url === "/api/funding-sources" && method === "GET" ? (opts.sources ?? [])
+          : url === "/api/secrets" && method === "GET" ? (opts.secrets ?? [])
           : url === "/api/secrets" && method === "POST" ? { secret: { id: "s9" }, warnings: [] }
           : url === "/api/funding-sources" && method === "POST" ? { id: "f9" }
           : url.endsWith("/setup-checklist") ? [] : [];
@@ -657,11 +659,15 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     stub({ writes });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Anthropic API key"));
-    // Browser-only steps: the Console's pages, and a spending limit where the site has one.
+    // BOS-5078: one action per line, the sign-in first, and Anthropic's own Spend limits page in the steps.
     const detail = screen.getByText("Save and connect").closest(".connect-detail")!;
     expect(detail.textContent).toContain("platform.claude.com");
-    expect(detail.textContent).toContain("spending limit");
-    expect(detail.textContent).toMatch(/27 November 2026, checked against/);
+    expect(detail.textContent).toContain("Go to Billing and buy some credit.");
+    expect(detail.textContent).toContain("Go to Spend limits and set the most you want to spend in a month.");
+    expect(detail.textContent).toContain("Go to API keys and press Create key.");
+    expect(detail.textContent).not.toContain("If the site lets you set a spending limit");
+    expect(detail.querySelector("ol")!.textContent).not.toContain("Checked against Anthropic's help pages");
+    expect(detail.textContent).toContain("Checked against Anthropic's help pages on 27 November 2026, but not in a signed-in account. The page may look different.");
     fireEvent.change(screen.getByLabelText("Anthropic key"), { target: { value: "sk-ant-api03-made-up" } });
     fireEvent.click(screen.getByText("Save and connect"));
     await screen.findByText(/stored encrypted/);
@@ -671,6 +677,64 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[1]!.body).toMatchObject({ envName: "ANTHROPIC_API_KEY", companyId: "c1" });
     expect(mine[2]!.body).toMatchObject({ kind: "api_payg", provider: "anthropic", secretId: "s9" });
     expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: null });
+  });
+
+  it("OpenAI and OpenRouter key steps say to add credit, with the checked note outside the numbered steps (BOS-5078)", async () => {
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("OpenAI API key"));
+    const openAi = screen.getByTestId("setup-connect-row-openai-key").querySelector(".connect-detail")!;
+    expect(Array.from(openAi.querySelectorAll("ol li")).map((li) => li.textContent)).toEqual([
+      "Open platform.openai.com and sign in.",
+      "Go to Billing and add some credit.",
+      "Go to API keys and press Create new secret key.",
+      "If the site lets you set a spending limit, set one now. Agents can use this key without asking you each time.",
+      "Copy the whole key; the site shows it once. Paste it below.",
+    ]);
+    expect(openAi.querySelector("ol")!.textContent).not.toContain("We haven't walked through these steps");
+    expect(openAi.textContent).toContain("We haven't walked through these steps in a signed-in account yet, so OpenAI's page may look different. The key you need is the one it calls an API key.");
+    cleanup();
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("OpenRouter"));
+    const openRouter = screen.getByTestId("setup-connect-row-openrouter").querySelector(".connect-detail")!;
+    const items = Array.from(openRouter.querySelectorAll("ol li")).map((li) => li.textContent);
+    expect(items[1]).toBe("Go to Credits and add some credit.");
+    expect(items[2]).toBe("Go to Keys and press Create key.");
+    cleanup();
+    stub();
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud API key"));
+    const ollama = screen.getByTestId("setup-connect-row-ollama-key").querySelector(".connect-detail")!;
+    const ollamaItems = Array.from(ollama.querySelectorAll("ol li")).map((li) => li.textContent);
+    expect(ollamaItems[1]).toBe("On ollama.com, open Settings, then Keys, and press Create key.");
+  });
+
+  it("shows a saved account as Saved (not Connected) when it isn't chosen for the CEO, and names the step to choose it (BOS-5078)", async () => {
+    stub({
+      grants: [{ id: "g9", envName: "ANTHROPIC_API_KEY", secretId: "s5", secretName: "App Co Anthropic API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Anthropic", kind: "api_payg", provider: "anthropic", secretId: "s5" }],
+      secrets: [{ id: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/An account is saved, but it isn't chosen for your CEO yet/)).closest("p")!;
+    expect(line.textContent).toContain("Saved");
+    expect(line.textContent).not.toContain("Connected");
+    expect(line.textContent).toContain('An account is saved, but it isn\'t chosen for your CEO yet. Choose it on the "What pays for the CEO" step.');
+  });
+
+  it("when the CEO runs on a saved account, says to change it on the What pays for the CEO step (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f5" } as Company["agents"][number]] };
+    stub({
+      grants: [{ id: "g9", envName: "ANTHROPIC_API_KEY", secretId: "s5", secretName: "App Co Anthropic API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Anthropic", kind: "api_payg", provider: "anthropic", secretId: "s5" }],
+      secrets: [{ id: "s5" }],
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Your CEO runs on App Co Anthropic/)).closest("p")!;
+    expect(line.textContent).toContain("Connected");
+    expect(line.textContent).toBe('Connected Your CEO runs on App Co Anthropic. To change this, choose another account on the "What pays for the CEO" step.');
+    expect(line.textContent).not.toContain("Settings → Funding");
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {
@@ -746,9 +810,25 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     stub();
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Other API provider"));
-    expect(screen.getByText(/These need more than one value, so they are set under Settings → Secrets/)).toBeTruthy();
-    expect(screen.getByText(/The "What pays for the CEO" step then sets which funding source pays for the CEO/)).toBeTruthy();
-    expect(screen.getByText(/Amazon Bedrock needs an access key, a secret key and a region/)).toBeTruthy();
+    const otherDetail = screen.getByTestId("setup-connect-row-other").querySelector(".connect-detail")!;
+    const otherText = otherDetail.textContent!;
+    expect(otherText).toContain("These need more than one value, so you set them up in Settings instead of here.");
+    const otherSteps = Array.from(otherDetail.querySelectorAll("ol li")).map((li) => li.textContent!);
+    expect(otherSteps).toEqual([
+      "Go to Settings → Secrets, choose Other under Add, and add each value below under exactly this name.",
+      "Go to Settings → Funding and add a funding source for the provider.",
+      'Come back to the "What pays for the CEO" step and choose it.',
+    ]);
+    expect(otherText).toContain("CLAUDE_CODE_USE_BEDROCK");
+    expect(otherText).toContain("AWS_REGION");
+    expect(otherText).toContain("AWS_BEARER_TOKEN_BEDROCK");
+    expect(otherText).toContain("CLAUDE_CODE_USE_FOUNDRY");
+    expect(otherText).toContain("ANTHROPIC_FOUNDRY_RESOURCE");
+    expect(otherText).toContain("ANTHROPIC_FOUNDRY_API_KEY");
+    expect(otherText).toContain("ANTHROPIC_BASE_URL");
+    expect(otherText).toContain("ANTHROPIC_AUTH_TOKEN");
+    expect(otherText).toContain("It must serve Claude models.");
+    expect(otherText).not.toContain("Amazon Bedrock needs an access key");
     expect(screen.getByText("Open Settings → Secrets").getAttribute("href")).toBe("#/settings/c1/secrets");
     expect(screen.queryByText("Save and connect")).toBeNull();
   });
@@ -785,13 +865,26 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     fireEvent.click(await screen.findByText("Google AI plan"));
     const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
     const items = Array.from(detail.querySelectorAll("ol li")).map((li) => li.textContent!);
-    expect(items[0]).toContain("Install Antigravity (Google's agy) on the computer the runner runs on");
-    expect(detail.querySelector("ol li a")!.getAttribute("href")).toBe("https://antigravity.google/");
-    expect(items[1]).toContain("Google subscription");
-    expect(detail.textContent).toMatch(/not yet confirmed/);
+    expect(items[0]).toBe("Press Pay for the CEO with Google AI plan below.");
+    expect(items[1]).toBe("Go to Settings → Funding, find Google on the list and press Sign in to Google.");
+    expect(items[2]).toBe("Open the link it gives you on any device and sign in with your personal Google Account.");
+    expect(items[3]).toBe("Copy the code Google shows, paste it back on that page and save.");
+    expect(detail.textContent).not.toContain("Install");
+    expect(detail.textContent).toContain("You don't need to install anything. Your sign-in is kept on the runner and is never sent to the Boss Man server. Not yet confirmed in a real Google account.");
+    expect(detail.textContent).toContain("This chooses your Google AI plan for the CEO. You sign in next.");
     // The plan is paid for with one click on this row, not a value box that would fail, nor the full funding form.
     expect(screen.getByRole("button", { name: "Pay for the CEO with Google AI plan" })).toBeTruthy();
     expect(screen.queryByText("Save and connect")).toBeNull();
+  });
+
+  it("Google AI plan says it adds the plan and the CEO keeps its account when the CEO already runs on one (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f5" } as Company["agents"][number]] };
+    stub({ sources: [{ id: "f5", name: "App Co Claude", kind: "subscription", provider: "anthropic", secretId: null }] });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Google AI plan"));
+    const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
+    expect(detail.textContent).toContain("This adds your Google AI plan. You sign in next. Your CEO keeps running on the account it has now.");
+    expect(screen.getByRole("button", { name: "Set up Google AI plan" })).toBeTruthy();
   });
 
   it("pressing a plan row's one click makes its funding source and points the CEO at it, so step 7 is done", async () => {
@@ -800,7 +893,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Google AI plan"));
     fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with Google AI plan" }));
-    await screen.findByText(/Google AI plan now pays for the CEO/);
+    await screen.findByText(/Google AI plan is chosen for the CEO, but you still need to sign in. The CEO can't start until you do. Go to Settings → Funding and press Sign in to Google./);
     const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     // A subscription source for Google with no value pasted, then the CEO set to Antigravity and Gemini.
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/funding-sources", "PATCH /api/agents/a1"]);
@@ -814,7 +907,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Google AI plan"));
     fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with Google AI plan" }));
-    await screen.findByText(/Google AI plan now pays for the CEO/);
+    await screen.findByText(/Google AI plan is chosen for the CEO, but you still need to sign in/);
     expect(writes.filter((c) => c.method === "POST" && c.url === "/api/funding-sources")).toEqual([]);
     const patch = writes.filter((c) => c.method === "PATCH" && c.url === "/api/agents/a1").at(-1)!;
     expect(patch.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: null });
@@ -839,9 +932,33 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     );
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     const hint = await screen.findByTestId("setup-funding-hint");
-    expect(hint.textContent).toContain("Go back to the connect step; it sets this up for you.");
-    fireEvent.click(screen.getByText("Go back to the connect step"));
+    expect(hint.textContent).toContain("No account is connected yet, so your CEO has nothing to run on. Connect one and this step is done for you.");
+    fireEvent.click(screen.getByText("Connect an account"));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("How do you want to connect your first agent?");
+  });
+
+  it("step 7 asks to choose an existing account in the list below, with no connect button, when accounts exist (BOS-5078)", async () => {
+    const existing = { id: "f9", name: "Our Claude", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null, cycleAnchor: null };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
+            : url.endsWith("/setup-checklist") ? []
+            : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? [existing]
+            : url.endsWith("/projects") ? [project]
+            : url.includes("check-presets") ? { standard: [], none: { id: "none", label: "Nothing", command: "", needs: [] }, detected: [], tools: null, error: null }
+            : [],
+          ),
+          { status: 200 },
+        ),
+      ),
+    );
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const hint = await screen.findByTestId("setup-funding-hint");
+    await waitFor(() => expect(hint.textContent).toBe("An account is saved, but it isn't chosen for your CEO yet. Choose it in the list below."));
+    expect(screen.queryByText("Connect an account")).toBeNull();
   });
 });
 
@@ -993,6 +1110,39 @@ describe("setup wizard: real token tests (BOS-5087)", () => {
     expect(await screen.findByText(/Claude answered, so your token works/)).toBeTruthy();
     expect(checkCalls).toBe(2);
     await waitFor(() => expect((screen.getByRole("button", { name: /^Next:/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("a passed Claude plan test names the CEO's account and points to the What pays for the CEO step (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f2" } as Company["agents"][number]] };
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/funding-sources": [{ id: "f2", name: "App Co OpenAI", kind: "api_payg", provider: "openai", secretId: null }],
+      "/api/companies/c1/setup-checklist": () =>
+        items({ credential: { done: true, test: { status: "passed", message: "Claude answered, so your token works." } } }),
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Claude answered, so your token works/)).closest("p")!;
+    expect(line.textContent).toBe('Connected Claude answered, so your token works. Your CEO still runs on App Co OpenAI. To change this, choose another account on the "What pays for the CEO" step.');
+  });
+
+  it("a saved Claude plan token with no test on record says the token is saved before naming the CEO's account (BOS-5078)", async () => {
+    const funded: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: "f2" } as Company["agents"][number]] };
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/funding-sources": [{ id: "f2", name: "App Co OpenAI", kind: "api_payg", provider: "openai", secretId: null }],
+      "/api/companies/c1/setup-checklist": () => items({ credential: { done: true } }),
+    });
+    render(<Setup companies={[funded]} go={() => {}} onChanged={() => {}} />);
+    const line = (await screen.findByText(/Your Claude token is saved/)).closest("p")!;
+    expect(line.textContent).toBe('Connected Your Claude token is saved. Your CEO still runs on App Co OpenAI. To change this, choose another account on the "What pays for the CEO" step.');
+    cleanup();
+    claudeRoutes({
+      "/api/companies/c1/grants": [{ id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude plan" }],
+      "/api/companies/c1/setup-checklist": () => items({ credential: { done: true } }),
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const none = (await screen.findByText(/Your Claude token is saved/)).closest("p")!;
+    expect(none.textContent).toBe('Connected Your Claude token is saved. Your CEO isn\'t using it yet, so the CEO can\'t start. Choose it on the "What pays for the CEO" step.');
   });
 
   it("a Claude setup-token test that couldn't run is not tested yet, with the wizard reason and Test again", async () => {

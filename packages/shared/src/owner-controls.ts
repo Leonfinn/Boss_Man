@@ -61,7 +61,7 @@ export const OWNER_CONTROLS = {
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
     // the credentials, funding and project panels Setup shares with Settings and Projects.
-    "Browser only", "One command on a computer", "Not available yet", "Save and connect", "Go back to the connect step",
+    "You only need a browser", "You run one command on your computer", "Not available yet", "Save and connect", "Connect an account",
     // BOS-5087: the wizard tests a saved Claude plan or git token itself, and offers a retry or a test.
     "Save and test", "Test again", "Test the token",
     "Start the runner",
@@ -111,7 +111,7 @@ export const OWNER_CONTROLS = {
     // BOS-3864: a new company's first screen (the board) shows the purpose prompt, what pays for the CEO (the same
     // funding step and starter-team card Setup uses) and the way past each, so the same buttons and fields appear here too.
     "Hire the starter team", "Hiring", "Skip for now", "Continue to create your first project", "Do this later",
-    "Go back to the connect step", "Edit", "Delete", "Add funding source",
+    "Connect an account", "Edit", "Delete", "Add funding source",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.
