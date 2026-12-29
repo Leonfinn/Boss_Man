@@ -58,6 +58,7 @@ export async function featureHasOpenDeliveryTickets(db: Db, featureId: string): 
   return deliveryTickets(f, tk).some((t) => t.state !== "done");
 }
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
+const dayMonth = (d: Date) => `${d.getUTCDate()} ${d.toLocaleString("en-GB", { month: "short", timeZone: "UTC" })}`;
 const day = (d: Date) => d.toISOString().slice(0, 10);
 
 async function ticketTitle(db: Db, id: string): Promise<string> {
@@ -164,7 +165,8 @@ export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {
       const ref = row.subjectRef as FeatureRef;
       if (!ref.featureId) return "A feature's last ticket is closed but the feature is not marked Released.";
       const [f] = await db.select({ title: features.title }).from(features).where(eq(features.id, ref.featureId));
-      return `Every ticket of the feature "${f?.title ?? "a feature"}" is done, the last closed at ${hhmm(new Date(ref.lastClosedAt))}, and the feature is still not marked Released. Mark it released if it shipped, or say what is left.`;
+      const closed = new Date(ref.lastClosedAt);
+      return `Every ticket of the feature "${f?.title ?? "a feature"}" is done, the last closed at ${dayMonth(closed)} at ${hhmm(closed)}, and the feature is still not marked Released. Mark it released if it shipped, or say what is left.`;
     },
     clearWhen: (row) => ({ kind: "featureReleased", featureId: (row.subjectRef as FeatureRef).featureId }),
   },

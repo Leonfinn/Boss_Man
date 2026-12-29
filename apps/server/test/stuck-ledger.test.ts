@@ -1009,7 +1009,27 @@ describe("feature-all-done-not-released (BOS-3249 criterion 3)", () => {
     expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
   });
 
-  it("a follow-up created after the feature went live does not count as an open delivery ticket (BOS-2686/BOS-4750)", async () => {
+  it("when the later ticket also closes, a new alert is raised a day later (BOS-4750)", async () => {
+    const product = await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress" }).returning();
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Design export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock });
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    const [build] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "backlog", assigneeAgentId: ctx.dev.id, featureId: f!.id, stateChangedAt: clock }).returning();
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The build ticket closes too; the feature is still not released a day later.
+    await ctx.db.update(tickets).set({ systemState: "done", mergedAt: clock, stateChangedAt: clock }).where(eq(tickets.id, build!.id));
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!).toMatchObject({ forAgentId: product.id, status: "open" });
+    expect(cards[0]!.question).toContain("2 Dec at 14:01 UTC");
+  });
+
+  it("a follow-up created after the feature went live neither stops nor closes the alert (BOS-2686/BOS-4750)", async () => {
     await pm();
     const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress", liveBaselineAt: clock }).returning();
     await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock });
@@ -1019,7 +1039,10 @@ describe("feature-all-done-not-released (BOS-3249 criterion 3)", () => {
     await startForFeatures(ctx.db, { featureIds: [f!.id] });
     ctx.advance(60 * 24);
     await ctx.built.ledger.pass();
-    expect(await ctx.faultCards()).toHaveLength(1);
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("open");
   });
 });
 
