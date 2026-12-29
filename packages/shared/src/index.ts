@@ -94,6 +94,7 @@ export * from "./link-words.js";
 export * from "./runner-notices.js";
 export * from "./share-lending.js";
 export * from "./recommended-why.js";
+export * from "./deploy-rule.js";
 export * from "./share-standing.js";
 export * from "./share-held.js";
 export * from "./release-window-words.js";
