@@ -341,7 +341,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [u] = await db.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
       // BOS-4925: every later date change records the old and new date, who, when and why, and its scope that day.
       if (patch.targetDate !== undefined && patch.targetDate !== m.targetDate) {
-        await recordMilestoneDateChange(db, { milestoneId: id, oldDate: m.targetDate, newDate: patch.targetDate, at: new Date(), actor: meta?.by ?? { kind: "owner" }, reason: meta?.reason ?? "Changed on the Roadmap page" });
+        await recordMilestoneDateChange(db, { milestoneId: id, oldDate: m.targetDate, newDate: patch.targetDate, at: new Date(), actor: meta?.by ?? { kind: "owner" }, reason: meta?.reason ?? null });
       }
       return u!;
     },

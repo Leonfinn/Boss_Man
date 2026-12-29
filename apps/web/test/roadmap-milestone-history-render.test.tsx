@@ -14,7 +14,7 @@ const history = (extra: Record<string, unknown> = {}) => ({
   dateSetAt: hoursAgo(24 * 20),
   firstTargetDate: day(-2),
   dateSetEstimated: true,
-  dateChanges: [{ at: hoursAgo(24 * 5), oldDate: day(-2), newDate: day(12), who: "Owner", reason: "Needs a real install on both machine kinds", estimated: true }],
+  dateChanges: [{ at: hoursAgo(24 * 5), oldDate: day(-2), newDate: day(12), who: "the owner", reason: "Needs a real install on both machine kinds", estimated: true }],
   doneAt: null,
   doneEstimated: false,
   scope: { at: hoursAgo(24 * 5), kind: "date_change", ticketCount: 12, points: 34, estimated: true },
@@ -102,13 +102,13 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         expect(got.sideways, "no sideways scroll").toBe(false);
         expect(got.outside, "nothing runs out of the card").toEqual([]);
         expect(overlap(got.boxes), "no history or added lines overlap").toEqual([]);
-        expect(got.added[0]).toContain("Since its date was last moved");
-        expect(got.added[0]).toContain("3 tickets added, 16 points");
+        expect(got.added[0]).toContain("added since its date last changed");
+        expect(got.added[0]).toContain("3 tickets (16 points)");
         expect(got.added[0]).toContain("BOS-101 (8 points)");
-        expect(got.added[1]).toContain("no tickets added");
-        expect(got.hist.join(" ")).toContain("first target date");
-        expect(got.hist.join(" ")).toContain("moved from");
-        expect(got.hist.join(" ")).toContain("when its date was last moved");
+        expect(got.added[1]).toContain("No tickets added");
+        expect(got.hist.join(" ")).toContain("First target date");
+        expect(got.hist.join(" ")).toContain("date moved from");
+        expect(got.hist.join(" ")).toContain("when its date last changed");
         expect(got.hist.join(" ")).toContain("(estimated)");
         // Every line wraps inside its own width rather than overflowing.
         const clipped = await page.evaluate(() => [...document.querySelectorAll(".rm-added, .rm-history li, .rm-done-history")].filter((e) => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1).map((e) => (e.textContent ?? "").slice(0, 40)));

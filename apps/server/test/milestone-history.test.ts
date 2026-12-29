@@ -62,7 +62,7 @@ describe("milestone history and scope (BOS-4925)", () => {
     expect(scopes.at(-1)).toMatchObject({ kind: "date_change", ticketCount: 1, totalPoints: 3, estimated: false });
     const road2 = (await c.req("GET", "/api/roadmap?today=2026-11-20")).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { dateChanges: Array<Record<string, unknown>>; scope: { kind: string }; addedSince: { count: number; points: number } } }> }> }>;
     const row2 = road2[0]!.objectives[0]!.milestones.find((x) => x.id === m.id)!;
-    expect(row2.history.dateChanges.at(-1)).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", who: "Owner", reason: "Waiting on a real install", estimated: false });
+    expect(row2.history.dateChanges.at(-1)).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", who: "the owner", reason: "Waiting on a real install", estimated: false });
     expect(row2.history.scope).toMatchObject({ kind: "date_change" });
     expect(row2.history.addedSince).toMatchObject({ count: 0, points: 0 });
   });
@@ -219,6 +219,20 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     const events = await c.history(ms!.id);
     expect(events.some((e) => e.kind === "date_set")).toBe(false);
     expect(events.filter((e) => e.kind === "date_change")).toMatchObject([{ oldDate, newDate, actorKind: "owner", reason: "Waiting on a supplier", estimated: false }]);
+  });
+
+  it("saves no reason when the owner moves a date without giving one, and names the owner", async () => {
+    const c = await setup();
+    const oldDate = daysFromToday(40);
+    const newDate = daysFromToday(80);
+    const m = await c.milestone("Launch", oldDate);
+    const res = await c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: newDate });
+    expect(res.statusCode).toBe(200);
+    const change = (await c.history(m.id)).filter((e) => e.kind === "date_change").at(-1)!;
+    expect(change).toMatchObject({ oldDate, newDate, actorKind: "owner", reason: null, estimated: false });
+    const road = (await c.req("GET", `/api/roadmap?today=${daysFromToday(1)}`)).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { dateChanges: Array<Record<string, unknown>> } }> }> }>;
+    const row = road[0]!.objectives[0]!.milestones.find((x) => x.id === m.id)!;
+    expect(row.history.dateChanges.at(-1)).toMatchObject({ oldDate, newDate, who: "the owner", reason: null });
   });
 
   it("records a ticket added after backfill to an empty milestone as fact, not an estimate", async () => {

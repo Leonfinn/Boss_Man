@@ -244,7 +244,7 @@ export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; ta
         at: e.at.toISOString(),
         oldDate: e.oldDate,
         newDate: e.newDate,
-        who: e.actorKind === "owner" ? "Owner" : e.actorKind === "agent" ? (e.agentId ? (agentNames.get(e.agentId) ?? "An agent") : "An agent") : null,
+        who: e.actorKind === "owner" ? "the owner" : e.actorKind === "agent" ? (e.agentId ? (agentNames.get(e.agentId) ?? "an agent") : "an agent") : null,
         reason: e.reason,
         estimated: e.estimated,
       }));

@@ -245,30 +245,57 @@ export function addedSinceText(m: RoadmapMilestone): string | null {
   if (!h?.scope || !h.addedSince) return null;
   const when = shortDay(h.scope.at);
   const est = estimated(h.scope.estimated);
-  const since = h.scope.kind === "date_change" ? `Since its date was last moved ${when}${est}` : `Since its date was set ${when}${est}`;
-  if (h.addedSince.count === 0) return `${since}: no tickets added`;
+  const since = h.scope.kind === "date_change" ? `since its date last changed on ${when}${est}` : `since its date was set on ${when}${est}`;
+  if (h.addedSince.count === 0) return `No tickets added ${since}`;
   // A backfilled milestone can have many added tickets; cap the inline list so the collapsed row stays short.
   const shown = h.addedSince.tickets.slice(0, ADDED_TICKETS_SHOWN);
   const more = h.addedSince.count - shown.length;
   const list = shown.map((t) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`).join(", ") + (more > 0 ? ` and ${more} more` : "");
-  return `${since}: ${countOf(h.addedSince.count, "ticket", "tickets")} added, ${countOf(h.addedSince.points, "point", "points")}: ${list}`;
+  const tickets = countOf(h.addedSince.count, "ticket", "tickets");
+  const points = h.addedSince.points > 0 ? ` (${countOf(h.addedSince.points, "point", "points")})` : "";
+  return `${tickets}${points} added ${since}: ${list}`;
 }
 
-/** BOS-4925: the milestone's history as plain lines: date set, first date, every change and the done day. */
+/** BOS-4925: the milestone's history as plain lines: first date, every change, the scope it had and the done day. */
 export function historyLines(m: RoadmapMilestone): string[] {
   const h = m.history;
   if (!h) return [];
   const lines: string[] = [];
-  if (h.dateSetAt) lines.push(`Date set ${shortDay(h.dateSetAt)}${estimated(h.dateSetEstimated)}; first target date ${h.firstTargetDate ? short(h.firstTargetDate) : "none"}.`);
-  else lines.push(m.targetDate ? "Date set not recorded." : "No date has been set yet.");
-  for (const c of h.dateChanges) {
-    const reason = c.reason?.trim().replace(/[.\s]+$/, "") ?? "";
-    lines.push(
-      `${shortDay(c.at)}: moved from ${c.oldDate ? short(c.oldDate) : "no date"} to ${c.newDate ? short(c.newDate) : "no date"}${c.who ? ` by ${c.who}` : ""}${reason ? ` — ${reason}` : ""}${estimated(c.estimated)}.`,
-    );
+  if (h.dateSetAt) {
+    const first = h.firstTargetDate ? short(h.firstTargetDate) : "none";
+    lines.push(`First target date ${first}, set on ${shortDay(h.dateSetAt)}${h.dateSetEstimated ? " (both estimated)" : ""}.`);
+  } else if (m.targetDate || h.dateChanges.length > 0) {
+    lines.push("When its first target date was set is not recorded.");
+  } else {
+    lines.push("No target date has been set.");
   }
-  if (h.doneAt) lines.push(`Marked done ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
-  if (h.scope) lines.push(`Tickets and points when its date was ${h.scope.kind === "date_change" ? "last moved" : "set"} (${shortDay(h.scope.at)}): ${countOf(h.scope.ticketCount, "ticket", "tickets")}, ${countOf(h.scope.points, "point", "points")}${estimated(h.scope.estimated)}.`);
+  for (const c of h.dateChanges) {
+    const what =
+      c.oldDate && c.newDate
+        ? `date moved from ${short(c.oldDate)} to ${short(c.newDate)}`
+        : c.oldDate
+          ? `date ${short(c.oldDate)} removed`
+          : c.newDate
+            ? `date set to ${short(c.newDate)}`
+            : "date changed";
+    const base = `${shortDay(c.at)}${estimated(c.estimated)}: ${what}${c.who ? ` by ${c.who}` : ""}`;
+    const reason = c.reason?.trim() ?? "";
+    if (!reason) lines.push(`${base}.`);
+    else lines.push(`${base}. Reason: ${reason}${/[.?!]$/.test(reason) ? "" : "."}`);
+  }
+  if (h.scope) {
+    const when = `when its date ${h.scope.kind === "date_change" ? "last changed" : "was set"} on ${shortDay(h.scope.at)}${estimated(h.scope.estimated)}`;
+    if (h.scope.ticketCount === 0) lines.push(`It had no tickets ${when}.`);
+    else {
+      const count = countOf(h.scope.ticketCount, "ticket", "tickets");
+      const points = h.scope.points > 0 ? ` (${countOf(h.scope.points, "point", "points")})` : " (no sizes yet)";
+      lines.push(`It had ${count}${points} ${when}.`);
+    }
+  }
+  if (h.doneAt) {
+    if (m.status === "done") lines.push(`Its last ticket finished on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
+    else lines.push(`It was done on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}, but is not done now.`);
+  }
   return lines;
 }
 
