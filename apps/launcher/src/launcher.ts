@@ -515,7 +515,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why, ...(s.neededBytes !== undefined ? { neededBytes: s.neededBytes } : {}) } : {}) });
       }
       // Infra review: `over` also from what the runners were really made with, so runners still on an old, larger limit count.
-      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
+      // BOS-5070: whether this Docker can apply a memory limit at all (some kernels have memory limits turned off).
+      const info = await docker.hostInfo().catch(() => null);
+      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}), memoryLimitSupported: typeof info?.memoryLimit === "boolean" ? info.memoryLimit : null };
     },
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */
