@@ -612,14 +612,14 @@ describe("the kept places", () => {
 describe("the ways round the old limit leave the count where it was", () => {
   it("move to Blocked, held before review, wait in Review, put back to Backlog, a plan waiting, a no-code ticket", async () => {
     const c = (ctx = await setup());
-    const t = await c.ticket("in_progress", { planFirst: true, noCode: true });
+    const t = await c.ticket("in_progress", { noCode: true });
     const before = await c.count(c.worker.id);
     for (const state of ["blocked", "review", "backlog", "ready", "in_progress", "review"] as const) {
       await moveTicket(c.db, t.id, state, { internal: true, overLimit: true, ...(state === "review" ? { fields: { checkHoldAt: new Date() } } : {}) });
       expect(await c.count(c.worker.id), `after a move to ${state}`).toBe(before);
     }
     // Passed, held, "Being checked" and the merge queue are states of review: they count until the merge.
-    await c.db.update(tickets).set({ pullRequestNote: "waits for BOS-1", plan: "a plan", planApprovedAt: null }).where(eq(tickets.id, t.id));
+    await c.db.update(tickets).set({ pullRequestNote: "waits for BOS-1", planFirst: true, plan: "a plan", planApprovedAt: null }).where(eq(tickets.id, t.id));
     expect(await c.count(c.worker.id)).toBe(before);
   });
 
