@@ -35,6 +35,7 @@ released_versions() {
   while IFS= read -r t; do
     t="${t#v}"
     [[ "$t" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || continue
+    [ "$t" != "${RELEASE_VERSION:-}" ] || continue
     git rev-parse --verify -q "refs/tags/v$t^{commit}" >/dev/null 2>&1 || continue
     printf '%s\n' "$t"
   done < <(git for-each-ref --format='%(refname:short)' 'refs/tags/v*' 2>/dev/null || true)

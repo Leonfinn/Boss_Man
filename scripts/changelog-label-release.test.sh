@@ -139,4 +139,60 @@ split_labelled="$(commit split-labelled)"
 if "$L" label-release "not a version" "$prev" "$cur" > "$S/bad.out" 2>&1; then fail "a bad version was accepted"; fi
 grep -q 'is not like' "$S/bad.out" || fail "the bad-version refusal gave no reason: $(cat "$S/bad.out")"
 
+# 7. BOS-5158: a line added after its own release's commit, already labelled for that released image (tag v0.1.0-beta.3),
+#    is left under that label and not relabelled for the next release. Only the truly new line gets the new label.
+git -C "$G" tag v0.1.0-beta.3 "$labelled"
+cat >"$G/CHANGELOG.md" <<EOF
+# What's new
+
+$CHECK
+
+## 5 December 2026
+
+$NOT_YET
+
+- New line before release.
+
+## 4 December 2026
+
+**In image 0.1.0-beta.3**
+
+- Already there beta.3 line.
+EOF
+lprev="$(commit late-prev)"
+cat >"$G/CHANGELOG.md" <<EOF
+# What's new
+
+$CHECK
+
+## 5 December 2026
+
+$NOT_YET
+
+- New line before release.
+- Truly new line for beta.4.
+
+## 4 December 2026
+
+**In image 0.1.0-beta.3**
+
+- Already there beta.3 line.
+- Late beta.3 line reaching main after beta.3's commit.
+EOF
+lcur="$(commit late-cur)"
+cp "$G/CHANGELOG.md" "$S/late-before.md"
+(cd "$G" && "$L" label-release 0.1.0-beta.4 "$lprev" "$lcur" > "$S/late.out")
+grep -q 'labelled 1 section' "$S/late.out" || fail "expected one label on the late-line case: $(cat "$S/late.out")"
+[ "$(grep -c '^\*\*In image 0.1.0-beta.4\*\*$' "$G/CHANGELOG.md")" = 1 ] || fail "expected exactly one beta.4 label"
+[ "$(grep -c '^\*\*In image 0.1.0-beta.3\*\*$' "$G/CHANGELOG.md")" = 1 ] || fail "the released beta.3 label was touched"
+sed -n '/^## 4 December 2026/,$p' "$G/CHANGELOG.md" | grep -q 'In image 0.1.0-beta.4' && fail "a beta.4 label was inserted into the beta.3 section"
+sed -n '/^## 4 December 2026/,$p' "$G/CHANGELOG.md" | grep -q '^- Late beta.3 line reaching main after beta.3.s commit\.$' || fail "the late beta.3 line changed"
+changed="$(diff "$S/late-before.md" "$G/CHANGELOG.md" | grep -c '^[<>]' || true)"
+[ "$changed" = 2 ] || fail "late-line case changed more than the one label line ($changed diff lines)"
+late_labelled="$(commit late-labelled)"
+(cd "$G" && "$GATE" check 0.1.0-beta.4 "$lprev" "$late_labelled") || fail "the gate refused the late-line result"
+cp "$G/CHANGELOG.md" "$S/late-once.md"
+(cd "$G" && "$L" label-release 0.1.0-beta.4 "$lprev" "$lcur" > /dev/null)
+cmp -s "$S/late-once.md" "$G/CHANGELOG.md" || fail "a re-run changed the late-line file"
+
 echo "changelog-label-release.test.sh: all passed"
