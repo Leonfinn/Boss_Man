@@ -1,10 +1,10 @@
 // BOS-4417, round 3: a ticket whose own commits change a harness config file on purpose. Every run starts on the reviewed version
 // of such a file, and the branch's change must be neither lost nor hidden by that: it is what the review shows and what merges.
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { setAsideNote } from "../src/set-aside.js";
 import { git, modes, needsFence, REVIEWED_CLAUDE, REVIEWED_OPENCODE, ticketProject, write } from "./ticket-project.js";
 
@@ -13,7 +13,7 @@ beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "bm-set-aside-"));
 });
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await retryRemoveFolder(root);
 });
 
 const EDITED = '{"model":"the ticket\'s own"}\n';

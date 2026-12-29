@@ -3,13 +3,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { runCanary, startCanaryModel, verifyManagedPolicies } from "../src/canary.js";
 import { levelFor, probeLandlock, runnerFence } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import {
   applyProtectedLaunchEnv,
   CLAUDE_MANAGED_SETTINGS,
@@ -35,7 +35,7 @@ beforeEach(() => {
 // blocking one holds up the very event loop that ends that process, and its retries (up to 5.5 s a folder) get their own limit.
 afterEach(async () => {
   spawnSync("chmod", ["-R", "u+w", root], { stdio: "ignore" });
-  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  await retryRemoveFolder(root).catch(() => {});
 }, 60_000);
 
 function initGitRepo(dir: string) {

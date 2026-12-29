@@ -58,7 +58,7 @@ export const OWNER_FIGURES = {
   },
   "mergeQueue.overAnHour": {
     area: "merges",
-    source: "GET /api/companies/:id/merge-queue → waiting rows with stuck set (over an hour without moving), not the owner's own or a failed check",
+    source: "GET /api/companies/:id/merge-queue → waiting rows with stuck set (over an hour without moving; a wait for a check or a turn does not count while merge checks, pushes or GitHub runs are moving, or every slot a merge could use is taken), not the owner's own or a failed check",
     word: "over an hour",
     label: (n) => `${n} not moved for over an hour`,
     places: ["Merge queue page, status pill"],
