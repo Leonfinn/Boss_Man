@@ -141,6 +141,8 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   "live check result": "merge_line",
   // BOS-4386: a ticket was marked as the fix for the merge check; the CEO hears it was started.
   "merge fix marked": "merge_line",
+  // BOS-3715: three or more finished tickets wait on one to merge; the CEO is told once to get it moving.
+  "blocker marked urgent": "merge_line",
   "update alert": "update_alerts",
   "update fault": "update_alerts",
   "failed update": "update_alerts",
@@ -178,6 +180,8 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   "check ticket assigned": "ticket_work",
   "watched check failed": "ticket_work",
   "setup steps corrected": "ticket_work",
+  // BOS-4900: a ticket that needs a plan first was kept out of review; its agent is told to get the plan approved.
+  "plan approval needed": "ticket_work",
 };
 
 /** Every model call Boss Man makes itself (BOS-3334) has a kind; a new caller with no line here fails typecheck. */
