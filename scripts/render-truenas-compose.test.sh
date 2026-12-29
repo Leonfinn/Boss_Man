@@ -34,7 +34,7 @@ ok "renders a full release"
 mkdir "$t/empty"
 (cd "$t/empty" && env -i PATH="$PATH" HOME="$t/empty" docker compose -f "$t/app.yml" config -q) 2> "$t/err" && ok "passes docker compose config with an empty environment" || bad "empty-environment config: $(cat "$t/err")"
 grep -qP '(?<!\$)\$\{' "$t/app.yml" && bad "a \${...} is left in the file" || ok "no \${...} left to fill in"
-head -n 1 "$t/app.yml" | grep -q '^# Boss Man 0.1.0-beta.9 for TrueNAS SCALE' && ok "starts with a comment naming the version" || bad "header comment"
+head -n 1 "$t/app.yml" | grep '^# Boss Man 0.1.0-beta.9 for TrueNAS SCALE' >/dev/null && ok "starts with a comment naming the version" || bad "header comment"
 
 cfg="$(docker compose -f "$t/app.yml" config --format json 2>&1)"
 jq_ok() { echo "$cfg" | jq -e "$2" > "$t/jq.out" 2>&1 && ok "$1" || bad "$1: $(cat "$t/jq.out")"; }
@@ -70,13 +70,13 @@ done
 
 # The file is published: a setting in the caller's environment that the compose files read must not end up in it.
 if HEARTBEAT_URL=https://dummy.example.com/from-the-caller BOSSMAN_BIND=192.0.2.7 BOSSMAN_PORT=4999 "$S" "$t/all.json" > "$t/env.yml" 2> "$t/err"; then
-  cmp -s "$t/env.yml" "$t/app.yml" && ok "nothing from the caller's environment reaches the file" || bad "the caller's environment changed the file: $(diff "$t/app.yml" "$t/env.yml" | head -n 6 | tr '\n' ' ')"
+  cmp -s "$t/env.yml" "$t/app.yml" && ok "nothing from the caller's environment reaches the file" || bad "the caller's environment changed the file: $(diff "$t/app.yml" "$t/env.yml" | awk 'NR<=6' | tr '\n' ' ')"
 else bad "render with caller settings: $(cat "$t/err")"; fi
 
 # Another listed registry is used for every image.
 "$S" "$t/all.json" docker.io/me > "$t/hub.yml" 2> "$t/err" && grep -q 'image: docker.io/me/boss-man-updater@' "$t/hub.yml" && ok "a chosen registry is used" || bad "registry choice: $(cat "$t/err")"
 if "$S" "$t/all.json" evil.io/x > "$t/refuse.out" 2>&1; then bad "refused an unlisted registry"; else ok "refuses an unlisted registry"; fi
-if err="$("$S" "$t/norunner.json" 2>&1)"; then bad "refused a release with no runner image"; else echo "$err" | grep -q 'boss-man-runner' && ok "refuses a release with no runner image, by name" || bad "no-runner message: $err"; fi
+if err="$("$S" "$t/norunner.json" 2>&1)"; then bad "refused a release with no runner image"; else grep -q 'boss-man-runner' <<<"$err" && ok "refuses a release with no runner image, by name" || bad "no-runner message: $err"; fi
 if "$S" "$t/missing.json" > "$t/refuse.out" 2>&1; then bad "refused a missing file"; else ok "refuses a missing file"; fi
 if env -u GITHUB_REPOSITORY "$S" "$t/all.json" > "$t/refuse.out" 2>&1; then bad "refused a run with no signing repository"; else ok "refuses a run with no signing repository"; fi
 
