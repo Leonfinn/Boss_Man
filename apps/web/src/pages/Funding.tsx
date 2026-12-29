@@ -1838,7 +1838,7 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
             </label>
           ) : (
             <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-              All on {w.sources[0]?.name ?? "one funding source"}, the only funding source.
+              Funding source: {w.sources[0]?.name ?? "Not recorded"}.
             </p>
           )}
           <KindTable id="work-kinds-outside" v={outside!} base={base} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
@@ -1847,9 +1847,10 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
             <>
               <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>
               <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-                These runs belong to a ticket, so they are not in the total above. A check looks again at work or a card. Chaser: {ownerTerm("chaser")?.meaning} They can&apos;t be turned down here yet.
+                These runs belong to a ticket, so they are not in the total above. A check looks again at work or a card. A chaser is a run Boss Man starts because work on a ticket has
+                stopped or is late. They can&apos;t be turned down here yet.
               </p>
-              <KindTable id="work-kinds-checks" v={view(w.checksOnTickets, sel)} base={base} firstHead="Started by" totalLabel="Checks on tickets" showNotItemised={false} />
+              <KindTable id="work-kinds-checks" v={view(w.checksOnTickets, sel)} base={base} firstHead="Started by" totalLabel="Checks and chasers on tickets" showNotItemised={false} />
             </>
           )}
         </>
@@ -1972,7 +1973,7 @@ function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id
                   <div style={{ height: 4, borderRadius: 2, background: "var(--accent)", opacity: 0.6, width: `${Math.max(1, (r.costMicros / max) * 100)}%` }} />
                 </div>
               </th>
-              {cells(r.bossOwn ? `${r.runs.toLocaleString()} calls` : r.runs.toLocaleString(), r.costMicros)}
+              {cells(r.bossOwn ? `${r.runs.toLocaleString()} ${r.runs === 1 ? "call" : "calls"}` : r.runs.toLocaleString(), r.costMicros)}
             </tr>
           ))}
           {showNotItemised && v.money.overlap === 0 && (

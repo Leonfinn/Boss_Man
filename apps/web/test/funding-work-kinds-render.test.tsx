@@ -44,7 +44,7 @@ beforeAll(async () => {
   stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
   const { render, cleanup } = await import("@testing-library/react");
   const { container, findByText } = render(<WorkOutsideTickets company={company} />);
-  await findByText("Checks on tickets");
+  await findByText("Checks and chasers on tickets");
   html = container.innerHTML;
   cleanup();
   vi.unstubAllGlobals();
@@ -93,6 +93,16 @@ describe("Funding: the funding-source picker (BOS-3536)", () => {
     const r = render(<WorkOutsideTickets company={company} />);
     await r.findByText("Nothing spent on work outside tickets yet.");
     expect(r.queryByRole("table")).toBeNull();
+  });
+
+  it("reads right with one of everything: one call, and one funding source that was never recorded", async () => {
+    const one: WorkSpendRow[] = [{ what: "call", reason: "wiki_embeddings", onTicket: false, source: null, runs: 1, costMicros: 10_000 }];
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": workKindSpend({ from: data.from, to: data.to, rows: one, totals: { outsideTickets: one }, sourceNames: {} }) });
+    const { render } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    await r.findByText("Funding source: Not recorded.");
+    expect(r.queryByLabelText("Funding source")).toBeNull();
+    expect(r.getByTestId("work-kinds-outside-kind-meaning_search").querySelector("td")!.textContent).toBe("1 call");
   });
 
   // The quick check of 4f6267b8: a reply of another shape threw in render and took the whole Funding page down.
@@ -226,7 +236,7 @@ describe.skipIf(!browser)("Funding: work outside tickets, by kind (BOS-3536)", (
         // Never "nothing spent" for a kind whose cost is in the table below.
         expect(got.zero).not.toMatch(/Re-checks and watches|Old cards re-read/);
         // The checks on tickets are their own table, not in the total above.
-        expect(got.checks.rows.map((r) => r.head)).toEqual(["Re-checks an agent booked, and watches on a ticket", "Old cards re-read", "Checks on tickets"]);
+        expect(got.checks.rows.map((r) => r.head)).toEqual(["Re-checks an agent booked, and watches on a ticket", "Old cards re-read", "Checks and chasers on tickets"]);
         expect(got.checks.rows.at(-1)!.cells).toEqual(["2,615", "$869.86", "55%"]);
         for (const t of [o, got.checks]) {
           expect(t.inside).toBe(true);
