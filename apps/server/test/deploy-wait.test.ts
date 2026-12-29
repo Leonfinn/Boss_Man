@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import type { Db } from "../src/db/client.js";
-import { companies, decisions, settings } from "../src/db/schema.js";
+import { companies, decisions, projects, settings, tickets } from "../src/db/schema.js";
 import { CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY } from "../src/services/decisions.js";
 import { DEPLOY_WAIT_KEY, deployWaitService, type DeployWaitDeps } from "../src/services/deploy-wait.js";
 import { selfDeployService, type DeployStatus, type Headroom } from "../src/services/self-deploy.js";
@@ -683,6 +683,58 @@ describe("deploy wait (BOS-420)", () => {
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  // BOS-5101 (BOS-753): when the host put a newer checked commit live for our id and a repeat request was refused as
+  // already handled, the real deployed result comes first and keeps the trial window (never ends the hold during it).
+  it("a newer live commit for our id keeps the trial window even when a replay refusal also exists", async () => {
+    const { w, deps } = world();
+    const replay = { id: ID, target: "server" as const, result: "rejected" as const, message: "Rejected: this request was already handled.", from_commit: A, to_commit: B, started: clock().toISOString(), ended: clock().toISOString(), backup: "" };
+    const svc = deployWaitService(db, { ...deps, replay: async () => replay });
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+    w.inbox = null;
+    w.deployed = C;
+    w.trialUntil = new Date(clock().getTime() + 10 * MIN).toISOString();
+    w.status = { id: ID, target: "server", result: "deployed", message: "Deployed a newer commit.", from_commit: A, to_commit: C, started: clock().toISOString(), ended: clock().toISOString(), backup: "" };
+    offset += MIN;
+    expect((await svc.step())?.phase).toBe("window");
+    await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+  });
+
+  // BOS-5101: with no real result for our id (an old host wrote the replay over status.json), a replay is answered by
+  // what is live, by containment: a newer live commit that contains the approved one still gets its trial window.
+  it("a replay with a newer live commit containing the approved one keeps the trial window", async () => {
+    const { w, deps } = world();
+    const dir = await mkdtemp(path.join(tmpdir(), "bm-wait-replay-newer-"));
+    try {
+      await mkdir(path.join(dir, "inbox"));
+      await mkdir(path.join(dir, "outbox"));
+      const [co] = await db.select().from(companies).limit(1);
+      const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+      const now = Date.now();
+      await db.insert(tickets).values([
+        { companyId: co!.id, projectId: p!.id, title: "Approved", number: 4101, mergeCommit: B, mergedAt: new Date(now - 120_000) },
+        { companyId: co!.id, projectId: p!.id, title: "Later", number: 4102, mergeCommit: C, mergedAt: new Date(now - 60_000) },
+      ]);
+      const sd = selfDeployService(db, { dir, notify: async () => ({}) });
+      const svc = deployWaitService(db, { ...deps, status: () => sd.status(), replay: () => sd.lastReplay(), available: () => sd.availableAsRunning(), serverHasCommit: (commit) => sd.serverHasCommit(commit) });
+      const outbox = async (name: string, body: unknown) => writeFile(path.join(dir, "outbox", name), JSON.stringify(body));
+      const available = (deployed: string) => outbox("available.json", { version: 1, checkedAt: clock().toISOString(), deployed, tip: C, commits: [], paths: [], infraPaths: [], runnerChanged: false, changedServices: [], pendingServices: [] });
+      await available(B);
+      await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+      expect(w.sent).toHaveLength(1);
+      w.inbox = null;
+      // Old host: the replay refusal overwrote status.json; the server runs C, which contains the approved B.
+      const replay = { id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled.", from_commit: A, to_commit: B, started: clock().toISOString(), ended: clock().toISOString(), backup: "" };
+      await outbox("status.json", replay);
+      await available(C);
+      w.trialUntil = new Date(clock().getTime() + 10 * MIN).toISOString();
+      offset += 5 * MIN;
+      expect((await svc.step())?.phase).toBe("window");
+      await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

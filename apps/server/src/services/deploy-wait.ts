@@ -109,6 +109,8 @@ export type DeployWaitDeps = {
   status: () => Promise<DeployStatus | null>;
   /** BOS-5101: the host's last "already handled" replay refusal, which status() leaves out (it is not a run's result). */
   replay?: () => Promise<DeployStatus | null>;
+  /** BOS-5101: whether the live server already contains this commit (self-deploy's serverAlreadyHas). Absent: exact match with available().deployed. */
+  serverHasCommit?: (commit: string) => Promise<boolean>;
   available: () => Promise<Available | null>;
   /** When the update's standby window ends, if one is running (self-deploy's runner-due row). */
   trialUntil: () => Promise<string | null>;
@@ -441,18 +443,8 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       const s = await deps.status();
       const ours = s?.id === w.decisionId;
       if (w.phase === "sent") {
-        const replayed = await deps.replay?.();
-        if (replayed && replayed.id === w.decisionId) {
-          // BOS-5101: the host had already handled this request id and refused the repeat. That is not a failure, but it
-          // answers the wait: never send this id again. Judge the outcome from what is live.
-          const a = await deps.available();
-          if (a?.deployed && a.deployed.toLowerCase() === w.commit.toLowerCase()) {
-            await afterDeployed(w);
-            return get();
-          }
-          await end("the host had already handled this request");
-          return null;
-        }
+        // BOS-5101: a real result for our id always answers the wait first (BOS-753: the host may deploy a newer
+        // checked commit, and that update is still on trial). Only without one does a replay refusal answer it.
         if (ours && s.result === "deployed") {
           await afterDeployed(w);
           return get();
@@ -460,6 +452,23 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         if (ours && s.result !== "running") {
           await end(`the host reported ${s.result}`); // self-deploy tells the owner how it ended
           return null;
+        }
+        if (!ours) {
+          const replayed = await deps.replay?.();
+          if (replayed && replayed.id === w.decisionId) {
+            // The host had already handled this request id and refused the repeat. That is not a failure, but it
+            // answers the wait: never send this id again. Judge the outcome from what is live, by containment.
+            const a = await deps.available();
+            const live = deps.serverHasCommit
+              ? await deps.serverHasCommit(w.commit)
+              : !!a?.deployed && a.deployed.toLowerCase() === w.commit.toLowerCase();
+            if (live) {
+              await afterDeployed(w);
+              return get();
+            }
+            await end("the host had already handled this request");
+            return null;
+          }
         }
         if (!ours && w.origin === "approve" && t.getTime() - Date.parse(w.sentAt ?? w.approvedAt) > LOST_SEND_MS && !(await deps.requestWaiting(w.decisionId))) {
           // Recorded as sent, yet not in the inbox and never reported by the host: the request was never written.

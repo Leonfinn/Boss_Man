@@ -1966,6 +1966,7 @@ export async function buildApp(opts: AppOptions) {
     requestWaiting: (id) => selfDeploy.requestWaiting(id),
     status: () => selfDeploy.status(),
     replay: () => selfDeploy.lastReplay(),
+    serverHasCommit: (commit) => selfDeploy.serverHasCommit(commit),
     // BOS-3038: the wait's "the hand update has reached the server" test reads what runs, not the checkout a hand card's step 1 pins.
     available: () => selfDeploy.availableAsRunning(),
     trialUntil: () => selfDeploy.trialUntil(),

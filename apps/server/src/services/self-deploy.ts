@@ -357,7 +357,15 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const [realRaw, refusedRaw] = [await realStatus(), await refusal()];
     // BOS-5101: a host refusal for a re-played id ("this request was already handled") is not how an update ended.
     // Ignore it even when an older host script wrote it over status.json, so it can't hide a live update or lift a wrap-up.
-    const [real, refused] = [isReplayRefusal(realRaw) ? null : realRaw, isReplayRefusal(refusedRaw) ? null : refusedRaw];
+    const replayInReal = isReplayRefusal(realRaw);
+    const real = replayInReal ? null : realRaw;
+    let refused = isReplayRefusal(refusedRaw) ? null : refusedRaw;
+    // Old host script: the replay overwrote status.json and an older rate-limit refusal is still in refused.json
+    // (that file is never removed). Do not let the stale refusal come back as the latest result.
+    if (refused && replayInReal) {
+      const [replayAt, refusedAt] = [Date.parse(realRaw!.ended || realRaw!.started), Date.parse(refused.ended || refused.started)];
+      if (Number.isFinite(replayAt) && Number.isFinite(refusedAt) && refusedAt < replayAt) refused = null;
+    }
     if (!refused) return real;
     if (!real || real.result === "running") return real ?? refused;
     return Date.parse(refused.ended || refused.started) >= Date.parse(real.ended || real.started) ? refused : real;
@@ -1909,7 +1917,25 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (s.target === "server") {
       await putSetting(LAST_SERVER, { result: s.result, from: s.from_commit, to: s.to_commit, ended: s.ended } satisfies LastServer);
       // The combined button's wish dies with a deploy that never landed (refused, nothing new), so it cannot attach to a later, unrelated deploy.
-      if (s.result === "rejected" || s.result === "nothing_new") await putSetting(RUNNERS_AFTER, null);
+      if (s.result === "rejected" || s.result === "nothing_new") {
+        // BOS-5101: "nothing new" because the approved commit is already live still honours the owner's
+        // "update runners after the trial": queue the press for the live commit with no trial to wait for.
+        if (approvedLive && (await getSetting<{ commit: string }>(RUNNERS_AFTER))) {
+          const old = await getSetting<RunnerDue>(RUNNER_DUE);
+          const pressedAt = new Date().toISOString();
+          const live = runningServer(a, s) ?? (isSha(s.to_commit) ? s.to_commit : null) ?? (ctx?.type === "self_deploy" ? ctx.commit : s.to_commit);
+          await putSetting(RUNNER_DUE, {
+            commit: live.toLowerCase(),
+            fromCommit: old?.fromCommit ?? live.toLowerCase(),
+            after: pressedAt,
+            offer: true,
+            needs: old?.needs ?? live.toLowerCase(),
+            pressed: old?.pressed ?? pressedAt,
+            priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false,
+          } satisfies RunnerDue);
+        }
+        await putSetting(RUNNERS_AFTER, null);
+      }
       // Switched back or failed: no runner update is due, whichever way round the host names the commits.
       if (s.result === "rolled_back" || s.result === "failed") {
         // BOS-1086: a queued press is cancelled, and the panel says why; the runners never update to a version that was rolled back.
@@ -2648,6 +2674,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     lastReplay,
     available,
     availableAsRunning,
+    /** BOS-5101: whether the live server already contains this commit, by merge order (never assumed live). */
+    serverHasCommit: async (commit: string) => serverAlreadyHas(commit, await available(), await status()),
     stagingLane,
     stagingStatus,
     stagingBlock,
@@ -2997,7 +3025,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // before it is shown as the previous attempt, without its "Try again in N minutes" (that press was superseded).
       const active = await activeRequest(s);
       const wait = active ? null : deployWait(s);
-      const [real, refused] = [await realStatus(), await refusal()];
+      // BOS-5101: a replay refusal is not a real run, so it must not show as the previous run either.
+      const [realRaw, refusedRaw] = [await realStatus(), await refusal()];
+      const [real, refused] = [isReplayRefusal(realRaw) ? null : realRaw, isReplayRefusal(refusedRaw) ? null : refusedRaw];
       const shown = s && active && s.result === "rejected" ? { ...s, message: s.message.replace(/\s*Try again in \d+ minute\(s\)\.?/i, "").trim() } : s;
       const companyId = await repoCompany();
       const runnerImage = companyId ? await runnerImageCommit(db, companyId) : null;
