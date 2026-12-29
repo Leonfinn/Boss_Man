@@ -7,7 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { startPromise, type RunnerCommand, type SandboxReport, type StartHold } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite, type Db } from "../src/db/client.js";
-import { decisions, wakes } from "../src/db/schema.js";
+import { activity, companies, decisions, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
 import { FENCE_HELD, FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED, fenceDefaultSweep, GUARD_HELD, GUARD_KEEP_STOPPED, guardHoldSweep } from "../src/services/fence-default.js";
 import { HOLD_RELEASED_REASON } from "../src/services/maintenance.js";
 import { untilWords } from "../src/services/start-holds.js";
@@ -91,7 +91,7 @@ async function setup() {
     (await db.select().from(decisions).where(eq(decisions.companyId, company.id))).filter((d) => (d.context as { type?: string } | null)?.type === type);
   // test-lines-ok: Settings choices and episode cards are written from separate real-time calls, so the later choice must have a later timestamp
   const pause = () => new Promise((r) => setTimeout(r, 5));
-  return { ...built, db, reads: counted.reads, close, req, company, ceo, project, send, ticket, block, board, detail, cards, pause };
+  return { ...built, db, reads: counted.reads, close, req, company, ceo, project, plan: plan.id, send, ticket, block, board, detail, cards, pause };
 }
 
 describe("the shared start check (BOS-5074)", () => {
@@ -356,6 +356,58 @@ describe("the shared start check (BOS-5074)", () => {
     // A card answered Keep agents stopped in this episode shows stopped.
     expect((await c.req("POST", `/api/decisions/${next.id}/answer`, { answer: GUARD_KEEP_STOPPED })).statusCode).toBe(200);
     expect((await c.block()).holds.find((h) => h.code === "guard")).toMatchObject({ variant: "stopped" });
+  });
+
+  it("keeps the start reason after a colleague's run, an owner chat run or a refused start", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    const t = await c.ticket();
+    const colleague = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Colleague" })).json() as { id: string };
+    // A colleague's finished run on the task, an owner chat run about it, and a limit-refused start that left it in Ready.
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: colleague.id, ticketId: t.id, startedAt: new Date("2026-12-28T20:00:00Z"), endedAt: new Date("2026-12-28T20:05:00Z") });
+    expect((await c.board(t.id))?.code).toBe("starting");
+    expect((await c.detail(t.id)).startHold?.code).toBe("starting");
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t.id, purpose: "chat", startedAt: new Date("2026-12-28T20:10:00Z") });
+    expect((await c.board(t.id))?.code).toBe("starting");
+    await c.db.update(tickets).set({ systemState: "ready", wipHeldAt: new Date("2026-12-28T20:20:00Z") }).where(eq(tickets.id, t.id));
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "state", summary: "refused start held by the WIP limit", at: new Date("2026-12-28T20:20:00Z") });
+    expect((await c.board(t.id))?.code).toBe("starting");
+    expect((await c.detail(t.id)).startHold?.code).toBe("starting");
+    // Only a real move into progress (wasStarted) stops explaining it.
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "state", summary: "ready -> in_progress: started", at: new Date("2026-12-28T20:30:00Z") });
+    expect(await c.board(t.id)).toBeNull();
+  });
+
+  it("picks the queue wait words from which limits are over, not from the stored reason text", async () => {
+    const c = (ctx = await setup());
+    await c.send(report());
+    // The queue limits exempt the CEO's own tickets, so use an ordinary worker.
+    const worker = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Worker" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${worker.id}`, { fundingSourceId: c.plan, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Worker task", assigneeAgentId: worker.id })).json() as { id: string };
+    const openOwnerCard = async () => {
+      await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Which way?", options: ["Yes", "No"], recommendedOption: "Yes" });
+    };
+    const approved = async () => {
+      const r = await c.ticket("Approved change");
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, r.id));
+      await c.db.delete(wakes).where(eq(wakes.ticketId, r.id));
+      await c.db.insert(reviewRequests).values({ ticketId: r.id, kind: "code", round: 1, status: "approved" });
+    };
+    // Only items needing the owner are over their limit.
+    await c.db.update(companies).set({ holdStartsOwnerWaiting: 1 }).where(eq(companies.id, c.company.id));
+    await openOwnerCard();
+    expect(await c.board(t.id)).toMatchObject({ code: "queue", variant: "ownerQueue" });
+    expect((await c.detail(t.id)).startHold).toMatchObject({ code: "queue", variant: "ownerQueue" });
+    // Both the owner's items and the merge queue are over their limits.
+    await c.db.update(companies).set({ holdStartsMergesWaiting: 1 }).where(eq(companies.id, c.company.id));
+    await approved();
+    expect(await c.board(t.id)).toMatchObject({ code: "queue", variant: "ownerQueueBoth" });
+    // Only the merge queue is over: plain queue words, no owner button.
+    await c.db.update(companies).set({ holdStartsOwnerWaiting: null }).where(eq(companies.id, c.company.id));
+    const plain = await c.board(t.id);
+    expect(plain).toMatchObject({ code: "queue" });
+    expect(plain?.variant ?? null).toBeNull();
   });
 
   it("does not grow the database reads of a Board start check with the number of unstarted tasks", async () => {

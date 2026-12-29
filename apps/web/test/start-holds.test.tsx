@@ -2,10 +2,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resumeFailWords, startHoldFull, startPromise, type StartHold } from "@boss-man/shared";
+import { resumeFailWords, startHoldFull, startHoldShort, startPromise, type StartHold } from "@boss-man/shared";
 import type { BoardTicket, Company } from "../src/api";
 import { StartBlockBar, type StartBlock } from "../src/components/StartBlock";
 import { StartHoldAction } from "../src/components/StartHoldAction";
+import { TicketActivity } from "../src/components/TicketActivity";
 import { healthLines } from "../src/components/DashboardPanels";
 import { TicketCard } from "../src/pages/Board";
 import { Dashboard } from "../src/pages/Dashboard";
@@ -35,6 +36,28 @@ describe("Soo's wording fixes for the shared holds", () => {
   it("does not call the next try a reset when no reset time is known for a used-up account", () => {
     expect(startHoldFull({ ...base, code: "used_up", variant: "noReset", until: " at 14:00 UTC" })).toBe("The account that pays for the CEO has little or no usage left for now. Boss Man tries again at 14:00 UTC.");
     expect(startHoldFull({ ...base, code: "used_up", until: ", at 14:00 UTC" })).toBe("The account that pays for the CEO has little or no usage left for now. This starts when it resets, at 14:00 UTC.");
+  });
+
+  it("words the queue wait by which limits are over", () => {
+    expect(startHoldShort({ ...base, code: "queue" })).toBe("Waiting: queue is long");
+    expect(startHoldFull({ ...base, code: "queue" })).toBe("Finished work is still waiting to be checked or merged. This starts when that queue is shorter.");
+    expect(startHoldShort({ ...base, code: "queue", variant: "ownerQueue" })).toBe("Waiting: items need you");
+    expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueue" })).toBe("You set new tasks to wait while this many items need your answer. This starts when fewer are waiting.");
+    expect(startHoldShort({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("Waiting: items need you");
+    expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter.");
+  });
+});
+
+describe("the task page keeps the server's start answer after another run (BOS-5074 review)", () => {
+  it("shows the fence reason even when a colleague's run is already on the task", async () => {
+    stubFetchByUrl({
+      "/api/tickets/t1/messages": { items: [], hasMore: false, live: null },
+      "/api/tickets/t1/runs": [{ id: "r1", agent: "Colleague", startedAt: "2026-12-28T09:00:00Z", endedAt: "2026-12-28T09:30:00Z", outcome: "end_turn" }],
+    });
+    render(<TicketActivity ticketId="t1" assignee="CEO" assigneeId="ceo1" startHold={fence({ agentName: "CEO", cardId: "d1" })} />);
+    const banner = await screen.findByTestId("not-started");
+    expect(banner.textContent).toContain("The CEO can't start this yet: the agent fence");
+    expect(banner.querySelector("a")?.getAttribute("href")).toBe("#/decisions/d1");
   });
 });
 

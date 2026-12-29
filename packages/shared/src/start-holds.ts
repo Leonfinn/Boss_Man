@@ -49,7 +49,7 @@ export type StartHoldCode = (typeof START_HOLD_CODES)[number];
 export type StartHoldTone = "act" | "wait" | "starting";
 
 /** Variants Soo's words give for the same hold code. */
-export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "question" | "reset" | "noReset";
+export type StartHoldVariant = "stopped" | "stale" | "firm" | "ownerQueue" | "ownerQueueBoth" | "question" | "reset" | "noReset";
 
 export type StartHold = {
   code: StartHoldCode;
@@ -307,7 +307,14 @@ export const START_HOLD_WORDS: Record<StartHoldCode, Words> = {
       ownerQueue: {
         tone: "act",
         short: "Waiting: items need you",
-        full: "Too many items are waiting for your answer, so new tasks wait. This starts when you have answered some.",
+        full: "You set new tasks to wait while this many items need your answer. This starts when fewer are waiting.",
+        button: "Open Decisions",
+        href: () => "#/decisions",
+      },
+      ownerQueueBoth: {
+        tone: "act",
+        short: "Waiting: items need you",
+        full: "New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter.",
         button: "Open Decisions",
         href: () => "#/decisions",
       },

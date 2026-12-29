@@ -149,7 +149,7 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
 
 /** BOS-5074: openBlockers for many tickets in one query, so a Board read does not ask once per unstarted task. */
 export async function openBlockersForTickets(db: Db, ticketIds: string[]): Promise<Map<string, OpenBlocker[]>> {
-  const out = new Map<string, OpenBlocker[]>();
+  const out = new Map<string, OpenBlocker[]>(); // not state: local to this call
   if (!ticketIds.length) return out;
   const deps = await db
     .select({ blockedId: ticketDependencies.blockedTicketId, blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, ticketNumber: tickets.number, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })

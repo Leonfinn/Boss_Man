@@ -183,7 +183,14 @@ export async function wasStarted(db: Db, ticketId: string): Promise<boolean> {
 export const WIP_REFUSED_REASON = "held by the WIP limit";
 
 /** `next_up` (BOS-1908): the agent is running another ticket. `second`: it already has a Next up, so this one waits unmarked behind it. */
-export type WipHold = { reason: string; limit: number; scope: "agent" | "company" | "queue" | "next_up"; second?: boolean };
+export type WipHold = {
+  reason: string;
+  limit: number;
+  scope: "agent" | "company" | "queue" | "next_up";
+  second?: boolean;
+  /** BOS-5074 review: which queue limits were over, so the shared start words pick the right sentence. */
+  queueLimits?: { merges: boolean; checks: boolean; owner: boolean };
+};
 
 /** How long a Next up may wait before the CEO is asked (BOS-1908). */
 export const NEXT_UP_STALE_MS = 24 * 3_600_000;
@@ -279,13 +286,15 @@ export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect
   const counts = await startHoldCounts(t.companyId, { owner: owner != null });
   const parts: string[] = [];
   let limit = 0;
-  if (merges != null && counts.merges >= merges) { parts.push(`${plural(counts.merges, "merge", "merges")} waiting (limit ${merges})`); limit = merges; }
-  if (checks != null && counts.quickChecks >= checks) { parts.push(`${plural(counts.quickChecks, "quick check", "quick checks")} queued (limit ${checks})`); limit ||= checks; }
+  const mergesOver = merges != null && counts.merges >= merges;
+  const checksOver = checks != null && counts.quickChecks >= checks;
   const ownerOver = owner != null && counts.ownerWaiting != null && counts.ownerWaiting >= owner;
+  if (mergesOver) { parts.push(`${plural(counts.merges, "merge", "merges")} waiting (limit ${merges})`); limit = merges!; }
+  if (checksOver) { parts.push(`${plural(counts.quickChecks, "quick check", "quick checks")} queued (limit ${checks})`); limit ||= checks!; }
   if (ownerOver) { parts.push(`${figureText("decisions.needYou", counts.ownerWaiting!)} (limit ${owner})`); limit ||= owner!; }
   if (!parts.length) return null;
   const when = ownerOver && parts.length === 1 ? "when fewer need you" : "when the line is shorter";
-  return { scope: "queue", limit, reason: `Held: ${parts.join("; ")}. It starts by itself ${when}.` };
+  return { scope: "queue", limit, reason: `Held: ${parts.join("; ")}. It starts by itself ${when}.`, queueLimits: { merges: mergesOver, checks: checksOver, owner: ownerOver } };
 }
 
 /**
@@ -376,7 +385,7 @@ export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts:
  * not run 200 WIP checks.
  */
 export async function agentWipHolds(db: Db, list: Array<typeof tickets.$inferSelect>): Promise<Map<string, WipHold | null>> {
-  const out = new Map<string, WipHold | null>();
+  const out = new Map<string, WipHold | null>(); // not state: local to this call
   const eligible = list.filter((t) => t.assigneeAgentId && (t.systemState === "backlog" || t.systemState === "ready"));
   if (!eligible.length) return out;
   const ids = eligible.map((t) => t.id);
@@ -385,12 +394,12 @@ export async function agentWipHolds(db: Db, list: Array<typeof tickets.$inferSel
   const startedRows = await db.select({ ticketId: activity.ticketId }).from(activity).where(and(inArray(activity.ticketId, ids), eq(activity.kind, "state"), sql`${activity.summary} like '% -> in_progress%'`));
   const limits = await readWipLimits(db);
   const agentRows = await db.select({ id: agents.id, name: agents.name, role: agents.role }).from(agents).where(inArray(agents.id, agentIds));
-  const started = new Set(startedRows.map((r) => r.ticketId));
-  const agentName = new Map(agentRows.map((a) => [a.id, a.name]));
-  const agentRole = new Map(agentRows.map((a) => [a.id, a.role]));
-  const agentWipCounts = new Map<string, number>();
-  const heldCounts = new Map<string, number>();
-  const companyCounts = new Map<string, number>();
+  const started = new Set(startedRows.map((r) => r.ticketId)); // not state: local to this call
+  const agentName = new Map(agentRows.map((a) => [a.id, a.name])); // not state: local to this call
+  const agentRole = new Map(agentRows.map((a) => [a.id, a.role])); // not state: local to this call
+  const agentWipCounts = new Map<string, number>(); // not state: local to this call
+  const heldCounts = new Map<string, number>(); // not state: local to this call
+  const companyCounts = new Map<string, number>(); // not state: local to this call
   if (limits.agent != null) {
     const byAgent = await db
       .select({ assigneeAgentId: tickets.assigneeAgentId, n: sql<number>`count(*)::int` })
@@ -419,8 +428,8 @@ export async function agentWipHolds(db: Db, list: Array<typeof tickets.$inferSel
   const holdCfg = new Map(
     (await db.select({ id: companies.id, merges: companies.holdStartsMergesWaiting, checks: companies.holdStartsQuickChecksQueued, owner: companies.holdStartsOwnerWaiting }).from(companies).where(inArray(companies.id, companyIds)))
       .map((c) => [c.id, c]),
-  );
-  const countsByCompany = new Map<string, { merges: number; quickChecks: number; ownerWaiting?: number }>();
+  ); // not state: local to this call
+  const countsByCompany = new Map<string, { merges: number; quickChecks: number; ownerWaiting?: number }>(); // not state: local to this call
   if (startHoldCounts) {
     for (const cfg of holdCfg.values()) {
       if (cfg.merges == null && cfg.checks == null && cfg.owner == null) continue;
@@ -428,9 +437,32 @@ export async function agentWipHolds(db: Db, list: Array<typeof tickets.$inferSel
     }
   }
   const liveRuns = await db
-    .select({ agentId: runs.agentId, ticketId: runs.ticketId })
+    .select({ agentId: runs.agentId, ticketId: runs.ticketId, number: tickets.number, prefix: companies.ticketPrefix })
     .from(runs)
-    .where(and(inArray(runs.agentId, agentIds), isNull(runs.endedAt), workingRunSql, isNotNull(runs.ticketId)));
+    .innerJoin(tickets, eq(tickets.id, runs.ticketId))
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(inArray(runs.agentId, agentIds), isNull(runs.endedAt), workingRunSql, isNotNull(runs.ticketId)))
+    .orderBy(asc(runs.startedAt));
+  const liveByAgent = new Map<string, Array<{ ticketId: string; ref: string }>>(); // not state: local to this call
+  for (const r of liveRuns) {
+    if (!r.agentId) continue;
+    const list = liveByAgent.get(r.agentId) ?? [];
+    list.push({ ticketId: r.ticketId!, ref: ticketRef(r.prefix, r.number) ?? "another ticket" });
+    liveByAgent.set(r.agentId, list);
+  }
+  const takenRows = await db
+    .select({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, number: tickets.number, prefix: companies.ticketPrefix })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(inArray(tickets.assigneeAgentId, agentIds), eq(tickets.systemState, "ready"), isNotNull(tickets.nextUpAt)))
+    .orderBy(asc(tickets.nextUpAt));
+  const takenByAgent = new Map<string, Array<{ id: string; ref: string }>>(); // not state: local to this call
+  for (const r of takenRows) {
+    if (!r.assigneeAgentId) continue;
+    const list = takenByAgent.get(r.assigneeAgentId) ?? [];
+    list.push({ id: r.id, ref: ticketRef(r.prefix, r.number) ?? "another ticket" });
+    takenByAgent.set(r.assigneeAgentId, list);
+  }
   for (const t of eligible) {
     const agentId = t.assigneeAgentId!;
     const name = agentName.get(agentId) ?? "the agent";
@@ -467,19 +499,25 @@ export async function agentWipHolds(db: Db, list: Array<typeof tickets.$inferSel
         const counts = countsByCompany.get(t.companyId)!;
         const parts: string[] = [];
         let limit = 0;
-        if (merges != null && counts.merges >= merges) { parts.push(`${plural(counts.merges, "merge", "merges")} waiting (limit ${merges})`); limit = merges; }
-        if (checks != null && counts.quickChecks >= checks) { parts.push(`${plural(counts.quickChecks, "quick check", "quick checks")} queued (limit ${checks})`); limit ||= checks; }
+        const mergesOver = merges != null && counts.merges >= merges;
+        const checksOver = checks != null && counts.quickChecks >= checks;
         const ownerOver = owner != null && counts.ownerWaiting != null && counts.ownerWaiting >= owner;
+        if (mergesOver) { parts.push(`${plural(counts.merges, "merge", "merges")} waiting (limit ${merges})`); limit = merges!; }
+        if (checksOver) { parts.push(`${plural(counts.quickChecks, "quick check", "quick checks")} queued (limit ${checks})`); limit ||= checks!; }
         if (ownerOver) { parts.push(`${figureText("decisions.needYou", counts.ownerWaiting!)} (limit ${owner})`); limit ||= owner!; }
         if (parts.length) {
           const when = ownerOver && parts.length === 1 ? "when fewer need you" : "when the line is shorter";
-          out.set(t.id, { scope: "queue", limit, reason: `Held: ${parts.join("; ")}. It starts by itself ${when}.` });
+          out.set(t.id, { scope: "queue", limit, reason: `Held: ${parts.join("; ")}. It starts by itself ${when}.`, queueLimits: { merges: mergesOver, checks: checksOver, owner: ownerOver } });
           continue;
         }
       }
     }
-    if (!hold && !jumps && liveRuns.some((r) => r.agentId === agentId && r.ticketId && r.ticketId !== t.id)) {
-      hold = { limit: 1, scope: "next_up", reason: `Next up for ${name}.` };
+    const other = liveByAgent.get(agentId)?.find((r) => r.ticketId !== t.id);
+    if (!hold && !jumps && other) {
+      const taken = takenByAgent.get(agentId)?.find((r) => r.id !== t.id);
+      hold = taken
+        ? { limit: 1, scope: "next_up", second: true, reason: `Waiting: ${name} is busy on ${other.ref} and already has ${taken.ref} as Next up; this one starts after it.` }
+        : { limit: 1, scope: "next_up", reason: `Next up for ${name}: starts when ${name} finishes ${other.ref}.` };
     }
     out.set(t.id, hold);
   }

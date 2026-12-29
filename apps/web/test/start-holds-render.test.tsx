@@ -400,6 +400,54 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
       } finally {
         await guard.close();
       }
+      const help = await open("ticket", ticketApi(startingHold), width);
+      try {
+        if (phone) await help.click(".props-toggle");
+        await help.waitForSelector('button[aria-label="About Assigned to"]', { state: "visible" });
+        await help.click('button[aria-label="About Assigned to"]');
+        const text = await help.evaluate(() => document.querySelector('[role="region"][aria-label="About Assigned to"]')?.textContent ?? "");
+        expect(text).toContain("The agent you choose starts within a minute or so, if they are free and nothing is holding the task. In review, this shows who wrote the work.");
+        expect(text).not.toMatch(/starts straight away/);
+        await shot(help, "ticket-assigned-help", width);
+      } finally {
+        await help.close();
+      }
+    });
+
+    it(`${width}px: the queue wait names the owner's items, or both queues, and fits`, async () => {
+      const cases: Array<[string, StartHold, string]> = [
+        ["owner-queue", { code: "queue", variant: "ownerQueue", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" }, "You set new tasks to wait while this many items need your answer. This starts when fewer are waiting."],
+        ["both-queues", { code: "queue", variant: "ownerQueueBoth", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" }, "New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter."],
+      ];
+      for (const [name, hold, sentence] of cases) {
+        const page = await open("ticket", ticketApi(hold), width);
+        try {
+          const r = await page.evaluate(() => {
+            const banner = document.querySelector('[data-testid="not-started"]') as HTMLElement;
+            return { text: banner.innerText, href: banner.querySelector("a")?.getAttribute("href") ?? "", overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+          });
+          expect(r.text).toContain(sentence);
+          expect(r.text).toContain("Open Decisions");
+          expect(r.href).toBe("#/decisions");
+          expect(r.overflow).toBeLessThanOrEqual(1);
+          await shot(page, `ticket-${name}`, width);
+        } finally {
+          await page.close();
+        }
+      }
+      const boardPage = await open("board", boardApi(cases[0]![1]), width);
+      try {
+        const r = await boardPage.evaluate(() => {
+          const line = document.querySelector('[data-testid="board-start-hold"]') as HTMLElement;
+          return { text: line.innerText, href: line.querySelector("a")?.getAttribute("href") ?? "", overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+        });
+        expect(r.text).toContain("Waiting: items need you");
+        expect(r.href).toBe("#/decisions");
+        expect(r.overflow).toBeLessThanOrEqual(1);
+        await shot(boardPage, "board-owner-queue", width);
+      } finally {
+        await boardPage.close();
+      }
     });
 
     it(`${width}px: Dashboard and Decisions show one fence row with one button, and the Dashboard agrees underneath`, async () => {

@@ -4,7 +4,7 @@
 import { and, desc, eq, gte, inArray, isNull, like, or } from "drizzle-orm";
 import { WORKING_HOURS_REASON, SHARE_HELD_PREFIX, readShareHold, shareHoldEnds, type SandboxReport, type StartHold, type StartHoldCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, companies, decisions, runners, runs as runsTable, settings, tickets, wakes } from "../db/schema.js";
+import { activity, agents, companies, decisions, runners, settings, tickets, wakes } from "../db/schema.js";
 import { USED_UP_NO_RESET, USED_UP_PREFIX } from "./account-used-up.js";
 import { agentWipHolds, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { CEO_BATCH_BUSY_WHY } from "./ceo-batch.js";
@@ -174,8 +174,10 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
   const candidates = rows.filter((t) => (t.systemState === "backlog" || t.systemState === "ready") && t.assigneeAgentId);
   if (!candidates.length) return out;
   const ids = candidates.map((t) => t.id);
-  const ran = new Set((await db.selectDistinct({ ticketId: runsTable.ticketId }).from(runsTable).where(inArray(runsTable.ticketId, ids))).map((r) => r.ticketId));
-  const fresh = candidates.filter((t) => !ran.has(t.id));
+  // BOS-5074 review: use the same "not started" rule as wasStarted: a state change to in progress, not any run on the
+  // ticket (a colleague's run, an owner chat run or a limit-refused start are not the assignee starting the task).
+  const started = new Set((await db.select({ ticketId: activity.ticketId }).from(activity).where(and(inArray(activity.ticketId, ids), eq(activity.kind, "state"), like(activity.summary, "% -> in_progress%")))).map((r) => r.ticketId));
+  const fresh = candidates.filter((t) => !started.has(t.id));
   if (!fresh.length) return out;
   const freshIds = fresh.map((t) => t.id);
   const agentIds = [...new Set(fresh.map((t) => t.assigneeAgentId!))];
@@ -188,7 +190,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     .from(wakes)
     .where(and(inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), inArray(wakes.ticketId, freshIds), inArray(wakes.agentId, agentIds)))
     .orderBy(desc(wakes.createdAt));
-  const wakeBy = new Map<string, (typeof wakeRows)[number]>();
+  const wakeBy = new Map<string, (typeof wakeRows)[number]>(); // not state: local to this call
   for (const w of wakeRows) {
     const key = `${w.ticketId}:${w.agentId}`;
     if (!wakeBy.has(key)) wakeBy.set(key, w);
@@ -242,7 +244,13 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     const wip = fullRow ? (wipBy.get(t.id) ?? null) : null;
     if (wip) {
       const code: StartHoldCode = wip.scope === "queue" ? "queue" : wip.scope === "next_up" ? "next_up" : wip.scope === "company" ? "wip_company" : "wip_agent";
-      out.set(t.id, hold(code, code === "queue" && /need you/.test(wip.reason) ? { variant: "ownerQueue" } : {}));
+      let variant: StartHold["variant"] = null;
+      if (code === "queue" && wip.queueLimits) {
+        const ownerOver = wip.queueLimits.owner;
+        const otherOver = wip.queueLimits.merges || wip.queueLimits.checks;
+        if (ownerOver) variant = otherOver ? "ownerQueueBoth" : "ownerQueue";
+      }
+      out.set(t.id, hold(code, variant ? { variant } : {}));
       continue;
     }
     // 3. The task's own wake and its stored reason (account holds, slots, quiet/working hours, update, budget, share...).
@@ -269,7 +277,6 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
         const h = readShareHold(wake.statusReason);
         if (h && !shareHoldEnds(h)) variant = "firm";
       }
-      if (wakeCode === "queue" && /need you/.test(wake.statusReason ?? "")) variant = "ownerQueue";
       // Soo's {time}: when the wait has a known end, say when it ends; leave it out when unknown or already past.
       const hasUntil = !!wake.notBefore && wake.notBefore.getTime() > deps.now.getTime();
       let until = hasUntil ? untilWords(wake.notBefore!, deps.now) : null;

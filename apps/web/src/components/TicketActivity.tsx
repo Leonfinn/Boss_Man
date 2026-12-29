@@ -181,10 +181,12 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
   const end = useRef<HTMLDivElement>(null);
   const live = convo.data?.live ?? null;
   const other = agents.find((a) => a.id === to) ?? null;
-  // BOS-2814 / BOS-5074: an assignee that can't run yet, and no run has ever started: say why, with the button to the fix.
+  // BOS-2814 / BOS-5074: an assignee that can't run yet: say why, with the button to the fix.
   const startBlock = useStartBlock(companyId);
+  // BOS-5074 review: the server's shared answer is for the task, not for the runs list; a colleague's run, an owner chat
+  // or a limit-refused start leaves it in place. The empty-runs test is only for the older local fallback.
+  const holdNotStarted = !live && startHold !== undefined ? startHold : null;
   const freshNotStarted = !live && runs.data !== null && runs.data.length === 0;
-  const holdNotStarted = freshNotStarted && startHold !== undefined ? startHold : null;
   const oldNotStarted = freshNotStarted && startHold === undefined && companyId ? notStartedReason(startBlock, assigneeId, assignee, companyId) : null;
   const notStarted = !!(holdNotStarted || oldNotStarted);
   const working = live?.agent ?? assignee;
