@@ -691,7 +691,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(detail.textContent).not.toMatch(/Install|ollama signin|runner runs on/i);
     fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });
     fireEvent.click(screen.getByText("Save and connect"));
-    await screen.findByText(/stored encrypted/);
+    expect(await screen.findByText("Saved. Your CEO will run on App Co Ollama. The key is stored encrypted and won't be shown again, so there is nothing more to do here.")).toBeTruthy();
     const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s9/grants", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
     expect(mine[0]!.body).toMatchObject({ kind: "generic" });
@@ -721,7 +721,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[0]!.body).toEqual({ value: "made-up-ollama-key" });
     expect(mine[1]!.body).toEqual({ kind: "subscription" });
     expect(mine[2]!.body).toEqual({ fundingSourceId: "f5", agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
-    expect(screen.getByText(/Boss Man now lists this Ollama Cloud account as a monthly plan, not pay as you go, for every company that uses it\. What Ollama charges you hasn't changed\./)).toBeTruthy();
+    expect(screen.getByText("Saved. Boss Man now lists this Ollama Cloud account as a monthly plan, not pay as you go, for every company that uses it. What Ollama charges you hasn't changed. Your CEO will run on App Co Ollama. The key is stored encrypted and won't be shown again, so there is nothing more to do here.")).toBeTruthy();
   });
 
   it("saving the Ollama Cloud plan with no CEO lists the account differently and asks for the CEO step (BOS-4796)", async () => {

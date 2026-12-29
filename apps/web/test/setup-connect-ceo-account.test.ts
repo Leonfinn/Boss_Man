@@ -31,8 +31,7 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
   it("points the CEO at the new account when it has none", async () => {
     const msg = await runConnect(ollama as never, company(null), "key", { sourceId: "new" }, {});
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
-    expect(msg).toContain("Your CEO will run on App Co Ollama");
-    expect(msg).toContain("nothing more to do here");
+    expect(msg).toBe("Saved. Your CEO will run on App Co Ollama. The key is stored encrypted and won't be shown again, so there is nothing more to do here.");
   });
 
   it("saves a new secret with no end date, since the wizard has no expiry tickbox (BOS-4012)", async () => {

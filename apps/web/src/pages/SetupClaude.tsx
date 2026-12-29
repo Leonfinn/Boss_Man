@@ -113,7 +113,7 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
-  return `Saved. ${kindNote}Your CEO will run on ${sourceName}. ${keyStored} so there is nothing more to do here.`;
+  return `Saved. ${kindNote}Your CEO will run on ${sourceName}. The key is stored encrypted and won't be shown again, so there is nothing more to do here.`;
 }
 
 /**
