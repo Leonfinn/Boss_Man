@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync,readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -146,6 +146,28 @@ describe("updater key", () => {
     expect(prepareUpdaterKey(d, () => {})).toBe(false);
     expect(readFileSync(path.join(d, "key"), "utf8")).toBe(first);
     expect(prepareUpdaterKey(path.join(d, "nope"), () => {})).toBe(false);
+  });
+
+  // BOS-5125: a TrueNAS `up -d` leaves the new volume owned by uid 1000, and setup has no DAC_OVERRIDE. A folder with no write bit
+  // stands for that here, and the fake chown opens it while setup owns it.
+  it("takes a folder it can't write in to make the key, then gives it back", () => {
+    const d = tmp();
+    const { uid, gid } = statSync(d);
+    chmodSync(d, 0o500);
+    const calls: string[] = [];
+    let taken = false;
+    const chown = (f: string, u: number, g: number) => {
+      calls.push(`${f === d ? "folder" : path.basename(f)} ${u}:${g}`);
+      if (f === d) chmodSync(d, (taken = !taken) ? 0o700 : 0o500);
+    };
+    try {
+      expect(prepareUpdaterKey(d, chown)).toBe(true);
+      expect(calls).toEqual([`folder ${process.getuid!()}:${process.getgid!()}`, "key 1000:1000", `folder ${uid}:${gid}`]);
+      expect(readFileSync(path.join(d, "key"), "utf8").trim()).toHaveLength(43);
+      expect(statSync(d).mode & 0o777).toBe(0o500);
+    } finally {
+      chmodSync(d, 0o700);
+    }
   });
 });
 
