@@ -7,6 +7,8 @@
 #   release-publish.sh rehearse    create a throwaway DRAFT release with the same files, delete it, and prove that no tag or
 #                                  release of ours is left (the rehearsal only; refuses in a real run)
 #   release-publish.sh sweep       delete draft releases of rehearsals that ended (killed) before they cleaned up
+#   release-publish.sh candidate   push the prepared files as an image tagged candidate-<version>-<commit>, for QA to
+#                                  install before the release is published (the rehearsal only)
 #
 # Run it in the folder that holds the release files. Settings from the environment, as release.yml sets them:
 #   VERSION, RELEASE_SHA, RELEASE_PREV_SHA   what is being released
@@ -169,8 +171,31 @@ cmd_rehearse() {
   echo "Rehearsal publish: a draft release with $want files was created and deleted; no tag or public release was made."
 }
 
+# BOS-5090: QA installs a release before it is published, so a rehearsal keeps its signed files as a small image (a folder
+# /files and nothing to run) beside the updater's, which anyone who can pull the images can fetch with Docker alone. Not
+# `sha-`, version or `beta` tags, so no install or update ever takes it for a release.
+cmd_candidate() {
+  [ "$REHEARSAL" = 1 ] || die "the candidate files are kept in a rehearsal only"
+  : "${VERSION:?VERSION}" "${RELEASE_SHA:?RELEASE_SHA}"
+  [ -s "$LIST" ] || die "run 'prepare' first ($LIST is missing)"
+  if [ ! -f images.env ]; then
+    echo "::warning title=No candidate files for QA::This rehearsal made no images.env, so there is nothing to install."
+    return 0
+  fi
+  local ref dir f
+  ref="$("$HERE/publish-images.sh" prefixes | head -n 1)/boss-man-updater:candidate-$VERSION-${RELEASE_SHA:0:12}"
+  dir="$(mktemp -d "$TMP/candidate.XXXXXX")"
+  mkdir "$dir/files"
+  while IFS= read -r f; do cp "$f" "$dir/files/"; done < "$LIST"
+  printf 'FROM scratch\nCOPY files /files/\n' > "$dir/Dockerfile"
+  "$RETRY" --label "push $ref" -- docker buildx build --push --platform linux/amd64,linux/arm64 --provenance=false -t "$ref" "$dir"
+  rm -rf "$dir"
+  echo "::notice title=Candidate $VERSION for QA::Its signed files are in $ref, folder /files (commit $RELEASE_SHA). How to install it: docs/25-published-images.md."
+}
+
 case "${1:-}" in
   prepare) cmd_prepare ;;
+  candidate) cmd_candidate ;;
   public) cmd_public ;;
   rehearse) cmd_rehearse ;;
   sweep) cmd_sweep ;;

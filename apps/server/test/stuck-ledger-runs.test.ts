@@ -6,6 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { INFINITE_MODEL_CHOICE } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { REPORT_TITLE, reportCardQuestion } from "./helpers/report-card.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, companies, decisions, detectorTallies, expectations, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
@@ -185,6 +186,56 @@ describe("run-ended-nothing-next (criterion 5)", () => {
     expect(cards.map((c) => c.question)).toHaveLength(1);
     expect(cards[0]!.question).toContain('"Nothing booked"');
   });
+
+  async function retryWakeHeldByBusyRun() {
+    const t = await ctx.ticket("Waiting behind a run", "in_progress");
+    const other = await ctx.ticket("Other work", "in_progress");
+    await ctx.endedRun(t.id, "done");
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const [w] = await ctx.wakesFor(t.id, "missed work");
+    expect(w).toBeTruthy();
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: other.id, startedAt: clock });
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: HELD_AGENT }).where(eq(wakes.id, w!.id));
+    return { t, other, wake: w! };
+  }
+
+  it("BOS-4702: a retry wake queued behind the assignee's live run on another ticket waits instead of alerting the CEO", async () => {
+    await retryWakeHeldByBusyRun();
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("BOS-4702: the fault still goes to the CEO when that retry wake is lost", async () => {
+    const { wake } = await retryWakeHeldByBusyRun();
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "the ticket was already finished, so there was nothing to do" }).where(eq(wakes.id, wake.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+  });
+
+  it("BOS-4702: the fault still goes to the CEO when the agent is idle", async () => {
+    const t = await ctx.ticket("Idle agent", "in_progress");
+    await ctx.endedRun(t.id, "done");
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const [w] = await ctx.wakesFor(t.id, "missed work");
+    expect(w).toBeTruthy();
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: HELD_AGENT }).where(eq(wakes.id, w!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+  });
 });
 
 describe("slot-free-work-startable (criterion 2)", () => {
@@ -333,6 +384,29 @@ describe("owner-answer-no-result (criterion 4)", () => {
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
     expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(0);
+  });
+
+  // BOS-4167: a real one-line report card (two pages, over 300 characters) still reads as words in both the fault's
+  // words and the owner's chat line: never raw Markdown or half a page address.
+  it("a long report card is cut to words, never half a link, in the fault words and the owner's chat line (BOS-4167)", async () => {
+    const question = await reportCardQuestion(ctx.db, ctx.companyId, clock);
+    expect(question.length).toBeGreaterThan(300);
+    expect(question.split("\n")).toHaveLength(1);
+    await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.companyId, kind: "question", question, options: ["Got it"], recommendedOption: "Got it", tier: "owner", status: "answered", answer: "Got it", answeredAt: clock, raisedByAgentId: ctx.dev.id, context: { type: "question" } });
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, reason: "decision answered", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    const chat = (await chatLines()).find((l) => l.text.includes("has not come back with a result yet"));
+    expect(chat).toBeTruthy();
+    for (const text of [cards[0]!.question, chat!.text]) {
+      expect(text).toContain(REPORT_TITLE);
+      expect(text).not.toMatch(/\]\(|#\/wiki\/|\[\[|\]\]/);
+    }
   });
 
   // BOS-3346 (Rex's review): only an information ask owes the owner a result in chat. An ordinary decision, where the agent

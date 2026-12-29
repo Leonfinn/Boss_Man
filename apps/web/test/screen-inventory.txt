@@ -62,6 +62,7 @@ reads:
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
   - /api/funding-sources
@@ -247,6 +248,14 @@ sections:
   - Toggles
 reads: 
   - /api/companies/:id/recommended-setup
+
+## #/settings/<company>/delete
+sections: 
+  - Delete a company
+  - Deleting … didn't finish
+  - Deleting ……
+reads: 
+  - /api/company-deletes
 
 ## #/settings/<company>/devices
 sections: 

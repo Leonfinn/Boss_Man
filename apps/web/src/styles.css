@@ -87,6 +87,8 @@ p { margin: 0; }
 .btn:hover { border-color: var(--muted); }
 .btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; font-weight: 500; }
 .btn.primary:hover { background: var(--accent-dark); }
+/* A button that deletes for good (BOS-3869, Delete a company). */
+.btn.danger { border-color: var(--red-ink); background: var(--red-soft); color: var(--red-ink); font-weight: 500; }
 /* Every disabled button (Q4): 45% strength, no hover change, and (where the page gives a title) a tooltip saying why. */
 .btn:disabled, .chip:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn:disabled:hover { border-color: var(--line-strong); }
@@ -210,6 +212,27 @@ p { margin: 0; }
 /* BOS-2814: "Your agents can't start yet" and a task's "Not started" line: red, text beside a button, wrapping on a phone. */
 .banner.start-block { background: var(--red-soft); color: var(--red-ink); flex-wrap: wrap; justify-content: space-between; margin: 0 0 12px; }
 .banner.start-block .btn { flex: none; }
+/* BOS-5074: a task that is only waiting a moment (or starts by itself) is grey, never amber (Sooty's layout note). */
+.banner.start-wait { background: var(--grey-soft); color: var(--grey-ink); border: 1px solid var(--line-strong); flex-wrap: wrap; justify-content: space-between; margin: 0 0 12px; }
+.banner.start-wait .btn { flex: none; }
+/* The task page's banner lines up with the message box below, and its button sits beside the text on a computer. */
+.banner.start-ticket { margin: 12px 18px; flex-wrap: wrap; justify-content: space-between; }
+.banner.start-ticket > span:first-child { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.banner.start-ticket .btn { flex: none; }
+/* Board card: icon and text on one row, the fix button on its own row below (flush left; 44px on touch). */
+.ticket .state-line.start-hold { flex-direction: column; align-items: stretch; gap: 6px; }
+.ticket .state-line.start-hold .start-hold-main { display: flex; gap: 6px; align-items: flex-start; min-width: 0; }
+.ticket .state-line.start-hold .start-hold-main > span:last-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ticket .state-line.start-hold.act { color: var(--red-ink); }
+.ticket .state-line.start-hold .btn.small { flex: none; align-self: flex-start; max-width: 100%; white-space: normal; }
+.start-hold-resume { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; }
+.ticket .state-line.start-hold .start-hold-resume { align-self: flex-start; }
+/* BOS-5074 wizard tick: the link sits under the text, indented to match it, and is 44px tall on touch. */
+.setup-ticket-choose { align-self: flex-start; }
+@media (pointer: coarse), (max-width: 640px) {
+  .ticket .state-line.start-hold .btn.small { min-height: 44px; padding: 8px 14px; }
+  .setup-ticket-choose { min-height: 44px; display: inline-flex; align-items: center; }
+}
 .error { color: var(--red-ink); font-size: 14px; }
 .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
@@ -495,8 +518,8 @@ p { margin: 0; }
 .ticket .clamp1 { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ticket .waits-open { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 @media (hover: none) { .ticket .row .icon-btn.expand { width: 44px; height: 44px; } }
-.ticket .note { font-size: 12px; color: var(--muted); }
-.ticket .note a { color: var(--type-ink); }
+.ticket .note { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ticket .note a { color: var(--type-ink); overflow-wrap: anywhere; }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
 .fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }

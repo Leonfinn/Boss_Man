@@ -172,6 +172,8 @@ export async function applyFenceUnavailableAnswer(db: Db, companyId: string, ans
   if (answer !== FENCE_RUN_UNFENCED) return;
   await db.update(companies).set({ fenceMode: "off", fenceModeChosenAt: now, fenceOffFingerprint: await currentFingerprint(db, companyId) }).where(eq(companies.id, companyId));
   await record(db, { companyId, kind: "settings", summary: "Owner chose to run agents without the fence: this company's runner can't fence agents", detail: { fenceMode: "off", from: "fence-unavailable card" }, at: now });
+  // The episode is over for this platform: let its key go so a later host change asks again with a new card.
+  await closeFenceUnavailableCard(db, companyId, now, "The owner chose to run agents without the fence.");
   await closeFenceCard(db, companyId, now);
 }
 

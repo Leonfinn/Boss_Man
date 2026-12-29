@@ -118,6 +118,16 @@ describe("a server update wait keeps a hold record that says who started it (BOS
     expect(failed).toMatchObject({ endTitle: "The update was switched back", endOk: false });
   });
 
+  // BOS-5101's ending: the host refused a repeat of our id and the approved commit isn't live.
+  it("words a repeat the host had already handled plainly", async () => {
+    const replay = { id: ID, target: "server" as const, result: "rejected" as const, message: "", from_commit: A, to_commit: B, started: "", ended: "", backup: "" };
+    const svc = deployWaitService(db, { ...deps(), checksRunning: async () => 0, replay: async () => replay });
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" }); // quiet machine: sent at once
+    offset = MIN;
+    expect(await svc.step()).toBeNull();
+    expect((await rows())[0]).toMatchObject({ endTitle: "The update made no change", endOk: true });
+  });
+
   it("the runner drain's orphan sweep leaves a live server hold's row open, and the server's own sweep closes a lost one", async () => {
     const svc = deployWaitService(db, deps());
     await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
@@ -342,6 +352,8 @@ describe("a settings hold started by the runner-size reconciler says what drifte
   });
 
   it("gives check slots too", () => {
+    // BOS-5070: a runner with no limit in force reads "no limit", never "0 GB".
+    expect(driftWords({ slots: 2, memoryBytes: 10 * GB, budget: null, memoryLimitSupported: true, runners: [{ slug: "acme", slots: 2, memoryBytes: 0 }] })).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's memory no limit → 10 GB");
     expect(driftWords({ slots: 3, memoryBytes: 10 * GB, budget: null, runners: [{ slug: "acme", slots: 2, memoryBytes: 10 * GB }] })).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's check slots 2 → 3");
   });
 });

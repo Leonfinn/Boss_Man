@@ -102,6 +102,11 @@ RUN --mount=type=secret,id=extra_ca,required=false \
 # Docker copies a path's ownership into a fresh named volume only when the path exists in the image, so
 # without this a new volume mounts root-owned and the installer (uid 1000) can't create its folder in it.
 RUN mkdir -p /opt/bossman-claude && chown node:node /opt/bossman-claude
+# BOS-4417: root-owned managed policy locks for Claude Code and Codex so an agent (running as node)
+# cannot relax permission checks, enable hooks or start login shells mid-run or across runs.
+RUN mkdir -p /etc/claude-code /etc/codex && chmod 0755 /etc/claude-code /etc/codex
+COPY --chown=root:root --chmod=0644 apps/runner/managed-policy/claude-managed-settings.json /etc/claude-code/managed-settings.json
+COPY --chown=root:root --chmod=0644 apps/runner/managed-policy/codex-requirements.toml /etc/codex/requirements.toml
 # The container is the sandbox (agents already run shell commands in it); Chromium's own sandbox
 # needs privileges the runner doesn't have. Both are ignored when the add-on isn't installed.
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \
@@ -138,14 +143,16 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     if [ "$WITH_HARNESS" = 1 ]; then \
       install -d -o root -g root -m 0755 "$h/node-private"; \
       install -o root -g root -m 0111 /usr/local/bin/node "$h/node-private/node"; \
+      install -d -o root -g root -m 0755 "$h/sh-private"; \
+      install -o root -g root -m 0111 "$(readlink -f /bin/sh)" "$h/sh-private/sh"; \
       npm install -g --prefix "$h/opencode" --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}"; \
       oc="$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe"; \
       test -f "$oc" && ! test -L "$oc" || { echo "BOS-4449: OpenCode's program is not at $oc" >&2; exit 1; }; \
       chown -R root:root "$h/opencode"; chmod -R go-w "$h/opencode"; chmod 0111 "$oc"; \
       ln -s "$oc" /usr/local/bin/opencode; \
       opencode --version; \
-      test "$(stat -c '%a %U' "$oc" "$h/node-private/node" | sort -u)" = "111 root" || { echo "BOS-4449: a hardened program is not 0111 root" >&2; exit 1; }; \
-    else ! command -v claude && ! command -v opencode && ! test -e "$h/node-private"; fi
+      test "$(stat -c '%a %U' "$oc" "$h/node-private/node" "$h/sh-private/sh" | sort -u)" = "111 root" || { echo "BOS-4449: a hardened program is not 0111 root" >&2; exit 1; }; \
+    else ! command -v claude && ! command -v opencode && ! test -e "$h/sh-private" && ! test -e "$h/node-private"; fi
 # The runner reads this to start the programs the hardened way and to run the start-up check (program-launch.ts).
 ENV BOSSMAN_HARDENED_PROGRAMS=${WITH_HARNESS}
 # The runner's own install, root-owned, under the same root-owned folder (BOS-4449): codex-acp, Codex's programs, the fence
@@ -178,6 +185,21 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     test "$(find . -xdev ! -user root | head -1)" = "" || { echo "BOS-4449: the runner's install has files not owned by root" >&2; exit 1; }
 COPY packages/shared/src packages/shared/src
 COPY apps/runner/src apps/runner/src
+# BOS-5032: OpenCode's command wrapper runs on the execute-only shell above so Linux keeps /proc/<pid>/environ
+# refused while strip-env-shell.sh unsets model login names before exec'ing the real shell. Rewritten in place at
+# STRIP_ENV_SHELL's own path in the image so every caller uses it without touching runtime source files.
+RUN set -eu; \
+    h=/usr/local/lib/bossman; \
+    src=apps/runner/src/fence/strip-env-shell.sh; \
+    if [ "$WITH_HARNESS" = 1 ]; then \
+      test "$(head -n 1 "$src")" = '#!/bin/sh' || { echo "BOS-5032: unexpected shebang in $src" >&2; exit 1; }; \
+      { printf '#!%s\n' "$h/sh-private/sh"; tail -n +2 "$src"; } > "$src.tmp"; \
+      mv "$src.tmp" "$src"; \
+      chown root:root "$src"; chmod 0755 "$src"; \
+      test "$(head -n 1 "$src")" = "#!$h/sh-private/sh"; \
+      test "$(stat -c '%a %U' "$src")" = "755 root"; \
+      test "$(BOSSMAN_REAL_SHELL=/bin/sh BOSSMAN_STRIP_NAMES=DUMMY_LOGIN DUMMY_LOGIN=x "./$src" -c 'printf %s "${DUMMY_LOGIN:-gone}"')" = gone; \
+    else test "$(head -n 1 "$src")" = '#!/bin/sh'; fi
 # The Claude pack (DR-050): the pinned package.json and its lockfile, the only input to the
 # first-start installer (src/claude-pack-main.ts). Root-owned and read-only to the runner user,
 # so no session can change what gets installed (npm ci checks each package's integrity hash).

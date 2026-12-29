@@ -10,6 +10,11 @@ describe("Claude commands see no login", () => {
     // The config file that held the header is already gone while the command runs.
     expect(r.dump.configFileDuringRun).toBe(false);
     expect(r.dump.params.mcpServers).toEqual([]);
+    // BOS-4627: ANTHROPIC_API_KEY never enters Claude's spawn environment, so neither the command nor its parents hold it.
+    expect(r.probe!.own.model).not.toContain("ANTHROPIC_API_KEY");
+    for (const c of r.probe!.chain) {
+      if (c.readable) expect(c.model ?? []).not.toContain("ANTHROPIC_API_KEY");
+    }
   });
 
   it("does the same for a tool server added later, with any secret name and two servers on one secret", async () => {

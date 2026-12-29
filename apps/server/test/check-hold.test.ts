@@ -35,7 +35,11 @@ async function setup(d: WorkspaceDiff = diff()) {
     (await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "T", number: ++n, assigneeAgentId: a!.id, systemState: state, ...patch } as never).returning())[0]!;
   const woken: Array<{ agentId: string; ticketId: string; note: string }> = [];
   const opened: string[] = [];
-  const hold = checkHoldService(db, { openReviews: async (id) => void opened.push(id), wake: async (agentId, w) => void woken.push({ agentId, ticketId: w.ticketId, note: w.note }) });
+  let wakeSeq = 0;
+  const hold = checkHoldService(db, {
+    openReviews: async (id) => void opened.push(id),
+    wake: async (agentId, w) => (woken.push({ agentId, ticketId: w.ticketId, note: w.note }), { id: `wake-${++wakeSeq}`, outcome: "ok" }),
+  });
   const svc = checkRequestService(db, { diff: async () => d });
   const job = (ticketId: string, state: string, extra: Partial<typeof checkJobs.$inferInsert> = {}) =>
     db.insert(checkJobs).values({ companyId: co!.id, projectId: p!.id, ticketId, kind: "pre_review", scope: "quick", commit: "headcommit1", tree: `tree-${Math.random()}`, state, ...extra }).returning().then((r) => r[0]!);
@@ -246,6 +250,44 @@ describe("when the check ends", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: "approved", round: 1 });
   });
+
+  // BOS-4902: a quick check that only timed out waiting for a check slot never ran. The dispatcher queues it again by
+  // itself; once its tries are used up the ticket stays in review, the author is not sent back, and the CEO is told.
+  for (const [name, tail] of [
+    ["gave up waiting for a lock", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock"],
+    ["the queue made no progress", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock: the queue made no progress for 120 min (place 1 of 1; the check holding the slot has not changed)"],
+  ] as const) {
+    it(`a quick check that ${name} and never ran keeps the ticket in review and tells the CEO, not the author (BOS-4902)`, async () => {
+      const s = await setup();
+      const [ceo] = await s.db.insert(agents).values({ companyId: s.co, name: "CEO", role: "ceo", agentKind: "claude" } as never).returning();
+      const t = await s.ticket("review", { checkHoldAt: new Date() });
+      const j = await s.job(t.id, "failed", { exitCode: 75, reason: "The check failed with exit code 75.", logTail: tail });
+      expect(await s.hold.settle(t.id)).toBe("waiting");
+      const [row] = await s.db.select().from(tickets).where(eq(tickets.id, t.id));
+      expect(row).toMatchObject({ systemState: "review" });
+      expect(row!.checkHoldAt).not.toBeNull();
+      expect(s.opened).toEqual([]);
+      expect(s.woken).toHaveLength(1);
+      expect(s.woken[0]!.agentId).toBe(ceo!.id);
+      expect(s.woken[0]!.note).toContain("never ran");
+      expect(s.woken[0]!.note).toContain("waited for a check slot");
+      // A later sweep does not tell the CEO again or bounce the ticket.
+      expect(await s.hold.settle(t.id)).toBe("waiting");
+      expect(s.woken).toHaveLength(1);
+      expect(await s.hold.sweep()).toEqual({ released: 0, bounced: 0 });
+      expect((await s.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "quick_check_slot_timeout")))).length).toBe(1);
+      // A real step failure still sends the ticket back to its author as before.
+      const real = await s.ticket("review", { checkHoldAt: new Date() });
+      const rj = await s.job(real.id, "failed", { exitCode: 1, reason: "The check failed with exit code 1.", logTail: "FAIL typecheck\n error TS2322: Type 'string' is not assignable to type 'number'." });
+      await s.hold.onEnded(rj);
+      const [back] = await s.db.select().from(tickets).where(eq(tickets.id, real.id));
+      expect(back).toMatchObject({ systemState: "in_progress", checkHoldAt: null });
+      expect(s.woken.filter((w) => w.agentId === s.agent && w.ticketId === real.id)).toHaveLength(1);
+      expect(j.id).toBeTruthy();
+      // Leave no held ticket behind for the sweep tests below (setup clears check_jobs across companies).
+      await s.db.update(tickets).set({ systemState: "in_progress", checkHoldAt: null }).where(eq(tickets.id, t.id));
+    });
+  }
 
   it("the sweep settles a ticket whose check ended while no one was listening, and leaves unheld review tickets alone", async () => {
     const s = await setup();

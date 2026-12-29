@@ -22,7 +22,7 @@ if grep -qE 'oops|not a host|bad:port' <<<"$rules"; then fail "a bad entry reach
 
 # A connection opened before the guard loaded must not be kept: no ct-state accept, and every accept comes before the rejects.
 if grep -q 'ct state' <<<"$rules"; then fail "no ct state rule is allowed"; fi
-first_reject="$(grep -n 'reject with' <<<"$rules" | head -1 | cut -d: -f1)"
+first_reject="$(grep -n -m 1 'reject with' <<<"$rules" | cut -d: -f1)"
 last_accept="$(grep -n ' accept$' <<<"$rules" | tail -1 | cut -d: -f1)"
 ((last_accept < first_reject)) || fail "an accept comes after the first reject"
 grep -q 'fc00::/7' <<<"$rules" || fail "IPv6 private range missing"
@@ -145,7 +145,7 @@ for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc
   grep -qF "$r" <<<"$ts" || fail "tool-server mode must still reject $r"
 done
 grep -qF 'ip daddr 192.168.1.1 udp dport 53 accept' <<<"$ts" || fail "the resolver must stay reachable on port 53 in tool-server mode"
-first_reject="$(grep -n 'reject with' <<<"$ts" | head -1 | cut -d: -f1)"
+first_reject="$(grep -n -m 1 'reject with' <<<"$ts" | cut -d: -f1)"
 last_accept="$(grep -n ' accept$' <<<"$ts" | tail -1 | cut -d: -f1)"
 ((last_accept < first_reject)) || fail "tool-server mode: an accept comes after the first reject"
 # Only the one ct line differs from the runner's table (the same ranges, one source), so the two can't drift.

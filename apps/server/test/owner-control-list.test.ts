@@ -93,6 +93,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
   "components/DashboardPanels.tsx": "Any screen",
+  // BOS-5074: the one button for a start hold (fix link, or Resume for a paused company), shown on any screen.
+  "components/StartHoldAction.tsx": "Any screen",
   // Opened from a picture in any Markdown text.
   "components/Lightbox.tsx": "Any screen",
   "components/LoadError.tsx": "Any screen",
@@ -188,6 +190,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/ServerCompany.tsx": "Server and runner",
   "pages/settings/Tools.tsx": "Tools and deploys",
   "pages/settings/Transfer.tsx": "Import and export",
+  "pages/settings/DeleteCompany.tsx": "Delete a company",
   "pages/settings/Account.tsx": "Account",
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
@@ -238,6 +241,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>EmailSetting": "Server and runner",
   "pages/Settings.tsx>ImportCompany": "Import and export",
   "pages/Settings.tsx>ExportCompany": "Import and export",
+  "pages/Settings.tsx>DeleteCompany": "Delete a company",
   "pages/Settings.tsx>Account": "Account",
   "pages/Settings.tsx>NotificationSettings": "Notifications",
   "pages/Settings.tsx>ToolServers": "Tools and deploys",

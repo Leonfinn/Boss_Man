@@ -7,15 +7,16 @@ import { raisedAgo } from "../age";
 import type { MergeHealthView, SlowSummary, StuckSummary } from "./MergesStuckBanner";
 import { heldSummary, heldText, inLineOf, pausedSlotsText, pausedSummary, pausedText, slowText, waitedText } from "./MergesStuckBanner";
 // R43 (BOS-1716): each count in these panels is written with its one label from the shared list.
-import { effectiveRecommendation, figureText, whyUnderRecommended } from "@boss-man/shared";
+import { effectiveRecommendation, figureText, resumeFailWords, whyUnderRecommended } from "@boss-man/shared";
 import { inForceAfterUpdate, inForceHeadline, inForceReason, quietWaitEnds, type LimitInForce, type QuietWaitView } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
+import { plainText } from "./MessageText";
 
 export const NEEDS_YOU_MAX = 3;
 
 /** BOS-4479: the one-line title a Dashboard Needs you row shows: the question's first line and first sentence. */
 export function shortTitle(question: string): string {
-  const line = (question.split(/\r?\n/).find((l) => l.trim()) ?? "").replace(/\s+/g, " ").trim();
+  const line = (plainText(question).split(/\r?\n/).find((l) => l.trim()) ?? "").replace(/\s+/g, " ").trim();
   return line.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? line;
 }
 
@@ -68,8 +69,8 @@ function updateWaitText(up: NonNullable<HealthData["update"]>, now: number): str
 }
 
 /** The four lines, always in this order: Runner, Merges, Usage limits, Update. */
-export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean; /** BOS-4794: a must-have is missing for some agents while another can start. */ startBlocked?: boolean }): HealthLine[] {
-  const { health, merges, stuck, slow, running, companyId, cantStart, startBlocked } = input;
+export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean; /** BOS-4794: a must-have is missing for some agents while another can start. */ startBlocked?: boolean; /** BOS-5074: section I's words and link for whatever stops every agent. */ cantStartUsage?: { state: string; text: string; pill: string; href: string; linkText: string }; /** BOS-5074: any hold at all stops something, so never say every agent can start. */ anyHolds?: boolean }): HealthLine[] {
+  const { health, merges, stuck, slow, running, companyId, cantStart, startBlocked, cantStartUsage, anyHolds } = input;
   const now = input.now ?? Date.now();
   const system = `#/settings/${companyId}/updates`;
   const runnerHref = `#/settings/${companyId}/runner`;
@@ -108,8 +109,10 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
     // A share's hold (DR-099) can end sooner than the reset, or not at it, so it gets no time.
     const text = u.share === u.agents ? "Waiting for this company's share of a subscription." : `${who}${reset}.${u.share ? " Some wait for this company's share of a subscription." : ""}`;
     usage = { key: "usage", tone: "warn", symbol: "‖", state: figureText("usage.held", u.agents), pill: u.firstResetAt && !u.share ? `${u.agents} held till ${clock(u.firstResetAt)}` : `${u.agents} held`, text, href: "#/agents", linkText: "Agents" };
-  } else if (cantStart) usage = { key: "usage", tone: "warn", symbol: "‖", state: "No usage limit holds, but no agent can start yet", pill: "Can't start yet", text: "Agents can't start until setup is finished.", href: "#/setup", linkText: "Finish setting up" };
-  else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: startBlocked ? "No usage limit holds." : "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
+  } else if (cantStart) {
+    const fix = cantStartUsage ?? { state: "No agent can start yet", text: "The red message at the top of this page says what is missing.", pill: "Can't start yet", href: "#/setup", linkText: "setup" };
+    usage = { key: "usage", tone: "warn", symbol: "‖", ...fix };
+  } else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: startBlocked || anyHolds ? "No usage limit holds." : "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
 
   let update: HealthLine;
   const up = health?.update;
@@ -129,7 +132,7 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
 /** BOS-2538: what each line is called while the first read is still on its way. */
 const RIGHT_NOW_NAME: Record<HealthLine["key"], string> = { runner: "Runner", merges: "Merges", usage: "Usage limits", update: "Updates" };
 
-export function RightNow({ lines, paused, companyId, loading, onResume }: { lines: HealthLine[] | null; paused: boolean; companyId: string; loading?: boolean; /** Resumes this company; the notice shows a Resume button when given. */ onResume?: () => Promise<void> }) {
+export function RightNow({ lines, paused, companyId, companyName, loading, onResume }: { lines: HealthLine[] | null; paused: boolean; companyId: string; companyName?: string; loading?: boolean; /** Resumes this company; the notice shows a Resume button when given. */ onResume?: () => Promise<void> }) {
   const [resuming, setResuming] = useState(false);
   const [resumeError, setResumeError] = useState<string | null>(null);
   return (
@@ -143,22 +146,24 @@ export function RightNow({ lines, paused, companyId, loading, onResume }: { line
           <span className="dash-sym" aria-hidden="true">‖</span>
           <span><strong>Company paused</strong> Nothing starts until you resume it. <a href={`#/settings/${companyId}/team`}>Settings</a></span>
           {onResume && (
-            <button
-              type="button"
-              className="btn"
-              disabled={resuming}
-              onClick={() => {
-                setResuming(true);
-                setResumeError(null);
-                onResume()
-                  .catch((e: unknown) => setResumeError(e instanceof Error ? e.message : "Could not resume."))
-                  .finally(() => setResuming(false));
-              }}
-            >
-              {resuming ? "Resuming…" : "Resume"}
-            </button>
+            <span className="start-hold-resume">
+              <button
+                type="button"
+                className="btn"
+                disabled={resuming}
+                onClick={() => {
+                  setResuming(true);
+                  setResumeError(null);
+                  onResume()
+                    .catch((e: unknown) => setResumeError(resumeFailWords(companyName, e && typeof e === "object" && "status" in e ? Number((e as { status?: unknown }).status) : 0, e && typeof e === "object" && "code" in e ? String((e as { code?: unknown }).code ?? "") : null)))
+                    .finally(() => setResuming(false));
+                }}
+              >
+                {resuming ? "Resuming…" : "Resume"}
+              </button>
+              {resumeError && <span className="error" role="alert">{resumeError}</span>}
+            </span>
           )}
-          {resumeError && <span role="alert" className="muted"> {resumeError}</span>}
         </p>
       )}
       <ul className="dash-lines">
@@ -272,7 +277,7 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
       {shown.length === 0 && open === 0 && cantStart ? (
         <p className="dash-calm">
           <span className="dash-sym" aria-hidden="true">‖</span>
-          <span>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</span>
+          <span>No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.</span>
         </p>
       ) : shown.length === 0 && open === 0 ? (
         <p className="dash-calm">
@@ -293,9 +298,9 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
             return (
               <li key={d.id} className="dash-needs-item">
                 <span className="tag amber">{k.tag}</span>
-                <a className="dash-needs-title" href={`#/decisions/${d.id}`} title={d.question}>{shortTitle(d.question)}</a>
+                <a className="dash-needs-title" href={`#/decisions/${d.id}`} title={plainText(d.question)}>{shortTitle(d.question)}</a>
                 <small className="muted">{small}</small>
-                <a className="btn primary dash-needs-btn" href={`#/decisions/${d.id}`} aria-label={`${k.button}: ${d.question}`}>{k.button}</a>
+                <a className="btn primary dash-needs-btn" href={`#/decisions/${d.id}`} aria-label={`${k.button}: ${plainText(d.question)}`}>{k.button}</a>
               </li>
             );
           })}
