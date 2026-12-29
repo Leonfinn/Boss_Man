@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ownerTerm } from "@boss-man/shared";
+import { contentEdgeProblems } from "./content-edge";
 import { launch, openApp, startVite } from "./real-page";
 
 const meaning = (id: string) => ownerTerm(id)!.meaning;
@@ -32,6 +33,8 @@ const reviewTicket = (id: string, n: number, stage: string | null, extra: Record
 });
 const col = (i: number, state: string, name: string, tickets: unknown[]) => ({ id: `col${i}`, name, systemState: state, wipLimit: null, tickets });
 const held = { hold: { id: "h", ticketId: "h1", system: false, label: "waits on BOS-9", reason: "keep it back", reviewer: "Rex", waits: [], ready: false } };
+// BOS-4621: the Board card and its tag tooltip carry the same deferred reason and the host's own words.
+const deferredHost = "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server";
 
 // One review ticket per stage, so every Review lane renders with its word and its meaning.
 const board = (extra: Record<string, unknown> = {}) => ({
@@ -44,6 +47,7 @@ const board = (extra: Record<string, unknown> = {}) => ({
       reviewTicket("m1", 2, "merging"),
       reviewTicket("h1", 3, "held", held),
       reviewTicket("c1", 4, "checking"),
+      reviewTicket("c2", 6, "checking", { checkHoldAt: now(), checkDeferred: { why: "push", fixes: [], hostWords: deferredHost } }),
       reviewTicket("y1", 5, "awaiting_review", { waitingOnOwner: true, assignedToOwner: true }),
     ]),
     col(1, "done", "Done", []),
@@ -53,6 +57,23 @@ const board = (extra: Record<string, unknown> = {}) => ({
 
 type Measured = {
   lanes: Array<{ name: string; hintText: string; meaningText: string; hintInside: boolean; hintOverflow: number; overlaps: boolean; cardOverlaps: boolean; clipped: boolean }>;
+};
+
+const measureDeferredNote = () => {
+  const notes = Array.from(document.querySelectorAll("[data-testid=board-being-checked-note]")) as HTMLElement[];
+  const note = notes.find((n) => (n.textContent ?? "").includes("Failed to connect")) ?? null;
+  if (!note) return null;
+  const cardEl = note.closest(".ticket") as HTMLElement | null;
+  if (!cardEl) return null;
+  const card = cardEl.getBoundingClientRect();
+  const box = note.getBoundingClientRect();
+  const tag = Array.from(cardEl.querySelectorAll(".tag")).find((t) => (t.textContent ?? "").includes("Held · GitHub CI")) as HTMLElement | undefined;
+  return {
+    text: note.textContent ?? "",
+    inside: box.left >= card.left - 0.5 && box.right <= card.right + 0.5 && box.bottom <= card.bottom + 0.5,
+    overflow: note.scrollWidth - note.clientWidth,
+    tagTitle: tag?.title ?? "",
+  };
 };
 
 // The hint carrying a lane's stage word meaning: the one that holds that meaning's text (the lane also has other
@@ -121,6 +142,14 @@ describe.skipIf(skip)("Review lanes explain their stage words, in a real browser
           expect(l!.cardOverlaps).toBe(false);
           expect(l!.clipped).toBe(false);
         }
+        // BOS-4621: the Board card note and its tag tooltip carry the host's realistic long reason, inside the card.
+        const note = (await page.evaluate(measureDeferredNote)) as ReturnType<typeof measureDeferredNote>;
+        expect(note).toBeTruthy();
+        expect(note!.text).toContain(`Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached (${deferredHost}). Boss Man tries it again by itself.`);
+        expect(note!.tagTitle).toContain(`GitHub refused Boss Man's push or could not be reached (${deferredHost})`);
+        expect(note!.inside).toBe(true);
+        expect(note!.overflow).toBeLessThanOrEqual(1);
+        expect(await page.evaluate(contentEdgeProblems, { boxSelector: '.ticket[data-ticket-id="c2"]' })).toEqual([]);
 
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) {

@@ -55,8 +55,10 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
       }
       if (["claude-plan", "anthropic-key", "openai-key", "chatgpt-plan", "google-plan"].includes(o.id)) expect(o.model, o.id).toBeNull();
     }
-    expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o)).map((o) => o.id)).toEqual(["chatgpt-plan"]);
-    expect(CONNECT_OPTIONS.find((o) => o.id === "chatgpt-plan")!.notAvailable).toMatch(/doesn't reach an agent/);
+    // BOS-4886 / BOS-4796: both the ChatGPT plan and the Ollama Cloud plan are switched on, so no row is unavailable.
+    expect(connectAvailable(CONNECT_OPTIONS.find((o) => o.id === "chatgpt-plan")!)).toBe(true);
+    expect(connectAvailable(CONNECT_OPTIONS.find((o) => o.id === "ollama-plan")!)).toBe(true);
+    expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o))).toEqual([]);
   });
 
   it("picks a fitting program and model outside the connect rows, keeping the current program only when it reads the account's login", () => {

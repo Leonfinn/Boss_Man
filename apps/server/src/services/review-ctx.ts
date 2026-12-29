@@ -6,7 +6,7 @@ import { and, eq, gte, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, plainSetupStep, readCriteria,riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, deployTargets, projects, runners, runs, settings, tickets, wakes } from "../db/schema.js";
-import { moveTicket } from "./ticket-moves.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused } from "./ticket-moves.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
@@ -42,7 +42,7 @@ import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mergeFacts, recordTicketMerge } from "./ticket-merges.js";
 import { landingTurns } from "./landing-turn.js";
-import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
+import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type MainClash,type NotifyHook } from "./review-common.js";
 
 export type ReviewDeps = {
     runners: ReturnType<typeof runnersService>;
@@ -198,17 +198,19 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
 
   /**
    * A read-only trial merge of the ticket's branch on the default branch (the runner's `workspace.clash`: tryMerge on origin's
-   * tip, with the gate's BOS-690 migration renumbering, writing nothing). The clashing files (a real clash with no list is []),
-   * or null when it merges cleanly or can't be told (no runner, an older runner, a timeout, an error). Null must always read as
-   * "carry on": branchClash (BOS-426) and the merge train's waiting trial (BOS-1515) both rely on that.
+   * tip, with the gate's BOS-690 migration renumbering, writing nothing). The clashing files (a real clash with no list is [])
+   * and, when a migration couldn't be renumbered, why (BOS-4982); or null when it merges cleanly or can't be told (no runner,
+   * an older runner, a timeout, an error). Null must always read as "carry on": branchClash (BOS-426) and the merge train's
+   * waiting trial (BOS-1515) both rely on that.
    */
-  async function clashOnMain(t: { id: string; companyId: string; projectId: string }, defaultBranch: string): Promise<string[] | null> {
+  async function clashOnMain(t: { id: string; companyId: string; projectId: string }, defaultBranch: string): Promise<MainClash | null> {
     try {
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "clash-check")) return null;
-      const r = await deps.runners.request<{ clashes?: boolean; files?: string[] }>(runner.id, (requestId) => ({ type: "workspace.clash", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
+      const r = await deps.runners.request<{ clashes?: boolean; files?: string[]; why?: string }>(runner.id, (requestId) => ({ type: "workspace.clash", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
       if (typeof r?.clashes !== "boolean") return null;
-      return r.clashes ? (Array.isArray(r.files) ? r.files : []) : null;
+      if (!r.clashes) return null;
+      return { files: Array.isArray(r.files) ? r.files : [], ...(typeof r.why === "string" && r.why ? { why: r.why } : {}) };
     } catch {
       return null;
     }
@@ -768,7 +770,12 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       const [ran] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, o.id), gte(runs.startedAt, e.at))).limit(1);
       if (ran) return;
       const now = new Date();
-      const moved = await moveTicket(db, o.id, "review", { from: ["in_progress"], internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same check failure is on other tickets and not from this branch, so it is held on that fault", now }).then((r) => r.changed, () => false);
+      let moved = false;
+      try {
+        moved = (await moveTicket(db, o.id, "review", { from: ["in_progress"], internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same check failure is on other tickets and not from this branch, so it is held on that fault", now })).changed;
+      } catch (err) {
+        if (isPlanApprovalError(err)) await notePlanMoveRefused(db, o, { source: "shared_failure", at: now });
+      }
       if (!moved) return;
       await ensureFaultHold(db, o.id, cardId, "The same check failure is on other tickets; this one is held on that fault and tried again when it closes.");
       await db.update(wakes).set({ status: "dropped", statusReason: "the failure is a shared fault (the ticket is held on it), not this author's to fix" }).where(and(eq(wakes.ticketId, o.id), eq(wakes.status, "queued"), gte(wakes.createdAt, e.at)));

@@ -175,9 +175,6 @@ export function ChatgptAccountView({ sourceId, runners, startLink = null, onChan
   return (
     // Company names, account names and emails can be long with nowhere to break.
     <div className="chatgpt-account" style={{ display: "flex", flexDirection: "column", gap: 12, overflowWrap: "anywhere" }}>
-      <span style={{ fontSize: 13 }}>
-        <strong>Agents can't use this plan yet.</strong> You can sign in now; nothing uses the plan until a later Boss Man update.
-      </span>
       {runners.length === 0 ? (
         <span className="muted" style={small}>There is no runner yet. Set one up in Settings → Server and runner, then sign in here.</span>
       ) : (

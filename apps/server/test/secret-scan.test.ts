@@ -113,6 +113,20 @@ describe("the nightly secrets pass (BOS-1932)", () => {
     expect(await ctx.ticketsNow()).toHaveLength(2);
   });
 
+  it("still closes a gone match by itself when the ticket was rated high (plan-first) before anyone started it", async () => {
+    ctx = await setup();
+    ctx.find([KEY]);
+    await ctx.secretScan.run();
+    const [t] = await ctx.ticketsNow();
+    expect(t!.systemState).toBe("ready");
+    await ctx.db.update(tickets).set({ risk: "high", planFirst: true, planApprovedAt: null }).where(eq(tickets.id, t!.id));
+    ctx.find([]);
+    await ctx.secretScan.run({ force: true });
+    const [after] = await ctx.ticketsNow();
+    expect(after).toMatchObject({ systemState: "done", outcome: "cancelled" });
+    expect((await ctx.messages(t!.id)).map((m) => m.text).join("\n")).toMatch(/no longer finds tailscale-key/);
+  });
+
   it("a gone match whose ticket someone is working on is only noted, not closed under them", async () => {
     ctx = await setup();
     ctx.find([KEY]);

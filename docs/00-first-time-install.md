@@ -278,7 +278,7 @@ You see "Create the owner account. There's only one, and it controls every compa
 1. Type a **Username**, a **Password** (at least 12 characters), and the **Setup code** from your terminal.
 2. Choose **Create owner account**. Once the owner account exists, the setup code stops working.
 
-You are logged in and the **setup wizard** opens. It has eight steps, each skippable. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
+You are logged in and the **setup wizard** opens. It has seven steps, or nine if your team works on code (**A git token** and **Checks before merging** are the two extra). Once you have created the company, you can skip any step. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 
 ## 7. Wizard step "Your company"
 
@@ -386,13 +386,15 @@ Check it worked: the agent appears on the **Agents** page. Each row has a **Paus
 
 ## 12. Make a first ticket
 
-Either use the wizard's last step, **A first task**, or do it from the project.
+Either use the wizard's **First task** step, or do it from the project.
 
 From the wizard:
-1. Type a **Title**, for example "Read the repo and propose a roadmap".
+1. Type a **Title**, for example "Read the repo and propose a roadmap". The task goes on the Board, in the project named at the top of the step.
 2. Add a **Description** if you like.
-3. Tick **Give it to <CEO name> now (it starts straight away)**.
-4. Choose **Add the task to <project>**. Choose **Finish** when you're done with the wizard.
+3. Tick **Give it to the CEO now**. If you renamed your CEO, the box shows that name. They start within a minute or so, if they are free. If something is stopping them, the words beside the box say so instead. If you leave the box unticked, the task waits on the Board until you give it to someone.
+4. Choose **Add this task**. The step then says the task was added. Choose **Next: Before you go**. That last step lists what is ready and what still stops agents starting. Choose **Leave setup for now** to close the wizard.
+
+If you don't want a first task yet, leave the form empty and choose **Skip for now**.
 
 From the board: open **Projects**, open your project, choose **Add task**, fill in **Title** and **Description**, pick an agent under **Assign to**, and choose **Add and start**. **Add to backlog** adds it without starting it.
 

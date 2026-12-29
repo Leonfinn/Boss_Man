@@ -270,11 +270,13 @@ export async function lineIsPaused(db: Db, projectId: string | null, now: Date):
 }
 
 /** An event kind: raised through `found`, closed by its own `clearWhen`. `ref.key` (or the builder) names the one card; `ref.words` is its evidence. */
-function eventRule(o: { actByMin: number; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
+function eventRule(o: { actByMin: number; closesWhen: string; settlesLater?: true; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
   return {
     dueAfterMin: 0,
     actByMin: o.actByMin,
     source: "adapter",
+    closesWhen: o.closesWhen,
+    settlesLater: o.settlesLater,
     met: async () => stray,
     fixer: async (db, row) => (o.fixer === "infra" ? ((await infraEngineer(db, row.companyId))?.id ?? null) : null),
     blocksOwner: async (_db, row, _now, ctx) => (o.owner ? o.owner(row, refOf(row), ctx) : false),
@@ -294,6 +296,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: SEAT_NO_CHECK_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "a merge check is queued or running for the ticket, or the ticket has moved on in the merge queue, merged or left Review",
     async met(db, row, { now }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
       if (!t) return "the ticket is gone";
@@ -349,6 +352,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: PASSED_NOT_LANDED_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "the ticket has merged, a new merge check is queued or running for it, or it has moved on in the merge queue or left Review",
     async met(db, row, { now }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
       if (!t) return "the ticket is gone";
@@ -402,6 +406,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 30,
     source: "table",
+    closesWhen: "that check has ended or been restarted",
     async met(db, row) {
       const [j] = await db.select({ state: checkJobs.state, startedAt: checkJobs.startedAt }).from(checkJobs).where(eq(checkJobs.id, row.subject));
       if (!j) return "the check is gone";
@@ -431,6 +436,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: NO_LANDING_MIN,
     actByMin: 60,
     source: "table",
+    closesWhen: "a ticket has merged or none waits in the merge queue (or, where the alert names a GitHub CI wait, once that wait has ended)",
     async met(db, row, { now }) {
       const [p] = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, noLandingProject(row)), eq(projects.companyId, row.companyId)));
       if (!p) return "the project is gone";
@@ -521,6 +527,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 30,
     source: "table",
+    closesWhen: "its merge check has ended, or the ticket has merged or left Review",
     async met(db, row, { now }) {
       const ref = refOf(row);
       const ticketId = str(ref.slotTicketId) ?? row.subject;
@@ -572,6 +579,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 30,
     source: "adapter",
+    closesWhen: "the check queue has stopped growing (or, where the alert names an update wait, once that wait is over)",
+    settlesLater: true, // the queue has to drain
     async met(db, row, { now }) {
       return queueGrowthOverReason(db, row.companyId, now);
     },
@@ -595,6 +604,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "quick-check-overdue": eventRule({
     actByMin: 30,
     fixer: "infra",
+    closesWhen: "no queued quick check has waited past the longest wait the check queue promises",
+    settlesLater: true, // the overdue checks have to get their turn
     key: (row) => `quick-check-overdue:${row.companyId}`,
     clearWhen: (row) => ({ kind: "quickChecksWithinCeiling", companyId: row.companyId }),
     fallback: "A quick check has waited past the longest wait the check line promises.",
@@ -605,6 +616,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "shared-check-failure": eventRule({
     actByMin: 60,
     fixer: "infra",
+    closesWhen: "no check has failed with that line for 30 minutes and no ticket is still held on this fault",
+    settlesLater: true, // 30 quiet minutes after the fix
     key: (row, ref) => str(ref.key) ?? `shared-check-failure:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "checkFailureQuiet", companyId: row.companyId, key: str(ref.key) ?? row.subject }),
     owner: async (row, ref, ctx) => (ref.signedOffHeld === true && ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
@@ -615,6 +628,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "main-red": eventRule({
     actByMin: 30,
     fixer: "infra",
+    closesWhen: "main passes its own check again",
+    settlesLater: true, // the fix has to merge and main's check run again
     key: (row) => `main-red:${row.subject}`,
     clearWhen: (row) => ({ kind: "mainGreen", projectId: row.subject }),
     fallback: "Main failed its own check.",
@@ -624,6 +639,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "merge-failures": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "no merge has failed for that reason for 30 minutes",
     key: (row) => `merge:${row.subject}`,
     clearWhen: (row) => ({ kind: "mergeFailuresCalm", companyId: row.companyId, reason: row.subject }),
     fallback: "Merges keep failing for the same reason.",
@@ -631,6 +647,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "merge-line-stalled": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "the merge queue is moving again",
     key: (row) => `merge-stall:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "mergeStallGone", projectId: str(ref.projectId) ?? row.subject, cause: str(ref.cause) ?? "" }),
     fallback: "The merge line has stalled.",
@@ -638,6 +655,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "landing-turn-late": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "the ticket no longer holds the turn to merge",
     key: (row) => `landing-turn:${row.subject}`,
     clearWhen: (row) => ({ kind: "landingTurnEnded", companyId: row.companyId, ticketId: row.subject }),
     fallback: "A landing turn is taking much longer than usual.",
@@ -645,6 +663,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "idle-check-slot": eventRule({
     actByMin: 30,
     fixer: "infra",
+    closesWhen: "the queued check has been taken",
     key: (row, ref) => `idle-slot:${str(ref.machine) ?? "machine"}:${row.subject}`,
     clearWhen: (row) => ({ kind: "checkJobTaken", jobId: row.subject }),
     fallback: "A check slot is free and not taking a queued check.",
@@ -652,6 +671,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "line-holder-sent-back": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "the ticket has merged",
     key: (row) => `line-holder:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "The ticket that holds the merge line was sent back.",
@@ -664,6 +684,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "restart-cap-held": eventRule({
     actByMin: 60,
     fixer: "infra",
+    closesWhen: "the ticket has merged",
+    settlesLater: true, // the merge Boss Man started has to finish
     key: (row) => `restart-cap:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "A merge waited over an hour to restart after a server update.",

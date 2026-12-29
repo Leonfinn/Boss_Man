@@ -1,8 +1,8 @@
 // Set-up wizard steps (BOS-2815): "Connect" is one equal list of every way to pay for an agent, each with its
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
-import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -45,6 +45,26 @@ export function savedConnection(
   }
   return null;
 }
+
+/** BOS-5087: the wizard runs the setup-token test itself and records the result, so the step ticks only on a pass. */
+export async function checkClaudeToken(companyId: string): Promise<TokenCheckView> {
+  const r = await api<{ ok: boolean; message?: string; status?: TokenCheckStatus; reason?: TokenCheckView["reason"]; detail?: string }>(`/api/companies/${companyId}/check-claude`, { method: "POST" });
+  if (r.status) return { status: r.status, message: r.message ?? "", ...(r.reason ? { reason: r.reason } : {}), ...(r.detail ? { detail: r.detail } : {}) };
+  // An older server sends only ok/message: a pass stands, and anything else is not tested yet, never a refused token.
+  if (r.ok) return { status: "passed", message: r.message ?? "Claude answered, so your token works." };
+  return { status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", ...(r.message ? { detail: r.message } : {}) };
+}
+
+/** The Claude test reason in the wizard, where the workspace step comes next and the step can be skipped. */
+export function claudeReasonText(result: TokenCheckView, runnerConnected = false): string {
+  if (result.reason === "runner_offline")
+    return runnerConnected
+      ? "Your agents' workspace is connected now, so you can test it."
+      : "The test runs in your agents' workspace, which isn't connected yet. That is the next step. Once it is connected, come back and test it again.";
+  return result.message;
+}
+
+type ChecklistCheck = { id: string; done?: boolean; test?: TokenCheckView; tests?: Record<string, TokenCheckView> };
 
 /**
  * An option the connect step has already done: its key is granted to the company, so it pays for agents and
@@ -205,19 +225,45 @@ function KeySteps({ o }: { o: ConnectOption }) {
 function CommandSteps({ o }: { o: ConnectOption }) {
   const c = o.command;
   if (!c) return null;
+  const claude = o.id === "claude-plan";
   return (
-    <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-      <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
-      <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
-      <li>
-        Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
-      </li>
-      <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
-      <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
-      <li className="muted">
-        Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
-      </li>
-    </ol>
+    <>
+      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+        {claude ? (
+          <>
+            <li>
+              Use any computer with a web browser. It doesn't have to be the one running Boss Man. Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.
+            </li>
+            <li>
+              Install Claude Code. Paste the line for your computer and press Enter. Mac or Linux: <code>{c.install.mac}</code>. Windows: <code>{c.install.windows}</code>. If it fails, see <a href={c.installUrl} target="_blank" rel="noreferrer">Claude Code's setup page</a>.
+            </li>
+            <li>Close that window, open a new terminal, type <code>{c.run}</code> and press Enter.</li>
+            <li>
+              Your browser opens. Sign in with the account that has your Claude plan, and approve access. If the browser shows you a code, paste it into the terminal window that is waiting, not into Boss Man. That code is not the setup token.
+            </li>
+            <li>The terminal then prints the setup token: a long line starting with <code>sk-ant-oat01-</code>. Copy the whole line and paste it below. It is shown once.</li>
+          </>
+        ) : (
+          <>
+            <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
+            <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
+            <li>
+              Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
+            </li>
+            <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
+            <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
+            <li className="muted">
+              Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
+            </li>
+          </>
+        )}
+      </ol>
+      {claude && (
+        <p className="muted" style={{ margin: "8px 0 0" }}>
+          These steps come from <a href={c.makeUrl} target="_blank" rel="noreferrer">Claude Code's authentication page</a>, checked {c.checked}. We haven't run the command ourselves yet, so what your terminal shows may look slightly different.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -228,13 +274,39 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
   const made = useRef<Made>({});
   const hasOther = !!company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   if (!s) return null;
+  const buttonLabel = hasOther ? `Set up ${o.name}` : `Pay for the CEO with ${o.name}`;
   return (
     <>
       <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-        <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
-        <li>{s.site}.</li>
+        {!s.noInstall && (
+          <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
+        )}
+        {s.noInstall ? (
+          <>
+            <li>
+              Press <strong>{buttonLabel}</strong> below to add your {o.name} to Boss Man{hasOther ? "" : " and have it pay for the CEO"}.
+            </li>
+            <li>
+              Open <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>, open your {o.name} account, {s.site}.
+            </li>
+          </>
+        ) : (
+          <li>{s.site}.</li>
+        )}
         <li className="muted">
-          Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}
+          {s.checked ? (
+            <>Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}</>
+          ) : (
+            <>
+              {s.note}
+              {s.needsFence && (
+                <>
+                  {" "}To stop agents reading your sign-in, Boss Man needs its built-in sandbox (the agent fence) turned on in{" "}
+                  <a href={`#/settings/${company.id}/permissions`}>Settings → Permissions</a>.
+                </>
+              )}
+            </>
+          )}
         </li>
       </ol>
       <button
@@ -255,7 +327,7 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
         {hasOther
           ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
-          : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}
+          : `This sets your ${o.name} to pay for the CEO. The CEO can start once you have signed in (step 2).`}
       </p>
       {act.view}
     </>
@@ -308,7 +380,8 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
       made.current = {};
       setValue("");
       onSaved(secretId, o.id);
-      return msg;
+      // BOS-5087: the Claude plan's test result shows in the step's own message above, one message in one place.
+      return o.secret.envName === "CLAUDE_CODE_OAUTH_TOKEN" ? undefined : msg;
     });
   };
   return (
@@ -413,34 +486,128 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
  * The connect step: every way to pay for an agent as equal rows, in one order, with no favourite (BOS-2815).
  * A row opens its own short steps; saving one sets what pays for the CEO, so step 7 is done.
  */
-export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void }) {
+export function ClaudeStep({ company, onChanged, onSaved, checklist }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void; checklist?: ChecklistCheck[] }) {
   const grants = usePoll((signal) => api<Grant[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-connect-grants-${company.id}`);
   const sources = usePoll((signal) => api<SourceRow[]>("/api/funding-sources", { signal }), 30_000, "setup-sources");
   // The stored keys, so the CEO's account is named only while the key it runs on is still there (BOS-3587).
   const secrets = usePoll((signal) => api<Array<{ id: string }>>("/api/secrets", { signal }), 30_000, `setup-secrets-${company.id}`);
   const [open, setOpen] = useState<string | null>(null);
+  const [localTest, setLocalTest] = useState<TokenCheckView | "testing" | null>(null);
+  // BOS-5087: show the saved banner at once, before the grants poll comes back.
+  const [localSaved, setLocalSaved] = useState<ConnectOption | null>(null);
+  // BOS-5087 review: don't carry one company's local test result or saved banner over to another.
+  useEffect(() => {
+    setLocalTest(null);
+    setLocalSaved(null);
+  }, [company.id]);
   // Only once both loads have answered: an error answer is not a list, and must not crash the step.
   if (grants.data === null) return <Loader label="Loading what your agents can connect to" size={16} />;
   if (!Array.isArray(grants.data)) return <LoadError what="what your agents can connect to" message="Boss Man sent something unexpected. Reload the page, or continue with a later step." onRetry={grants.reload} />;
   const sourceList = Array.isArray(sources.data) ? sources.data : [];
-  const saved = savedConnection(grants.data, sourceList);
-  // By variable, so a value is saved onto the secret already there.
+  const stored = savedConnection(grants.data, sourceList);
+  const saved = stored ?? (localSaved ? { option: localSaved, label: localSaved.name } : null);
+  // By secret (funding source) and by variable (the secret it is), so a value is saved onto one already there.
   const known: SourceBySecret = {};
   for (const g of grants.data) if (g.secretId) known[`env:${g.envName}`] = g.secretId;
+  for (const s of sourceList) if (s.secretId) known[s.secretId] = s.id;
   // The account the Agents page shows for the CEO (its funding source), named only while that source still exists and
   // still has its key. A plan signed in to in its own tool has no key, so it is named with no secretId (BOS-3587).
   const secretIds = new Set((Array.isArray(secrets.data) ? secrets.data : []).map((s) => s.id));
   const ceoSourceId = company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   const ceoAccountInUse = theCeoAccountInUse(ceoSourceId, sourceList, secretIds);
+  const credentialItem = checklist?.find((i) => i.id === "credential");
+  const runnerConnected = checklist?.find((i) => i.id === "runner")?.done === true;
+  const savedSecret = saved?.option?.secret;
+  const savedGrant = savedSecret ? grants.data.find((g) => g.envName === savedSecret.envName) : undefined;
+  const savedSourceId = savedGrant?.secretId ? known[savedGrant.secretId] : undefined;
+  const testing = localTest === "testing";
+  const shown = testing ? null : localTest ?? credentialItem?.test ?? null;
+  const runTest = async () => {
+    setLocalTest("testing");
+    try {
+      setLocalTest(await checkClaudeToken(company.id));
+    } catch (err) {
+      setLocalTest({ status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", detail: (err as Error).message });
+    }
+    onChanged();
+  };
+  const fundingLink = <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>;
+  const ceoLine = ceoAccountInUse ? (
+    ceoSourceId === savedSourceId ? (
+      <>Your CEO runs on {ceoAccountInUse}. To change this, go to {fundingLink}.</>
+    ) : (
+      <>Your CEO still runs on {ceoAccountInUse}. To change this, go to {fundingLink}.</>
+    )
+  ) : (
+    <>Your CEO isn't using it yet, so the CEO can't start. Choose it on the "What pays for the CEO" step.</>
+  );
+  const carryOn = credentialItem?.done === false ? " You can press Skip this step and come back to this later." : "";
+  const isClaudePlan = saved?.option?.id === "claude-plan";
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {saved && (
-        <p role="status">
-          <span className="tag green">Connected</span> Your agents can run on {saved.label}.{" "}
-          {ceoAccountInUse ? `The CEO is paid from ${ceoAccountInUse}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.
-        </p>
-      )}
-      <ConnectList options={CONNECT_OPTIONS} open={open} company={company} known={known} onPick={(id) => setOpen(open === id ? null : id)} onSaved={(a, b) => { onSaved(a, b); onChanged(); }} />
+      {saved &&
+        (isClaudePlan ? (
+          <>
+            {testing ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag grey">Testing</span> Your token is saved. Boss Man is now asking Claude to answer with it. This can take up to 2 minutes and uses a tiny part of your plan's allowance.
+              </p>
+            ) : shown?.status === "passed" ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag green">Connected</span> Claude answered, so your token works. {ceoLine}
+              </p>
+            ) : shown?.status === "refused" ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag red">Not working</span> Claude didn't accept this token. It may have expired, or part of it may be missing. Follow the steps under "Claude Pro or Max plan" below to make a new one, then paste the whole token and save it.
+              </p>
+            ) : shown ? (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <p role="status" style={{ margin: 0 }}>
+                  <span className="tag amber">Not tested yet</span> Your token is saved, but it hasn't been tested yet. {claudeReasonText(shown, runnerConnected)}
+                  {shown.reason === "other" && shown.detail ? <span style={{ display: "block" }}>Technical detail: {shown.detail}</span> : null}
+                  {carryOn}
+                </p>
+                <button type="button" className="btn" disabled={testing} onClick={() => void runTest()}>
+                  {runnerConnected && shown.reason === "runner_offline" ? "Test the token" : "Test again"}
+                </button>
+              </div>
+            ) : credentialItem?.done === true ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag green">Connected</span> Your agents can run on {saved.label}. {ceoLine}
+              </p>
+            ) : (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <p role="status" style={{ margin: 0 }}>
+                  <span className="tag amber">Not tested yet</span> Your token is saved, but it hasn't been tested yet.{carryOn}
+                </p>
+                <button type="button" className="btn" disabled={testing} onClick={() => void runTest()}>
+                  Test the token
+                </button>
+              </div>
+            )}
+          </>
+        ) : (
+          <p role="status">
+            <span className="tag green">Connected</span> Your agents can run on {saved.label}.{" "}
+            {ceoAccountInUse ? `The CEO is paid from ${ceoAccountInUse}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use {fundingLink}.
+          </p>
+        ))}
+      <ConnectList
+        options={CONNECT_OPTIONS}
+        open={open}
+        company={company}
+        known={known}
+        onPick={(id) => setOpen(open === id ? null : id)}
+        onSaved={(a, b) => {
+          setLocalSaved(CONNECT_OPTIONS.find((o) => o.id === b) ?? null);
+          onSaved(a, b);
+          onChanged();
+          grants.reload();
+          sources.reload();
+          secrets.reload();
+          if (b === "claude-plan") void runTest();
+        }}
+      />
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         <a href={guideUrl("connect-a-claude-account")} target="_blank" rel="noreferrer">Plan or API key: which is right for me?</a>
       </p>
@@ -478,8 +645,15 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
   const status = usePoll((signal) => api<RunnerState>(`/api/companies/${company.id}/runner`, { signal }), 5_000, `setup-runner-${company.id}`);
   const act = useAction();
   const s = status.data;
+  const connected = !!s?.registered && !!s.connected;
+  // BOS-4987 review: the runner can connect without a save, so tell the wizard (and the sidebar's setup count) once it does.
+  const toldConnected = useRef(false);
+  useEffect(() => {
+    if (!connected || toldConnected.current) return;
+    toldConnected.current = true;
+    onChanged();
+  }, [connected, onChanged]);
   if (!s) return <p className="muted">Checking the runner…</p>;
-  const connected = s.registered && s.connected;
   const problems = connected ? [] : runnerProblems(s.launcher);
   const start = () =>
     void act.run(async () => {
@@ -520,7 +694,7 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
       {/* BOS-1498: what the runner is given and why ("11 GB: 6 agents at once and 1 check, on a 16 GB machine."). */}
       {s.memoryLine && (
         <p className="muted" style={{ margin: 0, fontSize: 14 }} data-testid="setup-runner-memory">
-          Memory: {s.memoryLine}
+          {s.memoryLine}
         </p>
       )}
       {!connected &&

@@ -56,15 +56,21 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then scripts/check-awk.sh || true; fi
 changed="$(git diff --name-only "$base"...HEAD)" || { echo "FAIL  diff against $base"; return 1; }
 if [ -z "$changed" ]; then echo "PASS  nothing changed against $base"; return 0; fi
 
-# BOS-4943: on a real merge-queue commit (built by mergePhase("prepare") with HEAD^1 = merge-queue base and HEAD^2 = this
-# ticket's branch), pick affected apps/web browser tests from this ticket's own change against BOSSMAN_MERGE_BASE rather
-# than origin/main, so a non-web ticket stacked behind a web-changing ticket does not repeat the web ticket's browser tests.
-# Every other step stays on $base (origin/main). Only narrow when BOSSMAN_MERGE_CHECK is set without BOSSMAN_PRE_REVIEW_CHECK,
+# BOS-4943 / BOS-4949: on a real merge-queue commit (built by mergePhase("prepare") with HEAD^1 = merge-queue base and
+# HEAD^2 = this ticket's branch), pick affected apps/web browser tests and package related tests (related_list) from this
+# ticket's own change against BOSSMAN_MERGE_BASE rather than origin/main, so a ticket stacked behind a server, web or
+# shared ticket does not repeat the tickets-ahead related or web-browser suites. Guards, ratchets, clean-merge checks,
+# pkgs/typechecks, removed_pick, route_pick, non-browser whole_repo_tests, shell_tests, post-slot web_build and every
+# fallback stay on $base (origin/main). Only narrow when BOSSMAN_MERGE_CHECK is set without BOSSMAN_PRE_REVIEW_CHECK,
 # BASE was not explicitly set by the caller, BOSSMAN_MERGE_BASE is a valid 40- or 64-char hex SHA that resolves to HEAD^1,
 # HEAD has a second parent (HEAD^2), and git diff against it succeeds; anything else falls back to $base.
-browser_base="$base"
-browser_changed="$changed"
-browser_base_from_queue=0
+# When this ticket's own queue_changed touches root config (package.json, pnpm-lock.yaml, pnpm-workspace.yaml,
+# tsconfig*.json), related_changed falls back to $changed (origin/main) so dependency or compiler changes still run
+# related tests over stacked changes ahead (matching web-browser-tests.mjs falling back to ALL on root config).
+root_config_re='^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.json)$'
+queue_base="$base"
+queue_changed="$changed"
+queue_base_from_queue=0
 if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ -z "${BASE:-}" ] \
   && [[ "${BOSSMAN_MERGE_BASE:-}" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]]; then
   mb_commit="$(git rev-parse --verify -q "${BOSSMAN_MERGE_BASE}^{commit}" 2>/dev/null || true)"
@@ -72,10 +78,16 @@ if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] &
   mb_p2="$(git rev-parse --verify -q 'HEAD^2^{commit}' 2>/dev/null || true)"
   if [ -n "$mb_commit" ] && [ "$mb_p1" = "$mb_commit" ] && [ -n "$mb_p2" ] \
     && mb_changed="$(git diff --name-only "$mb_commit"...HEAD 2>/dev/null)"; then
-    browser_base="$mb_commit"
-    browser_changed="$mb_changed"
-    browser_base_from_queue=1
+    queue_base="$mb_commit"
+    queue_changed="$mb_changed"
+    queue_base_from_queue=1
   fi
+fi
+related_changed="$changed"
+related_base_from_queue=0
+if [ "$queue_base_from_queue" -eq 1 ] && ! grep -Eq "$root_config_re" <<<"$queue_changed"; then
+  related_changed="$queue_changed"
+  related_base_from_queue=1
 fi
 
 failed=0 skipped=0 partial=0
@@ -308,7 +320,7 @@ web_browser_pick() { # sets web_browser_narrow (1 when only web_browser_keep may
   # for the log (web_browser_info) instead of throwing them away.
   errf="$(mktemp 2>/dev/null)" || errf=/dev/null
   # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-  out="$(WEB_BROWSER_TESTS_EXPLAIN=1 WEB_SHARED_NAMES="${browser_shared_names:-}" node scripts/web-browser-tests.mjs $browser_changed 2>"$errf")" || { rm -f "$errf"; return 0; }
+  out="$(WEB_BROWSER_TESTS_EXPLAIN=1 WEB_SHARED_NAMES="${queue_shared_names:-}" node scripts/web-browser-tests.mjs $queue_changed 2>"$errf")" || { rm -f "$errf"; return 0; }
   [ "$errf" = /dev/null ] || { web_browser_why="$(cat "$errf" 2>/dev/null || true)"; rm -f "$errf"; }
   [ "$out" != ALL ] || return 0
   web_browser_narrow=1 web_browser_keep="$out"
@@ -316,7 +328,7 @@ web_browser_pick() { # sets web_browser_narrow (1 when only web_browser_keep may
 web_browser_info() { # web_browser_info <files>: say how many of apps/web's browser tests the narrowing left out of this run, and why each ran
   local total ran first base_note=""
   web_browser_pick
-  [ "$browser_base_from_queue" -eq 0 ] || base_note=" against merge-queue base ${browser_base:0:12}"
+  [ "$queue_base_from_queue" -eq 0 ] || base_note=" against merge-queue base ${queue_base:0:12}"
   if [ "$web_browser_narrow" -ne 1 ]; then
     # nothing narrowed: say why, when the script said (CHECK_QUICK_BROWSER_ALL=1 says nothing: the owner asked for them all)
     if [ -n "$web_browser_why" ]; then
@@ -405,7 +417,7 @@ pkgs=()
 for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
   has "^$d/" && pkgs+=("$d")
 done
-if has '^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.json)$' || has '^packages/shared/'; then
+if has "$root_config_re" || has '^packages/shared/'; then
   pkgs=(apps/launcher apps/runner apps/server apps/web packages/shared)
 fi
 
@@ -547,7 +559,31 @@ fi
   if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|^scripts/check-test-clock' && [ -z "${BOSSMAN_FULL_CHECK_NEXT:-}" ] && [ -f scripts/check-test-clock.mjs ]; then
     step "guard: test clock (no new literal date still to come in a test)" test_clock_changed
   fi
-if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
+# BOS-4867: a change to a file outside apps/ and packages/ (e.g. .github/workflows/ci.yml) can break a script test that
+# reads it, but the script tests ran only when a scripts/*.mjs changed, so GitHub main failed on ci-no-bail.test.mjs first.
+# When no script changed, run only the scripts/*.test.mjs files that name a changed file outside apps/ and packages/ by its
+# repo path on a code line (the rule whole-repo package tests and shell tests follow). A ci.yml change picks
+# ci-no-bail.test.mjs (well under a second); all 26 script test files took 38 s on the company runner, so the rest stay out.
+script_tests_for_changes() { # prints the scripts/*.test.mjs files to run, one per line (repo paths)
+  local t code outside
+  outside="$(grep -vE '^(apps|packages)/' <<<"$changed" || true)"
+  [ -n "$outside" ] || return 0
+  for t in scripts/*.test.mjs; do
+    [ -f "$t" ] || continue
+    # Code lines only: a line whose first non-space characters start a JS comment (//, /* or * in a block comment) does not
+    # count; a trailing comment after code still does, which can only pick a test too many.
+    code="$(grep -vE '^[[:space:]]*(//|/\*|\*)' "$t" 2>/dev/null || true)"
+    if [ -n "$code" ] && grep -qF -f <(printf '%s\n' "$outside") <<<"$code" 2>/dev/null; then echo "$t"; fi
+  done
+}
+if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs
+else
+  script_tests="$(script_tests_for_changes)"
+  if [ -n "$script_tests" ]; then
+    # shellcheck disable=SC2086  # one argument per file; script test paths have no spaces
+    step "script tests ($(grep -c . <<<"$script_tests"): $(tr '\n' ' ' <<<"$script_tests" | sed 's/ $//'))" node --test $script_tests
+  fi
+fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
   # A runner image built before they were added has neither tool: that is a SKIP naming the fix, not a failure.
   if has '^docker-compose[^/]*\.yml$|^deploy/.*\.ya?ml$|^\.github/workflows/|^scripts/check-compose\.sh$'; then
@@ -559,8 +595,11 @@ if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.
 fi
 
 # Related test files of a package: source or test files changed in it (vitest follows imports); an apps/site change runs its whole small suite.
+related_files_in() { # related_files_in <dir> <changed file list>
+  grep -E "^$1/.*\.(ts|tsx)$" <<<"$2" | grep -v '\.d\.ts$' | while IFS= read -r f; do [ -f "$f" ] && echo "${f#"$1"/}"; done || true
+}
 related_files() { # related_files <dir>
-  grep -E "^$1/.*\.(ts|tsx)$" <<<"$changed" | grep -v '\.d\.ts$' | while IFS= read -r f; do [ -f "$f" ] && echo "${f#"$1"/}"; done || true
+  related_files_in "$1" "$related_changed"
 }
 # BOS-2334: a change to shared code also runs the tests of the other packages that use what it changed. related_files above
 # passes a package only its own changed files, so BOS-2327's change to packages/shared/src/owner-controls.ts never reached
@@ -604,17 +643,17 @@ shared_names_for() { # shared_names_for <changed file list>: pipe-separated valu
     sed -nE 's/^export +\{([^}]*)\}.*/\1/p' $seen | tr ',' '\n' | sed -E 's/^[[:space:]]*(type[[:space:]]+)?//; s/.*[[:space:]]as[[:space:]]+//; s/[[:space:]]*$//'
   } 2>/dev/null | grep -E '^[A-Za-z_][A-Za-z0-9_]*$' | sort -u | tr '\n' '|' | sed 's/|$//' || true
 }
-shared_names="$(shared_names_for "$changed")"
-browser_shared_names="$shared_names"
-if [ "$browser_base_from_queue" -eq 1 ]; then
-  browser_shared_names="$(shared_names_for "$browser_changed")"
+related_shared_names="$(shared_names_for "$related_changed")"
+queue_shared_names="$related_shared_names"
+if [ "$queue_base_from_queue" -eq 1 ] && [ "$related_base_from_queue" -eq 0 ]; then
+  queue_shared_names="$(shared_names_for "$queue_changed")"
 fi
-shared_consumer_tests() { # shared_consumer_tests <package dir>: its test files that use what the shared change exports, relative to it
-  local d=$1 users mods tests="" all m b hits
-  [ -n "$shared_names" ] || return 0
+shared_consumer_tests_for() { # shared_consumer_tests_for <package dir> <pipe-separated shared names>: its test files that use what the shared change exports, relative to it
+  local d=$1 names=$2 users mods tests="" all m b hits
+  [ -n "$names" ] || return 0
   case "$d" in apps/launcher | apps/runner | apps/server | apps/web) ;; *) return 0 ;; esac
   users="$({ grep -rlE --include='*.ts' --include='*.tsx' --include='*.mts' "[\"']@boss-man/shared(/[^\"']*)?[\"']" "$d/src" "$d/test" 2>/dev/null || true; } \
-    | { xargs -r grep -lwE "($shared_names)" 2>/dev/null || true; })"
+    | { xargs -r grep -lwE "($names)" 2>/dev/null || true; })"
   [ -n "$users" ] || return 0
   tests="$(grep -E "$test_file_re" <<<"$users" || true)"
   mods="$(grep -vE "$test_file_re" <<<"$users" || true)"
@@ -631,6 +670,9 @@ shared_consumer_tests() { # shared_consumer_tests <package dir>: its test files 
     done
   fi
   { grep . <<<"$tests" || true; } | sed "s#^$d/##" | sort -u
+}
+shared_consumer_tests() { # shared_consumer_tests <package dir>
+  shared_consumer_tests_for "$1" "$related_shared_names"
 }
 # The related-test list of a package: its own changed files (vitest follows their imports) and the tests above. A test file
 # passed to vitest related runs itself, so this stays one run per package.
@@ -827,9 +869,26 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     compile_stop=1
     [ -z "${CHECK_QUICK_COMPILE_MARK:-}" ] || echo 1 >"$CHECK_QUICK_COMPILE_MARK"
   fi
+  all_shared_names="" all_shared_names_set=0
   for d in "${pkgs[@]}" apps/site; do
     files="$(related_list "$d")"
-    [ -n "$files" ] || continue
+    if [ -z "$files" ]; then
+      if [ "$related_base_from_queue" -eq 1 ] && [ "$compile_stop" -eq 0 ]; then
+        ahead_rel="$(related_files_in "$d" "$changed")"
+        if [ -z "$ahead_rel" ]; then
+          if [ "$all_shared_names_set" -eq 0 ]; then
+            all_shared_names="$(shared_names_for "$changed")"
+            all_shared_names_set=1
+          fi
+          ahead_rel="$(shared_consumer_tests_for "$d" "$all_shared_names")"
+        fi
+        if [ -n "$ahead_rel" ]; then
+          name="$(node -p "require('./$d/package.json').name")"
+          echo "INFO  tests related to $name changes: skipped against merge-queue base ${queue_base:0:12} (changed only by tickets ahead in the merge queue; BOS-4949)"
+        fi
+      fi
+      continue
+    fi
     name="$(node -p "require('./$d/package.json').name")"
     if broad "$files" "$d"; then
       # BOS-3145: a broad list still runs its nearest tests (the branch's own and the direct importers of what it changed),
@@ -943,8 +1002,10 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       # The browser tests of apps/web open the built app (apps/web/dist) and skip when it is missing: build it first, here in
       # the slot, so they really run. The build step after the slot wait is then left out (web_built_early). A browser test
       # picked only because it names a changed file outside the packages (BOS-2286) needs the build too.
+      # BOS-4949: only build here when $files actually contains a browser test (every apps/web/test/* file reading dist/
+      # matches whole_repo_browser), so a stacked non-web ticket running only non-browser whole-repo tests skips the early build.
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-      if [ "$d" = apps/web ] && { { ! pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; } || has_browser_file $files; }; then build_web_for_browser; fi
+      if [ "$d" = apps/web ] && has_browser_file $files; then build_web_for_browser; fi
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       test_step "whole-repo tests ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     done
@@ -1180,8 +1241,12 @@ if [ "$failed" -ne 0 ]; then echo "check-quick: FAILED"; return 1; fi
 if [ "$skipped" -eq 1 ]; then echo "check-quick: nothing failed, but typecheck and related tests did not run (no check slot); run it again (exit 75)"; return 75; fi
 echo "check-quick: all steps passed (the merge gate also runs the whole-repo tests of the packages you touched; high and critical tickets get the full check too)"
 [ -z "$squeeze_note" ] || echo "check-quick: $squeeze_note"
-# Recorded only when the files are still exactly the tree the run started on (nothing edited while it ran).
-[ -z "$tree" ] || [ "$(clean_tree)" != "$tree" ] || quick_log quick-pass "$([ "$partial" = 1 ] && echo partial || echo all)"
+# Recorded only when the files are still exactly the tree the run started on (nothing edited while it ran)
+# and related tests were not narrowed against a merge-queue base ahead of $base (BOS-4949), so a later hand run
+# comparing against $base cannot reuse a narrowed merge-queue pass.
+if [ -n "$tree" ] && [ "$(clean_tree)" = "$tree" ] && ! { [ "$related_base_from_queue" -eq 1 ] && [ "$queue_base" != "$base_commit" ]; }; then
+  quick_log quick-pass "$([ "$partial" = 1 ] && echo partial || echo all)"
+fi
 return 0
 }
 

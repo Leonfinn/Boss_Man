@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
@@ -603,7 +604,7 @@ describe("workspace clean-up (R54)", () => {
     const b = await ws.ensure({ projectId: ids.project, ticketId: ids.b, repoUrl: r.dir, baseRef: "main" });
     writeFileSync(path.join(a.path, "big.bin"), Buffer.alloc(256 * 1024, 1));
     // b's folder vanishes behind git's back, then something unrelated appears in tickets/.
-    rmSync(b.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await retryRemoveFolder(b.path);
     const stray = path.join(root, "tickets", "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
     mkdirSync(stray, { recursive: true });
     writeFileSync(path.join(stray, "leftover.txt"), "x");

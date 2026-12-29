@@ -66,6 +66,7 @@ function draw(openId: string | null): string {
 const states = [
   { name: "nothing-chosen", open: null as string | null },
   { name: "plan-open", open: "claude-plan" },
+  { name: "chatgpt-plan-open", open: "chatgpt-plan" },
   { name: "signin-plan-open", open: "google-plan" },
   { name: "ollama-plan-open", open: "ollama-plan" },
   { name: "key-open", open: "anthropic-key" },
@@ -77,6 +78,7 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
     const devices = [
       { width: 1550, height: 1000, touch: false, ratio: 1 },
       { width: 1667, height: 724, touch: true, ratio: 1 },
+      { width: 1440, height: 900, touch: false, ratio: 1 },
       { width: 390, height: 844, touch: true, ratio: 2 },
     ];
     for (const state of states) {
@@ -121,8 +123,8 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
           );
           // Every option is drawn, and the rows are one size: equal height and width, so none stands out.
           expect(m.count).toBe(m.expectCount);
-          // BOS-4794: the ChatGPT sign-in that doesn't reach an agent stays in the list, says so, and can't be picked.
-          expect(m.unavailable).toEqual(["setup-connect-row-chatgpt-plan"]);
+          // BOS-4886 / BOS-4796: both the ChatGPT plan and the Ollama Cloud plan are switched on, so no row is unavailable.
+          expect(m.unavailable).toEqual([]);
           expect(m.unavailableText.every((t) => t.startsWith("Not available yet"))).toBe(true);
           expect(m.heights.length, `rows differ in height at ${d.width} (${state.name})`).toBe(1);
           expect(m.widths.length, `rows differ in width at ${d.width} (${state.name})`).toBe(1);
