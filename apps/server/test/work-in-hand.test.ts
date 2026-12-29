@@ -543,6 +543,33 @@ describe("the kept places", () => {
     expect(await c.count()).toBe(4);
   });
 
+  it("two starts at the same moment do not both take the agent's last place", async () => {
+    const c = (ctx = await setup());
+    for (let i = 0; i < 3; i++) await c.parked("blocked");
+    const a = await c.ticket("ready");
+    const b = await c.ticket("ready");
+    const results = await Promise.all([c.start(a.id), c.start(b.id)]);
+    expect(results.filter((r) => r.held)).toHaveLength(1);
+    expect(await c.count(c.worker.id)).toBe(4);
+  });
+
+  it("two marked tickets started at the same moment do not both take the last kept place", async () => {
+    const c = (ctx = await setup());
+    await c.limits({ agent: 4, company: 40, kept: 1 });
+    await c.four();
+    for (let i = 0; i < 4; i++) await c.parked("blocked", { assigneeAgentId: c.other.id });
+    const marked = async (assigneeAgentId: string) => {
+      const t = await c.ticket("ready", { assigneeAgentId });
+      await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true });
+      return t;
+    };
+    const a = await marked(c.worker.id);
+    const b = await marked(c.other.id);
+    const results = await Promise.all([c.start(a.id), c.start(b.id)]);
+    expect(results.filter((r) => r.held)).toHaveLength(1);
+    expect(await c.count()).toBe(9);
+  });
+
   it("the ticket Boss Man opens because main is failing takes a kept place; its other urgent tickets do not", async () => {
     const c = (ctx = await setup());
     await c.four();

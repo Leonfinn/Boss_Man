@@ -13,6 +13,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { commandProblem, lintOwnerSteps, parseStep, sh, step } from "../src/services/steps.js";
 import { moveTicket } from "../src/services/ticket-moves.js";
+import { STARTED_ON_WAKE, systemMoveTicket } from "../src/services/ticket-transition.js";
 import { agents, companies, activity, decisions, notifications, ownerHolds, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -2684,23 +2685,31 @@ describe("a failed update is picked up by someone, and the panel says who (BOS-2
     expect((await releaseHold(c.db, { by: "Dougal", agentId: infra!.id, isCeo: false, outcome: "retry_safe", ownerText: "Disk freed." })).ok).toBe(true);
   });
 
-  it("the diagnosis ticket takes a kept place past the work-in-hand limit, and waits while none is free (BOS-4466)", async () => {
-    const c = (ctx = await setup());
-    const { ceo, project, infra } = await team(c, { infra: true });
-    await c.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 1, company: 2, kept: 1 } });
-    const ticket = async (assigneeAgentId: string, urgent = false) => (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Earlier work", assigneeAgentId, urgent })).json() as { id: string };
-    const start = (id: string) => moveTicket(c.db, id, "in_progress", { internal: true, overLimit: true });
-    const earlier = await ticket(infra!.id);
-    expect((await start(earlier.id)).held).toBeNull();
-    const owners = await ticket(ceo.id, true);
-    expect((await start(owners.id)).held).toBeNull();
-    await fail(c);
-    const t = (await diagnoses(c)).find((x) => x.title === "Find out why the runner update failed")!;
-    expect((await start(t.id)).held).toMatch(/and the one kept place is taken/);
-    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, owners.id));
-    expect((await start(t.id)).held).toBeNull();
-    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ keptMarkBy: "system", keptPlace: true });
-  });
+  // The engineer holds their 4 and the company is over its own limit; the start is the call a wake makes.
+  for (const taken of [false, true]) {
+    it(`the diagnosis ticket ${taken ? "waits while the kept place is taken, then starts" : "starts"} on the wake, past both work-in-hand limits (BOS-4466)`, async () => {
+      const c = (ctx = await setup());
+      const { ceo, project, infra } = await team(c, { infra: true });
+      await c.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 4, company: 3, kept: 1 } });
+      const ticket = async (assigneeAgentId: string, urgent = false) => (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Earlier work", assigneeAgentId, urgent })).json() as { id: string };
+      const onWake = async (id: string) => (await systemMoveTicket(c.db, { ticketId: id, from: ["backlog", "ready"], to: "in_progress", reason: STARTED_ON_WAKE, now: new Date() }))?.systemState;
+      for (let i = 0; i < 4; i++) {
+        const { id } = await ticket(infra!.id);
+        await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, id));
+        await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, id));
+      }
+      const owners = taken ? await ticket(ceo.id, true) : null;
+      if (owners) expect(await onWake(owners.id)).toBe("in_progress");
+      await fail(c);
+      const t = (await diagnoses(c)).find((x) => x.title === "Find out why the runner update failed")!;
+      if (owners) {
+        expect(await onWake(t.id)).toBe("ready");
+        await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, owners.id));
+      }
+      expect(await onWake(t.id)).toBe("in_progress");
+      expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ keptMarkBy: "system", keptPlace: true });
+    });
+  }
 
   it("with no infrastructure engineer the CEO gets the ticket", async () => {
     const c = (ctx = await setup());
