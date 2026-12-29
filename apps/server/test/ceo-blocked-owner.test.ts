@@ -457,6 +457,35 @@ describe("the one owner card when the CEO can't work (BOS-5088)", () => {
     expect(still[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
   });
 
+  it("repeated usage limits on the same account do not replace a refused Claude card raised first (BOS-5088)", async () => {
+    const source = await workingFunding();
+    const refused = "Claude Max: invalid api key: authentication failed";
+    const limit = "Claude Max: weekly limit reached";
+    const fail = async (text: string) => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    await fail(refused);
+    const [first] = await openCards("account_limit");
+    expect(first!.question).toBe(REFUSED_CLAUDE("The CEO"));
+    expect((first!.context as { cause?: { account?: { auth?: boolean } } }).cause?.account?.auth).toBe(true);
+    for (let i = 0; i < 5; i++) await fail(limit);
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
+    expect((open[0]!.context as { clearWhen?: unknown }).clearWhen).toEqual([{ kind: "accountRanOk", fundingSourceId: source.id }]);
+  });
+
+  it("a refused Claude card joining an open usage-limit card keeps its words through repeated usage limits (BOS-5088)", async () => {
+    const source = await workingFunding();
+    const refused = "Claude Max: invalid api key: authentication failed";
+    const limit = "Claude Max: weekly limit reached";
+    const fail = async (text: string) => ctx.loops.failure({ companyId: ctx.companyId, ticketId: null, agentId: ctx.ceo.id, runId: await failureRun(ctx.ceo.id, source.id), text, what: "An agent run" });
+    for (let i = 0; i < 3; i++) await fail(limit);
+    await fail(refused);
+    for (let i = 0; i < 5; i++) await fail(limit);
+    const open = await openCards("account_limit");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toBe(REFUSED_CLAUDE("The CEO"));
+  });
+
   it("a ChatGPT plan not signed in on the CEO's only agent opens the ChatGPT sign-in owner card", async () => {
     const [source] = await ctx.db.insert(fundingSources).values({ name: "ChatGPT Plus", kind: "subscription", provider: "openai" }).returning({ id: fundingSources.id });
     await ctx.db.update(agents).set({ fundingSourceId: source!.id, agentKind: "codex" }).where(eq(agents.id, ctx.ceo.id));

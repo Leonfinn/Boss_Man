@@ -655,6 +655,9 @@ export function alertLadder(
           ...(decisionsKind ? { decisionsKind } : {}),
           ...(groupKey ? { items: [{ question: input.question, at: now().toISOString(), ...(cause.agents?.length ? { agents: cause.agents.filter((x): x is string => !!x) } : {}) }] } : {}),
           ...input.context,
+          // BOS-5088: a newly raised folded card must keep its cause too, so a later raise (for example a
+          // usage limit joining a refused-login card) can see the auth flag and cannot replace its words.
+          ...(cause ? { cause } : {}),
           ladder,
           ...(clearWhen.length ? { clearWhen } : {}),
         },
