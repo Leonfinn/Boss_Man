@@ -95,6 +95,7 @@ OpenCode keeps a history of each agent's sessions on the runner. Boss Man keeps 
 
 - Sessions not used for 3 days are cleared.
 - Each agent's history may take up to 10 GB. Above that, the oldest sessions are cleared, and you get a warning, at most once a day, that names the agent and the size.
+- From 0.1.0-beta.8, the histories of all of a company's agents together may take up to 35 GB. Above that, the oldest sessions are cleared first, whichever agent they belong to, but never one that is in use or was used in the last 24 hours. If the total is still too big afterwards, you get a card, at most once a day, that names the largest histories. Nothing is stopped.
 - Before the first ever clear-out, Boss Man makes one backup and keeps it for 7 days. Later clear-outs make no copy, so those sessions can't be brought back.
 
 An agent's new runs sometimes wait while this happens, then start by themselves:

@@ -2,10 +2,11 @@
 // one tiny prompt with it, in a session of its own: nothing is reported to the server as a run,
 // permission requests are refused, and the session works in a temporary folder removed afterwards.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 import { SessionManager } from "./session-manager.js";
 
 export const CHECK_PROMPT = "This is a connection check. Reply with the single word OK and nothing else. Don't use any tools.";
@@ -53,7 +54,7 @@ export async function checkClaude(credentials: Record<string, string>, opts: { b
     manager.shutdown();
     for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
     try {
-      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      await retryRemoveFolder(home);
     } catch {
       // A leftover temp folder doesn't change the verdict.
     }

@@ -5,7 +5,7 @@
 // Each company has its own runner, so each has its own sign-in, tied to the account the owner signed in from.
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { CHATGPT_BLOCKED_WORDS, CHATGPT_ERRORS, CHATGPT_LOST, CHATGPT_REASON_WORDS, CHATGPT_SIGNIN_FEATURE, ChatgptReading, type ChatgptBlocked, type ChatgptRunner, type ChatgptSaved, type RunnerCommand } from "@boss-man/shared";
+import { CHATGPT_BLOCKED_WORDS, CHATGPT_ERRORS, CHATGPT_LOST, CHATGPT_REASON_WORDS, CHATGPT_SIGNIN_FEATURE, ChatgptReading, hasChatgptLogin as hasLogin, type ChatgptBlocked, type ChatgptRunner, type ChatgptSaved, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, fundingSources, runners as runnersTable } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -27,8 +27,6 @@ const SignedOut = z.object({ told: z.boolean().nullable(), reading: ChatgptReadi
 /** The runner's own sentences the page may show as they are; anything else becomes one of ours. */
 const SAYABLE = new Set<string>(Object.values(CHATGPT_ERRORS));
 const TRY_AGAIN = "The runner couldn't do that. Try again.";
-
-const hasLogin = (s: ChatgptSaved | null) => s?.state === "signed_in" || s?.state === "sign_in_again";
 
 /** What the owner reads about a saved state, or null when it says everything by itself. */
 export function chatgptWords(s: ChatgptSaved | null): string | null {
@@ -64,6 +62,8 @@ export function chatgptSigninService(
     clear: () => Promise<unknown>;
     /** Tells the owner about new and closed cards. */
     sync: () => Promise<unknown>;
+    /** BOS-4886: starts wakes that were waiting for a ChatGPT sign-in or token renewal once the runner reports signed_in. */
+    onSignedIn?: (companyId: string, healthy: boolean) => Promise<unknown>;
   },
 ) {
   const { runners } = deps;
@@ -90,7 +90,7 @@ export function chatgptSigninService(
         companyId,
         kind: "chatgpt_signin",
         from: "owner",
-        question: `Boss Man is no longer signed in with ChatGPT for ${r.account} (${r.company}). ${chatgptWords(r.saved) ?? ""} Sign in again: open Settings → Funding and press Continue with ChatGPT on the ${r.account} card. No work is waiting for this, because agents can't use this plan yet. This card closes by itself once you are signed in.`,
+        question: `Boss Man is no longer signed in with ChatGPT for ${r.account} (${r.company}). ${chatgptWords(r.saved) ?? ""} Sign in again: open Settings → Funding and press Continue with ChatGPT on the ${r.account} card. Work paid from this plan is paused until you sign in again (Boss Man won't switch to a paid key by itself). This card closes by itself once you are signed in.`,
         why: "only the owner can sign in to their own ChatGPT account",
         dedupeKey: `chatgpt-signin:${companyId}`,
         clearWhen: [{ kind: "chatgptSignedIn", companyId }],
@@ -98,6 +98,7 @@ export function chatgptSigninService(
       });
     } else await deps.clear();
     await deps.sync();
+    if (!lapsed && r?.saved?.state === "signed_in") await deps.onSignedIn?.(companyId, !r.saved.reason);
   }
 
   /** The account and the runner a request is about, or why it can't be done. */

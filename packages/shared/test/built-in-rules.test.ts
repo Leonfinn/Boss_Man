@@ -37,8 +37,10 @@ describe("built-in rules", () => {
     expect(text).toMatch(/sed -i/);
   });
 
-  it("tells the agent to run scripts by a literal path or $BOSSMAN_SCRATCH, not a variable it set", () => {
+  it("tells the agent to run scripts by a literal path or $BOSSMAN_SCRATCH, not a variable it set, and says when $BOSSMAN_SCRATCH isn't readable", () => {
     expect(text).toMatch(/literal path or `\$BOSSMAN_SCRATCH\/…`, never through a variable you set yourself/);
+    expect(text).toMatch(/`\$BOSSMAN_SCRATCH\/…` is only readable in a plain command on its own/);
+    expect(text).toMatch(/full path out instead/);
   });
 
   // BOS-4035: six HolidayHours delete cards (5 from reviewers) were a probe file removed in the same command as a
@@ -54,7 +56,8 @@ describe("built-in rules", () => {
   });
 
   it("stays short and generic: no company, host or path names", () => {
-    expect(text.length).toBeLessThan(1500);
+    // 1800 covers the 6 rules after BOS-5036's scratch clarification and BOS-4438's guard-refusal line.
+    expect(text.length).toBeLessThan(1800);
     expect(text).not.toMatch(/\/home\/|\/tmp\/|github\.com|192\.168/);
   });
 });

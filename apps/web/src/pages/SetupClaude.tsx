@@ -1,7 +1,7 @@
 // Set-up wizard steps (BOS-2815): "Connect" is one equal list of every way to pay for an agent, each with its
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
@@ -157,19 +157,45 @@ function KeySteps({ o }: { o: ConnectOption }) {
 function CommandSteps({ o }: { o: ConnectOption }) {
   const c = o.command;
   if (!c) return null;
+  const claude = o.id === "claude-plan";
   return (
-    <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-      <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
-      <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
-      <li>
-        Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
-      </li>
-      <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
-      <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
-      <li className="muted">
-        Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
-      </li>
-    </ol>
+    <>
+      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+        {claude ? (
+          <>
+            <li>
+              Use any computer with a web browser. It doesn't have to be the one running Boss Man. Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.
+            </li>
+            <li>
+              Install Claude Code. Paste the line for your computer and press Enter. Mac or Linux: <code>{c.install.mac}</code>. Windows: <code>{c.install.windows}</code>. If it fails, see <a href={c.installUrl} target="_blank" rel="noreferrer">Claude Code's setup page</a>.
+            </li>
+            <li>Close that window, open a new terminal, type <code>{c.run}</code> and press Enter.</li>
+            <li>
+              Your browser opens. Sign in with the account that has your Claude plan, and approve access. If the browser shows you a code, paste it into the terminal window that is waiting, not into Boss Man. That code is not the setup token.
+            </li>
+            <li>The terminal then prints the setup token: a long line starting with <code>sk-ant-oat01-</code>. Copy the whole line and paste it below. It is shown once.</li>
+          </>
+        ) : (
+          <>
+            <li>Install {o.name.includes("ChatGPT") ? "Codex" : "Claude Code"} on your own computer: <a href={c.installUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "Codex's setup page" : "Claude Code's setup page"}</a>.</li>
+            <li>Open a terminal: on a Mac, press Command and Space, type <code>Terminal</code> and press Enter; on Windows, press the Windows key, type <code>PowerShell</code> and press Enter.</li>
+            <li>
+              Paste the line for your computer and press Enter: <code>{c.install.mac}</code> (Mac) or <code>{c.install.windows}</code> (Windows).
+            </li>
+            <li>Close that window, open a new terminal, and type <code>{c.run}</code>.</li>
+            <li>Sign in in the browser that opens, then copy the token the terminal prints. It is shown once.</li>
+            <li className="muted">
+              Steps from <a href={c.makeUrl} target="_blank" rel="noreferrer">{o.name.includes("ChatGPT") ? "OpenAI's docs" : "Claude Code's authentication page"}</a>, checked {c.checked}. {c.note}
+            </li>
+          </>
+        )}
+      </ol>
+      {claude && (
+        <p className="muted" style={{ margin: "8px 0 0" }}>
+          These steps come from <a href={c.makeUrl} target="_blank" rel="noreferrer">Claude Code's authentication page</a>, checked {c.checked}. We haven't run the command ourselves yet, so what your terminal shows may look slightly different.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -180,13 +206,39 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
   const made = useRef<Made>({});
   const hasOther = !!company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   if (!s) return null;
+  const buttonLabel = hasOther ? `Set up ${o.name}` : `Pay for the CEO with ${o.name}`;
   return (
     <>
       <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-        <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
-        <li>{s.site}.</li>
+        {!s.noInstall && (
+          <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
+        )}
+        {s.noInstall ? (
+          <>
+            <li>
+              Press <strong>{buttonLabel}</strong> below to add your {o.name} to Boss Man{hasOther ? "" : " and have it pay for the CEO"}.
+            </li>
+            <li>
+              Open <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>, open your {o.name} account, {s.site}.
+            </li>
+          </>
+        ) : (
+          <li>{s.site}.</li>
+        )}
         <li className="muted">
-          Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}
+          {s.checked ? (
+            <>Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}</>
+          ) : (
+            <>
+              {s.note}
+              {s.needsFence && (
+                <>
+                  {" "}To stop agents reading your sign-in, Boss Man needs its built-in sandbox (the agent fence) turned on in{" "}
+                  <a href={`#/settings/${company.id}/permissions`}>Settings → Permissions</a>.
+                </>
+              )}
+            </>
+          )}
         </li>
       </ol>
       <button
@@ -207,7 +259,7 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
         {hasOther
           ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
-          : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}
+          : `This sets your ${o.name} to pay for the CEO. The CEO can start once you have signed in (step 2).`}
       </p>
       {act.view}
     </>
@@ -428,8 +480,15 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
   const status = usePoll((signal) => api<RunnerState>(`/api/companies/${company.id}/runner`, { signal }), 5_000, `setup-runner-${company.id}`);
   const act = useAction();
   const s = status.data;
+  const connected = !!s?.registered && !!s.connected;
+  // BOS-4987 review: the runner can connect without a save, so tell the wizard (and the sidebar's setup count) once it does.
+  const toldConnected = useRef(false);
+  useEffect(() => {
+    if (!connected || toldConnected.current) return;
+    toldConnected.current = true;
+    onChanged();
+  }, [connected, onChanged]);
   if (!s) return <p className="muted">Checking the runner…</p>;
-  const connected = s.registered && s.connected;
   const problems = connected ? [] : runnerProblems(s.launcher);
   const start = () =>
     void act.run(async () => {
@@ -470,7 +529,7 @@ export function RunnerStep({ company, onChanged }: { company: Company; onChanged
       {/* BOS-1498: what the runner is given and why ("11 GB: 6 agents at once and 1 check, on a 16 GB machine."). */}
       {s.memoryLine && (
         <p className="muted" style={{ margin: 0, fontSize: 14 }} data-testid="setup-runner-memory">
-          Memory: {s.memoryLine}
+          {s.memoryLine}
         </p>
       )}
       {!connected &&

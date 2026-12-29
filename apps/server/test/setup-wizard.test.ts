@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAccount, modelFitProblem, modelForProvider, type RunnerCommand } from "@boss-man/shared";
+import { CHATGPT_PLAN_AUTH_FEATURE, CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAccount, modelFitProblem, modelForProvider, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
@@ -172,6 +172,50 @@ describe("the setup wizard (R56)", () => {
     expect((await item("ticket")).done).toBe(true);
   });
 
+  it("BOS-4987: Boss Man's own \"Write the project brief\" ticket does not tick First task on a code company", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Code Co" })).json() as { company: { id: string } };
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "code" });
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+    await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Gitea", kind: "generic", value: "gitea-token" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
+    await c.briefUpkeep();
+    const rows = await c.db.select({ title: tickets.title }).from(tickets).where(eq(tickets.companyId, company.id));
+    expect(rows.map((r) => r.title)).toContain("Write the project brief");
+    const ticketItem = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "ticket")!;
+    // The brief ticket is Boss Man's, so First task stays unticked until the owner writes one.
+    expect((await ticketItem()).done).toBe(false);
+    await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Plan the launch" });
+    expect((await ticketItem()).done).toBe(true);
+  });
+
+  it("BOS-4987: the owner's project-brief button does not tick First task", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Brief Co" })).json() as { company: { id: string } };
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "documents" });
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Research" })).json() as { id: string };
+    const brief = await c.req("POST", `/api/projects/${project.id}/brief`);
+    expect(brief.statusCode).toBe(201);
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "ticket")!.done).toBe(false);
+  });
+
+  it("BOS-4987: a ticket an agent made does not tick First task on a no-code company", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Docs Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    await c.req("PATCH", `/api/companies/${company.id}`, { purpose: "documents" });
+    const project = (await c.req("POST", `/api/companies/${company.id}/projects`, { name: "Research" })).json() as { id: string };
+    const ticketItem = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "ticket")!;
+    // Boss Man's regular jobs do not tick it.
+    expect((await ticketItem()).done).toBe(false);
+    // A task the CEO wrote on its own ("Plan the research") is not the owner's first ticket either.
+    await c.db.insert(tickets).values({ companyId: company.id, projectId: project.id, title: "Plan the research", systemState: "backlog", createdByAgentId: ceo.id });
+    expect((await ticketItem()).done).toBe(false);
+    await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Summarise the market" });
+    expect((await ticketItem()).done).toBe(true);
+  });
+
   it("BOS-4794: every pickable connect row saves a CEO setup the server accepts and starts a run on it", async () => {
     const rows = CONNECT_OPTIONS.filter((o) => !o.notAvailable && o.id !== "other");
     for (const o of rows) {
@@ -190,15 +234,20 @@ describe("the setup wizard (R56)", () => {
         expect(modelFitProblem(row!.agentKind, o.provider, row!.model ?? ""), o.id).toBeNull();
         const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
         const sent: RunnerCommand[] = [];
-        c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
+        const features = o.provider === "google" ? ["antigravity"] : o.id === "chatgpt-plan" ? [CHATGPT_PLAN_AUTH_FEATURE] : undefined;
+        c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), features);
         if (o.provider === "google") {
           const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
           c.runners.ingest(runnerRow!, { seq: 1, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
         }
+        if (o.id === "chatgpt-plan") {
+          const now = new Date().toISOString();
+          await c.db.update(runnersTable).set({ chatgptFundingSourceId: source.id, chatgptSignin: { state: "signed_in", reason: null, email: "owner@example.com", consentAt: now, renewedAt: now, readAt: now } }).where(eq(runnersTable.id, reg.runnerId));
+        }
         await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
         await c.scheduler.tick();
         const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
-        expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+        expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id, ...(o.id === "chatgpt-plan" ? { planAuth: "chatgpt" } : {}) });
       } finally {
         await c.app.close();
         await c.close();

@@ -1,6 +1,6 @@
 // `docker compose run --rm setup` (BOS-974): makes the secrets a pull-only install needs, inside a volume, with nothing on the host.
 // Safe to run twice: a file that exists is never touched, because a new master key would make every stored secret unreadable.
-import { chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { socketModeProblem } from "./startup.js";
@@ -154,7 +154,25 @@ export function prepareLauncherKeyDir(dir: string, chown: Chown = chownSync): bo
  */
 export function prepareUpdaterKey(dir: string, chown: Chown = chownSync, rand: (n: number) => Buffer = randomBytes): boolean {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) return false;
-  return writeOnce(path.join(dir, "key"), `${rand(32).toString("base64url")}\n`, chown, 0o400, SERVER_UID);
+  // `up -d` on an empty machine (TrueNAS) makes every container before setup runs, so the new volume takes the owner of the updater
+  // image's folder (uid 1000) and setup, root with only CHOWN, can't write in it (BOS-5125): take the folder, write, give it back.
+  const before = statSync(dir);
+  const take = !canWriteIn(dir);
+  if (take) chown(dir, process.getuid!(), process.getgid!());
+  try {
+    return writeOnce(path.join(dir, "key"), `${rand(32).toString("base64url")}\n`, chown, 0o400, SERVER_UID);
+  } finally {
+    if (take) chown(dir, before.uid, before.gid);
+  }
+}
+
+function canWriteIn(dir: string): boolean {
+  try {
+    accessSync(dir, constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -3,7 +3,7 @@
 // Here: the median of recent GitHub waits (the merge line's ci_wait_ended rows), the estimated land time of the holder and
 // of each ticket in line behind it, and the one CEO alert when a turn has been held for more than twice that median.
 // The alert closes itself (DR-016, clearWhen landingTurnEnded) once the turn it names has ended.
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs } from "../db/schema.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
@@ -57,12 +57,14 @@ export async function usualMergeCheck(db: Db, companyId: string, now: Date): Pro
  * BOS-4499: the usual length of a really-full passed merge check: the median over jobs with ranFull true only; null
  * with too few. Every merge job is recorded with scope "full", so quick-only passes would otherwise drag the median down
  * to the quick-check time and a slow full check would look late.
+ * BOS-4671: with `on`, only the checks that ran on that machine (workerId null is the company runner).
  */
-export async function usualFullMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
-  return passedMergeCheckTime(db, companyId, now, true);
+export async function usualFullMergeCheck(db: Db, companyId: string, now: Date, on?: { workerId: string | null }): Promise<{ ms: number; samples: number } | null> {
+  return passedMergeCheckTime(db, companyId, now, true, on);
 }
 
-async function passedMergeCheckTime(db: Db, companyId: string, now: Date, fullOnly: boolean): Promise<{ ms: number; samples: number } | null> {
+async function passedMergeCheckTime(db: Db, companyId: string, now: Date, fullOnly: boolean, on?: { workerId: string | null }): Promise<{ ms: number; samples: number } | null> {
+  const machine = on && (on.workerId ? eq(checkJobs.workerId, on.workerId) : isNull(checkJobs.workerId));
   const rows = await db
     .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
     .from(checkJobs)
@@ -73,6 +75,7 @@ async function passedMergeCheckTime(db: Db, companyId: string, now: Date, fullOn
         eq(checkJobs.state, "passed"),
         ...(fullOnly ? [eq(checkJobs.ranFull, true)] : []),
         gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS)),
+        machine,
       ),
     )
     .orderBy(desc(checkJobs.endedAt))

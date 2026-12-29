@@ -29,6 +29,17 @@ import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyT
  * deployer never reported or is late. Then the button is disabled with this one line, and nothing on the panel says "press".
  * Kept here, not in updates.tsx, because App.tsx loads updates.tsx on first load and this belongs to the lazy Settings page.
  */
+/** BOS-3850: Settings -> Updates' waiting block (what is waiting, why, when Boss Man asks again). */
+export function DeployWaiting({ w }: { w: NonNullable<UpdateStatus["deployWaiting"]> }) {
+  return (
+    <div className="upd-deploy-waiting" data-testid="deploy-waiting">
+      <p className="upd-waiting-say" data-testid="deploy-waiting-say">{w.say}</p>
+      <p className="upd-waiting-why" data-testid="deploy-waiting-why">{w.why}</p>
+      {w.asksAgain && <p className="upd-waiting-again" data-testid="deploy-waiting-again">{w.asksAgain}</p>}
+    </div>
+  );
+}
+
 export function runnerPressBlocked(v: SelfDeployView): string | null {
   const d = v.deployer;
   if (v.available || (d?.reportedAt && !d.late)) return null;
@@ -920,6 +931,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
             </div>
           )}
           {st.more && <p className="muted" style={{ fontSize: 14 }}>{st.more}</p>}
+          {st.deployWaiting && <DeployWaiting w={st.deployWaiting} />}
           {st.next && <p style={{ fontSize: 14 }} data-testid="update-next">{st.next}</p>}
           {v && <TrialLines trial={v.trial ?? null} wait={v.deployWait ?? null} now={now} queue={v.runnerQueue ?? null} cancelled={v.queueCancelled ?? null} held={v.heldDeploy ?? null} failureHolds={v.failureHolds ?? []} wrapNamesRunner={!!wrap?.wrapTie?.runner} pressBlocked={!!runnersBlocked} runnerUpdate={v.runnerUpdate ?? null} />}
           {st.raw && (
@@ -1483,7 +1495,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; hasMemoryLimit?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -1617,11 +1629,17 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         )}
         {d.runner && (
           <p style={{ fontSize: 14 }} data-testid="check-runner-limit">
-            Limit in force on the runners: <strong>{d.runner.slots} at once</strong>
-            {/* BOS-4032: a launcher that shares the machine gives each company its own size, listed in the memory line below. */}
-            {d.runner.shared ? <> (each company's runner has its own memory limit, shared by its agents and every check).</> : <> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).</>}
+            {/* BOS-4032 + BOS-5070: with the machine shared between runners, each runner has its own check count. */}
+            {d.runner.shared ? (
+              <>Each runner can run up to <strong>{d.runner.slots} {d.runner.slots === 1 ? "check" : "checks"}</strong> at once.</>
+            ) : (
+              <>
+                Limit in force on the runners: <strong>{d.runner.slots} at once</strong> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).
+              </>
+            )}
             {/* BOS-1498: what the runner is given and why, from Agents at once and Checks at once. */}
-            {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null} That runner limit is a cap, not memory set aside: a runner only uses what its agents and checks need, and the machine's own free memory is never reserved.
+            {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null}
+            {d.runner.hasMemoryLimit ? <> A limit is the most a runner can use, not memory set aside for it.</> : null}
             {d.runner.perCheckBytes ? <> Separately, Boss Man's own check script stops a single check with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others. A check command you choose for your own project is not stopped at that figure: it can use memory until the runner's whole limit is reached. Keep <strong>Checks at once</strong> low enough for the checks your project runs; on a check worker, <strong>Memory limit per check</strong> sets the most memory one check may use on that machine.</> : null}
             {d.runner.reason && <> <span className="tag red">Lower than the setting</span> {d.runner.reason}</>}
             {d.runner.applying || d.runner.pending > 0 ? <> <span className="tag">Applying</span> {d.runner.pending} runner{d.runner.pending === 1 ? "" : "s"} still on the old limit. Each is restarted when its company has no run going, and agents are woken afterwards.</> : null}

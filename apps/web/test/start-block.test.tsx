@@ -90,7 +90,7 @@ describe("the calm lines", () => {
   it("the Dashboard doesn't say 'Nothing needs you' while nothing can start", () => {
     render(<NeedsYou decisions={[] as Decision[]} tally={{ open: 0, waiting: 0 }} cantStart />);
     expect(screen.queryByText("Nothing needs you.")).toBeNull();
-    expect(screen.getByText("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.")).toBeTruthy();
+    expect(screen.getByText("No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.")).toBeTruthy();
   });
 
   it("the usage line doesn't say every agent can start when none, or only some, can start", () => {
@@ -133,12 +133,12 @@ describe("the Decisions page while nothing can start (BOS-2814)", () => {
     const html = render([], block("claude", "runner"));
     expect(html).toMatch(/Your agents can(?:'|&#x27;)t start yet\./);
     expect(html).toContain('data-testid="start-block-bar"');
-    expect(html).toContain("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.");
+    expect(html).toContain("No agent has a decision for you right now. When one needs an answer, an approval or more budget, it appears here.");
     expect(html).not.toContain("Nothing needs you");
     // The celebration and the busy pictures are the empty state the bar replaces; neither is rendered.
     expect(html).not.toMatch(/state[\s\S]*?<img/);
     // The bar comes before the empty-state words.
-    expect(html.indexOf('data-testid="start-block-bar"')).toBeLessThan(html.indexOf("No decisions yet."));
+    expect(html.indexOf('data-testid="start-block-bar"')).toBeLessThan(html.indexOf("No agent has a decision for you right now."));
   });
 
   it("keeps the bar above real cards, so it isn't hidden while nothing can still start", () => {
@@ -152,7 +152,7 @@ describe("the Decisions page while nothing can start (BOS-2814)", () => {
     const html = render([], { items: [item("claude")], noFunding: ["ceo1"], blockedNames: ["the CEO"], ceoBlocked: true, someCanStart: true }, 2);
     expect(html).toMatch(/The CEO can(?:'|&#x27;)t start yet\./);
     expect(html).toContain("2 agents are working.");
-    expect(html).not.toContain("No decisions yet.");
+    expect(html).not.toContain("No agent has a decision for you right now.");
   });
 
   it("is the ordinary Decisions page when everything is set up", () => {

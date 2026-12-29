@@ -61,7 +61,7 @@ describe("planChecks from Agents at once (BOS-1498)", () => {
   it("keeps the memory runners had at the upgrade while neither setting is lower, and only adds when one is raised", () => {
     const kept = { bytes: 16 * GIB, slots: 1, agents: 6 };
     const at = (slots: number, agents: number) => planChecks({ ...base, requestedSlots: slots, requestedAgents: agents, kept, hostMemoryBytes: 64 * GIB });
-    expect(at(1, 6)).toMatchObject({ memoryBytes: 16 * GIB, why: "16 GB: kept from before (6 agents at once and 1 check need 13 GB). Lower Agents at once or Checks at once to use the smaller size." });
+    expect(at(1, 6)).toMatchObject({ memoryBytes: 16 * GIB, why: "16 GB: kept from before (6 agents at once and 1 check need 13 GB). Lower Agents at once to use the smaller size." });
     expect(at(1, 7).memoryBytes).toBe(16 * GIB);
     expect(at(3, 8).memoryBytes).toBe(25 * GIB); // the formula passes it: 2 + 8 + 15
     expect(at(1, 5).memoryBytes).toBe(12 * GIB); // lowered: the formula

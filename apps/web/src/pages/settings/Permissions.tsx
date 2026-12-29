@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, SECOND_OPINION_PRESETS } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, SAFETY_WORDS, SECOND_OPINION_PRESETS, safetySaved, type SafetyState } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
@@ -7,7 +7,7 @@ import { SaveButton, useSaveState } from "../../components/SaveButton";
 import { Section, useAction } from "./shared";
 import { GuideLink } from "../../guide-links";
 
-type FenceStatus = { registered: boolean; sandbox?: { level: "full" | "partial" | "unavailable"; missing: string[]; probe: boolean | null; guard?: { state: "on" | "absent"; reason: string } } | null; sandboxCheckedAt?: string | null };
+type FenceStatus = { registered: boolean; sandbox?: { level: "full" | "partial" | "unavailable"; missing: string[]; probe: boolean | null; guard?: { state: "on" | "absent"; reason: string } } | null; sandboxCheckedAt?: string | null; safety?: { fence: SafetyState; guard: SafetyState; chatgpt?: boolean } | null };
 
 /** The agent fence (BOS-325): off, watch or enforce, with this host's fence level. A refusal by the fence is wording on the card, never a decision. */
 export function FenceSetting({ company, onChanged }: { company: Company; onChanged: () => void }) {
@@ -15,21 +15,32 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
   const status = usePoll((signal) => api<FenceStatus>(`/api/companies/${company.id}/runner`, { signal }), 30_000, `fence-${company.id}`);
   const mode = company.fenceMode ?? "off";
   const sb = status.data?.sandbox ?? null;
-  // Agents never run unfenced unless the owner chose Off (BOS-373): on a host that can't fence, work is held until then.
-  const chosenOff = mode === "off" && !!company.fenceModeChosenAt;
-  const held = sb?.level === "unavailable" && !chosenOff;
+  // Agents never run unfenced unless the owner chose it (BOS-373): where the fence doesn't work, work is held until then.
+  const unavailable = sb?.level === "unavailable";
+  const safety = status.data?.safety;
+  const held = unavailable && !safety?.fence.runWithout;
+  const saveMode = async (fenceMode: string) => {
+    await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode } });
+    onChanged();
+    status.reload();
+    if (!unavailable || fenceMode !== "off") return "Saved. It applies to runs that start from now on.";
+    return safety ? safetySaved("fence", true, safety) : "Saved. Tasks can start.";
+  };
+  // BOS-5076: where the fence doesn't work this line is all that is said about it, in the Runner page's terms.
   const hostLine = !status.data?.registered
     ? "This company has no runner yet."
     : !sb
       ? "This host hasn't reported its fence level yet. It reports each time the runner starts."
-      : sb.level === "unavailable"
-        ? `This host can't fence agents (its kernel doesn't offer Landlock, or the container blocks it). ${held ? `Agent work is held until the host can fence, or you choose Off. ${CHAT_OUTSIDE_FENCE}` : "Agents run unfenced, as you chose."}`
-        : `This host fences agents ${sb.level === "full" ? "fully" : "partly"}${sb.missing.length ? ` (not covered: ${sb.missing.join(", ")})` : ""}.${sb.probe === false ? " Its self-test did not see a write outside the agent's folders refused." : ""} Last checked ${status.data?.sandboxCheckedAt ? when(status.data.sandboxCheckedAt) : "never"}.`;
+      : held
+        ? `${SAFETY_WORDS.fence.notWorking}, so agents are stopped. You can still chat with the CEO.${safety?.chatgpt ? " Your next chat with the CEO signs you out of ChatGPT, because that chat works outside the fence." : ""} To see your choices, open Settings → Server and runner → Runner.`
+        : unavailable
+          ? `${SAFETY_WORDS.fence.notWorking}, and you chose to run agents without it. ${SAFETY_WORDS.fence.could(company.name)} To stop agents, open Settings → Server and runner → Runner.`
+          : `This host fences agents ${sb.level === "full" ? "fully" : "partly"}${sb.missing.length ? ` (not covered: ${sb.missing.join(", ")})` : ""}.${sb.probe === false ? " Its self-test did not see a write outside the agent's folders refused." : ""} Last checked ${status.data?.sandboxCheckedAt ? when(status.data.sandboxCheckedAt) : "never"}.`;
   // What the fence means for runs reading each other (BOS-555): said plainly, so Off never looks safe.
   const isolationLine =
-    held
+    unavailable
       ? null
-      : mode === "off" || sb?.level === "unavailable"
+      : mode === "off"
       ? FENCE_OFF_ISOLATION
       : !sb
         ? null
@@ -38,20 +49,14 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
           : "Agent runs are isolated from each other.";
   // Off is never left looking like a safe default (BOS-940): say why it is Off and what it means.
   const offLine =
-    mode !== "off"
+    mode !== "off" || unavailable
       ? null
       : company.fenceModeChosenAt
         ? `You chose Off. ${FENCE_OFF_CONSEQUENCE}`
-        : held
-          ? `Nobody chose Off, so agent work is held while this host can't fence. Choose Off below only if you accept: ${FENCE_OFF_CONSEQUENCE}`
-          : `Nobody chose Off: it was Boss Man's old default. ${FENCE_OFF_CONSEQUENCE}`;
+        : `Nobody chose Off: it was Boss Man's old default. ${FENCE_OFF_CONSEQUENCE}`;
   const chooseOff = () => {
     if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION} ${CHATGPT_FENCE_OFF_WARNING}`)) return;
-    void act.run(async () => {
-      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode: "off" } });
-      onChanged();
-      return "Saved. Held agent work starts now, without the fence.";
-    });
+    void act.run(() => saveMode("off"));
   };
   return (
     <Section id="fence-h" title="Agent fence">
@@ -73,26 +78,26 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
       ) : null}
       {isolationLine && <p style={{ fontSize: 14 }}>{isolationLine}</p>}
       {offLine && <p style={{ fontSize: 14 }}>{offLine}</p>}
-      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+      {held && mode === "off" && (
+        <p style={{ fontSize: 14 }}>The list below shows Off, but agents stay stopped until you confirm it. To confirm, press <strong>Choose Off: run agents without the fence</strong>.</p>
+      )}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
         <label htmlFor="fence-mode">Fence</label>
         <select
           id="fence-mode"
+          style={{ maxWidth: "100%" }}
           value={mode}
           disabled={act.busy}
           onChange={(e) => {
             const fenceMode = e.target.value;
             // Off is the owner's explicit choice, made after reading what it means (BOS-940).
             if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION} ${CHATGPT_FENCE_OFF_WARNING}`)) return;
-            void act.run(async () => {
-              await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode } });
-              onChanged();
-              return "Saved. It applies to runs that start from now on.";
-            });
+            void act.run(() => saveMode(fenceMode));
           }}
         >
           <option value="off">Off: agents run unfenced and can read the runner's key and this company's git login</option>
-          <option value="watch" disabled={sb?.level === "unavailable" && mode !== "watch"}>
-            {sb?.level === "unavailable" ? "Watch: not available, this host can't fence agents" : "Watch: agents run inside the fence and every refusal is logged"}
+          <option value="watch" disabled={unavailable && mode !== "watch"}>
+            {unavailable ? "Watch: not available, because the fence isn't working on this machine" : "Watch: agents run inside the fence and every refusal is logged"}
           </option>
           <option value="enforce" disabled>
             Enforce: not available yet (waiting for a security fix)
@@ -109,7 +114,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
         <summary>Setting up a host</summary>
         <ul style={{ fontSize: 14 }}>
           <li>The fence needs a Linux kernel with Landlock (5.19 or newer, and 6.12 or newer for full cover). Most current Docker hosts have it; TrueNAS, a Proxmox VM and a plain Linux machine all work if the kernel does.</li>
-          <li>The runner tests the fence each time it starts. If this page says "can't fence", update the host's kernel, or check that the container's security profile doesn't block Landlock, then restart the runner.</li>
+          <li>The runner checks the fence each time it starts. If this page says the fence isn't working, a newer version of this machine's system may fix it, but not always: some systems are built without what the fence needs. Strict container security settings can also block it. After any change, restart the runner so it checks again.</li>
           <li>A fenced agent has its own temporary folder for each run and can't write to the shared /tmp. A skill that hard-codes /tmp needs to use the folder in $TMPDIR instead.</li>
           <li>Start with Watch on one company, look at the permission log after a few days, and fix what it shows before anything stricter.</li>
         </ul>

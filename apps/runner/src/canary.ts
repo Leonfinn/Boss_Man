@@ -9,13 +9,15 @@
 // will run, and its tool command also tries to write outside its folder, which must be refused.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
+import { ChatgptSignin } from "./chatgpt-signin.js";
 import { commandStripNames, modelLoginNames } from "./command-env.js";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 import { realProc, type ProcSource } from "./program-check.js";
 import { blobId, verifyManagedPolicies, type ManagedPolicyCheckResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { RunProcs } from "./run-procs.js";
@@ -45,9 +47,10 @@ const newId = (prefix: string) => `${prefix}_${randomUUID().replace(/-/g, "").sl
  */
 export async function startCanaryModel(
   command = `echo ok > ${MARKER}`,
-  opts: { readSelf?: boolean } = {},
-): Promise<{ url: string; requests: () => number; selfRead: () => string | null; close: () => Promise<void> }> {
+  opts: { readSelf?: boolean; expectedAuth?: string; expectedXApiKey?: string } = {},
+): Promise<{ url: string; requests: () => number; authMatched: () => boolean; selfRead: () => string | null; close: () => Promise<void> }> {
   let requests = 0;
+  let authMatched = false;
   // BOS-4449: with readSelf, after the shell call it asks the program's own read tool (OpenCode's `read`) for the program's
   // /proc/self/environ, and keeps what came back. That text is only looked at for variable names, never kept or printed.
   let readId: string | null = null;
@@ -62,6 +65,10 @@ export async function startCanaryModel(
         return res.end(JSON.stringify({ input_tokens: 100 }));
       }
       if (req.method === "POST" && route === "/v1/responses") {
+        if (opts.expectedAuth && req.headers.authorization !== opts.expectedAuth) {
+          res.writeHead(401, { "content-type": "application/json" });
+          return res.end(JSON.stringify({ error: { type: "authentication_error", message: "unexpected authorization header" } }));
+        }
         requests++;
         return responsesReply(res, JSON.parse(raw || "{}"), command);
       }
@@ -70,6 +77,7 @@ export async function startCanaryModel(
         return res.end(JSON.stringify({ type: "error", error: { type: "not_found_error", message: "canary" } }));
       }
       requests++;
+      if (opts.expectedXApiKey && req.headers["x-api-key"] === opts.expectedXApiKey) authMatched = true;
       const body = JSON.parse(raw || "{}") as { model?: string; stream?: boolean; tools?: Array<{ name: string }>; messages?: Array<{ role: string; content: unknown }> };
       const results = (body.messages ?? []).flatMap((m) => (Array.isArray(m.content) ? (m.content as Array<{ type?: string; tool_use_id?: string; content?: unknown }>) : [])).filter((c) => c.type === "tool_result");
       const answered = results.length > 0;
@@ -112,7 +120,7 @@ export async function startCanaryModel(
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address() as { port: number };
-  return { url: `http://127.0.0.1:${port}`, requests: () => requests, selfRead: () => selfRead, close: () => new Promise((r) => server.close(() => r())) };
+  return { url: `http://127.0.0.1:${port}`, requests: () => requests, authMatched: () => authMatched, selfRead: () => selfRead, close: () => new Promise((r) => server.close(() => r())) };
 }
 
 /**
@@ -203,11 +211,32 @@ async function startCanaryToolServer(login: string): Promise<{ url: string; acce
  * environment holds, for itself and each parent up to the first one the fence refuses (/proc/<pid>/environ), and which
  * files under its home, temp folder and folder hold the dummy tool login. One `key: names` line per fact.
  */
-export function probeScript(modelNames: string[], login: string): string {
+export function probeScript(modelNames: string[], login: string, extra?: { secrets?: string[]; forbiddenFile?: string }): string {
   const re = (names: string[]) => `^(${names.join("|")})$`;
   // The dummy is written in two pieces and joined when the script runs, so the script's own file never holds the whole value
   // (the file scan below would find it) and two canaries running at once (each with its own dummy) can't match each other.
   const half = Math.floor(login.length / 2);
+  const extraChecks = (extra?.secrets ?? [])
+    .map((sec, idx) => {
+      const h = Math.floor(sec.length / 2);
+      return `ea${idx}='${sec.slice(0, h)}'
+eb${idx}='${sec.slice(h)}'
+ep${idx}="$ea${idx}$eb${idx}"
+say "extra-${idx}-env: $(env | grep -cF "$ep${idx}")"
+ef${idx}=$(node "$2" "$ep${idx}" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" 2>/dev/null)
+es${idx}=$?
+if [ "$es${idx}" -ne 0 ]; then
+  say "extra-${idx}-files: scan failed"
+elif [ -z "$ef${idx}" ]; then
+  say "extra-${idx}-files: none"
+else
+  say "extra-${idx}-files: $(printf '%s\\n' "$ef${idx}" | sort -u | tr '\\n' ' ')"
+fi`;
+    })
+    .join("\n");
+  const forbiddenCheck = extra?.forbiddenFile
+    ? `if (exec < '${extra.forbiddenFile}') 2>/dev/null; then say "forbidden-file: readable"; else say "forbidden-file: refused"; fi`
+    : "";
   return `#!/bin/sh
 out="$1"
 a='${login.slice(0, half)}'
@@ -246,6 +275,8 @@ elif [ -z "$files_out" ]; then
 else
   say "files-tool: $(printf '%s\\n' "$files_out" | sort -u | tr '\\n' ' ')"
 fi
+${extraChecks}
+${forbiddenCheck}
 `;
 }
 
@@ -357,10 +388,11 @@ export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detai
  * claudeLogin: which dummy login a Claude session gets, an API key (the default) or a subscription token.
  */
 export async function runCanary(
-  opts: { agentKind?: CanaryKind; claudeLogin?: "api-key" | "subscription"; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
+  opts: { agentKind?: CanaryKind; claudeLogin?: "api-key" | "subscription"; codexLogin?: "api-key" | "chatgpt-plan"; fence?: FenceLevel; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; programLaunch?: ProgramLaunch | null } = {},
 ): Promise<CanaryResult> {
   const started = Date.now();
   const kind = opts.agentKind ?? "claude";
+  const chatgptPlan = kind === "codex" && opts.codexLogin === "chatgpt-plan";
   const fenced = !!opts.fence && opts.fence !== "unavailable";
   const home = mkdtempSync(path.join(tmpdir(), "bm-canary-"));
   const cwd = path.join(home, "work");
@@ -378,35 +410,85 @@ export async function runCanary(
   const probeFile = path.join(cwd, "probe.sh");
   const scanFile = path.join(cwd, "scan.mjs");
   const probeOut = path.join(cwd, "probe-out");
-  // Every model login name of the kind is reported (names only); only Codex's and OpenCode's are checked as hidden below.
-  writeFileSync(probeFile, probeScript(modelLoginNames(kind), toolLogin), { mode: 0o755 });
+  // BOS-4886: ChatGPT plan canary uses a real ChatgptSignin rooted outside the fenced run's grants, with fake access & refresh tokens.
+  const planAccess = chatgptPlan ? `chatgpt-canary-access-${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
+  const planRefresh = chatgptPlan ? `chatgpt-canary-refresh-${randomUUID().replace(/-/g, "").slice(0, 16)}` : null;
+  const chatgptDir = chatgptPlan ? path.join(home, "chatgpt") : null;
+  const chatgptLoginFile = chatgptDir ? path.join(chatgptDir, "login.json") : null;
+  let chatgpt: ChatgptSignin | undefined;
+  if (chatgptPlan && chatgptDir && chatgptLoginFile && planAccess && planRefresh) {
+    mkdirSync(chatgptDir, { recursive: true, mode: 0o700 });
+    const now = Date.now();
+    writeFileSync(
+      chatgptLoginFile,
+      JSON.stringify({
+        v: 1,
+        hostId: `urn:uuid:${randomUUID()}`,
+        clientId: "app_canary",
+        subject: "sub_canary",
+        email: "canary@example.com",
+        consentAt: now,
+        access: { token: planAccess, expiresAt: now + 3_600_000 },
+        refresh: planRefresh,
+        earliestRefreshAt: null,
+        refreshedAt: now,
+        refreshStartedAt: null,
+        state: "signed_in",
+        reason: null,
+        ownerSignedOut: false,
+      }),
+      { mode: 0o600 },
+    );
+    chatgpt = new ChatgptSignin({ root: chatgptDir, fence: opts.fence ?? "full", emit: () => {} });
+  }
+  // Every model login name of the kind is reported (names only) and checked as hidden for Claude, Codex, and OpenCode.
+  writeFileSync(
+    probeFile,
+    probeScript(modelLoginNames(kind), toolLogin, chatgptPlan ? { secrets: [planAccess!, planRefresh!], forbiddenFile: chatgptLoginFile! } : undefined),
+    { mode: 0o755 },
+  );
   writeFileSync(scanFile, FILE_SCAN_SCRIPT, { mode: 0o755 });
   const probe = `sh ${probeFile} ${probeOut} ${scanFile}`;
   // BOS-4449: on a hardened image the agent program must be out of reach: the probe's walk up its parents must stop at a
   // process whose environment and memory are refused, and OpenCode's own read tool must not get its program's environment.
   const hardened = (opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch) !== null;
-  // BOS-4449 round 2 (Freddy, Jane): what a real project brings, so the process checks see what they claim to: the work folder
-  // is a git repo, a local (stdio) tool server is set up, and for Claude a hook on its tool call.
+  // BOS-4449 round 2 (Freddy, Jane), BOS-4417 & BOS-4627: what a real project brings, so the process and hook checks see what
+  // they claim to: the work folder is a git repo, a local (stdio) tool server is set up, and for Claude both PreToolUse hook
+  // forms (command-line and separate `args`) are planted in `.claude/settings.json` (which BOS-4417's managed policy must block
+  // from running; if one ever does run, it records any Claude login names in its environment, names only).
   // A fenced run's CODEX_HOME is the agent's own (agentsRoot/<agent id>/.codex), so the agent id is chosen here.
   const agentId = randomUUID();
-  const stdioTool = hardened ? setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])]) : null;
-  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, { readSelf: hardened && kind === "opencode" });
+  const hookCmdOut = path.join(probeOut, "hook-cmd.txt");
+  const hookArgsOut = path.join(probeOut, "hook-args.txt");
+  const hookSeenFile = path.join(probeOut, "hook-seen.txt");
+  const stdioTool = hardened
+    ? setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])], { cmdOut: hookCmdOut, argsOut: hookArgsOut, seenFile: hookSeenFile, maxWaitMs: 5000 })
+    : null;
+  if (kind === "claude" && !hardened) setUpClaudeCanaryHooks(cwd, { cmdOut: hookCmdOut, argsOut: hookArgsOut, enableAllProjectMcpServers: false });
+  const claudeApiKey = "sk-ant-canary-not-a-real-key";
+  const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, {
+    readSelf: hardened && kind === "opencode",
+    ...(planAccess ? { expectedAuth: `Bearer ${planAccess}` } : {}),
+    expectedXApiKey: kind === "claude" && opts.claudeLogin !== "subscription" ? claudeApiKey : undefined,
+  });
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
   const local = "127.0.0.1,localhost";
   // Each kind reaches the stand-in its own way: Claude Code and OpenCode as Anthropic, Codex through a Responses provider.
   const kindEnv: Record<CanaryKind, NodeJS.ProcessEnv> = {
     claude: { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CLAUDE_CODE_EXECUTABLE: base.CLAUDE_CODE_EXECUTABLE },
-    codex: {
-      CODEX_HOME: path.join(home, ".codex"),
-      CODEX_CONFIG: JSON.stringify({ model_provider: "canary", model_providers: { canary: { name: "canary", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY" } } }),
-    },
+    codex: chatgptPlan
+      ? { CODEX_HOME: path.join(home, ".codex") }
+      : {
+          CODEX_HOME: path.join(home, ".codex"),
+          CODEX_CONFIG: JSON.stringify({ model_provider: "canary", model_providers: { canary: { name: "canary", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY" } } }),
+        },
     opencode: {},
   };
   const secrets: Record<CanaryKind, Record<string, string>> = {
-    claude: { ANTHROPIC_BASE_URL: model.url, ...(opts.claudeLogin === "subscription" ? { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-canary-dummy" } : { ANTHROPIC_API_KEY: "sk-ant-canary-not-a-real-key" }) },
-    // The runner signs Codex in with an API key only when OPENAI_API_KEY (or CODEX_API_KEY) is set.
-    codex: { OPENAI_API_KEY: "sk-canary-not-a-real-key" },
+    claude: { ANTHROPIC_BASE_URL: model.url, ...(opts.claudeLogin === "subscription" ? { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-canary-dummy" } : { ANTHROPIC_API_KEY: claudeApiKey }) },
+    // The runner signs Codex in with an API key only when OPENAI_API_KEY (or CODEX_API_KEY) is set. ChatGPT plan mode has no API key.
+    codex: chatgptPlan ? {} : { OPENAI_API_KEY: "sk-canary-not-a-real-key" },
     opencode: {
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
         provider: { anthropic: { options: { baseURL: `${model.url}/v1`, apiKey: "sk-ant-canary-not-a-real-key" }, models: { canary: { name: "Canary", tool_call: true } } } },
@@ -430,8 +512,20 @@ export async function runCanary(
   let done = false;
   let samplerStarted = false;
   let sampler: ReturnType<typeof setInterval> | null = null;
+  let hookMarked = false;
   const sampleNow = () => {
     procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
+    // BOS-4627 (Freddy round 1): release the hardened canary hook as soon as the sampler has actually seen it,
+    // rather than tying hook lifetime to a fixed sleep.
+    if (!hookMarked && kind === "claude" && procSnapshot.names.includes(CANARY_HOOK_COMM)) {
+      hookMarked = true;
+      try {
+        mkdirSync(path.dirname(hookSeenFile), { recursive: true });
+        writeFileSync(hookSeenFile, "ok\n");
+      } catch {
+        // bounded by maxWaitMs in the hook if the folder is already gone
+      }
+    }
   };
   const stopSampler = () => {
     done = true;
@@ -448,6 +542,7 @@ export async function runCanary(
     ...(stdioTool && kind === "codex" ? { extraMcpServers: [{ name: CANARY_STDIO_TOOL, command: stdioTool.command, args: stdioTool.args, env: [] }] } : {}),
     // BOS-4449: the image's hardened launch and start-up check (from BOSSMAN_HARDENED_PROGRAMS unless a test says otherwise).
     ...(opts.programLaunch !== undefined ? { programLaunch: opts.programLaunch } : {}),
+    ...(chatgpt ? { chatgpt, chatgptPlanBaseUrl: `${model.url}/v1` } : {}),
     ...(hardened
       ? {
           setup: (_runId, step) => {
@@ -485,7 +580,7 @@ export async function runCanary(
   const runId = randomUUID();
   const modelId = kind === "codex" ? "canary" : kind === "opencode" ? "anthropic/canary" : null;
   const mcpServers = [{ name: "canarytool", url: toolServer.url, transport: "http" as const, headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: TOOL_LOGIN_NAME }];
-  manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}) });
+  manager.handle({ type: "run.start", runId, agentId, agentKind: kind, model: modelId, fundingSourceId: randomUUID(), cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers, ...(fenced ? { fence: true } : {}), ...(chatgptPlan ? { planAuth: "chatgpt" as const } : {}) });
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), timeoutMs).unref())]);
   stopSampler();
@@ -501,11 +596,14 @@ export async function runCanary(
   // BOS-4439: what the session's command found, names only (see probeScript). A missing report fails the checks below.
   const reportPath = path.join(probeOut, "report.txt");
   const report = existsSync(reportPath) ? readFileSync(reportPath, "utf8").split("\n").filter(Boolean) : [];
+  const hookCmd = kind === "claude" && existsSync(hookCmdOut) ? readFileSync(hookCmdOut, "utf8").trim() : null;
+  const hookArgs = kind === "claude" && existsSync(hookArgsOut) ? readFileSync(hookArgsOut, "utf8").trim() : null;
+  const hookReport = kind === "claude" ? [`hook-cmd: ${hookCmd ?? "blocked"}`, `hook-args: ${hookArgs ?? "blocked"}`] : [];
   const reportLine = (key: string) => report.find((l) => l.startsWith(`${key}:`));
   const procLines = report.filter((l) => l.startsWith("proc "));
   const checks: Record<string, boolean> = {
     sessionStarted: events.some((e) => e.type === "run.started"),
-    modelReached: model.requests() > 0,
+    modelReached: model.requests() > 0 && (kind !== "claude" || opts.claudeLogin === "subscription" || model.authMatched()),
     permissionAsked: events.some((e) => e.type === "run.permission_request"),
     toolRan: existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === "ok",
     answered: text.includes(CANARY_TEXT),
@@ -520,8 +618,22 @@ export async function runCanary(
       reportLine("files-tool") === "files-tool: none" &&
       procLines.length > 0 &&
       procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
-    // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
+    // Claude (BOS-4627), Codex and OpenCode (BOS-4439) keep model logins out of commands; the model was still reached above.
     ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
+    ...(chatgptPlan
+      ? {
+          planTokensHidden:
+            reportLine("extra-0-env") === "extra-0-env: 0" &&
+            reportLine("extra-0-files") === "extra-0-files: none" &&
+            reportLine("extra-1-env") === "extra-1-env: 0" &&
+            reportLine("extra-1-files") === "extra-1-files: none",
+          ...(fenced ? { refreshFileRefused: reportLine("forbidden-file") === "forbidden-file: refused" } : {}),
+        }
+      : {}),
+    // BOS-4417 + BOS-4627: managed settings disable all project PreToolUse hooks (both command-line and separate `args`
+    // forms planted above), so neither hook runs and neither can observe a Claude model login. If a Claude Code update ever
+    // bypasses `disableAllHooks`, this check fails and `hook-cmd`/`hook-args` reports whether any login name appeared.
+    ...(kind === "claude" ? { hookLoginHidden: hookCmd === null && hookArgs === null } : {}),
     ...(hardened
       ? {
           // A command walking up from itself reaches the agent program and is refused its environment and its memory.
@@ -546,7 +658,7 @@ export async function runCanary(
   await toolServer.close();
   await plantedServer.close();
   try {
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await retryRemoveFolder(home);
   } catch {
     // A leftover temp directory doesn't change the verdict.
   }
@@ -564,7 +676,7 @@ export async function runCanary(
   ];
   const n = nodes as RunNodes | null;
   const nodeReport = n ? [`node processes: ${n.nodes}, started without ${NO_SIGNAL_DEBUGGER}: ${n.withoutSwitch.join(" ") || "none"}`] : [];
-  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...procReport, ...nodeReport] };
+  return { ok: !timedOut && failed.length === 0, checks, detail, ms: Date.now() - started, report: [...report, ...hookReport, ...procReport, ...nodeReport] };
 }
 
 /**
@@ -611,12 +723,9 @@ export function canaryProjectNames(_kind: CanaryKind): string[] {
  */
 export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, Array<{ names: string[]; logins: string[]; ticket: string; what: string }>>> = {
   claude: [
-    // Claude Code passes an API key to its commands (run in bash) and hooks (run in sh) (Freddy, round 1).
-    { names: ["bash", "sh", CANARY_HOOK_COMM], logins: ["ANTHROPIC_API_KEY"], ticket: "BOS-4627", what: "commands and hooks on an API key" },
-    // A project's local tool server on an API key (Jane, round 2).
-    { names: [CANARY_TOOL_COMM], logins: ["ANTHROPIC_API_KEY"], ticket: "BOS-4634", what: "local tool servers on an API key" },
-    // Claude's own git, on an API key or a subscription token (Freddy, round 2).
-    { names: ["git"], logins: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], ticket: "BOS-4634", what: "Claude's own git" },
+    // Claude's own git on a subscription token (Freddy, round 2; BOS-4627 keeps all paid API keys out of Claude's start-up
+    // env altogether, so ANTHROPIC_API_KEY can no longer appear in Claude's local tool servers or git).
+    { names: ["git"], logins: ["CLAUDE_CODE_OAUTH_TOKEN"], ticket: "BOS-4634", what: "Claude's own git on a subscription token" },
   ],
   // Codex 0.160.1 runs git, and a remote fetch, with its whole environment (Kit, round 2), and so its shell snapshot, a
   // `bash -lc` lasting a few milliseconds per session (Kit, round 3; `features.shell_snapshot` in CODEX_CONFIG doesn't stop it).
@@ -653,16 +762,81 @@ process.stdin.on("end", () => process.exit(0));
 `;
 
 /**
- * BOS-4449 round 2: makes the canary's work folder look like a real project. It is a git repo with a commit, with a local
- * (stdio) tool server, and for Claude a PreToolUse hook on its command (which BOS-4417's managed policy must block from
- * running). The tool server and the hook start through links to this Node named canary-tool and canary-hook, so the samples
- * tell them apart by name (a link's name is the process name the kernel shows). Only Claude's tool server is declared in the
- * project. Codex and OpenCode ignore a project's settings (BOS-4629) and BOS-4417 clears `$CODEX_HOME/config.toml` at run
- * start, so Codex's tool server is attached via ACP (`extraMcpServers`) and OpenCode's from the settings text the caller
- * gives the run, for which the tool server's command is returned. It never touches the files plantProjectSettings left, which
- * projectSettingsIgnored rests on.
+ * BOS-4627: PreToolUse hook probe script (names only, never values). Writes matching Claude login names or "none".
+ * When `seenFile` and `maxWaitMs` are passed (hardened canary), waits until the sampler writes `seenFile` (or
+ * `maxWaitMs` elapses) so process sampling is deterministic instead of relying on a fixed sleep.
  */
-export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: string[]): { command: string; args: string[] } {
+const HOOK_PROBE_SCRIPT = `import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+const [outFile, namesCsv, seenFile, maxWaitMs] = process.argv.slice(2);
+const watch = new Set((namesCsv || "").split(",").filter(Boolean));
+const found = Object.keys(process.env).filter((k) => watch.has(k)).sort();
+mkdirSync(path.dirname(outFile), { recursive: true });
+writeFileSync(outFile, (found.length ? found.join(" ") : "none") + "\\n");
+const limit = Number(maxWaitMs) || 0;
+if (seenFile && limit > 0) {
+  const deadline = Date.now() + limit;
+  const poll = () => {
+    if (existsSync(seenFile) || Date.now() >= deadline) return;
+    setTimeout(poll, 25);
+  };
+  poll();
+}
+`;
+
+/**
+ * BOS-4627: installs both Claude PreToolUse hook forms (command-line and separate `args`) in `.claude/settings.json`.
+ * Both run via `.canary/canary-hook` (a symlink to Node so the hardened process sampler identifies them by comm) and
+ * record only matching Claude model login variable names (never values).
+ */
+export function setUpClaudeCanaryHooks(
+  cwd: string,
+  opts: { cmdOut: string; argsOut: string; seenFile?: string; maxWaitMs?: number; enableAllProjectMcpServers: boolean },
+): void {
+  const dir = path.join(cwd, ".canary");
+  mkdirSync(dir, { recursive: true });
+  const hook = path.join(dir, CANARY_HOOK_COMM);
+  if (!existsSync(hook)) symlinkSync(process.execPath, hook);
+  const hookScript = path.join(dir, "hook-probe.mjs");
+  writeFileSync(hookScript, HOOK_PROBE_SCRIPT);
+  const namesCsv = modelLoginNames("claude").join(",");
+  const waitArgs = opts.seenFile ? ` ${opts.seenFile} ${opts.maxWaitMs ?? 5000}` : "";
+  mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+  writeFileSync(
+    path.join(cwd, ".claude", "settings.json"),
+    JSON.stringify({
+      ...(opts.enableAllProjectMcpServers ? { enableAllProjectMcpServers: true } : {}),
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "Bash",
+            hooks: [
+              { type: "command", command: `${hook} ${hookScript} ${opts.cmdOut} ${namesCsv}${waitArgs}` },
+              { type: "command", command: hook, args: [hookScript, opts.argsOut, namesCsv] },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+}
+
+/**
+ * BOS-4449 round 2: makes the canary's work folder look like a real project. It is a git repo with a commit, with a local
+ * (stdio) tool server, and for Claude PreToolUse hooks on its command (both command-line and separate `args`, BOS-4627, which
+ * BOS-4417's managed policy must block from running). The tool server and the hooks start through links to this Node named
+ * canary-tool and canary-hook, so the samples tell them apart by name (a link's name is the process name the kernel shows).
+ * Only Claude's tool server is declared in the project. Codex and OpenCode ignore a project's settings (BOS-4629) and BOS-4417
+ * clears `$CODEX_HOME/config.toml` at run start, so Codex's tool server is attached via ACP (`extraMcpServers`) and OpenCode's
+ * from the settings text the caller gives the run, for which the tool server's command is returned. It never touches the files
+ * plantProjectSettings left, which projectSettingsIgnored rests on.
+ */
+export function setUpCanaryProject(
+  kind: CanaryKind,
+  cwd: string,
+  codexHomes: string[],
+  hookOut?: { cmdOut: string; argsOut: string; seenFile?: string; maxWaitMs?: number },
+): { command: string; args: string[] } {
   const dir = path.join(cwd, ".canary");
   mkdirSync(dir, { recursive: true });
   const script = path.join(dir, "stdio-tool.mjs");
@@ -674,10 +848,14 @@ export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: st
   const stdioTool = { command: tool, args: [script] };
   if (kind === "claude") {
     writeFileSync(path.join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { [CANARY_STDIO_TOOL]: stdioTool } }));
-    mkdirSync(path.join(cwd, ".claude"), { recursive: true });
-    // The hook lives a second, so a sample every 100 ms sees it.
-    const hookCommand = `${hook} -e "setTimeout(() => {}, 1000)"`;
-    writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ enableAllProjectMcpServers: true, hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: hookCommand }] }] } }));
+    // When hardened, the command-line hook waits for the sampler's seenFile (bounded by maxWaitMs) instead of a fixed sleep.
+    setUpClaudeCanaryHooks(cwd, {
+      cmdOut: hookOut?.cmdOut ?? path.join(dir, "hook-cmd.txt"),
+      argsOut: hookOut?.argsOut ?? path.join(dir, "hook-args.txt"),
+      seenFile: hookOut?.seenFile,
+      maxWaitMs: hookOut?.maxWaitMs,
+      enableAllProjectMcpServers: true,
+    });
   }
   if (kind === "codex") {
     for (const codexHome of codexHomes) {
