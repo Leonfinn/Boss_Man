@@ -57,10 +57,11 @@ const agentCard = {
 const oldCard = {
   ...base,
   id: "d-old",
-  question: `The report: (page ${SLUG}).`,
+  question: `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: "Where the 253 GB on the data disk goes" (page ${SLUG}).`,
   options: ["Got it"],
   recommendedOption: "Got it",
-  about: [],
+  about: [{ ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" }],
+  refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" } },
 };
 
 const answeredCard = {
@@ -107,6 +108,7 @@ describe.skipIf(!browser || !server)("BOS-4167 wiki page links on decision cards
         // The report card's page title is the link (not its address); the agent card's page opens too.
         expect(links.find((l) => l.text === "Where the 253 GB on the data disk goes")?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/${SLUG}`);
+        expect(links.find((l) => l.text === `(page ${SLUG})`)?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/engineering/architecture/plans`);
         expect(await page.evaluate(() => document.body.innerText)).not.toContain(`](#/wiki/`);
         // The only ticket link is the real BOS-3455 reference; nothing links "bos-3455" read out of the slug.
