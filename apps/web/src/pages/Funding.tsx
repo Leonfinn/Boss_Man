@@ -1427,7 +1427,7 @@ function NotCovered({ s }: { s: FundingStatus }) {
         <p className="muted">Boss Man couldn't check which agents the shares miss. It tries again when this page next updates.</p>
       ) : (
         <>
-          <p>No account is chosen for these agents, so they run on their company's own Claude login and shares don't count or hold their work. If that login is this same plan, their work still uses it.</p>
+          <p>An agent with no account saved runs on its company's own Claude login or API key, so shares don't count or hold its work. If that login is this plan's, the work still uses up this plan.</p>
           <ul>{shown.map(company)}</ul>
           {more.length > 0 && (
             <Fold stateKey={fundingFoldKey(s.source.id, "shares-not-covered")} label={`${more.length} more ${more.length === 1 ? "company" : "companies"}`}>
@@ -1435,7 +1435,7 @@ function NotCovered({ s }: { s: FundingStatus }) {
             </Fold>
           )}
           <p>
-            To bring an agent under the shares, open it, check that <strong>Paid from</strong> says <strong>{plan}</strong> (choose it if not), then press <strong>Save</strong>.
+            To bring an agent under the shares, open it, choose <strong>{plan}</strong> under <strong>Paid from</strong> (it may already be showing), then press <strong>Save</strong>.
           </p>
         </>
       )}

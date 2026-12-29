@@ -532,9 +532,9 @@ describe("agents the shares don't cover (BOS-4727)", () => {
     const text = part()!.textContent!;
     expect(text).toContain("Not covered by a share");
     expect(text).toContain("Acme: Ada, Bo");
-    expect(text).toContain("they run on their company's own Claude login and shares don't count or hold their work");
-    expect(text).toContain("If that login is this same plan, their work still uses it.");
-    expect(text).toContain("open it, check that Paid from says Claude Max (choose it if not), then press Save.");
+    expect(text).toContain("An agent with no account saved runs on its company's own Claude login or API key, so shares don't count or hold its work.");
+    expect(text).toContain("If that login is this plan's, the work still uses up this plan.");
+    expect(text).toContain("open it, choose Claude Max under Paid from (it may already be showing), then press Save.");
     expect(text).not.toContain("can't be chosen");
     expect(screen.getByRole("link", { name: "Bo" }).getAttribute("href")).toBe("#/agents/a-1");
   });
