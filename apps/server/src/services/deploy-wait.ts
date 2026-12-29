@@ -15,6 +15,7 @@ import type { Db } from "../db/client.js";
 import { decisions, settings } from "../db/schema.js";
 import { AnswerError, CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import type { Available, DeployStatus, Headroom } from "./self-deploy.js";
 import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES } from "./update-waits.js";
@@ -106,6 +107,10 @@ export type DeployWaitDeps = {
   /** Our own request (by id) is still in the host's inbox. */
   requestWaiting: (decisionId: string) => Promise<boolean>;
   status: () => Promise<DeployStatus | null>;
+  /** BOS-5101: the host's last "already handled" replay refusal, which status() leaves out (it is not a run's result). */
+  replay?: () => Promise<DeployStatus | null>;
+  /** BOS-5101: whether the live server already contains this commit (self-deploy's serverAlreadyHas). Absent: exact match with available().deployed. */
+  serverHasCommit?: (commit: string) => Promise<boolean>;
   available: () => Promise<Available | null>;
   /** When the update's standby window ends, if one is running (self-deploy's runner-due row). */
   trialUntil: () => Promise<string | null>;
@@ -139,12 +144,13 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
 
   async function withdrawCards() {
     const open = await db
-      .select({ id: decisions.id })
+      .select({ id: decisions.id, companyId: decisions.companyId })
       .from(decisions)
       .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'deploy_wait'`));
     for (const d of open) {
-      await db.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      const [closed] = await db.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open"))).returning({ id: decisions.id });
       await markDecisionNotificationRead(db, d.id);
+      if (closed) await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: "the deploy wait ended" });
     }
   }
 
@@ -249,8 +255,9 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     // The host may hold it for memory: the owner is asked again a full wait after it was sent, not at once.
     const next: DeployWait = { ...w, phase: "sent", sentAt: t.toISOString(), deadline: new Date(t.getTime() + w.minutes * 60_000).toISOString(), ...(override ? { override } : {}) };
     // "sent" is recorded before the request is written (Freddy): a stop after the write must not leave "waiting"
-    // behind, or the next pass would send the same id again, and the host's "already handled" refusal would overwrite
-    // the real result. A stop before the write is found by the sent phase (LOST_SEND_MS) and goes back to waiting.
+    // behind, or the next pass would send the same id again and the host would refuse it as "already handled"
+    // (BOS-5101: that refusal no longer overwrites the real result, but a duplicate request is still waste).
+    // A stop before the write is found by the sent phase (LOST_SEND_MS) and goes back to waiting.
     await save(next);
     try {
       await deps.send({ target: "server", commit: w.commit }, w.decisionId, { override, thenRunners: w.thenRunners });
@@ -436,6 +443,8 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       const s = await deps.status();
       const ours = s?.id === w.decisionId;
       if (w.phase === "sent") {
+        // BOS-5101: a real result for our id always answers the wait first (BOS-753: the host may deploy a newer
+        // checked commit, and that update is still on trial). Only without one does a replay refusal answer it.
         if (ours && s.result === "deployed") {
           await afterDeployed(w);
           return get();
@@ -443,6 +452,23 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         if (ours && s.result !== "running") {
           await end(`the host reported ${s.result}`); // self-deploy tells the owner how it ended
           return null;
+        }
+        if (!ours) {
+          const replayed = await deps.replay?.();
+          if (replayed && replayed.id === w.decisionId) {
+            // The host had already handled this request id and refused the repeat. That is not a failure, but it
+            // answers the wait: never send this id again. Judge the outcome from what is live, by containment.
+            const a = await deps.available();
+            const live = deps.serverHasCommit
+              ? await deps.serverHasCommit(w.commit)
+              : !!a?.deployed && a.deployed.toLowerCase() === w.commit.toLowerCase();
+            if (live) {
+              await afterDeployed(w);
+              return get();
+            }
+            await end("the host had already handled this request");
+            return null;
+          }
         }
         if (!ours && w.origin === "approve" && t.getTime() - Date.parse(w.sentAt ?? w.approvedAt) > LOST_SEND_MS && !(await deps.requestWaiting(w.decisionId))) {
           // Recorded as sent, yet not in the inbox and never reported by the host: the request was never written.
@@ -499,7 +525,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         if (w.phase === "waiting" && w.origin === "approve") await sendNow(w, true);
         // Already with the host but held for memory: swap it for one with the override, under the same id. Only if
         // ours could be taken back first: one the host has already picked up must not arrive twice (it would be
-        // refused as "already handled" and that refusal would overwrite the real status).
+        // refused as "already handled"; BOS-5101 keeps that separate from the real result).
         else if (w.phase === "sent" && (await deps.takeBack(w.decisionId))) await sendNow(w, true);
       } else await save({ ...w, deadline: new Date(now().getTime() + w.minutes * 60_000).toISOString() });
     },

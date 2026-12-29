@@ -7,7 +7,7 @@ order: 7
 lead: Every change an agent makes is reviewed by another agent, then checked and merged by Boss Man. The ticket's risk level decides who reviews it and whether you sign it off.
 ---
 
-![A ticket's path from review to live: review by risk level, your sign-off for high and critical work, the merge line, the merge check with a way back to the agent, the merge, then go-live and the after-merge checks.](/img/review-to-live.svg =1160x600 narrow=/img/review-to-live-narrow.svg:360x1330 "From review to live: a change is reviewed, checked and merged, then waits until it is running before its last checks.")
+![A ticket's path from review to live: review by risk level, your sign-off for high and critical work, the merge queue, the merge check with a way back to the agent, the merge, going live, the after-merge checks, then Done.](/img/review-to-live.svg =1160x600 narrow=/img/review-to-live-narrow.svg:360x1330 "From review to live: a change is reviewed, checked and merged, then waits until it is running before its last checks.")
 
 ## Risk levels
 
@@ -23,11 +23,17 @@ If the company has no senior developer, the CEO reviews instead. A ticket with n
 
 The table is a starting point. In **Settings → Reviews**, you can change who approves the plan and who reviews the code at each level, and turn on extra reviews: **Security review**, **Infrastructure review** and **Adversarial review**. Each can name one agent or several. All the reviews a ticket needs must approve before it merges. To give one project its own rules, open it on the **Projects** page and use **Reviews for this project**.
 
+A plan must compare at least two designs, except for one-line fixes, tasks that only watch something and work with no visible change. Boss Man returns a plan that doesn't. For what a plan shows you, see [the plan card](/guides/board-and-decisions#the-plan-card).
+
 ## What a review checks
 
 Before an agent can ask for review, it must report pass or fail against each Done when line. The reviewer reads the change, the line-by-line diff and the Done when results. Then it approves or sends the ticket back with comments.
 
-If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome.
+From 0.1.0-beta.8, an agent also can't ask for review while files in its copy of the work aren't saved to the ticket's branch. If such files turn up later, the **Changes** view on the ticket page names them, because they would not be merged.
+
+A finished ticket that changes the same files as approved work in the merge queue may have to wait until that work merges before its reviews open. The board marks it **Held** and names the other ticket (see [Held in review](/guides/board-and-decisions#held-in-review)).
+
+If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome. From 0.1.0-beta.8, a lesson can be kept for every project in the company instead of only this one.
 
 ## When reviews go round in circles
 
@@ -49,7 +55,7 @@ The top of the page says what needs attention, as coloured labels you can choose
 - **Main is red: 3 checks on hold**: main, the project's main version of the code, really is failing its check, so new checks wait (see [Quick checks](#quick-checks))
 - **Merges are held: 2 approved tickets are held behind FERN-8**: a fix for main is marked and on its way, so approved tickets wait until it is merged and live. The label names the fix. Main is not shown as red in this case.
 - **1 with a failed check**: a merge check failed and Boss Man is trying again
-- **1 not moved for over an hour**: work that has not moved for over an hour
+- **1 not moved for over an hour**: work that has not moved for over an hour. A wait for a check or for its turn does not count while merges are still being checked or pushed, or while every slot a merge check could use is taken.
 
 If none of these apply, it says "Nothing needs you. Everything here is moving by itself."
 
@@ -60,7 +66,7 @@ Each tab shows a count: **Merges** counts the approved work in the merge line, a
 The **Merges** tab shows:
 
 - **Needs you**: only when something waits on you. Each item has a button straight to its card, such as **Open the sign-off** or **Open the stopped check**.
-- **Running now**: the merges being checked, and how many are running at once, for example "1 of 2 merge slots busy" (the app calls each place for a merge a slot). A check running for over an hour is marked **over an hour**.
+- **Running now**: the merges being checked, and how many are running at once, for example "1 of 2 merge slots busy" (the app calls each place for a merge a slot). A check that looks stuck is marked with the reason: **no output** (it has written nothing for 20 minutes), **taking too long** (it has run for more than one and a half times the usual time for a full check on that machine) or **push not finishing** (sending the change to main has taken over an hour). A long check that is still writing is not marked for running over an hour. Until a machine has a record of full checks, none of its checks is marked **taking too long**.
 - **Waiting to merge**: in the order they will go, Priority 1 work first, then the longest wait. Choose **Move to front** to put a waiting merge next in line.
 - **Recently finished**: the last three, each marked **merged** or **check failed**. Choose **Show 2 more** (or however many there are) to see the rest.
 
@@ -70,12 +76,12 @@ Each row in Waiting to merge has one state word:
 |---|---|
 | **Needs you** | It waits on your answer, usually your sign-off. |
 | **Check failed** | Its merge check failed and Boss Man is trying again. |
-| **Stuck** | It has not moved for over an hour. |
+| **Stuck** | It has not moved for over an hour. A wait for a check or for its turn does not count while merges are still being checked or pushed, or while every slot a merge check could use is taken. |
 | **Checking** | Its check is running. |
 | **Held** | It waits on something else, such as another ticket, a card or the host. |
 | **Waiting** | It waits for its turn. |
 
-The row then says what is happening and who is acting. If a card holds the work, the row names the card and who raised it, with a link to open it.
+The row then says what is happening and who is acting. From 0.1.0-beta.8, a row that is waiting for a place in the merge queue also says why, for example "Why: every place in the merge queue is taken." If a card holds the work, the row names the card and who raised it, with a link to open it.
 
 Work from background agents (slow, low-priority jobs; an agent counts as one when its job title includes "Background", such as a Background Developer) lets newer everyday work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings → Server and runner → Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
 
@@ -92,15 +98,16 @@ Two settings in the **Checks** box under **Settings → Server and runner → Li
 - **Land passed merges when main moved elsewhere**: a passed change lands even though main moved, as long as main's newer changes touch none of its files and none of the project's files that list its parts, set up its build, set up GitHub's checks or change its database. GitHub's own automatic checks then run on the result on main. Turn it off to test every change again whenever main moves.
 - **Landing turn**: how many minutes a turn lasts, from 0 to 240 (60 by default). 0 turns landing turns off. Choose **Save landing turn**.
 
-### Wait for GitHub CI
+### GitHub CI for each project
 
-In the same place, tick **Wait for GitHub CI before merging** to merge only once GitHub CI passes as well as Boss Man's own check. It is off by default and works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
+Each project on GitHub chooses how much it uses GitHub CI. Open **Projects**, choose **Edit settings** next to the project, set **GitHub CI** and choose **Save**:
 
-Each GitHub project can also choose for itself. Open **Projects**, choose **Edit settings** next to the project, set **GitHub CI** and choose **Save**:
-
-- **Every merge** (the default): merges wait for GitHub CI when **Wait for GitHub CI before merging** is ticked.
+- **Every merge**: each merge waits for GitHub CI as well as Boss Man's own check. This uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
+- **Only before review of CI and image changes**: merges never wait on GitHub. In the first company set up on this server, GitHub runs on a branch that changes CI or image files, before review. In any other company this works the same as **Off**.
 - **Before a release only**: merges and reviews never wait on GitHub. Every merge runs the project's full check instead, which takes 30 to 50 minutes, so fill in the project's full check command first.
 - **Off**: merges and reviews never wait on GitHub. The usual check for the ticket's risk decides.
+
+A new project starts on **Only before review of CI and image changes** in the first company set up on this server, and on **Off** in any other. On a server where an earlier version waited for GitHub CI on every merge, a new project starts on **Every merge**.
 
 With the last two, a locked, suspended or rate-limited GitHub account does not hold up your merges, and the ticket page says "GitHub CI was not used for this merge" and why. GitHub still runs its checks on main after each merge, and a release still needs a passing GitHub CI run on its commit.
 
@@ -121,7 +128,7 @@ When the merge line needs your attention, a banner shows at the top of the **Das
 
 | Banner | What it means | What to do |
 |---|---|---|
-| **Merges are stuck:** and a cause | Nothing is moving and someone has to act. The banner is red. | Do what its **Fix:** line says. |
+| **Merges are stuck:** and a cause | Something is wrong and someone has to act: for example a check looks hung, merge places are left empty, a check slot has stayed free for 10 minutes while a merge waits for it (a slot kept free for quick checks does not count), or main is failing and nobody is fixing it. A long line, or a long check that is still working, does not show it. The banner is red. | Do what its **Fix:** line says. |
 | **Merging, but slowly:** | Merges land, but the line is long, so the wait is long. The banner is calm, not red. It says how many are waiting, about when the last one should land, and when the last one landed, for example "17 for Boss Man to merge, the last one expected by about 22:40, last landed 19:03". | Nothing. The line clears by itself. |
 | **Paused for a server update** | New checks wait for an update (see above). | Nothing. |
 | **Start brake off** | The start brake is a limit that holds back new work while merges pile up. The merge line has grown for an hour and no limit is set, so new starts are not held. The banner says how many merges are waiting and suggests a limit, for example "Start brake off, 24 waiting; suggested limit 12". | Choose **Open Settings** and set **Hold new starts while this many merges are waiting** ([the in-progress limits](/guides/board-and-decisions#in-progress-limits)). |
@@ -163,11 +170,13 @@ For high and critical work, a card asks whether to merge after the reviewer appr
 
 Some Done when lines can only be checked on the running system, such as "the web page answers". When you write the ticket, or later on the ticket page, tick those lines under **On a real host (checked after merge)**. The ticket page then marks them "on a real host, checked after merge". Reviewers skip these lines, so they never hold up a review.
 
-After the merge, the ticket stays open until each of these checks has a pass or fail:
+After the merge, the ticket stays open while these checks are made:
 
 1. If the change is not live yet, the ticket waits in **Watching**, not in Blocked. A change to tests, the `docs/` folder, top-level notes such as `README.md`, or GitHub's own automatic checks only counts as live as soon as it merges, so it never waits for a server update. The ticket page says what it waits for, such as "waiting for go-live: the server update". A ticket in Watching does not take one of the agent's in-progress places.
 2. When the change is live, Boss Man moves the ticket to **In progress** and wakes the agent to make the checks.
 3. The agent reports pass or fail for each one, then closes the ticket. It cannot close it before then.
+
+Some checks wait for something that may never happen, so a check has an end date. The board shows it on the ticket's card once the change is live. If nothing has been reported by then, Boss Man closes the check as not observed, which is not a fail. From 0.1.0-beta.8, this includes checks that need a real reading, such as a measured figure: the agent is reminded once and has 12 more hours first. In older releases those could stay open.
 
 If a check fails on the live system, Boss Man opens a follow-up ticket for it, assigned to the same agent.
 

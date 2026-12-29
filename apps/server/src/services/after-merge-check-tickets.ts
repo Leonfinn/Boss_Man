@@ -5,11 +5,12 @@
 // assignee is woken. Closing the parent stays a person's step (out of scope on the ticket).
 // BOS-2417: a merged parent whose only unreported criteria are tied to open check tickets may close at go-live (the
 // tie is not a reason to sit Blocked for a week); its watch moves to the check tickets, and the result still lands here.
-import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, hasLanded, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, WATCH_DAILY_CHECKS, watchPhrase, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { DAILY_WATCH_NOTE } from "./check-wording.js";
 import { blockedHolds, openBlockers, openCardIds, WorkError } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
@@ -295,7 +296,7 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
       "",
       `${ref} has merged, so Boss Man keeps this ticket in Watching. The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
-    const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
+    const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text], createdBySystem: true });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
     await work.addDependency(c.id, { ticketId: t.id, until: "done", untilReason: "A merged build's check starts only when the build closes." }, opts.byAgentId);
@@ -604,15 +605,31 @@ export async function noteSkippedFollowUps(db: Db, sourceId: string, byAgentId: 
 /** The wake reason; "waiting" class in wake-classes.ts, so it is never dropped. */
 export const CHECK_REPORTED_REASON = "after-merge check reported";
 
-/** What the check ticket's own verdicts say: any fail is a fail, all pass is a pass, anything else says nothing. */
-export function checkTicketVerdict(t: { outcome: string | null; acceptanceCriteria: unknown; stateNote: string | null }, only?: (index: number) => boolean): "pass" | "fail" | null {
-  if (t.outcome === "cancelled") return null;
+/**
+ * What the check ticket's own verdicts say: any fail is a fail, all pass is a pass, anything else says nothing.
+ * BOS-1794: a check cancelled by hand records nothing. BOS-4626: only a check the watch-end sweep closed as not
+ * observed reports verdicts already written on its criteria, so a reported fail is not lost; criteria with no verdict
+ * still say nothing. The sweep's close is marked on its state history row (`watchEndClosed`), never read from note text.
+ */
+export function checkTicketVerdict(t: { outcome: string | null; acceptanceCriteria: unknown; stateNote: string | null; watchEndClosed?: boolean }, only?: (index: number) => boolean): "pass" | "fail" | null {
+  if (t.outcome === "cancelled" && !t.watchEndClosed) return null;
   // BOS-2855: `only` picks the criteria one tie reads (0-based); a folded criterion settles its own build only.
   const verdicts = readVerdicts(readCriteria(t.acceptanceCriteria), t.stateNote)
     .map((r) => r.verdict)
     .filter((_, i) => !only || only(i));
   if (verdicts.includes("fail")) return "fail";
   return verdicts.length && verdicts.every((v) => v === "pass") ? "pass" : null;
+}
+
+/** True when the latest state move closed this ticket through the watch-end sweep's own mark. */
+async function closedByWatchEnd(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "state")))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  return row?.detail?.watchEndClosed === true;
 }
 
 /**
@@ -651,8 +668,8 @@ export type OpenCheck = { id: string; number: number | null; criterion: number; 
  * parent hasn't merged: a tie only lets live work close, never work still in review.
  */
 export async function closableChecks(db: Db, parentId: string): Promise<OpenCheck[]> {
-  const [p] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, parentId));
-  if (!p?.mergeCommit) return [];
+  const [p] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, parentId));
+  if (!hasLanded(p)) return [];
   const ties = await openTies(db, parentId);
   if (!ties.length) return [];
   const rows = await db
@@ -677,8 +694,8 @@ export function tiedCriteria(criteriaRaw: unknown, open: readonly OpenCheck[]): 
  * and no changes of its own (BOS-2069: no criteria at all; BOS-2073: no criteria and no branch) every criterion is held:
  * no live check can have been made, so closing it records nothing and the follow-up for it carries the criterion.
  */
-export async function holdableUnreported(db: Db, ticket: { id: string; mergeCommit: string | null; criteria: unknown; note: string | null | undefined }, hasOwnChanges: boolean): Promise<boolean> {
-  if (ticket.mergeCommit || hasOwnChanges) return false;
+export async function holdableUnreported(db: Db, ticket: { id: string; mergeCommit: string | null; noCode?: boolean | null; mergedAt?: Date | null; criteria: unknown; note: string | null | undefined }, hasOwnChanges: boolean): Promise<boolean> {
+  if (hasLanded(ticket) || hasOwnChanges) return false;
   const rows = await db
     .select({ id: tickets.id })
     .from(tickets)
@@ -703,10 +720,19 @@ export function unreportedUntied(criteriaRaw: unknown, note: string | null | und
  * Returns the check tickets that took the watch.
  */
 export async function moveWatchToChecks(db: Db, parentId: string, open: readonly OpenCheck[]): Promise<OpenCheck[]> {
-  const [p] = await db.select({ watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil, watchTrigger: tickets.watchTrigger }).from(tickets).where(eq(tickets.id, parentId));
+  const [p] = await db.select({ watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil, watchTrigger: tickets.watchTrigger, watchOutside: tickets.watchOutside }).from(tickets).where(eq(tickets.id, parentId));
   if (!p?.watchingFor && !p?.watchTrigger) return [];
   const took = open.filter((o) => !o.watchingFor && !o.watchTrigger);
-  for (const o of took) await db.update(tickets).set({ watchingFor: p.watchingFor, watchUntil: p.watchUntil, watchTrigger: p.watchTrigger }).where(eq(tickets.id, o.id));
+  for (const o of took) {
+    await db.update(tickets).set({ watchingFor: p.watchingFor, watchUntil: p.watchUntil, watchTrigger: p.watchTrigger, watchOutside: p.watchOutside }).where(eq(tickets.id, o.id));
+    // BOS-3707: the parent's daily re-read ends with the parent, so an outside watch is booked again on the check.
+    if (p.watchOutside && o.assigneeAgentId) {
+      await db
+        .update(tickets)
+        .set({ monitorAt: new Date(Date.now() + 24 * 60 * 60 * 1000), monitorNote: `${DAILY_WATCH_NOTE}${p.watchingFor}`, monitorOutside: p.watchOutside, monitorMax: WATCH_DAILY_CHECKS, monitorAttempts: 0 })
+        .where(and(eq(tickets.id, o.id), isNull(tickets.monitorAt)));
+    }
+  }
   if (took.length) await db.update(tickets).set({ watchTrigger: null }).where(eq(tickets.id, parentId));
   return took;
 }
@@ -730,7 +756,8 @@ export async function reportCheckTicket(db: Db, ticketId: string, now: Date = ne
   const c = await closedCheck(db, ticketId);
   if (!c?.t.checksTicketId || !c.t.checksCriterion) return null;
   const appended = new Set((await db.select({ own: checkTicketLinks.ownCriterion }).from(checkTicketLinks).where(and(eq(checkTicketLinks.checkTicketId, ticketId), eq(checkTicketLinks.appended, true)))).map((l) => l.own - 1));
-  const verdict = checkTicketVerdict(c.t, (i) => !appended.has(i));
+  const watchEndClosed = c.t.outcome === "cancelled" && (await closedByWatchEnd(db, ticketId));
+  const verdict = checkTicketVerdict({ ...c.t, watchEndClosed }, (i) => !appended.has(i));
   return reportOne(db, c, { parentId: c.t.checksTicketId, n: c.t.checksCriterion, verdict, key: `check-reported:${c.t.id}:${c.t.stateChangedAt.toISOString()}` }, now);
 }
 
@@ -740,8 +767,9 @@ export async function reportFoldedChecks(db: Db, ticketId: string, now: Date = n
   if (!c) return [];
   const links = await db.select().from(checkTicketLinks).where(eq(checkTicketLinks.checkTicketId, ticketId)).orderBy(asc(checkTicketLinks.createdAt));
   const out: { agentId: string; ticketId: string; note: string }[] = [];
+  const watchEndClosed = c.t.outcome === "cancelled" && (await closedByWatchEnd(db, ticketId));
   for (const l of links) {
-    const verdict = checkTicketVerdict(c.t, (i) => i === l.ownCriterion - 1);
+    const verdict = checkTicketVerdict({ ...c.t, watchEndClosed }, (i) => i === l.ownCriterion - 1);
     // Keyed per build criterion as well, since two criteria of one build can be folded into the same check.
     const wake = await reportOne(db, c, { parentId: l.ticketId, n: l.criterion, verdict, key: `check-reported:${c.t.id}:${c.t.stateChangedAt.toISOString()}:${l.criterion}` }, now);
     if (wake) out.push(wake);
@@ -783,7 +811,7 @@ async function reportOne(db: Db, c: { t: typeof tickets.$inferSelect; prefix: st
     const line = `${checkTicketLine(ref, n, verdict, criterionText(criterion), check.title)}${unobserved ? ` — ${EVENT_WATCH_NOT_OBSERVED}` : ""}`;
     const nextNote = appendLine(parent.stateNote, line);
     await db.update(tickets).set({ stateNote: nextNote, stateNoteAt: now }).where(eq(tickets.id, parent.id));
-    const left = parent.mergeCommit ? unreportedAfterMerge(criteria, nextNote) : null;
+    const left = hasLanded(parent) ? unreportedAfterMerge(criteria, nextNote) : null;
     summary = `${ref} reported criterion ${n}: ${verdict}. Recorded on the state note.`;
     const status =
       left === null

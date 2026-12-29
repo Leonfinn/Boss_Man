@@ -11,6 +11,7 @@ import { record } from "../services/activity.js";
 import { AnswerError } from "../services/decisions.js";
 import { DeployError, type deploysService } from "../services/deploys.js";
 import type { launcherService } from "../services/launcher.js";
+import { CompanyDeleteError, type companyDeleteService } from "../services/company-delete.js";
 import type { maintenanceService } from "../services/maintenance.js";
 import type { runnerReportService } from "../services/runner-report.js";
 import type { schedulerService } from "../services/scheduler.js";
@@ -18,6 +19,7 @@ import type { deployWaitService } from "../services/deploy-wait.js";
 import type { selfDeployService } from "../services/self-deploy.js";
 import { InstallError, type releaseWatchService } from "../services/release-watch.js";
 import type { ActiveWait } from "../services/update-waits.js";
+import type { UpdateImpactDay } from "../services/update-impact.js";
 
 const Uuid = z.string().uuid();
 const IdParam = z.object({ id: Uuid });
@@ -30,13 +32,18 @@ export function serverAdminRoutes(
     maintenance: ReturnType<typeof maintenanceService>;
     runnerReport: ReturnType<typeof runnerReportService>;
     launch: ReturnType<typeof launcherService>;
+    companyDelete: ReturnType<typeof companyDeleteService>;
     selfDeploy: ReturnType<typeof selfDeployService>;
     deployWait: ReturnType<typeof deployWaitService>;
     deploysSvc: ReturnType<typeof deploysService>;
     /** The per-run stop (runsService.cancel). */
     cancelRun: (runId: string) => Promise<unknown>;
+    /** BOS-3869: tells the owner on their feed when a runner couldn't be started again after a delete was cancelled. */
+    notify: (n: { companyId: string; title: string; body: string; link: string }) => Promise<unknown>;
     /** BOS-2058: every update wait that is on, from update-waits.ts (the same list server_status shows the CEO). */
     activeWaits: () => Promise<ActiveWait[]>;
+    /** BOS-3729: the last 14 UTC days of updates, held start minutes and restarted merges for one company (update-impact.ts). */
+    updateImpact: (companyId: string) => Promise<UpdateImpactDay[]>;
     /** BOS-2663: the new-release watch of an install from the published images. */
     releaseWatch: ReturnType<typeof releaseWatchService>;
     /**
@@ -46,7 +53,7 @@ export function serverAdminRoutes(
     approveRunnerCard: (decisionId: string, req: FastifyRequest) => Promise<unknown>;
   },
 ) {
-  const { db, scheduler, maintenance, runnerReport, launch, selfDeploy, deployWait, deploysSvc, cancelRun, activeWaits, releaseWatch, approveRunnerCard } = deps;
+  const { db, scheduler, maintenance, runnerReport, launch, companyDelete, selfDeploy, deployWait, deploysSvc, cancelRun, notify, activeWaits, updateImpact, releaseWatch, approveRunnerCard } = deps;
   // The Updates panel's "new release" line and its two switches. An install that isn't from the images answers { active: false }.
   owner.get("/api/release-watch", async () => releaseWatch.status());
   owner.put("/api/release-watch", async (req) => releaseWatch.setOptions(z.object({ enabled: z.boolean().optional(), ntfy: z.boolean().optional() }).strict().parse(req.body ?? {})));
@@ -86,10 +93,40 @@ export function serverAdminRoutes(
   owner.post("/api/companies/:id/pause", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const { paused } = z.object({ paused: z.boolean() }).parse(req.body);
-    const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, id));
+    const [company] = await db.select({ id: companies.id, name: companies.name }).from(companies).where(eq(companies.id, id));
     if (!company) return reply.code(404).send({ error: "not_found" });
-    await scheduler.setCompanyPause(id, paused);
-    await record(db, { companyId: id, kind: "settings", summary: paused ? "Owner paused this company" : "Owner resumed this company" });
+    let cancelledDelete = false;
+    let runnerMayBeRemoved = false;
+    if (!paused) {
+      // BOS-3869: resuming (or "Keep this company") is backing out of a delete that stopped halfway, so its marker is
+      // cleared, the paused state restored under the same lock, and the next server start or retry will not delete it.
+      // Refused while the delete is actually running.
+      try {
+        const r = await companyDelete.cancelPending(id, async () => {
+          await scheduler.setCompanyPause(id, false);
+        });
+        cancelledDelete = r.cleared;
+        runnerMayBeRemoved = r.cleared && r.runnerMayBeRemoved;
+      } catch (err) {
+        if (err instanceof CompanyDeleteError) return reply.code(err.status).send({ error: err.code, message: err.message });
+        throw err;
+      }
+    }
+    if (paused || !cancelledDelete) await scheduler.setCompanyPause(id, paused);
+    await record(db, { companyId: id, kind: "settings", summary: paused ? "Owner paused this company" : cancelledDelete ? "Owner resumed this company and cancelled its delete" : "Owner resumed this company" });
+    // A delete that had reached the launcher purge may have removed the runner: start it again so the kept company works.
+    if (runnerMayBeRemoved && launch.enabled) {
+      try {
+        await launch.start(id);
+      } catch (err) {
+        await notify({
+          companyId: id,
+          title: `${company.name}'s runner didn't start`,
+          body: `${(err as Error).message} Its delete was cancelled, but the runner wasn't started again. Start it from Settings → Server and runner → Start runner.`,
+          link: "#/settings",
+        }).catch(() => undefined);
+      }
+    }
     return { paused };
   });
 
@@ -97,6 +134,16 @@ export function serverAdminRoutes(
   owner.get("/api/maintenance", async () => maintenance.status());
   // BOS-2408: each past update wait, kept in the database (start, swap tries, notable moments, how it ended).
   owner.get("/api/maintenance/history", async (req) => ({ holds: await maintenance.history(z.coerce.number().int().min(1).max(100).catch(20).parse((req.query as { limit?: string }).limit)) }));
+  // BOS-3729: updates per UTC day beside the minutes new run starts were held and merges restarted by a switch, so
+  // frequent updates can be judged by their price. The owner's System page reads this; server_status reads the same rows.
+  owner.get("/api/maintenance/update-impact", async (req) => {
+    const { companyId } = z.object({ companyId: Uuid.optional() }).parse(req.query);
+    const [company] = companyId
+      ? await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId))
+      : await db.select({ id: companies.id }).from(companies).limit(1);
+    if (!company) return { days: [] };
+    return { days: await updateImpact(company.id).catch(() => []) };
+  });
   // The Settings → Runner update panel: the live state first, then the last update as history (BOS-465).
   owner.get("/api/runner-report", async () => runnerReport.updatePanel());
   owner.post("/api/maintenance/start", async (req, reply) => {

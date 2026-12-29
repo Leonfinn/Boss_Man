@@ -4,7 +4,7 @@ import { allTimeouts, GitHostError, gitHostService, jobTimeLimit, logExcerpt, MA
 import { namedTestFiles } from "../src/services/ci-flake.js";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
-const cfg = (kind: "github" | "gitea") => ({ kind, apiBase: "https://host/api", owner: "leon", repo: "site" });
+const cfg = (kind: "github" | "gitea") => ({ kind, apiBase: "https://host/api", webBase: "https://host/git", owner: "leon", repo: "site" });
 
 describe("logExcerpt: the error lines and the end of a failed job's log (BOS-1667)", () => {
   it("keeps the error lines, cleans timestamps and colour codes, and drops them from the tail", () => {
@@ -498,13 +498,73 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
         }) as unknown as typeof fetch,
       }).checkAccess(cfg("github"), "t");
     const ok = await access(200);
-    expect(ok).toMatchObject({ ok: true, canPush: true, canReadChecks: true, message: expect.stringContaining("can read GitHub Actions runs") });
+    expect(ok).toMatchObject({ ok: true, canPush: true, canReadChecks: true, status: "passed", message: "The token works: Boss Man can read leon/site and save to it." });
+    expect(ok.actionsRefused).toBeUndefined();
     expect(ok.defaultBranch).toBe("main");
     expect(urls).toContain("https://host/api/repos/leon/site/actions/runs?per_page=1");
     const no = await access(403);
-    expect(no).toMatchObject({ ok: true, canReadChecks: false, message: expect.stringContaining("Actions: Read-only (and Metadata: Read-only)") });
+    expect(no).toMatchObject({ ok: true, canReadChecks: false, status: "passed", reason: "actions_refused", actionsRefused: true, message: expect.stringContaining("GitHub Actions") });
+    expect(no.message).toContain("set Actions to Read and write");
     expect(`${ok.message} ${no.message}`).not.toMatch(/Checks/);
     expect(urls.some((u) => u.includes("/check-"))).toBe(false);
+  });
+
+  it("BOS-5087: tests the token's own push permission with the push probe, not the person's permissions.push", async () => {
+    const urls: string[] = [];
+    const probeAuths: string[] = [];
+    const access = (kind: "github" | "gitea", pushStatus: number | "throw", repoPush = true) =>
+      gitHostService({
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const u = String(input);
+          urls.push(u);
+          if (u.includes(".git/info/refs?service=git-receive-pack")) {
+            probeAuths.push(new Headers(init?.headers).get("authorization") ?? "");
+            if (pushStatus === "throw") throw new Error("getaddrinfo ENOTFOUND");
+            return new Response("", { status: pushStatus });
+          }
+          if (u.includes("/actions/runs")) return json(200, { workflow_runs: [] });
+          return json(200, { default_branch: "main", permissions: { push: repoPush, admin: repoPush } });
+        }) as unknown as typeof fetch,
+      }).checkAccess(cfg(kind), "t");
+    const probeUrl = "https://host/git/leon/site.git/info/refs?service=git-receive-pack";
+
+    const giteaOk = await access("gitea", 200);
+    expect(giteaOk).toMatchObject({ ok: true, canPush: true, status: "passed", message: "The token works: Boss Man can read leon/site and save to it." });
+    expect(urls).toContain(probeUrl);
+    expect(probeAuths.at(-1)).toBe(`Basic ${Buffer.from("t:").toString("base64")}`);
+
+    // The person may push but the token may only read: the repo answer says push true, the probe says no.
+    const giteaReadOnly = await access("gitea", 403);
+    expect(giteaReadOnly).toMatchObject({
+      ok: true,
+      canPush: false,
+      status: "read_only",
+      reason: "read_only",
+      message: "This token can read leon/site but not save to it, so agents couldn't deliver work. Make a new token with the steps under \"How do I get a token?\" above, using a Gitea account that can save to this repo.",
+    });
+    const gitea401 = await access("gitea", 401);
+    expect(gitea401).toMatchObject({ ok: true, canPush: false, status: "read_only" });
+
+    // A repo answer that says the person cannot push still fails without needing the probe.
+    const before = urls.length;
+    const giteaNoPush = await access("gitea", 200, false);
+    expect(giteaNoPush).toMatchObject({ ok: true, canPush: false, status: "read_only" });
+    expect(urls.slice(before).some((u) => u.includes("info/refs"))).toBe(false);
+
+    const githubOk = await access("github", 200);
+    expect(githubOk).toMatchObject({ ok: true, canPush: true, status: "passed" });
+    expect(probeAuths).toContain(`Basic ${Buffer.from("x-access-token:t").toString("base64")}`);
+    const githubReadOnly = await access("github", 403);
+    expect(githubReadOnly).toMatchObject({
+      ok: true,
+      canPush: false,
+      status: "read_only",
+      message: "This token can read leon/site but not save to it, so agents couldn't deliver work. Open the token on GitHub and set Contents, Pull requests and Workflows to Read and write, then test it again.",
+    });
+
+    // The probe couldn't run: not tested yet, never a bad token.
+    expect(await access("gitea", 500)).toMatchObject({ ok: false, status: "not_tested", reason: "host_fault", detail: "HTTP 500", message: "Not tested yet. Gitea had a problem of its own. Wait a few minutes, then test it again." });
+    expect(await access("gitea", "throw")).toMatchObject({ ok: false, status: "not_tested", reason: "unreachable", detail: "getaddrinfo ENOTFOUND", message: "Not tested yet. Boss Man couldn't reach Gitea. Check the repo address and your internet connection, then test it again." });
   });
 });
 
@@ -677,6 +737,19 @@ describe("reading a branch's Actions runs (BOS-1072)", () => {
     expect(await h.workflowRuns(cfg("gitea"), "t", "main")).toEqual([]);
   });
 
+  it("BOS-4148: a run of release.yml whose run name is 'Release rehearsal' is its own workflow, the real Release keeps its name", async () => {
+    const h = host(() =>
+      json(200, {
+        workflow_runs: [
+          { id: 7, name: "Release", display_title: "Release rehearsal", event: "push", status: "completed", conclusion: "failure", head_sha: "a".repeat(40), path: ".github/workflows/release.yml@refs/heads/main" },
+          { id: 6, name: "Release", display_title: "Release", event: "schedule", status: "completed", conclusion: "success", head_sha: "a".repeat(40), path: ".github/workflows/release.yml@refs/heads/main" },
+          { id: 5, name: "CI", display_title: "Merge something", event: "push", status: "completed", conclusion: "success", head_sha: "a".repeat(40) },
+        ],
+      }),
+    );
+    expect((await h.workflowRuns(cfg("github"), "t", "main")).map((r) => `${r.id}:${r.name}`)).toEqual(["7:Release rehearsal", "6:Release", "5:CI"]);
+  });
+
   it("reads the workflow file of a run, and a compare's commits with parents and every changed file (BOS-1688)", async () => {
     const h = host((p) =>
       p.startsWith("/actions/runs?")
@@ -792,6 +865,25 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
   it("returns a refused delete's status and own words, so a suspended token can pause (BOS-4238/4242)", async () => {
     const h = gitHostService({ fetch: (async () => json(401, { message: "Bad credentials (made-up)" })) as unknown as typeof fetch });
     expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: false, refusal: { status: 401, said: "Bad credentials (made-up)" } });
+  });
+  it("deduplicates non-paginated matching-refs pages and converts thrown delete transport errors into refusals (BOS-4308)", async () => {
+    let listCalls = 0;
+    const hundred = Array.from({ length: 100 }, (_, i) => ({ ref: `refs/heads/bossman-ci/t-${i}`, object: { sha: String(i).padStart(40, "0") } }));
+    const h = gitHostService({
+      fetch: (async (url: string, init?: RequestInit) => {
+        if (String(url).includes("/git/matching-refs/")) {
+          listCalls++;
+          return json(200, hundred);
+        }
+        if (init?.method === "DELETE") throw new Error("socket hang up");
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch,
+    });
+    const refs = await h.ciBranchRefs(cfg("github"), "t");
+    expect(refs).toHaveLength(100);
+    // Page 2 returns the exact same 100 refs -> added === 0 stops pagination instead of fetching 5x duplicates.
+    expect(listCalls).toBe(2);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t-0")).toEqual({ ok: false, refusal: { said: "socket hang up" } });
   });
 });
 

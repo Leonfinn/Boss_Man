@@ -2,19 +2,21 @@
 // on a timeline; the plan is a company's tickets and what they wait on, as a graph with blocked
 // chains and their causes worked out on the server, so the browser only draws.
 import { and, asc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { dateIn, layoutPlan, leftGroup, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
+import { dateIn, layoutPlan, leftGroup, linkWords, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
-import { linkFinished, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { linkFinished, openBlockers, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { waitChain } from "./wait-chain.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
-import { hiddenWhileRechecked } from "./card-validity.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
+import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
+import { resolveRefs } from "./card-refs.js";
 
 export const OBJECTIVE_STATUSES = ["active", "done", "dropped"] as const;
 
@@ -160,7 +162,7 @@ async function milestoneFigures(db: Db, ms: MilestoneRow[], today: string) {
   };
 }
 
-export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown> }) {
+export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; unlinked: (ticketId: string) => Promise<unknown> }) {
   async function companyOfObjective(id: string) {
     const [o] = await db.select({ companyId: objectives.companyId }).from(objectives).where(eq(objectives.id, id));
     if (!o) throw new WorkError(404, "No such objective.");
@@ -181,6 +183,14 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const krs = ids.length ? await db.select().from(keyResults).where(inArray(keyResults.objectiveId, ids)) : [];
       const readings = await readingsFor(db, krs.map((k) => k.id));
       const figures = await milestoneFigures(db, ms, today);
+      // BOS-3953: a plan shown on the Roadmap is read against the live cards and tickets it names, so a card closed since
+      // it was written reads "Out of date". Only the plans that are shown (At risk or Late) are looked up; nothing is stored.
+      const plansShown = new Map<string, string | null>(); // local to one call, gone when it returns
+      for (const m of ms) {
+        if (!m.ceoPlan || !needsCeoPlan(figures(m).status)) continue;
+        const companyId = objs.find((o) => o.id === m.objectiveId)?.companyId;
+        if (companyId) plansShown.set(m.id, await planShown(db, companyId, m.ceoPlan));
+      }
       return cos
         .map((c) => ({
           ...c,
@@ -217,7 +227,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
                     /** BOS-2581: the owner has asked the CEO to plan a remedy when this turns At risk or Late. Off unless turned on. */
                     ceoManagesRisk: m.ceoManagesRisk,
                     /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null otherwise. */
-                    ceoPlan: needsCeoPlan(f.status) ? m.ceoPlan : null,
+                    ceoPlan: needsCeoPlan(f.status) ? (plansShown.get(m.id) ?? m.ceoPlan) : null,
                   };
                 }),
             })),
@@ -253,7 +263,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const ids = left.map((t) => t.id);
       const deps = ids.length
         ? await db
-            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status, dStale: decisions.staleAt, dStage: decisions.recheckStage, dContext: decisions.context })
+            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status })
             .from(ticketDependencies)
             .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
             .leftJoin(companies, eq(companies.id, tickets.companyId))
@@ -261,7 +271,6 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
             .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
             .where(inArray(ticketDependencies.blockedTicketId, ids))
         : [];
-      const hidden = await hiddenWhileRechecked(db, deps.flatMap((d) => (d.dId ? [{ id: d.dId, staleAt: d.dStale, recheckStage: d.dStage, context: d.dContext }] : [])));
       const stuck = new Set(
         ids.length
           ? (await db.select({ id: watchdogFlags.ticketId }).from(watchdogFlags).where(and(inArray(watchdogFlags.ticketId, ids), eq(watchdogFlags.status, "open"), ne(watchdogFlags.rule, "owner_decision_waiting"), sql`${watchdogFlags.lastFlaggedAt} is not null`))).map((f) => f.id)
@@ -280,7 +289,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
             else if (d.eId && d.eStatus !== "signed_off") waits.push({ kind: "engagement", text: d.eTitle ?? "an engagement", id: d.eId });
             else if (d.dId && d.dStatus === "open") {
               waits.push({ kind: "card", text: "your card", id: d.dId });
-              if (!hidden.has(d.dId)) cardId ??= d.dId;
+              cardId ??= d.dId;
             }
           }
           const hold = holds.find((h) => h.id === t.id);
@@ -312,6 +321,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       // stored while it leaves those states is cleared by the sweep (milestone-risk.ts), so the page shows none either way.
       if (patch.ceoPlan) {
         if (!(patch.ceoManagesRisk ?? m.ceoManagesRisk)) throw new WorkError(422, 'Only a milestone the CEO manages at risk can have a plan. Turn on "CEO manages at risk" for it first.');
+        // BOS-3953: the same live-card check as roadmap set_plan and update_ticket ceoPlan, covering the PATCH route too.
+        const planCheck = await planSaveCheck(db, await companyOfObjective(m.objectiveId), patch.ceoPlan);
+        if (planCheck.refusal) throw new WorkError(422, planCheck.refusal);
         const planned = { ...m, ...patch };
         // BOS-2653: the owner's Roadmap works out "today" in their browser's time zone, while this read and the sweep use
         // UTC, so around midnight the two can be a calendar day apart and the screen can say At risk while a UTC read says
@@ -369,7 +381,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const base: Array<Omit<PlanNodeView, "layer" | "blocked" | "causes" | "holdingUp">> = [
         ...ts.map((t) => ({ id: t.id, kind: "ticket" as const, ref: ticketRef(t.prefix, t.number), title: t.title, state: t.state, open: !ticketBlockerFinished({ ticketState: t.state, mergeCommit: t.mergeCommit, until: edges.some((e) => e.ticket === t.id && e.until !== "merged") || !edges.some((e) => e.ticket === t.id) ? "done" : "merged" }), link: `#/tickets/${t.id}`, assignee: t.assignee, project: t.project })),
         ...es.map((e) => ({ id: e.id, kind: "engagement" as const, ref: null, title: e.title, state: e.status, open: e.status !== "signed_off", link: `#/engagements/${e.id}`, assignee: null, project: null })),
-        ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: d.question, state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
+        ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: linkWords(d.question), state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
       ];
       const links = edges.map((e) => ({ id: e.id, from: (e.ticket ?? e.engagement ?? e.decision)!, to: e.to }));
       const layout = layoutPlan(base, links);
@@ -428,11 +440,14 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const eIds = rows.flatMap((r) => (r.blockerEngagementId ? [r.blockerEngagementId] : []));
       const es = eIds.length ? await db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [];
       const dIds = rows.flatMap((r) => (r.blockerDecisionId ? [r.blockerDecisionId] : []));
-      const ds = dIds.length ? await db.select({ id: decisions.id, question: decisions.question, status: decisions.status, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context }).from(decisions).where(inArray(decisions.id, dIds)) : [];
-      // A card being re-checked is not the owner's to answer yet (BOS-1193), so this ticket's page doesn't offer to answer it.
-      const hiddenCards = await hiddenWhileRechecked(db, ds);
+      const ds = dIds.length ? await db.select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, dIds)) : [];
+      // BOS-4167: the ticket references each open card names, so the ticket page's open-card box links a standalone
+      // BOS-3455 as Decisions does, while a number inside a page address stays plain.
+      const cardRefs = await resolveRefs(db, ds.map((d) => ({ id: d.id, companyId: d.companyId, text: d.question })));
       const t = (id: string) => ts.find((x) => x.id === id);
+      const chain = await waitChain(db, ticketId);
       return {
+        chain,
         waitsOn: rows
           .filter((r) => r.blockedTicketId === ticketId)
           .map((r) => {
@@ -448,7 +463,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
               return { dependencyId: r.id, kind: "engagement" as const, id: r.blockerEngagementId, title: e?.title ?? "", state: e?.status ?? "", open: e?.status !== "signed_off", link: `#/engagements/${r.blockerEngagementId}` };
             }
             const d = ds.find((x) => x.id === r.blockerDecisionId);
-            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open" && !hiddenCards.has(r.blockerDecisionId!), rechecking: hiddenCards.has(r.blockerDecisionId!), link: `#/decisions/${r.blockerDecisionId}` };
+            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open", link: `#/decisions/${r.blockerDecisionId}`, refs: cardRefs.get(r.blockerDecisionId!) ?? {} };
           }),
         blocks: rows
           .filter((r) => r.blockerTicketId === ticketId)
@@ -525,6 +540,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [d] = await db.select().from(ticketDependencies).where(eq(ticketDependencies.id, id));
       if (!d) throw new WorkError(404, "No such dependency.");
       if (d.blockerDecisionId) throw new WorkError(422, "This ticket waits on a decision. Answer the decision to release it.");
+      const wasWaiting = (await openBlockers(db, d.blockedTicketId)).length > 0;
       await db.delete(ticketDependencies).where(eq(ticketDependencies.id, id));
       // Leave a line in the ticket's history, so it doesn't just start with no sign of why.
       let what = "a ticket";
@@ -542,6 +558,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, d.blockedTicketId));
       if (t) await record(db, { companyId: t.companyId, ticketId: d.blockedTicketId, kind: "dependency", summary: `The owner removed the wait on ${what}`, at: new Date() });
       await deps.release(d.blockedTicketId);
+      if (wasWaiting) await deps.unlinked(d.blockedTicketId);
     },
 
     /** Open tickets of a company, for pickers. */

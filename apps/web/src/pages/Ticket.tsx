@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { POINTS_EXPLAINED, TASK_SIZES, ticketRef, windowLabel } from "@boss-man/shared";
+import { POINTS_EXPLAINED, readShareHold, shareHoldBanner, TASK_SIZES, ticketRef, windowLabel } from "@boss-man/shared";
 import { api, ApiError, RISKS, type Company, type Risk, type TicketDetail, type WorkspaceDiff } from "../api";
 import { RiskLevels, useRiskTiers } from "../components/RiskHelp";
 import { FieldHelp } from "../components/FieldHelp";
@@ -26,8 +26,10 @@ import { NotFoundBlock } from "../components/NotFoundBlock";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
-import { blockedUntilWords, waitLine } from "../ticket-wait-line";
+import { blockedUntilWords, checkDeferredReason, checkDeferredStarts, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
+import { plainText } from "../components/MessageText";
+import { TicketWaitChain } from "../components/TicketWaitChain";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
@@ -38,6 +40,7 @@ import { RecurringTag } from "../components/RecurringTag";
 import { RegularJob } from "../components/RegularJob";
 import { TicketDownloadButton } from "../components/TicketDownloadButton";
 import { holdWords } from "../hold-words";
+import { uncommittedNotice } from "../uncommitted-notice";
 import { ReviewHeldNote, ReviewHoldBanner } from "../components/ReviewHold";
 
 /** The mark for one verdict on a "Done when" checklist row. */
@@ -49,9 +52,15 @@ const MAX_DIFF_LINES = 4000;
 function DiffView({ diff }: { diff: WorkspaceDiff }) {
   const lines = diff.diff.split("\n");
   const shown = lines.slice(0, MAX_DIFF_LINES);
+  const notice = uncommittedNotice(diff.uncommitted);
   const cls = (l: string) => (l.startsWith("diff --git") ? "file" : l.startsWith("@@") ? "hunk" : l.startsWith("+") && !l.startsWith("+++") ? "add" : l.startsWith("-") && !l.startsWith("---") ? "del" : "");
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {notice && (
+        <p className="banner" role="alert" data-testid="diff-uncommitted" style={{ margin: 0, alignItems: "flex-start", overflowWrap: "anywhere" }}>
+          <span>{notice}</span>
+        </p>
+      )}
       <p className="muted" style={{ fontSize: 14 }}>
         {diff.turn ? "" : <>{diff.commits.length} commit{diff.commits.length === 1 ? "" : "s"} on top of <span className="mono">{diff.baseCommit.slice(0, 7)}</span>; </>}
         {diff.files.length} file{diff.files.length === 1 ? "" : "s"} changed.
@@ -448,8 +457,17 @@ function holdBanner(t: TicketDetail): { headline: string; detail: string } {
   // says it in words already ("waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC").
   const usedUp = t.quotaHeldReason?.match(/^subscription used up:\s*(waiting for .+)$/)?.[1];
   if (usedUp) {
+    // BOS-4630: with no reset time known the wait between tries grows to 12 hours, so the banner names the next one.
+    const noReset = usedUp.match(/^(.+?) \(no reset time given;(?:.* at (.+ UTC))?.*\)$/);
+    if (noReset) {
+      const [, waiting, nextTry] = noReset;
+      return {
+        headline: `${agent} is ${waiting}.${nextTry ? ` Next try: ${nextTry}.` : ""}`,
+        detail: `The account is used up and gave no reset time, so Boss Man tries one run on it and waits longer after each refused try, up to 12 hours. This work is held, not failed, and starts by itself once a try gets through. Nothing on the agent needs fixing. If the account has room again, Run now tries it at once; or move ${agent} to an account with room in Agents.`,
+      };
+    }
     return {
-      headline: `${agent} is ${usedUp.replace(/ \(no reset time given;.*$/, "")}.`,
+      headline: `${agent} is ${usedUp}.`,
       detail: `The account is used up, so this work is held, not failed, and starts by itself after the reset. Nothing on the agent needs fixing. To carry on sooner, move ${agent} to an account with room in Agents.`,
     };
   }
@@ -460,6 +478,9 @@ function holdBanner(t: TicketDetail): { headline: string; detail: string } {
     ? new Date(t.quotaHeldUntil).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) +
       " UTC"
     : "when it resets";
+  // DR-099: held by the company's share. The words, and what ends it, are the shared ones the Board uses too.
+  const share = readShareHold(t.quotaHeldReason);
+  if (share) return shareHoldBanner(share, t.assignee, t.quotaHeldUntil ? reset.replace(", ", " at ") : null);
   const account = source ? `${agent} is paid from ${source}, whose ${limit} is nearly used up.` : `${agent}'s ${limit} is nearly used up.`;
   const paused = `Boss Man pauses their routine work until it resets on ${reset}.`;
   const choice = `Run this one now, mark it urgent, or move ${agent} to another account in Agents.`;
@@ -847,6 +868,12 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const beingChecked = !!t.checkHoldAt && !open.length;
   const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
   const earlyDecide = beingChecked || approvedMerging;
+  // BOS-3715: a held ("Passed, held") or Blocked ticket shows its whole wait chain to the end, and says what the approval did.
+  const allApproved = !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
+  // BOS-3715: only a ticket still in review can say its approval is waiting to merge; a Blocked or in-progress
+  // ticket may carry approved rows from an earlier round and will need a new review.
+  const approvedOnReview = allApproved && t.systemState === "review";
+  const showWaitChain = !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
@@ -855,7 +882,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
     t,
     open.length > 0,
     (links.data?.waitsOn ?? []).map((w) => ({ ...w, ref: ticketRef(prefix, w.number) })),
-    openCard ? { id: openCard.id, question: openCard.title.split("\n")[0]!.trim() } : null,
+    openCard ? { id: openCard.id, question: plainText(openCard.title.split("\n")[0]!.trim()) } : null,
   );
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
@@ -876,7 +903,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       {/* One press (BOS-471): with a sign-off card open, this button is that card's answer too. */}
       <p className="muted" style={{ fontSize: 14 }}>
         {approves}
-        {t.signoffWaiting || t.signoff === "missing" ? " This is also your sign-off: one press approves, signs off and merges." : ""}
+        {t.signoffWaiting || t.signoff === "missing" ? (t.repoUrl ? " This is also your sign-off: one press approves, signs off and merges." : " This is also your sign-off: one press approves, signs off and finishes it.") : ""}
       </p>
       {sendingBack ? (
                 <>
@@ -931,6 +958,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       </header>
 
       {wait && <TicketWaitLine wait={wait} />}
+      {showWaitChain && <TicketWaitChain t={t} chain={links.data?.chain} approved={approvedOnReview} />}
 
       {statusLine.data?.statusLine && (
         <div className="card" role="status" data-ticket-status-line="true" style={{ marginBottom: 16 }}>
@@ -1198,20 +1226,28 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 staleCheck ? "the merge check looks stuck; you can try again" :
                 t.pullRequestNumber && t.pullRequestNote ? "waiting on the pull request" :
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
-                beingChecked ? "being checked; nobody is asked until it passes" :
-                approvedMerging ? "approved; Boss Man merges it" :
+                beingChecked ? (t.checkDeferred ? `quick check passed; ${checkDeferredReason(t.checkDeferred)}` : "being checked; nobody is asked until it passes") :
+                approvedMerging ? (t.repoUrl ? "approved; Boss Man merges it" : "approved; Boss Man finishes it") :
                 heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
                 t.signoff === "waiting" || t.signoff === "missing" ? "waiting for your sign-off" :
-                t.signoff === "signed_off" ? "you signed it off; it merges next" :
+                t.signoff === "signed_off" ? (t.repoUrl ? "you signed it off; it merges next" : "you signed it off; Boss Man finishes it") :
                 "waiting for you"
               }
             >
               {/* BOS-3742: the ticket's stage word, in plain words from the owner terms list, where the Review box first shows it. */}
               {(beingChecked || approvedMerging || heldNotOwner) && (
                 <p className="muted" data-testid="ticket-review-stage-words" style={{ fontSize: 14, marginTop: 0 }}>
-                  <strong>{beingChecked ? "Being checked:" : approvedMerging ? "Approved, merging:" : "Passed, held:"}</strong>{" "}
-                  {reviewStageWords(beingChecked ? "checking" : approvedMerging ? "merging" : "held")}
+                  {beingChecked && t.checkDeferred ? (
+                    <>
+                      <strong>Quick check passed, held for GitHub CI:</strong> {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}
+                    </>
+                  ) : (
+                    <>
+                      <strong>{beingChecked ? "Being checked:" : approvedMerging ? "Approved, merging:" : "Passed, held:"}</strong>{" "}
+                      {reviewStageWords(beingChecked ? "checking" : approvedMerging ? "merging" : "held")}
+                    </>
+                  )}
                 </p>
               )}
               {landing?.state === "running" && !landing.stale && (
@@ -1267,7 +1303,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 <>
                   <p>
                     {beingChecked
-                      ? "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."
+                      ? t.checkDeferred
+                        ? `Its quick check has passed and it is held for GitHub CI: ${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)} Nothing is needed from you now.`
+                        : "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."
                       : "Every reviewer approved. Boss Man checks and merges it itself, so nothing is needed from you."}
                   </p>
                   <details>
@@ -1306,9 +1344,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
 
           {/* The pending decision box stays above the conversation (BOS-1159): it is the owner's main action
               on a ticket that waits on a card, and a long feed must not push it out of sight. */}
-          <TicketOpenCards ticketId={t.id} />
+          <TicketOpenCards ticketId={t.id} companyId={t.companyId} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
-          <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
+          <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} startHold={t.startHold} onReload={ticket.reload} />
           <TicketRecord ticketId={t.id} />
           <TicketChecks ticketId={t.id} />
           <TicketStateHistory ticketId={t.id} />
@@ -1361,7 +1399,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             </dd>
             <dt>
               <label htmlFor="t-assignee">{t.systemState === "review" ? "Written by" : "Assigned to"}</label>
-              <FieldHelp label="Assigned to">Assigning an agent starts it straight away. In review this shows who wrote the work.</FieldHelp>
+              <FieldHelp label="Assigned to">The agent you choose starts within a minute or so, if they are free and nothing is holding the task. In review, this shows who wrote the work.</FieldHelp>
             </dt>
             <dd>
               <select id="t-assignee" value={t.assigneeAgentId ?? (t.assignedToOwner ? "owner" : "")} disabled={t.systemState === "done"} onChange={(e) => void assign(e.target.value)}>

@@ -8,14 +8,18 @@ import path from "node:path";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { infraEngineer } from "./stuck-ledger.js";
 import { z } from "zod";
-import { ticketRef } from "@boss-man/shared";
+import { deploysNothing, DEPLOY_RULE, LEAVE_FOR_NOW, recommendDeploy, ticketRef, type DeployRuleFacts, type DeployRuleResult, type DeployRunnerNeedState } from "@boss-man/shared";
 import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
+import { noteTrial } from "./update-stages.js";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, githubAlertTickets, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
+import { companyMerges } from "./ticket-merges.js";
 import { record } from "./activity.js";
+import { releaseClearedKey } from "./card-keys.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
-import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
+import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, QUIET_FIRST, TODO_DONE, TODO_FAILED, UPDATE_RUNNERS,clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseHandApplyTodo, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
 import { atWords, leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
@@ -23,14 +27,15 @@ import { sh, step, type HostFacts, type SelfDeployFacts } from "./steps.js";
 import { getHold, runnerCardHold } from "./maintenance.js";
 import { stampCardEnd } from "./card-end.js";
 import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
-import { allMergeOrder, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
+import { allMergeOrder, builtCommitIsLive, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
 import type { ReleaseHow, ReleaseLog } from "./release-log.js";
 import { runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
+import { syncRunnerSetupCards } from "./owner-setup-runner.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { withStagingLock } from "./staging-lock.js";
 import { runnerUpdateNeed, wakeCeoIfRunnerNeedUnknown, type RunnerNeed } from "./runner-update-need.js";
 import { oldestCompany, serverCeo, serverCompany } from "./server-company.js";
-import { anyLeft, DEPLOYER_BY_DEPLOY, handStepsLeft, leftNames, leftSentence, newerCardLine, type HandEvidence, type HandLeft } from "./hand-steps-left.js";
+import { anyLeft, asHandLeft, DEPLOYER_BY_DEPLOY, handCardQuestion, handProgress, handStepsLeft, leftSentence, newerCardLine, NOTHING_LEFT, type HandEvidence, type HandLeft, type HandProgress, type LauncherEvidence } from "./hand-steps-left.js";
 
 type SelfDeployContext = Extract<DecisionContext, { type: "self_deploy" }>;
 
@@ -115,8 +120,14 @@ const Status = z.object({
   // written only then: what the owner approved, and whether what really went out changes the runner ("true"/"false").
   requested_commit: z.string().optional(),
   runner_changed: z.string().optional(),
+  // BOS-5101: a re-sent request id the host had already handled ("true"): a refusal of a replay, not a real run.
+  replayed: z.string().optional(),
 });
 export type DeployStatus = z.infer<typeof Status>;
+/** BOS-5101: a refusal of a request the host had already handled (a re-sent id) says nothing about how the update ended. */
+export function isReplayRefusal(s: Pick<DeployStatus, "result" | "message"> & { replayed?: string } | null | undefined): boolean {
+  return !!s && s.result === "rejected" && (s.replayed === "true" || /already handled/i.test(s.message));
+}
 
 /** BOS-3980: plain-words outcome for each deploy result the server stores (never a raw enum code). */
 export const DIAGNOSIS_RESULT_WORDS: Record<DeployStatus["result"], string> = {
@@ -277,6 +288,8 @@ const DEPLOYER_COPY_GRACE_MS = 15 * 60_000;
 /** BOS-2783: the one card holding a by-hand update's steps the host hasn't confirmed once its server part is live. */
 const HAND_LEFT_CARD = "self-deploy:hand-left";
 const HAND_LEFT_LABEL = "Finish the by-hand update";
+/** The one step on a by-hand card whose every remaining step is already under way on another card or in the queue. */
+const WAIT_STEP = "Nothing to run here: the update that is already under way does the rest. This card closes by itself once the host confirms it.";
 /**
  * BOS-3039: the card for a source checkout moved ahead of the running server with no other card covering it, keyed per
  * checkout commit (`<prefix>:<commit>`): an owner's answer keeps a card's key, so one fixed key would block every later one.
@@ -289,6 +302,17 @@ export type DeployerScriptState = { state: "current" | "behind" | "unknown" | "n
 // Never a guide's folder (BOS-417): docs/06 is TrueNAS-only, and an owner card must not send them to a doc.
 const NO_SRC = "Boss Man can't tell where it is installed, because the machine hasn't reported its install folder, so no command is shown here. Ask us on this ticket for the exact commands.";
 const NO_HOST = "Boss Man hasn't been told this machine's name yet, so it can't say where a command runs. Open Settings → Server and runner → This server and ask us on this ticket for the exact commands.";
+/**
+ * BOS-4512: the launcher rebuild step of a by-hand update. The build is stamped with the update's commit (the card's first step
+ * pinned the checkout to it), so the image's label says which commit it was built from and the host's report confirms this
+ * step by itself. A commit that isn't a full sha is left off, and the owner marks the step done.
+ */
+const launcherRebuildStep = (src: string | null, host: string | null, commit: string | null | undefined) =>
+  src
+    ? host
+      ? step("Rebuild the launcher with this command, on the same machine. Runners keep their old limits until the next runner update.", sh(`cd ${src} && ${commit && isSha(commit) ? `BOSSMAN_COMMIT=${commit} ` : ""}docker compose build launcher && docker compose up -d --no-deps launcher`, { host, as: "root" }))
+      : `The launcher changed and has to be rebuilt, but ${NO_HOST}`
+    : `The launcher changed and has to be rebuilt, but ${NO_SRC}`;
 
 const short = (sha: string) => sha.slice(0, 8);
 /** BOS-1805: the CEO's wake when an owner's approved server update left the live commit unchanged (wake-classes.ts). */
@@ -310,7 +334,7 @@ const holdSubject = (target: "server" | "runner"): HoldSubject => (target === "s
 /** BOS-2554 (DR-076 A): what the CEO is told about a hold Boss Man just opened, and how to release it. */
 const RELEASE_HOW = `If someone else diagnoses it, link the hold to their ticket (deploy tool, action link_hold, ticketId) so its assignee can release it; only you or that assignee can. When the cause is known, call the deploy tool with action release_hold, outcome retry_safe (the same version can go out again) or do_not_retry (only a newer one), and ownerText: what was wrong and why the next step is safe, in plain words for the owner; it goes on their card.`;
 
-export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: NotifyInput) => Promise<unknown>; /** The live-commit record and the Release Manager's wake (BOS-284). */ releaseLog?: ReleaseLog; /** What each host recorded about itself (BOS-427): its name goes on every command's block. */ hosts?: () => Promise<HostFacts[]>; /** BOS-990: the deployer script fingerprints from the host's report; null = no report. */ deployerScript?: () => Promise<{ scriptSha: string; repoSha: string } | null>; /** The settings record's facts as key → value (BOS-419): used for what the update file doesn't say. */ facts?: () => Promise<Record<string, string>>; /** True when nothing is running that a few seconds' outage would cut short (BOS-487); absent = always quiet. */ hostQuiet?: () => Promise<boolean>; /** Both colours' health, the same probe as GET /api/bluegreen (DR-020 E): the trial ends as soon as the standby is stopped (BOS-953). */ colours?: () => Promise<BlueGreen | null>; /** Wakes an agent (the CEO) when Boss Man can't tell whether a runner update is needed (BOS-1648), and the diagnosis of a failed update (BOS-2609). */ wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>; /** BOS-2609: opens the diagnosis ticket for a failed update (work.createTicket). Absent: the CEO is woken with no ticket. */ createTicket?: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; urgent: true; risk: "medium"; state: "ready" }) => Promise<{ id: string }>; log?: (msg: string) => void }) {
+export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: NotifyInput) => Promise<unknown>; /** The live-commit record and the Release Manager's wake (BOS-284). */ releaseLog?: ReleaseLog; /** What each host recorded about itself (BOS-427): its name goes on every command's block. */ hosts?: () => Promise<HostFacts[]>; /** BOS-990: the deployer script fingerprints from the host's report; null = no report. */ deployerScript?: () => Promise<{ scriptSha: string; repoSha: string } | null>; /** BOS-4512: the commit the running launcher image was built from; undefined = no launcher here, null = it can't say. */ launcherCommit?: () => Promise<string | null | undefined>; /** The settings record's facts as key → value (BOS-419): used for what the update file doesn't say. */ facts?: () => Promise<Record<string, string>>; /** True when nothing is running that a few seconds' outage would cut short (BOS-487); absent = always quiet. */ hostQuiet?: () => Promise<boolean>; /** Both colours' health, the same probe as GET /api/bluegreen (DR-020 E): the trial ends as soon as the standby is stopped (BOS-953). */ colours?: () => Promise<BlueGreen | null>; /** Wakes an agent (the CEO) when Boss Man can't tell whether a runner update is needed (BOS-1648), and the diagnosis of a failed update (BOS-2609). */ wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>; /** BOS-2609: opens the diagnosis ticket for a failed update (work.createTicket). Absent: the CEO is woken with no ticket. */ createTicket?: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; urgent: true; risk: "medium"; state: "ready" }) => Promise<{ id: string }>; /** BOS-3850: the merge line's size (same figure as the menu badge) and the held-behind-fix count per fix ticket. */ mergeLine?: (companyId: string) => Promise<{ count: number; heldByFix: Map<string, number> }>; /** BOS-3850: update an open card's notification row when its recommended answer changed. */ refreshCardNotice?: (decisionId: string) => Promise<unknown>; log?: (msg: string) => void }) {
   const dir = deps.dir;
   const inboxFile = dir && path.join(dir, "inbox", "request.json");
   const readJson = async <T>(file: string, schema: z.ZodType<T>): Promise<T | null> => {
@@ -325,16 +349,41 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   const realStatus = () => (dir ? readJson(path.join(dir, "outbox", "status.json"), Status) : Promise.resolve(null));
   /** The newest rate-limit refusal, kept apart from the real result (BOS-1469); null when none. */
   const refusal = () => (dir ? readJson(path.join(dir, "outbox", "refused.json"), Status) : Promise.resolve(null));
+  /** BOS-5101: the newest replay refusal, in its own file on a current host; null when none. */
+  const replayedStatus = () => (dir ? readJson(path.join(dir, "outbox", "replayed.json"), Status) : Promise.resolve(null));
   /**
    * What the host did last: the real run, or a refusal that came after it. Everything that reasons about "the last
    * result" sees a refusal as before; the panel also gets the real run it did not replace (`previousRun`).
    */
   const status = async () => {
-    const [real, refused] = [await realStatus(), await refusal()];
+    const [realRaw, refusedRaw] = [await realStatus(), await refusal()];
+    // BOS-5101: a host refusal for a re-played id ("this request was already handled") is not how an update ended.
+    // Ignore it even when an older host script wrote it over status.json, so it can't hide a live update or lift a wrap-up.
+    const replayInReal = isReplayRefusal(realRaw);
+    const real = replayInReal ? null : realRaw;
+    let refused = isReplayRefusal(refusedRaw) ? null : refusedRaw;
+    // Old host script: the replay overwrote status.json and an older rate-limit refusal is still in refused.json
+    // (that file is never removed). Do not let the stale refusal come back as the latest result.
+    if (refused && replayInReal) {
+      const [replayAt, refusedAt] = [Date.parse(realRaw!.ended || realRaw!.started), Date.parse(refused.ended || refused.started)];
+      if (Number.isFinite(replayAt) && Number.isFinite(refusedAt) && refusedAt < replayAt) refused = null;
+    }
     if (!refused) return real;
     if (!real || real.result === "running") return real ?? refused;
     return Date.parse(refused.ended || refused.started) >= Date.parse(real.ended || real.started) ? refused : real;
   };
+  /**
+   * BOS-5101: the newest "already handled" answer to a re-sent request id. status() leaves it out because it says
+   * nothing about how an update ended, but the deploy wait reads it so it can answer its own request without
+   * re-sending it. Old host scripts wrote it over status.json or refused.json; check all three files.
+   */
+  async function lastReplay(): Promise<DeployStatus | null> {
+    if (!dir) return null;
+    const [rep, refused, real] = await Promise.all([replayedStatus(), refusal(), realStatus()]);
+    const found = [rep, refused, real].filter((x): x is DeployStatus => isReplayRefusal(x));
+    if (!found.length) return null;
+    return found.sort((x, y) => Date.parse(y.ended || y.started) - Date.parse(x.ended || x.started))[0]!;
+  }
   const pending = async () => !!inboxFile && (await stat(inboxFile).then(() => true, () => false));
   /** BOS-1086: whether the request waiting in the inbox is a runner update (read from the file the host reads; false when none or unreadable). */
   const pendingRunnerRequest = async () => {
@@ -630,6 +679,28 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return serverRun && isSha(s.to_commit) ? s.to_commit.toLowerCase() : null;
   }
 
+  /**
+   * BOS-5101: whether the server already contains `commit` (runs it, or a recorded later merge that contains it).
+   * Never true when nothing is known: a commit that can't be placed is not assumed live.
+   */
+  async function serverAlreadyHas(commit: string | null | undefined, a: Available | null, s?: DeployStatus | null): Promise<boolean> {
+    if (!commit || !/^[0-9a-f]{40}$/i.test(commit)) return false;
+    const companyId = await repoCompany();
+    if (!companyId) return false;
+    const [order, rec] = [await allMergeOrder(db, companyId), await liveServerRecord(db, companyId)];
+    const live = runningServer(a, s) ?? rec.live;
+    if (!live) return false;
+    return serverContains(live, commit, order, rec.live && live.toLowerCase() === rec.live ? rec.contains : []);
+  }
+
+  /** BOS-5101: the approved commit a server request's decision card named, when the request id is one of our cards. */
+  async function approvedCommitOf(id: string): Promise<string | null> {
+    if (!z.string().uuid().safeParse(id).success) return null;
+    const [d] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, id));
+    const ctx = d?.context as DecisionContext | undefined;
+    return ctx?.type === "self_deploy" && ctx.commit ? ctx.commit : null;
+  }
+
   /** `a` as seen from what runs: `deployed` is the running server's commit (runningServer), for the hand-card checks. */
   function asRunning(a: Available | null, s: DeployStatus | null | undefined): Available | null {
     const live = runningServer(a, s);
@@ -643,15 +714,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    */
   const availableAsRunning = async (): Promise<Available | null> => asRunning(await available(), await status());
 
-  /** A by-hand server update the owner may be following: an open hand card, or an approved hand-apply to-do. */
-  async function handUnderway(): Promise<boolean> {
-    if ((await openFor("server")).some((d) => !!(d.context as SelfDeployContext).infra)) return true;
-    const [todo] = await db
-      .select({ id: decisions.id })
+  /**
+   * A by-hand server update the owner may be following: an open hand card, or an approved hand-apply to-do. One whose server
+   * part `running` (asRunning) already has is not: only its steps outside the server are left, so it covers no rebuild.
+   */
+  async function handUnderway(running: Available | null): Promise<boolean> {
+    const pending = (c: { fromCommit?: string; commit?: string }) => !running?.deployed || !todoReached(c, running);
+    if ((await openFor("server")).some((d) => !!(d.context as SelfDeployContext).infra && pending(d.context as SelfDeployContext))) return true;
+    const todos = await db
+      .select({ key: decisions.dedupeKey, context: decisions.context })
       .from(decisions)
-      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`))
-      .limit(1);
-    return !!todo;
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
+    return todos.some((t) => t.key !== HAND_LEFT_CARD && pending(t.context as { fromCommit?: string; commit?: string }));
   }
 
   /** The source checkout is pinned ahead of (or away from) the running server: a by-hand update is part-way through. */
@@ -665,7 +739,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    * `Merge "<title>" (<ticket id>)`, so each one maps back to its ticket and title. Commits that
    * aren't a ticket keep their subject line. Long ranges keep the first KEEP_TICKETS tickets and count the rest.
    */
-  async function updateFor(commit: string, fromCommit: string, a: Available | null, extras: { handBecause?: string; handFiles?: string[]; handEffect?: DeployUpdate["handEffect"]; needsDeployerCopy?: boolean; needsRunnerUpdate?: boolean; risks: string[] }): Promise<DeployUpdate | undefined> {
+  async function updateFor(commit: string, fromCommit: string, a: Available | null, extras: { handBecause?: string; handFiles?: string[]; handEffect?: DeployUpdate["handEffect"]; needsDeployerCopy?: boolean; needsLauncherRebuild?: boolean; needsRunnerUpdate?: boolean; risks: string[] }): Promise<DeployUpdate | undefined> {
     const commits = a?.commits ?? [];
     if (!commits.length) return undefined;
     const entries = commits.flatMap((c) => (c.subject ? [{ subject: c.subject, ticketId: mergedTicket(c.subject) }] : []));
@@ -707,9 +781,188 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       ...(extras.handFiles?.length ? { handFiles: extras.handFiles } : {}),
       ...(extras.handEffect ? { handEffect: extras.handEffect } : {}),
       ...(extras.needsDeployerCopy !== undefined ? { needsDeployerCopy: extras.needsDeployerCopy } : {}),
+      ...(extras.needsLauncherRebuild !== undefined ? { needsLauncherRebuild: extras.needsLauncherRebuild } : {}),
       ...(extras.needsRunnerUpdate !== undefined ? { needsRunnerUpdate: extras.needsRunnerUpdate } : {}),
       risks: extras.risks,
     };
+  }
+
+  const DEPLOY_LEAVE_KEY = "self_deploy_leave_for_now";
+  /** BOS-3850: a remembered Leave it for now, with the row that was showing when the owner pressed it. */
+  type DeployLeaveMemory = { at: string; mergeLineCount: number | null; row?: number | null };
+
+  /**
+   * The merge queue figure the deploy rule reads: the menu badge's "N in the merge queue" and held-behind-fix counts.
+   * Null when the queue can't be read, so the rule never treats a read failure as an empty queue.
+   */
+  async function mergeLineFacts(companyId: string | null): Promise<{ count: number | null; heldByFix: Map<string, number> }> {
+    if (!companyId || !deps.mergeLine) return { count: null, heldByFix: new Map() };
+    try {
+      const line = await deps.mergeLine(companyId);
+      return { count: Number.isFinite(line.count) ? line.count : null, heldByFix: line.heldByFix };
+    } catch {
+      return { count: null, heldByFix: new Map() };
+    }
+  }
+
+  /** The trial plus the usual wait before the switch, from the last five recorded server updates; null with fewer than three. */
+  async function recordedDeployHoldMinutes(): Promise<number | null> {
+    const rows = await db
+      .select({ answeredAt: decisions.answeredAt, context: decisions.context })
+      .from(decisions)
+      .where(
+        and(
+          eq(decisions.status, "answered"),
+          sql`${decisions.context}->>'type' = 'self_deploy'`,
+          sql`${decisions.context}->>'target' = 'server'`,
+          sql`coalesce(${decisions.context}->>'infra', 'false') <> 'true'`,
+          sql`${decisions.context}->'result'->>'result' = 'deployed'`,
+        ),
+      )
+      .orderBy(desc(decisions.answeredAt))
+      .limit(5);
+    const waits: number[] = [];
+    for (const r of rows) {
+      const at = (r.context as SelfDeployContext).result?.at;
+      if (!r.answeredAt || !at) continue;
+      const ms = Date.parse(at) - r.answeredAt.getTime();
+      if (Number.isFinite(ms) && ms >= 0 && ms < 6 * 3_600_000) waits.push(ms);
+    }
+    if (waits.length < 3) return null;
+    waits.sort((a, b) => a - b);
+    const median = waits[Math.floor(waits.length / 2)]!;
+    return DEPLOY_RULE.trialMinutes + median / 60_000;
+  }
+
+  type DeployRangeBuild = { facts: DeployRuleFacts; rule: DeployRuleResult; nothingToDeploy: boolean };
+
+  /**
+   * BOS-3850: the saved facts for a server update range, and what the deploy rule makes of them. Every fact comes
+   * from Boss Man's own records: the merged tickets and their marks, the recorded merges, the merge line, the runner
+   * rule (BOS-3720), the failed-update hold, and the last five recorded updates.
+   */
+  async function deployRangeRule(opts: {
+    companyId: string;
+    commit: string;
+    fromCommit: string;
+    a: Available | null;
+    now?: Date;
+    wasDeploying?: boolean;
+    variant?: "deploy" | "by-hand";
+    runner?: { need: DeployRunnerNeedState; refs: string[] };
+  }): Promise<DeployRangeBuild> {
+    const now = opts.now ?? new Date();
+    const commits = opts.a?.commits ?? [];
+    const entries = commits.map((c) => {
+      const subject = c.subject ?? "";
+      return { commit: c.sha.toLowerCase(), subject, ticketId: subject ? mergedTicket(subject) : null, isMerge: /^Merge "/.test(subject) };
+    });
+    const ids = [...new Set(entries.flatMap((e) => (e.ticketId ? [e.ticketId] : [])))];
+    const rows = ids.length
+      ? await db
+          .select({
+            id: tickets.id,
+            title: tickets.title,
+            number: tickets.number,
+            prefix: companies.ticketPrefix,
+            risk: tickets.risk,
+            size: tickets.size,
+            fixesLive: tickets.fixesLive,
+            fixesMergeCheck: tickets.fixesMergeCheck,
+            deploysNothing: tickets.deploysNothing,
+            mergedAt: tickets.mergedAt,
+            diffFiles: tickets.diffFiles,
+            touchesRunner: tickets.touchesRunner,
+          })
+          .from(tickets)
+          .innerJoin(companies, eq(companies.id, tickets.companyId))
+          .where(and(eq(tickets.companyId, opts.companyId), inArray(tickets.id, ids)))
+      : [];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const recorded = await companyMerges(db, opts.companyId).catch(() => []);
+    const byCommit = new Map(recorded.map((m) => [m.commit.toLowerCase(), m]));
+    const alertIds = ids.length
+      ? new Set((await db.select({ ticketId: githubAlertTickets.ticketId }).from(githubAlertTickets).where(inArray(githubAlertTickets.ticketId, ids))).map((r) => r.ticketId))
+      : new Set<string>();
+    const line = await mergeLineFacts(opts.companyId);
+    const hold = await currentHold(db, "server_deploy");
+    const holdLead = hold ? holdCardLead(hold, opts.commit, "", true) : null;
+    // A host range is merge commits plus branch commits; the recorded merges are the changes. Fixtures with plain
+    // commit subjects count their commits when no merge subject is present.
+    const mergeEntries = entries.filter((e) => e.isMerge);
+    const counted = mergeEntries.length ? mergeEntries : entries.filter((e) => !!e.subject);
+    let oldest: number | null = null;
+    const changes: Array<{ ticketId: string | null; ref: string | null; at: Date | null; size: number | null; risk: string | null; touchesRunner: boolean | null; deploysNothing: boolean | null }> = [];
+    for (const e of counted) {
+      const t = e.ticketId ? byId.get(e.ticketId) : undefined;
+      const m = byCommit.get(e.commit);
+      const at = m?.at ?? t?.mergedAt ?? null;
+      if (at && Number.isFinite(at.getTime())) oldest = oldest === null ? at.getTime() : Math.min(oldest, at.getTime());
+      const files = t?.diffFiles && t.diffFiles.length && t.diffFiles.length < 2000 ? t.diffFiles : null;
+      const dNothing = m?.deploysNothing ?? (files ? deploysNothing(files) : t?.deploysNothing ?? null);
+      changes.push({
+        ticketId: t?.id ?? null,
+        ref: t ? ticketRef(t.prefix, t.number) : null,
+        at,
+        size: t?.size ?? null,
+        risk: t?.risk ?? null,
+        touchesRunner: m?.touchesRunner ?? t?.touchesRunner ?? null,
+        deploysNothing: dNothing,
+      });
+    }
+    const ticketChanges = changes.filter((c) => !!c.ticketId);
+    const seenTickets = new Set<string>();
+    const liveFixes: Array<{ ref?: string; symptom: string }> = [];
+    let securityFix: DeployRuleFacts["securityFix"] = null;
+    let mergeCheckFix: DeployRuleFacts["mergeCheckFix"] = null;
+    for (const c of ticketChanges) {
+      if (!c.ticketId || seenTickets.has(c.ticketId)) continue;
+      seenTickets.add(c.ticketId);
+      const t = byId.get(c.ticketId)!;
+      if (t.fixesLive?.trim()) liveFixes.push({ ...(c.ref ? { ref: c.ref } : {}), symptom: t.fixesLive.trim() });
+      if (!securityFix && alertIds.has(t.id) && (t.risk === "high" || t.risk === "critical")) securityFix = { risk: t.risk, ...(c.ref ? { ref: c.ref } : {}) };
+      if (!mergeCheckFix && t.fixesMergeCheck && c.deploysNothing !== true) mergeCheckFix = { ...(c.ref ? { ref: c.ref } : {}), heldTickets: line.heldByFix.get(t.id) ?? 0 };
+    }
+    // Priority 1 counts only when the whole group has merged (the same readyFor the card's heading reads).
+    const priority1: Array<{ ref?: string }> = [];
+    if (ids.length) for (const r of await readyFor(ids).catch(() => [])) if (r.ref) priority1.push({ ref: r.ref });
+    let runnerNeed: DeployRunnerNeedState;
+    let runnerNeedRefs: string[] = [];
+    if (opts.runner) {
+      runnerNeed = opts.runner.need;
+      runnerNeedRefs = opts.runner.refs;
+    } else {
+      const need = await runnerUpdateNeed(db, opts.companyId, { liveFallback: opts.fromCommit || null, until: opts.commit }).catch(() => null);
+      if (need) {
+        runnerNeed = need.state === "needed" ? "needed" : need.state === "unknown" ? "unknown" : "not_needed";
+        runnerNeedRefs = need.state === "needed" ? need.tickets : [];
+      } else runnerNeed = opts.a?.runnerChanged ? "needed" : "not_needed";
+    }
+    const runnerChanges = changes.filter((c) => c.touchesRunner === true).length;
+    const smallChange =
+      changes.length > 0 && changes.every((c) => c.size != null && c.size <= 2 && (c.risk === "low" || c.risk === "trivial"));
+    const nothingToDeploy = mergeEntries.length > 0 && changes.length > 0 && changes.every((c) => c.deploysNothing === true);
+    const causeUnknown = !!hold && (!hold.releasedAt || hold.outcome === "unknown");
+    const doNotRetry = !!hold && hold.outcome === "do_not_retry" && opts.commit.toLowerCase() === hold.commit.toLowerCase();
+    const facts: DeployRuleFacts = {
+      ...(opts.variant ? { variant: opts.variant } : {}),
+      now: now.toISOString(),
+      ...(hold && (causeUnknown || doNotRetry) ? { failedUpdate: { causeUnknown, doNotRetry, failedAt: holdLead?.failedAt ?? hold.createdAt.toISOString() } } : {}),
+      ...(liveFixes.length ? { liveFixes } : {}),
+      ...(securityFix ? { securityFix } : {}),
+      ...(mergeCheckFix ? { mergeCheckFix } : {}),
+      ...(priority1.length ? { priority1 } : {}),
+      changeCount: changes.length,
+      ...(smallChange ? { smallChange } : {}),
+      ...(runnerChanges ? { runnerChanges } : {}),
+      ...(oldest !== null ? { oldestMergedAt: new Date(oldest).toISOString() } : {}),
+      mergeLineCount: line.count,
+      runnerNeed,
+      ...(runnerNeedRefs.length ? { runnerNeedRefs } : {}),
+      deployHoldMinutes: await recordedDeployHoldMinutes(),
+      ...(opts.wasDeploying ? { wasDeploying: true } : {}),
+    };
+    return { facts, rule: recommendDeploy(facts), nothingToDeploy };
   }
 
   /**
@@ -816,7 +1069,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     for (const h of await timeOutHolds(db)) {
       const what = h.subject === "server_deploy" ? "server update" : "runner update";
       deps.log?.(`self-deploy: the ${what} hold for ${short(h.commit)} timed out; offering it as cause unknown`);
-      await tellCeo(`Nobody released the hold on the ${what} that ended "${h.result}" (to ${short(h.commit)}: ${h.reason}), so its card now goes to the owner saying the cause is unknown, with Not now recommended. Find out why. ${RELEASE_HOW}`, FAILED_UPDATE_REASON).catch((err: Error) => deps.log?.(`self-deploy: telling the CEO failed: ${err.message}`));
+      await tellCeo(`Nobody released the hold on the ${what} that ended "${h.result}" (to ${short(h.commit)}: ${h.reason}), so its card now goes to the owner saying the cause is unknown, with Leave it for now recommended. Find out why. ${RELEASE_HOW}`, FAILED_UPDATE_REASON).catch((err: Error) => deps.log?.(`self-deploy: telling the CEO failed: ${err.message}`));
     }
   }
 
@@ -950,35 +1203,57 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return { refusal: null, note: unsure ? `Boss Man couldn't confirm that ${unsure.ref}, a fix to the runner update itself, is live (${unsure.reason}), so the update went ahead anyway.` : null };
   }
 
-  async function runnerBlocker(a: Available | null): Promise<string | null> {
+  /**
+   * The reason a runner update can't run now, with a stable `key` naming the blocker kind and its ticket/commit
+   * (BOS-4751): the one-time owner notice keys on it, so a live sentence like pickupWords doesn't re-notify as it changes.
+   */
+  async function runnerBlockerDetail(a: Available | null, opts: { ignoreTrial?: boolean } = {}): Promise<{ why: string; key: string } | null> {
     // BOS-2554 (DR-076 A): a failed runner update holds every runner offer, automatic or queued, until it is diagnosed.
     // The owner's own press still raises its card (askAnyway), headed Held, and is answered with this reason.
     const held = await heldFor(db, "runner_update", a?.deployed);
     // BOS-2609: said to the owner now, so who is on it is read live.
-    if (held) return held.releasedAt ? `the runner update built from ${short(held.commit)} failed and won't be retried, so the runners update with the next server version.` : `the last runner update failed and the runners can't be updated until we know a retry is safe. ${pickupWords(await pickupOf(db, held))}`;
+    if (held) {
+      const why = held.releasedAt ? `the runner update built from ${short(held.commit)} failed and won't be retried, so the runners update with the next server version.` : `the last runner update failed and the runners can't be updated until we know a retry is safe. ${pickupWords(await pickupOf(db, held))}`;
+      return { why, key: `held:${held.id}:${held.releasedAt ? `released:${held.outcome}` : "held"}` };
+    }
     const fix = await runnerUpdateFix();
-    if (fix) return fix.replace(/^Waiting/, "waiting").replace(/\.$/, ", so the runners can't be updated yet.");
+    if (fix) return { why: fix.replace(/^Waiting/, "waiting").replace(/\.$/, ", so the runners can't be updated yet."), key: `fix:${fix}` };
     const s = await status();
-    if (s?.result === "running") return "a server update is running now, so the runners can't be updated until it finishes.";
-    if (await pending()) return "a server update is already waiting for the host, so the runners can't be updated until it has run.";
+    if (s?.result === "running") return { why: "a server update is running now, so the runners can't be updated until it finishes.", key: `server-running:${s.id}` };
+    if (await pending()) return { why: "a server update is already waiting for the host, so the runners can't be updated until it has run.", key: "server-pending" };
     // BOS-3238: one card per pending runner update. A runner update whose image is built and that waits for runs to finish
     // (the drain) is the update an owner's runner card would ask for; no second card or press until it has swapped.
-    if (runnerCardHold(await getHold(db).catch(() => null))) return "a runner update is already waiting for runs to finish, so the runners can't be updated again until it has swapped them.";
+    const cardHold = runnerCardHold(await getHold(db).catch(() => null));
+    if (cardHold) return { why: "a runner update is already waiting for runs to finish, so the runners can't be updated again until it has swapped them.", key: `runner-card-hold:${cardHold.since ?? ""}` };
     // BOS-1086: a server update waiting for the owner's answer does NOT block the runners. They are only ever built
     // from the version the server runs now (BOS-947), so a deploy still waiting is not in the image either way.
-    const trial = await trialState(a);
-    if (trial) return `the server update is still in its ${trialWords(soakSeconds(a))} trial, so the runners can't be updated yet. Runners can be updated from ${clock(trial.endsAt)}.`;
+    const trial = opts.ignoreTrial ? null : await trialState(a);
+    if (trial) return { why: `the server update is still in its ${trialWords(soakSeconds(a))} trial, so the runners can't be updated yet. Runners can be updated from ${clock(trial.endsAt)}.`, key: `trial:${trial.endsAt}` };
     const wait = deployWait(s);
-    if (wait && Date.parse(wait.until) > Date.now()) return `the host is still in a wait before it will take another update, so the runners can't be updated until ${clock(wait.until)}.`;
+    if (wait && Date.parse(wait.until) > Date.now()) return { why: `the host is still in a wait before it will take another update, so the runners can't be updated until ${clock(wait.until)}.`, key: `deploy-wait:${wait.until}` };
     return null;
   }
 
-  /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). */
-  async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false, pair: { phone?: boolean; afterPhone?: string } = {}) {
+  async function runnerBlocker(a: Available | null, opts: { ignoreTrial?: boolean } = {}): Promise<string | null> {
+    return (await runnerBlockerDetail(a, opts))?.why ?? null;
+  }
+
+  /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). `freshKey` gives a new key when a remembered Leave it for now gives way, so the answered card's old key cannot drop the new card. */
+  async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false, pair: { phone?: boolean; afterPhone?: string } = {}, freshKey?: string) {
     // BOS-3461: the card goes to the company the owner chose; the tickets it names are Boss Man's own (the repo company).
     const companyId = await cardCompany();
     const repo = await repoCompany();
     if (!companyId || !repo) return null;
+    // BOS-3850: an open server card for this commit and hold stamp is kept as it is (refreshOpenServerCards keeps its
+    // recommendation and Why line current); raising again would withdraw the card the owner is reading and show a copy.
+    if (target === "server") {
+      const stampNow = holdStamp(await currentHold(db, holdSubject(target)));
+      const existing = (await openFor("server")).find((d) => {
+        const c = d.context as SelfDeployContext;
+        return !!c.commit && c.commit.toLowerCase() === commit.toLowerCase() && (c.holdStamp ?? null) === stampNow;
+      });
+      if (existing) return existing;
+    }
     // DR-042 point 5: the runner card names the live tickets whose only step is the runner update, kept as a list.
     const runnerTickets = target === "runner" ? (await runnerOnlyTickets(db, repo, commit)).map((t) => ({ ticketId: t.ticketId, title: t.title })) : [];
     // The button still raises its card when no runner update is needed (the owner may know of a runner fault), but says
@@ -995,8 +1270,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // card asks runnerUpdateNeed for the commit it would deploy (`until`), the very rule the after-deploy runner card
     // uses on the live commit, so the two can no longer disagree the way available.json's runnerChanged and the runner
     // card did. `needed` also covers "can't tell" (we don't offer a plain Deploy when we may be leaving the runners stale).
-    const deployRunnerNeed = target === "server" && !infra ? await runnerUpdateNeed(db, repo, { liveFallback: fromCommit ?? null, until: commit }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer for the deploy card failed: ${err.message}`), null)) : null;
+    const deployRunnerNeed = target === "server" ? await runnerUpdateNeed(db, repo, { liveFallback: fromCommit ?? null, until: commit }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer for the deploy card failed: ${err.message}`), null)) : null;
     const deployRunnersNeeded = deployRunnerNeed ? deployRunnerNeed.state !== "not_needed" : !!a?.runnerChanged;
+    // BOS-3850: one rule picks the recommended answer and its Why line for the server deploy card and the by-hand card.
+    const deployRule = target === "server" ? await deployRangeRule({ companyId: repo, commit, fromCommit, a, variant: infra ? "by-hand" : "deploy", runner: { need: deployRunnerNeed ? (deployRunnerNeed.state === "needed" ? "needed" : deployRunnerNeed.state === "unknown" ? "unknown" : "not_needed") : a?.runnerChanged ? "needed" : "not_needed", refs: deployRunnerNeed?.state === "needed" ? deployRunnerNeed.tickets : [] } }) : null;
     // An infra change can only be applied by hand on the host. The steps, the check and the rollback
     // are kept structured so the approval card and the to-do it leaves behind both show them (BOS-122).
     // The approved commit is pinned in every step (BOS-124): `main` may have moved on by the time the
@@ -1062,18 +1339,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (ownerChanged.length) handSteps.push(`The steps above do not apply the ${ownerChanged.map((s) => `${SERVICE_WORDS[s]}'s`).join(" or ")} new settings, and never restart ${ownerChanged.length === 2 ? "them" : "it"}. A separate card follows, with a backup first.`);
       else if (a!.servicesChecked === false && a!.infraPaths.some((p) => /^docker-compose[^/]*\.ya?ml$|^deploy\//.test(p)))
         handSteps.push("Boss Man could not compare this host's service settings, so it can't say whether the database or proxy change. The steps above never restart them.");
-      if (launcherChanged)
-        handSteps.push(
-          src
-            ? host
-              ? step("Rebuild the launcher with this command, on the same machine. Runners keep their old limits until the next runner update.", cmd(`cd ${src} && docker compose build launcher && docker compose up -d --no-deps launcher`))
-              : `The launcher changed and has to be rebuilt, but ${noHost}`
-            : `The launcher changed and has to be rebuilt, but ${noSrc}`,
-        );
+      if (launcherChanged) handSteps.push(launcherRebuildStep(src, host, commit));
       // No step names a blue/green colour (R31c, BOS-2619): scripts/rebuild-live.sh above already waits for /api/ready and
       // tells the new copy to take charge, and the live colour can flip between the card being written and read.
       // Only when the runner's files changed: the same flag drives the summary line on the card.
-      if (a?.runnerChanged) handSteps.push(`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`);
+      if (deployRunnersNeeded) handSteps.push(`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`);
     }
     const check = infra ? `Open Settings → Server and runner → Updates: it should show ${short(commit)}, Settings → Server and runner → This server: Role reads ${ROLE_EXPECTED}.`: undefined;
     const rollbackNote = "Database restore isn't a fallback yet.";
@@ -1106,11 +1376,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     }
     // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
-    if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
+    if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && deployRunnersNeeded ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
     // BOS-835 / BOS-3980: merge checks run in the runner, so they keep the old code until the runners are rebuilt. BOS-3720: on a
     // one-click Deploy card the question's own "Choose … after the trial" sentence says this, so it isn't repeated here
     // (and never "Boss Man asks you about it after this update's trial", which was the misleading line the owner saw).
-    if (infra && a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where merge checks run. Until you ${RUNNER_STEP}, merge checks keep running the old code; Boss Man asks you about it after this update's trial. Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.`);
+    if (infra && deployRunnersNeeded) risks.push(`It changes the runner, the containers agents work in and where merge checks run. Until you ${RUNNER_STEP}, merge checks keep running the old code; Boss Man asks you about it after this update's trial. Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.`);
     const infraCount = a?.infraPaths.length ?? 0;
     // What a hand-apply touches, in plain words (BOS-218): the deployer script, the server itself, or both.
     const handPaths = new Set([...(a?.infraPaths ?? []), ...(hostDeployerChanged ? ["scripts/host-deployer.sh"] : [])]);
@@ -1124,8 +1394,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       ...(handBecause ? { handBecause } : {}),
       ...(infra ? { handFiles: a!.infraPaths } : {}),
       ...(handEffect ? { handEffect } : {}),
-      ...(infra ? { needsDeployerCopy: hostDeployerChanged } : {}),
-      ...(target === "server" ? { needsRunnerUpdate: infra ? !!a?.runnerChanged : deployRunnersNeeded } : {}),
+      ...(infra ? { needsDeployerCopy: hostDeployerChanged, needsLauncherRebuild: launcherChanged } : {}),
+      ...(target === "server" ? { needsRunnerUpdate: deployRunnersNeeded } : {}),
       risks,
     });
     // BOS-1462: a runner card carries the same heading and one page when a live fix only needs the runners rebuilt
@@ -1147,7 +1417,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
             const c = r.context as DecisionContext;
             if (c.type === "self_deploy" || c.type === "deploy") return false;
             if (c.type === "question") return !!c.steps?.length && c.resetsOnRestart === true;
-            if (c.type === "owner_todo") return !c.target;
+            // BOS-4512: a by-hand update's own card that still waits on the host is listed too (it held this place as the old "hand-left" card).
+            if (c.type === "owner_todo") return !c.target || !!(c.handLeft && anyLeft(asHandLeft(c.handLeft)));
             return false;
           })
           .slice(0, 10)
@@ -1160,7 +1431,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const held = hold ? holdCardLead(hold, commit, pickupWords(await pickupOf(db, hold), false)) : null;
     const holdLead = held ? `${held.lead}\n\n` : "";
     const stamp = holdStamp(hold);
-    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...((infra ? a?.runnerChanged : deployRunnersNeeded) && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
+    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...(deployRunnersNeeded && target === "server" ? { runnerChanged: true } : {}), ...(deployRule ? { ruleFacts: deployRule.facts } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
     const changeCount = update?.total ?? 0;
     const ready =
       changeCount > 0
@@ -1187,13 +1458,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
     // BOS-2887: a hand card that changes the runner offers the same "then the runners" answer as the one-click card.
-    const options = infra ? (a?.runnerChanged ? [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, NOT_NOW] : [APPROVE_HAND_APPLY, NOT_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : deployRunnersNeeded ? [DEPLOY_AND_RUNNERS, DEPLOY, NOT_NOW] : [DEPLOY, NOT_NOW];
+    const options = infra ? (deployRunnersNeeded ? [APPROVE_HAND_APPLY_AND_RUNNERS, APPROVE_HAND_APPLY, LEAVE_FOR_NOW] : [APPROVE_HAND_APPLY, LEAVE_FOR_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : deployRunnersNeeded ? [DEPLOY_AND_RUNNERS, DEPLOY, LEAVE_FOR_NOW] : [DEPLOY, LEAVE_FOR_NOW];
     // BOS-2783: a server card raised while the last by-hand update's steps are still to do names them (the remaining
     // card is also in its "do first" list, through doAfter above), so a newer card never drops them. Before the staging
     // line, which stagingTick rewrites at the end of the question.
-    const [handLeft] = target === "server" ? await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open"))) : [];
-    const leftNow = (handLeft?.context as Extract<DecisionContext, { type: "owner_todo" }> | undefined)?.handLeft;
-    const handLine = leftNow && anyLeft(leftNow) ? `\n\n${newerCardLine(leftNow, HAND_LEFT_LABEL)}` : "";
+    // BOS-4512: the by-hand update's own card now holds them (it stays open), so the line reads the open to-dos.
+    const leftNow = target === "server" ? (await openHandTodos()).map((t) => t.left).reduce((all, l) => ({ deployer: all.deployer || l.deployer, launcher: all.launcher || l.launcher, runner: all.runner || l.runner }), NOTHING_LEFT) : NOTHING_LEFT;
+    const handLine = anyLeft(leftNow) ? `\n\n${newerCardLine(leftNow, HAND_LEFT_LABEL)}` : "";
     const [row] = await db
       .insert(decisions)
       .values({
@@ -1201,11 +1472,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         kind: "approval",
         question: question + handLine + (target === "server" && !infra ? await stagingLine(commit, !!urgent) : ""),
         options,
-        recommendedOption: held?.notNow ? NOT_NOW : options[0]!,
+        recommendedOption: deployRule ? deployRule.rule.button : held?.notNow ? NOT_NOW : options[0]!,
+        ...(deployRule ? { recommendedWhy: deployRule.rule.why } : {}),
         // BOS-2554: after a hold the commit is often the one whose (answered) card still holds the plain key, so that
         // key would silently drop the offer. Each hold and outcome gets a key of its own: the card appears once, and an
         // owner's "Not now" on it still sticks.
-        dedupeKey: `self-deploy:${target}:${commit}${again ? `:${randomBytes(3).toString("hex")}` : stamp ? `:hold-${stamp}` : ""}`,
+        dedupeKey: `self-deploy:${target}:${commit}${again ? `:${randomBytes(3).toString("hex")}` : freshKey ? `:${freshKey}` : stamp ? `:hold-${stamp}` : ""}`,
         context: ctx,
       })
       .onConflictDoNothing()
@@ -1227,8 +1499,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // BOS-3038: "reached" is about what runs, which the card's fromCommit now names; the checkout can be ahead of it.
       const runsNow = runningServer(a, await status()) ?? a?.deployed;
       const reached = (d: (typeof older)[number]) => { const c = d.context as SelfDeployContext; return !!c.infra && !!runsNow && runsNow !== c.fromCommit; };
-      const left = older.some(reached) ? await handLeftNote(asRunning(a, await status())) : undefined;
-      for (const d of older) await withdrawOpen(d.id, (steps) => newerNotice({ newerId: row.id, label, steps, now: new Date(), ...(left && reached(d) ? { left } : {}) }));
+      // BOS-4512: a reached hand card that was never approved hands its steps to a to-do of its own (which stays open until the
+      // host confirms every one), and its notice names that card.
+      const lefts = new Map<string, { text: string; stepsLeft: boolean }>();
+      for (const d of older.filter(reached)) {
+        const n = await handCardNote(asRunning(a, await status()), d);
+        if (n) lefts.set(d.id, n);
+      }
+      for (const d of older) await withdrawOpen(d.id, (steps) => newerNotice({ newerId: row.id, label, steps, now: new Date(), ...(lefts.has(d.id) ? { left: lefts.get(d.id)! } : {}) }));
       // BOS-1086: an open runner card is NOT closed here any more. Runners are built from the version the server runs
       // when the update starts (BOS-947), so the card stays valid; closing and re-raising it on every deploy is what
       // starved the owner's runner update.
@@ -1237,16 +1515,23 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // cleared with a note naming the new card, instead of sitting beside it. A to-do for the same commit is left
       // alone (the new card is the same update, not a newer one). A runner to-do is left alone: it is its own thing.
       // BOS-3461: any company, as openFor() reads: one raised before the owner chose another company is still covered.
+      // BOS-4512: first, so a by-hand to-do the server has just reached already says what is left (below, it is not covered).
+      await syncHandTodos(asRunning(a, await status())).catch((err: Error) => deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`));
       const todos = await db
         .select({ id: decisions.id, context: decisions.context })
         .from(decisions)
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
       const includes = carried.length ? ` It includes ${carried.join("; ")}.` : "";
       const newerLabel = "Apply this update on the machine that runs Boss Man";
+      const ran = asRunning(a, await status());
       for (const t of todos) {
         const c = t.context as Extract<DecisionContext, { type: "owner_todo" }>;
         // A phone card is for an earlier commit than the hand to-do it sits beside: it does not cover it (BOS-2901).
         if (!c.commit || c.commit === commit || pair.phone) continue;
+        // BOS-4512: a by-hand update whose server part is live and whose other steps the host hasn't confirmed is the card the owner
+        // is following: it stays, beside this one, until each step is confirmed (the line above says which this card does itself).
+        // Read from what the card asked for, not from handLeft: a refused rewrite leaves none.
+        if (ran?.deployed && todoReached(c, ran) && anyLeft(handNeeds(c))) continue;
         const r = await clearOwnerTodo(db, `owner-todo:self-deploy:${c.commit}`, `Covered by the newer update card ("${newerLabel}"): applying ${short(commit)} brings this in too.${includes} Marked done.`);
         if (r) {
           // BOS-739: leave a notice where the card was, so an owner part-way through its steps knows why
@@ -1262,11 +1547,68 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return row ?? null;
   }
 
+  /** BOS-3850: the offer a card for `commit` was raised on, taken from the current host offer when it lists that commit. */
+  async function rangeForCommit(a: Available | null, commit: string): Promise<Available | null> {
+    if (!a) return null;
+    if (a.tip.toLowerCase() === commit.toLowerCase()) return a;
+    const at = a.commits.findIndex((c) => c.sha.toLowerCase() === commit.toLowerCase());
+    return at < 0 ? null : { ...a, tip: commit, commits: a.commits.slice(at) };
+  }
+
+  /**
+   * BOS-3850: the recommendation and Why line of every open server card are worked out again from fresh facts, even
+   * when the host's files haven't changed (the merge line and ticket marks move without a host tick).
+   */
+  async function refreshOpenServerCards(now = new Date()) {
+    const cards = await openFor("server");
+    if (!cards.length) return;
+    const repo = await repoCompany();
+    if (!repo) return;
+    const a = await available();
+    for (const d of cards) {
+      const ctx = d.context as SelfDeployContext;
+      if (!ctx.commit) continue;
+      const range = await rangeForCommit(a, ctx.commit);
+      if (!range) continue;
+      const wasDeploying = d.recommendedOption !== LEAVE_FOR_NOW && d.recommendedOption !== NOT_NOW;
+      const built = await deployRangeRule({ companyId: repo, commit: ctx.commit, fromCommit: ctx.fromCommit, a: range, now, wasDeploying, variant: ctx.infra ? "by-hand" : "deploy" });
+      // BOS-3850: when the merge queue can't be read, an open card keeps the last answer and its Why line.
+      if (built.facts.mergeLineCount === null) continue;
+      const rec = built.rule;
+      const needed = built.facts.runnerNeed !== "not_needed";
+      const options = ctx.infra ? (needed ? [APPROVE_HAND_APPLY_AND_RUNNERS, APPROVE_HAND_APPLY, LEAVE_FOR_NOW] : [APPROVE_HAND_APPLY, LEAVE_FOR_NOW]) : needed ? [DEPLOY_AND_RUNNERS, DEPLOY, LEAVE_FOR_NOW] : [DEPLOY, LEAVE_FOR_NOW];
+      const answerChanged = d.recommendedOption !== rec.button;
+      const whyChanged = (d.recommendedWhy ?? null) !== rec.why;
+      const factsChanged = JSON.stringify(ctx.ruleFacts ?? null) !== JSON.stringify(built.facts);
+      const optionsChanged = JSON.stringify(d.options) !== JSON.stringify(options);
+      if (!answerChanged && !whyChanged && !factsChanged && !optionsChanged) continue;
+      await db
+        .update(decisions)
+        .set({ options, recommendedOption: rec.button, recommendedWhy: rec.why, context: { ...ctx, ruleFacts: built.facts } })
+        .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      if (answerChanged) await deps.refreshCardNotice?.(d.id).catch(() => undefined);
+    }
+  }
+
+  /** BOS-3850: when the remembered Leave it for now should give way to a fresh card. */
+  function shouldAskAgain(rule: DeployRuleResult, facts: DeployRuleFacts, leave: DeployLeaveMemory): boolean {
+    // A failed update's own notice card is not suppressed by an older Leave it for now from a busy queue; once the
+    // owner has pressed Leave on the failed update itself, it stays quiet while the cause is still unknown.
+    if (rule.row === 1) return leave.row !== 1;
+    if (rule.action !== "deploy") return false;
+    // The cause of a failed update is now known: the owner asked to be asked at that point, even if the queue is quiet.
+    if (leave.row === 1) return true;
+    if (rule.row >= 2 && rule.row <= 6) return true;
+    // Row 7 is the quiet line. If it was already quiet when the owner pressed Leave, only an urgent or ceiling state asks again.
+    return rule.row === 7 && (leave.mergeLineCount == null || leave.mergeLineCount > DEPLOY_RULE.quietLine);
+  }
+
   /** A card closed by the product, not answered: its notification is marked read here (BOS-413). */
   async function withdrawOpen(id: string, notice?: ClosedNotice | ((steps?: string[]) => ClosedNotice)) {
     const [row] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, id));
-    await db.update(decisions).set({ status: "withdrawn", answeredAt: new Date(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open")));
+    const [closed] = await db.update(decisions).set({ status: "withdrawn", answeredAt: new Date(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id, companyId: decisions.companyId });
     await markDecisionNotificationRead(db, id);
+    if (closed) await notifyCeoPlansCardClosed(db, closed.companyId, closed.id, { how: "closed by Boss Man", detail: "the card is no longer needed" });
     // BOS-739: a card the system closed leaves a notice where it was, so an owner part-way through its
     // hand steps knows why it closed (and where to carry on). Its steps stay readable with the notice.
     const ctx = row?.context as SelfDeployContext | undefined;
@@ -1321,13 +1663,22 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   const RUNNER_DUE = "self_deploy_runner_due";
   const LAST_SERVER = "self_deploy_last_server";
   /** `offer`: the runner needs updating once the window is over; without it the hold only blocks (a row from before BOS-401 is an offer). */
-  type RunnerDue = { commit: string; fromCommit: string; after: string; offer?: boolean; /** BOS-2616: the retry of a runner update that failed, kept while its hold is diagnosed. The host just tried to build from `commit`, and it builds only from what the server runs, so the last server deploy's record (stale after a hand-apply) doesn't decide whether it is still for the live version. */ retry?: boolean; /** The newest commit that carried a runner change (BOS-764): the offer is dropped when the live runner image already has it. */ needs?: string; /** BOS-1086: when the owner pressed Build and update runners (or the combined deploy button) and it was queued: the update then starts by itself, with no card, once nothing blocks it. */ pressed?: string; /** The `offer` the hold had before the press, restored if the owner cancels the queued update. */ priorOffer?: boolean; /** BOS-2887: queued by a hand-applied update's combined approval. A hand-apply never writes the deployer's status, so the last deploy record names an older version: the host's deployed commit decides whether it is still for what runs. */ hand?: boolean };
+  type RunnerDue = { commit: string; fromCommit: string; after: string; offer?: boolean; /** BOS-2616: the retry of a runner update that failed, kept while its hold is diagnosed. The host just tried to build from `commit`, and it builds only from what the server runs, so the last server deploy's record (stale after a hand-apply) doesn't decide whether it is still for the live version. */ retry?: boolean; /** The newest commit that carried a runner change (BOS-764): the offer is dropped when the live runner image already has it. */ needs?: string; /** BOS-1086: when the owner pressed Build and update runners (or the combined deploy button) and it was queued: the update then starts by itself, with no card, once nothing blocks it. */ pressed?: string; /** The `offer` the hold had before the press, restored if the owner cancels the queued update. */ priorOffer?: boolean; /** BOS-2887: queued by a hand-applied update's combined approval. A hand-apply never writes the deployer's status, so the last deploy record names an older version: the host's deployed commit decides whether it is still for what runs. */ hand?: boolean; /** BOS-4576: when this trial began, for the record of how long each stage took. Absent when there was no trial (a retry). */ trialFrom?: string };
   /** BOS-1086: the one server deploy approved while a runner update was queued or under way; sent once the runner update is with the host. */
   const HELD_SERVER = "self_deploy_held_server";
   type HeldServer = { id: string; commit: string; since: string };
-  /** A runner update is queued by the owner's press, waiting for the host, or being built: server deploys wait behind it. */
+  /**
+   * A runner update is queued by the owner's press, waiting for the host, or being built: server deploys wait behind it.
+   * BOS-4751: not when that queued press is itself waiting on a server update (a merged runner-update fix not live yet,
+   * or a failed runner update held until the next server version): holding the server deploy behind it would deadlock,
+   * since the runner update waits for the very server version it is blocking.
+   */
   async function runnerFirst(): Promise<boolean> {
-    if ((await getSetting<RunnerDue>(RUNNER_DUE))?.pressed) return true;
+    const due = await getSetting<RunnerDue>(RUNNER_DUE);
+    if (due?.pressed) {
+      const a = await available();
+      if (!(await runnerUpdateFix()) && !(await heldFor(db, "runner_update", a?.deployed))) return true;
+    }
     if (await pendingRunnerRequest()) return true;
     const s = await status();
     return s?.result === "running" && s.target === "runner";
@@ -1336,8 +1687,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   async function runnerQueueState(a: Available | null, trial: Awaited<ReturnType<typeof trialState>>) {
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!due?.pressed) return null;
-    const why = trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : ((await runnerBlocker(a)) ?? "nothing: it starts on the next pass");
-    return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why };
+    // A lasting blocker (a fix to the runner update not live, a failed runner update's hold, a server update waiting)
+    // stops the queued update from starting once the trial ends, so it is named even while the trial still runs.
+    const blocked = (await runnerBlockerDetail(a, { ignoreTrial: true }))?.why ?? null;
+    const why = blocked ?? (trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : "nothing: it starts on the next pass");
+    return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why, blocked };
   }
   /**
    * BOS-3238: THE one answer to "is an approved server update on its way?", read by the poll (no new card) and by the
@@ -1418,6 +1772,22 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
   /** BOS-1086: set by "Deploy, then update runners after the trial"; becomes a queued press when the deploy lands. */
   const RUNNERS_AFTER = "self_deploy_runners_after";
+  /** BOS-4751: the press and reason the owner was last told about a queued runner update that cannot start. */
+  const RUNNER_QUEUE_NOTICE = "self_deploy_runner_queue_notice";
+  const queueBlockedWords = (why: string) => `${why[0]!.toUpperCase()}${why.slice(1)} You don't need to do anything for the runner update: it starts by itself once that is done. If a server update is needed to bring it in, you may be asked to approve it, and the runner update then waits for that update's trial.`;
+  /** Tells the owner once per press and blocker that the queued runner update is waiting, with the reason and that nothing is needed. */
+  async function noteRunnerQueueBlocked(due: RunnerDue, blocker: { why: string; key: string }) {
+    const key = `${due.pressed ?? due.after}:${blocker.key}`;
+    if ((await getSetting<{ key?: string }>(RUNNER_QUEUE_NOTICE))?.key === key) return;
+    await putSetting(RUNNER_QUEUE_NOTICE, { key });
+    await deps.notify({
+      companyId: null,
+      level: "note",
+      title: "Runner update is waiting",
+      body: `The runner update you queued is waiting. ${queueBlockedWords(blocker.why)}`,
+      link: "#/settings/updates",
+    });
+  }
 
   /** Whether the live runner image was built from `commit` or a merge after it (BOS-764). False when the image's commit isn't recorded. */
   async function imageHas(commit: string | null | undefined) {
@@ -1622,7 +1992,20 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!due) return;
     const stillHeld = await trialState(a);
-    if (stillHeld) return;
+    if (stillHeld) {
+      // BOS-4751: the server is live and the runner update is queued, but something lasting will stop it at the trial's
+      // end (a change to the runner update path not live yet, a failed update's hold). Say so once now, and never hold
+      // work for it (maintenance.ts reads the same blocker).
+      if (due.pressed) {
+        const blocked = await runnerBlockerDetail(a, { ignoreTrial: true });
+        if (blocked) await noteRunnerQueueBlocked(due, blocked);
+      }
+      return;
+    }
+    // BOS-4576: the first pass after the trial: its times are kept before this entry goes. A pass that comes late (the
+    // server was down) still ends it at the window's own end.
+    if (due.trialFrom && Number.isFinite(Date.parse(due.after)))
+      await noteTrial(db, new Date(due.trialFrom), new Date(Math.min(Date.now(), Date.parse(due.after)))).catch((err: Error) => deps.log?.(`self-deploy: keeping the trial's times failed: ${err.message}`));
     // BOS-3240: the trial banner shows the one answer (BOS-1648), so the card at the trial's end follows that answer
     // too, not the offer worked out at the switch from the deployer's range alone. That offer missed runners already
     // behind from an older change whose own offer was dropped: the banner said "needed" and no card came. Trusted only
@@ -1680,7 +2063,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // is running or waiting for the host, or the host's wait). Until then the press is KEPT, never lost: this used to
     // clear the hold first, so a block at the trial's end threw the press away.
     if (due.pressed) {
-      if (await runnerBlocker(a)) return;
+      const blocker = await runnerBlockerDetail(a);
+      if (blocker) {
+        await noteRunnerQueueBlocked(due, blocker);
+        return;
+      }
       await closeRunnerCardsForQueuedUpdate(due.commit);
       await writeRequest(randomUUID(), "runner", due.commit);
       await putSetting(RUNNER_DUE, null);
@@ -1733,6 +2120,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // The host writes an empty id when it refused a file it could not read.
     const [d] = z.string().uuid().safeParse(s.id).success ? await db.select().from(decisions).where(eq(decisions.id, s.id)) : [];
     const ctx = d?.context as DecisionContext | undefined;
+    // BOS-5101: "nothing new" because the approved commit is already live is not an update that left the server unchanged.
+    const approvedLive = s.target === "server" && s.result === "nothing_new" && (await serverAlreadyHas(ctx?.type === "self_deploy" ? ctx.commit : s.to_commit, a, s));
     const runnerRefused = s.target === "runner" && s.result === "rejected";
     const title = updateNoticeTitle(s, ctx);
     const changes = s.result === "deployed" && ctx?.type === "self_deploy" ? (ctx.changes ?? []) : [];
@@ -1769,19 +2158,38 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         await putSetting(RUNNER_DUE, { commit: s.to_commit, fromCommit: s.from_commit || s.to_commit, after: now.toISOString(), offer: true, needs: s.to_commit, retry: true } satisfies RunnerDue);
       // BOS-2609: somebody is put on it now, not when the owner asks.
       const diagnosis = await startDiagnosis(hold, s);
-      holdNote = ` Boss Man is holding the next ${heldWhat} card while this is diagnosed, so the owner is not offered it again.${diagnosis} ${RELEASE_HOW} If nobody does within ${minutes} minutes, the card goes to the owner saying the cause is unknown, with Not now recommended, and you are woken again.`;
+      holdNote = ` Boss Man is holding the next ${heldWhat} card while this is diagnosed, so the owner is not offered it again.${diagnosis} ${RELEASE_HOW} If nobody does within ${minutes} minutes, the card goes to the owner saying the cause is unknown, with Leave it for now recommended, and you are woken again.`;
     } else if (subject && s.result === "deployed") await endHold(db, subject);
     // BOS-2609: the CEO's wake about a broken update passes every update and wrap-up hold (FAILED_UPDATE_REASON).
     const ceoReason = broke ? FAILED_UPDATE_REASON : DEPLOY_UNCHANGED_REASON;
-    if (s.target === "server" && d && ctx?.type === "self_deploy" && (s.result !== "deployed" || (!!s.from_commit && s.to_commit === s.from_commit)))
+    if (s.target === "server" && d && ctx?.type === "self_deploy" && !approvedLive && (s.result !== "deployed" || (!!s.from_commit && s.to_commit === s.from_commit)))
       await tellCeo(`The owner approved the server update on card ${d.id.slice(0, 8)} (to ${short(ctx.commit)}), but the live server did not change: the host reported "${s.result}": ${s.message} Find out why, tell the owner on the ticket that needed it, and say when to approve it again.${holdNote}`, ceoReason).catch((err: Error) => deps.log?.(`self-deploy: telling the CEO failed: ${err.message}`));
     else if (broke)
       await tellCeo(`A ${s.target} update (to ${short(s.to_commit)}) ended "${s.result}": ${s.message} Find out why and tell the owner.${holdNote}`, ceoReason).catch((err: Error) => deps.log?.(`self-deploy: telling the CEO failed: ${err.message}`));
     // BOS-364 withdrew only cards for the commit it never reached; BOS-368 withdraws every open runner card, whichever way round the host names the commits.
     if (s.target === "server") {
       await putSetting(LAST_SERVER, { result: s.result, from: s.from_commit, to: s.to_commit, ended: s.ended } satisfies LastServer);
+      if (s.result === "deployed") await putSetting(DEPLOY_LEAVE_KEY, null);
       // The combined button's wish dies with a deploy that never landed (refused, nothing new), so it cannot attach to a later, unrelated deploy.
-      if (s.result === "rejected" || s.result === "nothing_new") await putSetting(RUNNERS_AFTER, null);
+      if (s.result === "rejected" || s.result === "nothing_new") {
+        // BOS-5101: "nothing new" because the approved commit is already live still honours the owner's
+        // "update runners after the trial": queue the press for the live commit with no trial to wait for.
+        if (approvedLive && (await getSetting<{ commit: string }>(RUNNERS_AFTER))) {
+          const old = await getSetting<RunnerDue>(RUNNER_DUE);
+          const pressedAt = new Date().toISOString();
+          const live = runningServer(a, s) ?? (isSha(s.to_commit) ? s.to_commit : null) ?? (ctx?.type === "self_deploy" ? ctx.commit : s.to_commit);
+          await putSetting(RUNNER_DUE, {
+            commit: live.toLowerCase(),
+            fromCommit: old?.fromCommit ?? live.toLowerCase(),
+            after: pressedAt,
+            offer: true,
+            needs: old?.needs ?? live.toLowerCase(),
+            pressed: old?.pressed ?? pressedAt,
+            priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false,
+          } satisfies RunnerDue);
+        }
+        await putSetting(RUNNERS_AFTER, null);
+      }
       // Switched back or failed: no runner update is due, whichever way round the host names the commits.
       if (s.result === "rolled_back" || s.result === "failed") {
         // BOS-1086: a queued press is cancelled, and the panel says why; the runners never update to a version that was rolled back.
@@ -1815,7 +2223,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (runnersAfter) await putSetting(RUNNERS_AFTER, null);
       const pressed = old?.pressed ?? (runnersAfter ? new Date().toISOString() : undefined);
       const needs = wants || (runnersAfter && !old?.pressed) ? s.to_commit : old?.needs ?? ticketNeeds ?? cardNeeds;
-      await putSetting(RUNNER_DUE, { commit: s.to_commit, fromCommit: old ? old.fromCommit : s.from_commit, after: new Date((Number.isFinite(ended) ? ended : Date.now()) + trialMs(a, s)).toISOString(), offer: wants || !!held || !!pressed || onlyTickets.length > 0 || staleCards.length > 0, ...(needs ? { needs } : {}), ...(pressed ? { pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } : {}) } satisfies RunnerDue);
+      const trialFrom = Number.isFinite(ended) ? ended : Date.now();
+      await putSetting(RUNNER_DUE, { commit: s.to_commit, fromCommit: old ? old.fromCommit : s.from_commit, trialFrom: new Date(trialFrom).toISOString(), after: new Date(trialFrom + trialMs(a, s)).toISOString(), offer: wants || !!held || !!pressed || onlyTickets.length > 0 || staleCards.length > 0, ...(needs ? { needs } : {}), ...(pressed ? { pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } : {}) } satisfies RunnerDue);
     }
     if (d && ctx?.type === "self_deploy") {
       await db.update(decisions).set({ context: { ...ctx, result: { result: s.result, message: s.message, at: s.ended } } }).where(eq(decisions.id, d.id));
@@ -1904,6 +2313,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         companyId,
         question: `This update changes the ${word}'s settings, and they are not applied yet. Apply them when you are ready: Boss Man is unreachable for a few seconds.`,
         key: `${SERVICE_KEY}${svc}:${a.deployed}`,
+        repeat: "once",
         steps: serviceSteps(svc, a.deployed, a, host),
         check: `Settings → Server and runner → This server: Role reads ${ROLE_EXPECTED}, and this card clears by itself once the host sees the ${word} running with its new settings.`,
         rollback: serviceRollback(svc),
@@ -1960,11 +2370,24 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   // The live commit proves only the server part. Before any hand card closes on it, the steps the host hasn't confirmed
   // move to one card of their own, which closes by itself on the host's evidence for each.
   type TodoCtx = Extract<DecisionContext, { type: "owner_todo" }>;
-  const NOTHING_LEFT: HandLeft = { deployer: false, runner: false };
 
-  /** What the host says about the steps outside the server. */
-  async function handEvidence(a: Available | null): Promise<HandEvidence> {
+  /**
+   * What the host says about the steps outside the server. `commit` is the update's own commit: the launcher counts as done
+   * when its image was built from that commit or a later merge (the same rule as the runner image, BOS-764).
+   */
+  async function handEvidence(a: Available | null, commit: string | null | undefined): Promise<HandEvidence> {
     const deployer = (await deployerScriptState()).state;
+    // BOS-4512: the launcher says which commit it was built from. No launcher here (undefined): nothing to rebuild. A launcher that can't
+    // say (null: not running, or built before it reported a commit) keeps the step open for the owner to mark done.
+    const built = await deps.launcherCommit?.().catch(() => null);
+    let launcher: LauncherEvidence = null;
+    if (built !== undefined) {
+      if (built === null) launcher = "unknown";
+      else {
+        const companyId = commit ? await repoCompany() : null;
+        launcher = (await builtCommitIsLive(db, companyId, built, commit)) ? "current" : "behind";
+      }
+    }
     const [card] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, DEPLOYER_SCRIPT_CARD), eq(decisions.status, "open")));
     const need = await runnerNeed(a).catch(() => null);
     // The host's deployed commit is what runs now; the release log's record of it can lag a pass behind a hand-apply
@@ -1974,39 +2397,78 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const st = await status();
     const runnerCovered =
       (await openFor("runner")).length > 0 || (await pendingRunnerRequest()) || (st?.result === "running" && st.target === "runner") || !!(await getSetting<RunnerDue>(RUNNER_DUE))?.pressed;
-    return { deployer, deployerCard: !!card, runner, runnerCovered };
+    return { deployer, deployerCard: !!card, launcher, runner, runnerCovered, runnerRebuilt: !!need?.image && need.image === live };
   }
 
-  /** The open hand cards (an approved to-do, or a hand card not yet approved) whose server part the host has reached, not yet carried. */
-  async function reachedHandCards(a: Available) {
-    const out: Array<{ id: string; needs: HandLeft }> = [];
-    const todos = await db
-      .select({ id: decisions.id, context: decisions.context })
+  /** What a by-hand card asked for outside the server: a deployer copy, a launcher rebuild, a runner rebuild. */
+  const handNeeds = (c: { update?: DeployUpdate; steps?: string[]; handSteps?: string[]; handProgress?: HandProgress }): HandLeft => ({
+    deployer: !!c.update?.needsDeployerCopy,
+    // A card from before BOS-4512 has no flag: its launcher step is read from its own text, and after a rewrite (which drops a
+    // step that is under way) from the progress that rewrite recorded.
+    launcher: c.update?.needsLauncherRebuild ?? (c.handProgress?.launcher !== undefined || [...(c.steps ?? []), ...(c.handSteps ?? [])].some((s) => /docker compose build launcher/.test(s))),
+    runner: !!c.update?.needsRunnerUpdate,
+  });
+
+  /** The open by-hand to-dos whose server part the host runs, with what the host has not confirmed yet. */
+  async function openHandTodos() {
+    const rows = await db
+      .select({ id: decisions.id, key: decisions.dedupeKey, context: decisions.context })
       .from(decisions)
-      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
-    for (const t of todos) {
-      const c = t.context as TodoCtx & { handLeftCarried?: true };
-      const caughtUp = c.fromCommit ? a.deployed !== c.fromCommit : c.commit === a.deployed;
-      if (caughtUp && !c.handLeftCarried) out.push({ id: t.id, needs: { deployer: !!c.update?.needsDeployerCopy, runner: !!c.update?.needsRunnerUpdate } });
-    }
-    for (const d of await openFor("server")) {
-      const c = d.context as SelfDeployContext & { handLeftCarried?: true };
-      if (c.infra && a.deployed !== c.fromCommit && !c.handLeftCarried) out.push({ id: d.id, needs: { deployer: !!c.update?.needsDeployerCopy, runner: !!c.update?.needsRunnerUpdate } });
-    }
-    return out;
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->'handLeft' is not null`));
+    return rows.map((r) => ({ id: r.id, key: r.key, ctx: r.context as TodoCtx, left: asHandLeft((r.context as TodoCtx).handLeft) }));
   }
 
-  /** The remaining-steps card's text and steps, on the recorded host and folders. */
-  async function handLeftCard(live: string, left: HandLeft) {
+  /** A to-do for this commit exists for an approved hand card whose server part the host has reached. */
+  const todoReached = (c: { fromCommit?: string; commit?: string }, a: Available) => (c.fromCommit ? a.deployed !== c.fromCommit : c.commit === a.deployed);
+
+  /**
+   * The card's steps for what is still to do, on the recorded host and folders: the deployer copy, the launcher rebuild, the runner
+   * rebuild. A step another card or a queued update already does is not listed (the card's words say it is under way and waits).
+   */
+  async function handCardSteps(p: HandProgress, commit: string | undefined) {
     const rec = (await deps.facts?.().catch(() => ({} as Record<string, string>))) ?? {};
     const host = (await deps.hosts?.())?.[0]?.name ?? null;
-    const dep = left.deployer ? deployerScriptCard(rec, host) : null;
-    const steps = [...(dep?.steps ?? []), ...(left.runner ? [`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`] : [])];
-    const names = leftNames(left);
-    const one = names.length === 1;
-    const question = `${HAND_LEFT_LABEL}: the server already runs ${short(live)}, but the host hasn't confirmed ${one ? "this step" : "these steps"} of the by-hand update yet: ${names.join("; and ")}. This card holds only ${one ? "that step" : "those steps"} and closes by itself once the host confirms ${one ? "it" : "each one"}. If you have just done ${one ? "it" : "them"}, give it a couple of minutes.${left.deployer ? ` ${DEPLOYER_BY_DEPLOY}` : ""}`;
-    const checks = [...(left.deployer ? ['Settings → Server and runner → This server says "Deployer script: current"'] : []), ...(left.runner ? ["the runners report the version the server runs (Settings → Server and runner → Updates)"] : [])];
-    return { question, steps, check: `This card closes by itself once ${checks.join(" and ")}.`, ...(dep ? { rollback: dep.rollback } : {}) };
+    const dep = p.deployer === "todo" ? deployerScriptCard(rec, host) : null;
+    const steps = [
+      ...(dep?.steps ?? []),
+      ...(p.launcher === "todo" ? [launcherRebuildStep(folder(rec["paths.src"]), host, commit)] : []),
+      ...(p.runner === "todo" ? [`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`] : []),
+    ];
+    const waits = [
+      ...(p.deployer && p.deployer !== "done" ? ['Settings → Server and runner → This server says "Deployer script: current"'] : []),
+      ...(p.launcher && p.launcher !== "done" ? ["the launcher reports it was built from this update"] : []),
+      ...(p.runner && p.runner !== "done" ? ["the runners report the version the server runs (Settings → Server and runner → Updates)"] : []),
+    ];
+    const note = p.deployer === "todo" ? ` ${DEPLOYER_BY_DEPLOY}` : "";
+    return { steps, note, check: `This card closes by itself once ${waits.join(" and ")}.`, rollback: dep?.rollback };
+  }
+
+  /**
+   * BOS-4512: the by-hand to-do the owner is following, brought up to what the host confirms. Called when its server part is live:
+   * the card stays open, its words say what is done and what is left, and its steps shrink to the ones still to do. Nothing is
+   * withdrawn and no other card takes the steps. Returns what is left (nothing left: the caller closes it) and the evidence.
+   */
+  async function settleHandCard(row: { id: string; key: string | null; ctx: TodoCtx }, needs: HandLeft, a: Available) {
+    const e = await handEvidence(a, row.ctx.commit);
+    const p = handProgress(e, needs);
+    const left = handStepsLeft(e, needs);
+    if (!anyLeft(left)) return { left, e, needs };
+    const now = JSON.stringify(p);
+    if (row.ctx.handProgress && JSON.stringify(row.ctx.handProgress) === now && row.ctx.handLeft) return { left, e, needs };
+    const companyId = await cardCompany();
+    if (!companyId) return { left, e, needs };
+    const c = await handCardSteps(p, row.ctx.commit);
+    const question = handCardQuestion(short(a.deployed), p, HAND_LEFT_LABEL) + c.note;
+    const [cur] = await db.select({ options: decisions.options }).from(decisions).where(eq(decisions.id, row.id));
+    // The server part is live, so there is no update left to wait for a quiet machine for.
+    const options = ((cur?.options as string[] | undefined) ?? []).filter((o) => o !== QUIET_FIRST);
+    // Checked like a new card (BOS-2336); a refused list leaves the card as it is and the CEO gets the findings.
+    const steps = c.steps.length ? await vetOwnerTodoSteps(db, { companyId, key: row.key ?? HAND_LEFT_CARD, question, steps: c.steps, options }) : [WAIT_STEP];
+    if (!steps) return { left, e, needs };
+    const { quiet: _quiet, ...kept } = row.ctx;
+    const ctx: TodoCtx = { ...kept, steps, check: c.check, handLeft: left, handProgress: p, ...(!row.ctx.rollback && c.rollback ? { rollback: c.rollback } : {}) };
+    await db.update(decisions).set({ question, context: ctx, options, recommendedOption: TODO_DONE }).where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
+    return { left, e, needs };
   }
 
   /**
@@ -2035,7 +2497,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // finished() does for an automatic deploy: the owner asked for the runners after this update, so it must not be
       // cancelled as "no longer on the version". Its trial still runs from here.
       if (old?.pressed && old.commit.toLowerCase() !== live.toLowerCase() && !old.retry) {
-        await putSetting(RUNNER_DUE, { ...old, commit: live, after: new Date(Date.now() + trialMs(a)).toISOString(), needs: old.needs ?? live, hand: true } satisfies RunnerDue);
+        await putSetting(RUNNER_DUE, { ...old, commit: live, trialFrom: new Date().toISOString(), after: new Date(Date.now() + trialMs(a)).toISOString(), needs: old.needs ?? live, hand: true } satisfies RunnerDue);
         deps.log?.(`self-deploy: the by-hand update to ${short(live)} is applied; the runner update queued before it now follows it`);
       }
       if (!old?.pressed) {
@@ -2043,7 +2505,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         // sees the host on the applied commit (a standby already stopped ends it early, trialState). An automatic
         // deploy's window for the same commit is kept.
         const after = old && old.commit === live ? old.after : new Date(Date.now() + trialMs(a)).toISOString();
-        await putSetting(RUNNER_DUE, { commit: live, fromCommit: c.fromCommit ?? live, after, offer: true, needs: old?.needs ?? live, pressed: new Date().toISOString(), priorOffer: old?.offer ?? false, hand: true } satisfies RunnerDue);
+        await putSetting(RUNNER_DUE, { commit: live, fromCommit: c.fromCommit ?? live, ...(old && old.commit === live ? (old.trialFrom ? { trialFrom: old.trialFrom } : {}) : { trialFrom: new Date().toISOString() }), after, offer: true, needs: old?.needs ?? live, pressed: new Date().toISOString(), priorOffer: old?.offer ?? false, hand: true } satisfies RunnerDue);
         await putSetting(QUEUE_CANCELLED, null);
         deps.log?.(`self-deploy: the by-hand update to ${short(live)} is applied; the runner update the owner approved with it is queued`);
       }
@@ -2052,51 +2514,80 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   /**
-   * BOS-2783: raises, trims or closes the one remaining-steps card. Hand cards the host has reached hand over the steps
-   * they needed; each pass drops the steps the host now confirms, and the card closes once none is left. Returns the
-   * steps still to do and the evidence, so a closing hand card's notice can say the same.
+   * BOS-4512 (replaces BOS-2783's separate "Finish the by-hand update" card): each pass brings the by-hand cards up to what the
+   * host confirms. An approval card the server has reached, with steps outside the server, hands them to a to-do of its own; every
+   * open by-hand to-do whose server part is live has its words and steps rewritten in place. A card from before this change that
+   * held only the leftovers is trimmed the same way and closes once none is left. The approved to-do itself is closed by
+   * clearDoneOwnerTodos, only when the host has confirmed every step it asked for.
    */
-  async function syncHandLeft(reported: Available | null): Promise<{ left: HandLeft; e: HandEvidence } | null> {
+  async function syncHandTodos(reported: Available | null) {
     // What runs, not the checkout (BOS-2783, 28 Nov): every caller gets the same answer, whatever `a` it holds.
     const a = asRunning(reported, await status());
-    if (!a?.deployed) return null;
-    // First, so a runner update queued here covers the runner step below (runnerCovered) instead of listing it.
+    if (!a?.deployed) return;
+    // First, so a runner update queued here is seen as covering the runner step (underway) instead of listing it.
     await queueHandRunners(a, a.deployed);
-    const [open] = await db.select({ id: decisions.id, question: decisions.question, options: decisions.options, context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
-    const reached = await reachedHandCards(a);
-    if (!open && !reached.length) return null;
-    const was = open ? ((open.context as TodoCtx).handLeft ?? NOTHING_LEFT) : NOTHING_LEFT;
-    const needs: HandLeft = { deployer: was.deployer || reached.some((r) => r.needs.deployer), runner: was.runner || reached.some((r) => r.needs.runner) };
-    const e = await handEvidence(a);
-    const left = handStepsLeft(e, needs);
-    if (!anyLeft(left)) {
-      if (open) await clearOwnerTodo(db, HAND_LEFT_CARD, `${leftSentence(left, e, null)} Marked done.`);
-      return { left, e };
+    // A card withdrawn while the card check held its to-do is tried again too.
+    const held = await db.select().from(decisions).where(and(eq(decisions.status, "withdrawn"), sql`${decisions.context}->>'type' = 'self_deploy'`, sql`${decisions.context}->>'handTodoHeld' = 'true'`));
+    for (const d of [...(await openFor("server")), ...held]) {
+      const c = d.context as SelfDeployContext & { handTodoRaised?: true };
+      if (c.infra && a.deployed !== c.fromCommit && !c.handTodoRaised) await adoptHandCard(a, d).catch((err: Error) => deps.log?.(`self-deploy: handing a by-hand card's steps on failed: ${err.message}`));
     }
-    const companyId = await cardCompany();
-    if (!companyId) return { left, e };
-    if (!open || was.deployer !== left.deployer || was.runner !== left.runner) {
-      const c = await handLeftCard(a.deployed, left);
-      if (open) {
-        // Fewer steps (or another hand card's added): the same card, rewritten, checked like a new one (BOS-2336).
-        const checked = await vetOwnerTodoSteps(db, { companyId, key: HAND_LEFT_CARD, question: c.question, steps: c.steps, options: (open.options as string[] | undefined) ?? [] });
-        if (checked) await db.update(decisions).set({ question: c.question, context: { ...(open.context as TodoCtx), steps: checked, check: c.check, handLeft: left, ...(c.rollback ? { rollback: c.rollback } : {}) } }).where(and(eq(decisions.id, open.id), eq(decisions.status, "open")));
-      } else {
-        await raiseOwnerTodo(db, { companyId, question: c.question, key: HAND_LEFT_CARD, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", handLeft: left });
-      }
+    const rows = await db
+      .select({ id: decisions.id, key: decisions.dedupeKey, context: decisions.context })
+      .from(decisions)
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`(${decisions.context}->>'target' = 'server' or ${decisions.dedupeKey} = ${HAND_LEFT_CARD})`));
+    for (const r of rows) {
+      const ctx = r.context as TodoCtx;
+      const legacy = r.key === HAND_LEFT_CARD;
+      if (!legacy && !todoReached(ctx, a)) continue;
+      const needs = legacy ? asHandLeft(ctx.handLeft) : handNeeds(ctx);
+      if (!anyLeft(needs)) continue;
+      const res = await settleHandCard({ id: r.id, key: r.key, ctx }, needs, a).catch((err: Error) => (deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`), null));
+      // A card from before BOS-4512 that held only the leftovers closes once the host confirms them (it is not an update of its own).
+      if (legacy && res && !anyLeft(res.left)) await clearOwnerTodo(db, HAND_LEFT_CARD, `${leftSentence(res.left, res.e, needs, null)} Marked done.`);
     }
-    // Each reached hand card hands its steps over once, so an owner's "Done" on the remaining card is never undone.
-    for (const r of reached) await db.update(decisions).set({ context: sql`${decisions.context} || '{"handLeftCarried": true}'::jsonb` }).where(eq(decisions.id, r.id));
-    return { left, e };
   }
 
-  /** The sentence a hand card closing on the live commit carries instead of "You don't need to finish these steps" (BOS-2783). */
-  async function handLeftNote(a: Available | null): Promise<{ text: string; stepsLeft: boolean } | undefined> {
-    const r = await syncHandLeft(a).catch((err: Error) => (deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`), null));
-    if (!r) return undefined;
-    const [open] = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
-    const left = open ? ((open.context as TodoCtx).handLeft ?? NOTHING_LEFT) : NOTHING_LEFT;
-    return { text: leftSentence(left, r.e, open ? HAND_LEFT_LABEL : null), stepsLeft: anyLeft(left) };
+  /**
+   * An approval card the server has reached hands its steps outside the server to a to-do (kept open), once per card. The card
+   * check may hold the to-do: the card is then marked held, and each pass tries again, even after the card is withdrawn.
+   */
+  async function adoptHandCard(a: Available, d: typeof decisions.$inferSelect) {
+    const c = d.context as SelfDeployContext;
+    const needs = handNeeds({ update: c.update, handSteps: c.handSteps });
+    if (!anyLeft(needs)) return;
+    let out = !anyLeft(handStepsLeft(await handEvidence(a, c.commit), needs));
+    if (!out) {
+      const raised = await raiseHandApplyTodo(db, { id: d.id, companyId: d.companyId, question: d.question, raisedByAgentId: d.raisedByAgentId }, c as Parameters<typeof raiseHandApplyTodo>[2], false);
+      out = !!raised || !!(await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, `owner-todo:self-deploy:${c.commit}`)))[0];
+    }
+    const mark = out ? { handTodoRaised: true, handTodoHeld: false } : { handTodoHeld: true };
+    await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify(mark)}::jsonb` }).where(eq(decisions.id, d.id));
+  }
+
+  /**
+   * The sentence a hand approval card that closes because the server runs its commit carries instead of "You don't need to finish
+   * these steps": the steps still to do (now on a to-do of their own, which stays open) or that nothing is left.
+   */
+  async function handCardNote(reported: Available | null, d: typeof decisions.$inferSelect): Promise<{ text: string; stepsLeft: boolean } | undefined> {
+    const a = asRunning(reported, await status());
+    if (!a?.deployed) return undefined;
+    const c = d.context as SelfDeployContext;
+    const needs = handNeeds({ update: c.update, handSteps: c.handSteps });
+    try {
+      const e = await handEvidence(a, c.commit);
+      const left = handStepsLeft(e, needs);
+      if (anyLeft(left)) {
+        await adoptHandCard(a, d);
+        await syncHandTodos(a);
+      }
+      // The notice names the card only when it is really on the owner's queue.
+      const onCard = (await openHandTodos()).some((t) => t.key === `owner-todo:self-deploy:${c.commit}`);
+      return { text: leftSentence(left, e, needs, onCard ? HAND_LEFT_LABEL : null), stepsLeft: anyLeft(left) };
+    } catch (err) {
+      deps.log?.(`self-deploy: the by-hand steps left failed: ${(err as Error).message}`);
+      return undefined;
+    }
   }
 
   /**
@@ -2122,7 +2613,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // A card raised from this checkout (fromCommit) is for main's tip, which the host lists as ahead of it: a fast-forward.
     // BOS-3038: a card raised while the checkout is ahead starts from what runs, and its range holds the checkout too.
     const covered = async (commit: string) =>
-      (await handUnderway()) ||
+      (await handUnderway(asRunning(a, s))) ||
       (await openFor("server")).some((d) => {
         const ctx = d.context as SelfDeployContext;
         const c = ctx.commit.toLowerCase();
@@ -2162,7 +2653,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const c = await finishRebuildCard(a!, checkout, live);
     // Marked seen even when the card check holds the card (the CEO gets the fix card then): never one per minute.
     await putSetting(FINISH_REBUILD_SEEN, { commit: checkout });
-    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live });
+    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live, repeat: "once" });
     deps.log?.(`self-deploy: the checkout is at ${short(checkout)} but the server runs ${short(live)} and no card covers it; raised "${FINISH_REBUILD_LABEL}"`);
   }
 
@@ -2279,6 +2770,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!w) return;
     if (w.alertChannel !== "none") {
       await clearOwnerTodo(db, WATCH_ALERT_CHANNEL_CARD, "An outside alert channel is now active for the host watchman. Marked done.");
+      await releaseClearedKey(db, WATCH_ALERT_CHANNEL_CARD);
       return;
     }
     const companyId = await cardCompany();
@@ -2299,12 +2791,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const st = await deployerScriptState();
     if (st.state === "current") {
       await clearOwnerTodo(db, DEPLOYER_SCRIPT_CARD, "The host reports it runs the live deployer script. Marked done.");
+      await releaseClearedKey(db, DEPLOYER_SCRIPT_CARD);
       return;
     }
     if (st.state === "none") return;
     // BOS-2783: the remaining steps of a by-hand update already hold the copy step; one card for it, not two.
-    const [handLeft] = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
-    if ((handLeft?.context as TodoCtx | undefined)?.handLeft?.deployer) return;
+    // BOS-4512: the by-hand update's own card now holds it (any open by-hand to-do that still waits on the deployer copy).
+    if ((await openHandTodos()).some((t) => t.left.deployer)) return;
     // An update's own copy step needs a few minutes to be applied; an old deployer that can't report is behind already.
     if (st.state === "behind" && Date.now() - Date.parse(st.since!) < DEPLOYER_COPY_GRACE_MS) return;
     const companyId = await cardCompany();
@@ -2432,8 +2925,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     enabled: !!dir,
     /** What the host deployer last reported: its last request's result, and what is live and on main (BOS-420's wait reads both). */
     status,
+    /** BOS-5101: the host's last "already handled" answer to a re-sent request, which status() leaves out of the last result. */
+    lastReplay,
     available,
     availableAsRunning,
+    /** BOS-5101: whether the live server already contains this commit, by merge order (never assumed live). */
+    serverHasCommit: async (commit: string) => serverAlreadyHas(commit, await available(), await status()),
     stagingLane,
     stagingStatus,
     stagingBlock,
@@ -2476,12 +2973,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       let cleared = 0;
       // BOS-2783: the live commit proves only the server part; the steps outside it move to their own card first, and
       // the notice says which are left (once, for every to-do closing in this pass).
-      let left: Awaited<ReturnType<typeof handLeftNote>> | null = null;
       for (const todo of todos) {
         const ctx = todo.context as Extract<DecisionContext, { type: "owner_todo" }>;
         const caughtUp = ctx.fromCommit ? a.deployed !== ctx.fromCommit : ctx.commit === a.deployed;
         if (!caughtUp) continue;
-        if (left === null) left = await handLeftNote(a);
+        // BOS-4512: the live commit proves only the server part. The card the owner follows stays open while the host hasn't
+        // confirmed a step it asked for (deployer copy, launcher rebuild, runner rebuild); settleHandCard rewrites it in place.
+        const needs = handNeeds(ctx);
+        let left: { text: string; stepsLeft: boolean } | undefined;
+        if (anyLeft(needs)) {
+          const res = await settleHandCard({ id: todo.id, key: `owner-todo:self-deploy:${ctx.commit}`, ctx }, needs, a);
+          if (anyLeft(res.left)) continue;
+          left = { text: leftSentence(res.left, res.e, needs, null), stepsLeft: false };
+        }
         const r = await clearOwnerTodo(db, `owner-todo:self-deploy:${ctx.commit}`, `The approved change to ${short(a.deployed)} is applied: the host reports it running.${left ? ` ${left.text}` : ""} Marked done.`);
         if (r) {
           // BOS-739: leave a notice where the card was, so an owner part-way through its steps knows why
@@ -2513,6 +3017,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     /** The body of one sync pass, on the host files it read; sync() runs it, then the finish-the-update card (BOS-3039). */
     async syncPass(s: DeployStatus | null, a: Available | null) {
       if (s && s.result !== "running") await finished(s, a);
+      // BOS-3850: an open card's answer is worked out again each pass (at least once a minute, even when the host's files haven't changed).
+      await refreshOpenServerCards().catch((err: Error) => deps.log?.(`self-deploy: refreshing open cards failed: ${err.message}`));
       // BOS-2554 (DR-076 A): a hold nobody released in time goes to the owner as "cause unknown" (Not now recommended),
       // and the CEO is woken, so a hold never lasts for ever.
       await timeOutOwnerHolds().catch((err: Error) => deps.log?.(`self-deploy: timing out held updates failed: ${err.message}`));
@@ -2520,7 +3026,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // BOS-2783: a by-hand update's steps outside the server move to their own card before any hand card closes, and
       // that card loses each step the host confirms. Before the to-dos below, which close on the live commit.
       // Both read what the server runs (runningServer), not the checkout a hand card's first step pinned (BOS-2783).
-      await syncHandLeft(a).catch((err: Error) => deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`));
+      await syncHandTodos(a).catch((err: Error) => deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`));
       // A to-do clears as soon as what runs is the approved commit, even if the rest below returns early.
       if (a) await this.clearDoneOwnerTodos(a, s).catch((err) => deps.log?.(`self-deploy: clearing done to-dos failed: ${(err as Error).message}`));
       await syncDeployerScript().catch((err) => deps.log?.(`self-deploy: deployer script check failed: ${(err as Error).message}`));
@@ -2532,6 +3038,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).
       const need = await runnerNeed(a, { wake: true }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       await closeBuiltRunnerCards(need).catch((err) => deps.log?.(`self-deploy: closing built runner cards failed: ${(err as Error).message}`));
+      // BOS-4666: the runners' image also settles open setup cards' runner-update steps (a runner update does not run ownerSetupPass).
+      const setupCompanyId = await repoCompany();
+      if (setupCompanyId) await syncRunnerSetupCards(db, setupCompanyId, { notify: deps.notify, log: deps.log }).catch((err) => deps.log?.(`self-deploy: syncing runner setup cards failed: ${(err as Error).message}`));
       // BOS-1010 rule 7: never more than one open runner card; clears any duplicate a release left on the queue.
       await dedupeRunnerCards(a).catch((err) => deps.log?.(`self-deploy: de-duplicating runner cards failed: ${(err as Error).message}`));
       // BOS-1086: an open runner card stays open while a server update waits, is approved or runs (it used to be
@@ -2553,7 +3062,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // part-way through. Its card is the one the owner is following: never withdraw it as "already live", and never
       // raise a newer card over it, whose change list would start from the checkout and miss what isn't running yet.
       // With the checkout already at main's tip, the open cards are for a version that doesn't run either.
-      if (checkoutAheadOfServer(a, s) && (a.tip === a.deployed || (await handUnderway()))) {
+      if (checkoutAheadOfServer(a, s) && (a.tip === a.deployed || (await handUnderway(asRunning(a, s))))) {
         deps.log?.(`self-deploy: the checkout is at ${short(a.deployed)} but the server runs ${short(runningServer(a, s) ?? "")}; the by-hand update's card stays until the server runs it`);
         return woken;
       }
@@ -2563,9 +3072,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const liveAt = s?.result === "deployed" && s.to_commit === a.deployed && Number.isFinite(Date.parse(s.ended)) ? new Date(s.ended) : new Date(a.checkedAt);
         const cards = await openFor("server");
         // BOS-2783: a hand card's notice says which of its steps outside the server are still to do, or that none are.
-        const left = cards.some((d) => (d.context as SelfDeployContext).infra) ? await handLeftNote(a) : undefined;
         for (const d of cards) {
           const c = d.context as SelfDeployContext;
+          const left = c.infra && a.deployed !== c.fromCommit ? await handCardNote(a, d) : undefined;
           const changeCount = c.update?.total || c.changes?.length || 0;
           const label = changeCount > 0 ? `${changeCount} ${changeCount === 1 ? "change" : "changes"}` : undefined;
           await withdrawOpen(d.id, (steps) => liveNotice({ commit: a.deployed, liveAt, ...(label ? { label } : {}), steps, now: new Date(), ...(left ? { left } : {}) }));
@@ -2602,15 +3111,46 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // (`deployed`) can be ahead of it; a card that named the checkout would close as "applied" while the old version still
       // ran, and its go-back step would check out the checkout, not the running version.
       const from = runningServer(a, s) ?? a.deployed;
+      // BOS-3850: the deploy rule decides whether a new card is worth raising at all. While it says Leave it for now
+      // (or the range changes nothing that deploys), no card is raised; Settings -> Updates says what is waiting.
+      const ruleRepo = await repoCompany();
+      let freshKey: string | undefined;
+      let remembered: DeployLeaveMemory | null = null;
+      if (ruleRepo) {
+        const gate = await deployRangeRule({ companyId: ruleRepo, commit: a.tip, fromCommit: from, a });
+        if (gate.nothingToDeploy) {
+          deps.log?.(`self-deploy: no card for ${short(a.tip)}: the range changes no deployable code`);
+          return woken;
+        }
+        // Row 1 (a failed update's hold) keeps today's timeout/failure notice card; the busy-line Leave it for now raises no card.
+        if (gate.rule.action === "leave" && gate.rule.row !== 1) {
+          deps.log?.(`self-deploy: no card for ${short(a.tip)}: ${gate.rule.why}`);
+          return woken;
+        }
+        remembered = await getSetting<DeployLeaveMemory>(DEPLOY_LEAVE_KEY);
+        if (remembered && !shouldAskAgain(gate.rule, gate.facts, remembered)) {
+          deps.log?.(`self-deploy: no card for ${short(a.tip)}: the owner chose Leave it for now`);
+          return woken;
+        }
+        if (remembered) {
+          // Stamped with the moment the owner pressed Leave: two passes with the same memory use one key, and a later
+          // Leave press stamps a new one, so the answered card's old dedupe key can never drop the fresh card.
+          freshKey = `leave-${remembered.at}`;
+        }
+      }
       if (a.infraPaths.length > 0 && a.phoneTip && a.phoneTip !== a.tip && a.phoneTip !== a.deployed && at > 0) {
         const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], rootPaths: a.phoneRootPaths ?? (a.phonePaths ?? []).filter((p) => (a.rootPaths ?? []).includes(p)), infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
         const handOffer: Available = { ...a, commits: a.commits.slice(0, at) };
         const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
-        if (!phoneHeld) await raise("server", a.phoneTip, from, phoneOffer, false, false, { phone: true });
-        await raise("server", a.tip, from, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip });
+        if (!phoneHeld) await raise("server", a.phoneTip, from, phoneOffer, false, false, { phone: true }, freshKey);
+        await raise("server", a.tip, from, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip }, freshKey);
+        // Clear only after the raise calls: a failed raise or a restart in between must keep the memory so the next
+        // pass still uses the fresh key instead of dropping the card on the answered card's old key.
+        if (remembered) await putSetting(DEPLOY_LEAVE_KEY, null);
         return woken;
       }
-      await raise("server", a.tip, from, a);
+      await raise("server", a.tip, from, a, false, false, {}, freshKey);
+      if (remembered) await putSetting(DEPLOY_LEAVE_KEY, null);
       return woken;
     },
 
@@ -2709,7 +3249,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (trial || notNow || gap) {
         const old = await getSetting<RunnerDue>(RUNNER_DUE);
         const pressed = old?.pressed ?? new Date().toISOString();
-        await putSetting(RUNNER_DUE, { commit: old?.commit ?? live, fromCommit: old?.fromCommit ?? live, after: trial ? trial.endsAt : old?.after ?? pressed, offer: true, needs: old?.needs ?? live, pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } satisfies RunnerDue);
+        await putSetting(RUNNER_DUE, { commit: old?.commit ?? live, fromCommit: old?.fromCommit ?? live, ...(old?.trialFrom ? { trialFrom: old.trialFrom } : {}), after: trial ? trial.endsAt : old?.after ?? pressed, offer: true, needs: old?.needs ?? live, pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } satisfies RunnerDue);
         await putSetting(QUEUE_CANCELLED, null);
         const message = trial
           ? `Runners will update at ${clock(trial.endsAt)}, when this server update's ${trialWords(soakSeconds(a, st))} trial ends. You don't need to press again.`
@@ -2773,7 +3313,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // before it is shown as the previous attempt, without its "Try again in N minutes" (that press was superseded).
       const active = await activeRequest(s);
       const wait = active ? null : deployWait(s);
-      const [real, refused] = [await realStatus(), await refusal()];
+      // BOS-5101: a replay refusal is not a real run, so it must not show as the previous run either.
+      const [realRaw, refusedRaw] = [await realStatus(), await refusal()];
+      const [real, refused] = [isReplayRefusal(realRaw) ? null : realRaw, isReplayRefusal(refusedRaw) ? null : refusedRaw];
       const shown = s && active && s.result === "rejected" ? { ...s, message: s.message.replace(/\s*Try again in \d+ minute\(s\)\.?/i, "").trim() } : s;
       const companyId = await repoCompany();
       const runnerImage = companyId ? await runnerImageCommit(db, companyId) : null;
@@ -2789,6 +3331,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const serverBusy = !!(await serverUpdateUnderway().catch(() => null));
       const pendingTip = a?.tip && live && a.tip.toLowerCase() !== live.toLowerCase() && !serverBusy ? a.tip : null;
       const need = await (pendingTip && companyId ? runnerUpdateNeed(db, companyId, { liveFallback: live, until: pendingTip }) : runnerNeed(a)).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
+      // BOS-3850: Settings -> Updates shows what is waiting, the rule's Why line and when Boss Man will ask again.
+      // An open card's recommendation carries the 4-5 hysteresis, so Settings says the same answer as the card.
+      const openCard = pendingTip ? (await openFor("server")).find((d) => (d.context as SelfDeployContext).commit.toLowerCase() === pendingTip.toLowerCase()) : undefined;
+      const wasDeploying = !!openCard && openCard.recommendedOption !== LEAVE_FOR_NOW && openCard.recommendedOption !== NOT_NOW;
+      const ruleBuild = pendingTip && companyId ? await deployRangeRule({ companyId, commit: pendingTip, fromCommit: live ?? "", a, wasDeploying }).catch(() => null) : null;
+      const deployRule = ruleBuild ? { row: ruleBuild.rule.row, action: ruleBuild.rule.action, button: ruleBuild.rule.button, why: ruleBuild.rule.why, asksAgain: ruleBuild.rule.action === "leave" ? ruleBuild.rule.asksAgain ?? null : null, changeCount: ruleBuild.facts.changeCount } : null;
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";
       // BOS-753: when the host deployer last showed it is alive, so Settings only says "not reported" when it really is overdue.
@@ -2801,6 +3349,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         runnerImage: { running: runnerImage, needed: a?.deployed ?? null },
         // BOS-1648: needed / not needed / can't tell, with the words the panel shows (never "may be needed").
         runnerUpdate: need ? { state: need.state, words: need.words, tickets: need.state === "unknown" ? [] : need.tickets } : null,
+        deployRule,
         available: a,
         watch: await watch(),
         staging: await stagingBlock(),
@@ -2922,6 +3471,33 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         return (JSON.parse(raw) as { id?: unknown }).id === decisionId;
       } catch {
         return false;
+      }
+    },
+
+    /**
+     * BOS-3850: the press saves the facts as they were at that moment (and remembers a Leave it for now until the
+     * rule next says deploy). The answer itself is the button the owner pressed; this never changes it.
+     */
+    async press(ctx: SelfDeployContext, decisionId: string, answer: string) {
+      if (ctx.target !== "server") return;
+      const repo = await repoCompany();
+      if (!repo) return;
+      const a = await available();
+      const range = await rangeForCommit(a, ctx.commit);
+      const now = new Date();
+      const [row] = await db.select({ context: decisions.context, recommendedOption: decisions.recommendedOption }).from(decisions).where(eq(decisions.id, decisionId));
+      // BOS-3850: the card's own answer carries the 4-5 hysteresis, so a press at 4 or 5 does not rewrite its advice.
+      const wasDeploying = !!row && row.recommendedOption !== LEAVE_FOR_NOW && row.recommendedOption !== NOT_NOW;
+      const built = range ? await deployRangeRule({ companyId: repo, commit: ctx.commit, fromCommit: ctx.fromCommit, a: range, now, wasDeploying, variant: ctx.infra ? "by-hand" : "deploy" }).catch(() => null) : null;
+      if (built && row) {
+        const cur = row.context as SelfDeployContext;
+        await db.update(decisions).set({ recommendedOption: built.rule.button, recommendedWhy: built.rule.why, context: { ...cur, ruleFacts: built.facts } }).where(eq(decisions.id, decisionId));
+      }
+      if (answer === LEAVE_FOR_NOW || answer === NOT_NOW) {
+        const line = await mergeLineFacts(repo);
+        await putSetting(DEPLOY_LEAVE_KEY, { at: now.toISOString(), mergeLineCount: line.count, row: built?.rule.row ?? null } satisfies DeployLeaveMemory);
+      } else if (answer === DEPLOY || answer === DEPLOY_AND_RUNNERS || answer === APPROVE_HAND_APPLY || answer === APPROVE_HAND_APPLY_AND_RUNNERS) {
+        await putSetting(DEPLOY_LEAVE_KEY, null);
       }
     },
 
@@ -3048,10 +3624,16 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const queue = await runnerQueueState(a, await trialState(a));
       const wish = queue ? null : await getSetting<{ commit: string }>(RUNNERS_AFTER);
       const s = await status();
+      // BOS-5101: a server report of "nothing new" for a commit that is already live means the update is in, not broken.
+      const alreadyLive = !!(s && s.target === "server" && s.result === "nothing_new" && (await serverAlreadyHas((await approvedCommitOf(s.id)) ?? s.to_commit, a, s)));
       return {
-        runnerQueued: queue ? { pressedAt: queue.pressedAt, startsAt: queue.startsAt, why: queue.why } : wish ? { pressedAt: null, startsAt: null, why: "the server update to go in and finish its trial" } : null,
+        runnerQueued: queue
+          ? { pressedAt: queue.pressedAt, startsAt: queue.startsAt, why: queue.why, blocker: queue.blocked }
+          : wish
+            ? { pressedAt: null, startsAt: null, why: "the server update to go in and finish its trial", blocker: null }
+            : null,
         runnerUnderWay: (await pendingRunnerRequest()) || (s?.result === "running" && s.target === "runner"),
-        last: s ? { id: s.id, target: s.target, result: s.result, ended: s.ended || s.started } : null,
+        last: s ? { id: s.id, target: s.target, result: s.result, ended: s.ended || s.started, ...(alreadyLive ? { alreadyLive: true } : {}) } : null,
         queueCancelled: await getSetting<{ at: string; why: string }>(QUEUE_CANCELLED),
       };
     },

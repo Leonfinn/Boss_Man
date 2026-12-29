@@ -32,6 +32,8 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
   };
   const publicState = () => {
     const { stage, version, startedAt, updatedAt, error, report } = deps.state.get();
+    const composeLogCaps = deps.logCaps?.() ?? null;
+    const containers = deps.containerReadings?.() ?? null;
     return {
       stage,
       version,
@@ -41,6 +43,8 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
       error,
       report,
       ...(deps.watch ? { watch: deps.watch.status() } : {}),
+      ...(composeLogCaps ? { composeLogCaps } : {}),
+      ...(containers ? { containers } : {}),
     };
   };
 

@@ -1,7 +1,9 @@
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { settings } from "../src/db/schema.js";
-import { compareVersions, releaseWatchService, summarize } from "../src/services/release-watch.js";
+import { buildNtfyRouteReader, compareVersions, COMPOSE_LOG_CAP_COMMAND, releaseWatchService, summarize } from "../src/services/release-watch.js";
+import { hostFactsService } from "../src/services/host-facts.js";
+import { dataHealthService } from "../src/services/data-health.js";
 import type { NotifyInput } from "../src/services/notifications.js";
 
 let close: (() => Promise<void>) | undefined;
@@ -155,7 +157,7 @@ describe("install through the updater", () => {
   });
   const LINKED = { ...IMAGE_ENV, BOSSMAN_UPDATER_URL: "http://updater:3106", BOSSMAN_UPDATER_KEY_FILE: "/run/updater/key" };
 
-  async function linkedSetup(env: Record<string, string> = LINKED, opts: { moveStatus?: number; releaseJson?: unknown; releaseStatus?: number; updaterDown?: boolean } = {}) {
+  async function linkedSetup(env: Record<string, string> = LINKED, opts: { moveStatus?: number; releaseJson?: unknown; releaseStatus?: number; updaterDown?: boolean; now?: () => Date } = {}) {
     // One database for the whole block (each PGlite takes about 0.7 CPU-seconds and real memory); the stored watch row is cleared per call.
     if (!shared) {
       const o = await openPglite();
@@ -170,17 +172,18 @@ describe("install through the updater", () => {
     const wokeCeo: Array<{ note: string; reason: string }> = [];
     let alertRouteStatus = 200;
     let ntfyRoute: { url: string; topic: string; token: string | null } | null = null;
+    let updaterDown = opts.updaterDown ?? false;
     const svc = releaseWatchService(db, {
       env,
       readKey: () => "the-key\n",
-      now: () => new Date("2026-11-26T10:00:00Z"),
+      now: opts.now ?? (() => new Date("2026-11-26T10:00:00Z")),
       fetch: (async (url: string, init?: RequestInit) => {
         const u = String(url);
         const headers = new Headers(init?.headers);
         calls.push({ url: u, method: init?.method ?? "GET", auth: headers.get("authorization"), body: init?.body ? JSON.parse(String(init.body)) : undefined });
         if (u.startsWith("https://api.github.com/")) return new Response(JSON.stringify([rel("v0.1.0-beta.3")]), { status: 200 });
         if (u.includes("/releases/download/")) return new Response(JSON.stringify(opts.releaseJson ?? { images: [{ name: "boss-man-launcher", digest: `sha256:${"1".repeat(64)}` }, { name: "boss-man-server", digest: SERVER_DIGEST }] }), { status: opts.releaseStatus ?? 200 });
-        if (opts.updaterDown) throw new Error("ECONNREFUSED");
+        if (updaterDown) throw new Error("ECONNREFUSED");
         if (u.endsWith("/status")) return new Response(JSON.stringify(status), { status: 200 });
         if (u.endsWith("/move")) return new Response(JSON.stringify(opts.moveStatus === 409 ? { error: "busy" } : opts.moveStatus === 400 ? { error: "bad_request", message: "version is not a release number." } : { accepted: true }), { status: opts.moveStatus ?? 202 });
         if (u.endsWith("/ack")) return new Response(JSON.stringify(status), { status: 200 });
@@ -193,11 +196,13 @@ describe("install through the updater", () => {
       wakeCeo: async (note, reason) => void wokeCeo.push({ note, reason }),
     });
     return {
+      db,
       svc,
       calls,
       sentNotes,
       wokeCeo,
       setStatus: (s: Record<string, unknown>) => void (status = s),
+      setUpdaterDown: (down: boolean) => void (updaterDown = down),
       setAlertRouteStatus: (s: number) => void (alertRouteStatus = s),
       setNtfyRoute: (r: { url: string; topic: string; token: string | null } | null) => void (ntfyRoute = r),
     };
@@ -355,5 +360,222 @@ describe("install through the updater", () => {
     expect(await t.svc.syncWatchIncident()).toBe(false);
     expect(t.sentNotes).toHaveLength(1);
     expect(t.wokeCeo).toHaveLength(1);
+  });
+
+  it("BOS-4212 #1: failed settings read or secret reveal never wipes or downgrades the updater's saved ntfy route", async () => {
+    const logs: string[] = [];
+    const { db, close: c } = await openPglite(undefined, { fresh: true });
+    close = c;
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const reader = buildNtfyRouteReader({
+      getSettings: async () => ({ ntfy: { url: "http://ntfy:80", topic: "bm", tokenSecretId: "sec-1" } }),
+      revealSecret: async () => null,
+    });
+    await expect(reader()).rejects.toThrow(/could not be revealed/);
+
+    const readerThrows = buildNtfyRouteReader({
+      getSettings: async () => {
+        throw new Error("db timeout");
+      },
+      revealSecret: async () => "tk_ok",
+    });
+    await expect(readerThrows()).rejects.toThrow(/db timeout/);
+
+    const readerOk = buildNtfyRouteReader({
+      getSettings: async () => ({ ntfy: { url: "http://ntfy:80", topic: "bm", tokenSecretId: "sec-1" } }),
+      revealSecret: async () => "tk_ok",
+    });
+    expect(await readerOk()).toEqual({ url: "http://ntfy:80", topic: "bm", token: "tk_ok" });
+
+    const svc = releaseWatchService(db, {
+      env: LINKED,
+      readKey: () => "the-key\n",
+      fetch: (async (url: string | URL, init?: RequestInit) => {
+        calls.push({ url: String(url), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch,
+      notify: async () => undefined,
+      hasNtfy: async () => true,
+      readNtfyRoute: reader,
+      log: (m) => void logs.push(m),
+    });
+
+    // When readNtfyRoute throws, syncAlertRoute returns false and NEVER calls PUT /watch/alert-route
+    expect(await svc.syncAlertRoute()).toBe(false);
+    expect(calls).toEqual([]);
+    expect(logs.some((l) => l.includes("keeping existing updater route"))).toBe(true);
+  });
+
+  it("BOS-4180 + BOS-4126: passes through alertDeliveryProved, configWarnings, and composeLogCaps and sends one deduped log-cap alert that clears once applied", async () => {
+    const t = await linkedSetup();
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      watch: {
+        version: 1,
+        enabled: true,
+        checkedAt: "2026-12-22T19:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        alertDeliveryProved: false,
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+        configWarnings: ["HEARTBEAT_URL must start with http:// or https://; outside heartbeat pings were disabled."],
+      },
+      composeLogCaps: {
+        uncapped: ["db", "backup", "proxy"],
+        ceilingMb: 30,
+        checkedAt: "2026-12-22T19:00:00Z",
+      },
+    });
+
+    const view = await t.svc.status();
+    expect(view).toMatchObject({
+      active: true,
+      install: {
+        linked: true,
+        updater: {
+          watch: {
+            alertDeliveryProved: false,
+            configWarnings: ["HEARTBEAT_URL must start with http:// or https://; outside heartbeat pings were disabled."],
+          },
+          composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30 },
+        },
+      },
+    });
+
+    // Sends ONE deduped owner alert naming the uncapped services and exact command
+    expect(await t.svc.syncLogCapNotice()).toBe(true);
+    expect(t.sentNotes).toHaveLength(1);
+    expect(t.sentNotes[0]).toMatchObject({
+      level: "flag",
+      title: "Container log limit missing on older install",
+      link: "#/settings/updates",
+    });
+    expect(t.sentNotes[0]!.body).toContain("db, backup, proxy");
+    expect(t.sentNotes[0]!.body).toContain("30 MB");
+    expect(t.sentNotes[0]!.body).toContain(COMPOSE_LOG_CAP_COMMAND);
+    expect(t.sentNotes[0]!.body).toContain("database volume and backups are untouched");
+    // The command restarts the database container: the owner is told before they run it, and where the newer file is.
+    expect(t.sentNotes[0]!.body).toContain("It restarts the database, so Boss Man is offline while that happens");
+    expect(t.sentNotes[0]!.body).toMatch(/https:\/\/github\.com\/[^ ]+\/releases /);
+
+    // Repeat with same uncapped services -> no duplicate alert
+    expect(await t.svc.syncLogCapNotice()).toBe(false);
+    expect(t.sentNotes).toHaveLength(1);
+
+    // Nor when a container drops off the list and comes back while the command is still owed, or when the updater has no reading
+    const caps = (uncapped: string[]) => ({ uncapped, ceilingMb: 30, checkedAt: "2026-12-22T19:01:00Z" });
+    for (const given of [caps(["db", "proxy"]), null, caps(["db", "backup", "proxy"])]) {
+      expect(await t.svc.syncLogCapNotice(given)).toBe(false);
+    }
+    expect(t.sentNotes).toHaveLength(1);
+    // A container that was not in the alert is news
+    expect(await t.svc.syncLogCapNotice(caps(["db", "proxy", "setup"]))).toBe(true);
+    expect(await t.svc.syncLogCapNotice(caps(["db", "backup", "proxy", "setup"]))).toBe(false);
+    expect(t.sentNotes).toHaveLength(2);
+
+    // Once all services are capped -> clears seen marker
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      composeLogCaps: { uncapped: [], ceilingMb: 30, checkedAt: "2026-12-22T19:05:00Z" },
+    });
+    expect(await t.svc.syncLogCapNotice()).toBe(false);
+    expect(t.sentNotes).toHaveLength(2);
+
+    // If a service later becomes uncapped again -> alerts once again
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      composeLogCaps: { uncapped: ["proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:10:00Z" },
+    });
+    expect(await t.svc.syncLogCapNotice()).toBe(true);
+    expect(t.sentNotes).toHaveLength(3);
+  });
+
+  it("BOS-4655: parses per-container readings from updater /status, feeds hostFacts and dataHealth, keeps a recent reading across a brief drop, and expires old readings", async () => {
+    const MB = 1024 ** 2;
+    const GB = 1024 ** 3;
+    let nowMs = Date.now();
+    const readAt = new Date(nowMs - 30_000).toISOString();
+    const t = await linkedSetup(LINKED, { now: () => new Date(nowMs) });
+    t.setStatus({
+      stage: "idle",
+      version: null,
+      error: null,
+      report: null,
+      containers: {
+        install: "boss-man",
+        checkedAt: readAt,
+        containers: {
+          "boss-man-server-blue": { memoryBytes: 800 * MB, memoryLimitBytes: 2 * GB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, logBytes: 12345, service: "server-blue", install: "boss-man" },
+          "boss-man-db-1": { memoryBytes: 250 * MB, logDriver: "json-file", logLimited: false, project: "boss-man", service: "db", install: "boss-man" },
+          "boss-man-runner-acme": { memoryBytes: 2 * GB, memoryLimitBytes: 6 * GB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, install: "boss-man", launcher: true },
+          "boss-man-proxy-1": { memoryBytes: 70 * MB, memoryLimitBytes: 256 * MB, logDriver: "local", logLimited: true, project: "boss-man", service: "proxy", install: "boss-man" },
+        },
+      },
+    });
+
+    const parsed = await t.svc.containerReadings();
+    expect(parsed).not.toBeNull();
+    // Any stray logBytes field is stripped by the parser.
+    expect("logBytes" in parsed!.containers["boss-man-server-blue"]!).toBe(false);
+
+    const hostFacts = hostFactsService({
+      db: t.db,
+      now: () => new Date(nowMs),
+      imageContainers: () => t.svc.containerReadings(),
+      imageContainersLastAt: () => t.svc.lastContainerReadingsAt(),
+    });
+    const synced = await hostFacts.sync();
+    expect(synced.facts["container.boss-man-server-blue.memoryBytes"]?.value).toBe(String(800 * MB));
+    expect(synced.facts["container.boss-man-server-blue.memoryLimitBytes"]?.value).toBe(String(2 * GB));
+    expect(synced.facts["container.boss-man-server-blue.logLimitBytes"]?.value).toBe(String(10 * MB));
+    expect(synced.facts["container.boss-man-runner-acme.memoryBytes"]?.value).toBe(String(2 * GB));
+    expect(Object.keys(synced.facts).filter((k) => k.endsWith(".logBytes"))).toEqual([]);
+
+    const healthSvc = dataHealthService(t.db, {
+      now: () => new Date(nowMs),
+      statfs: () => ({ bavail: 50 * 1024 ** 2, blocks: 100 * 1024 ** 2, bsize: 1024 }),
+      containersStatus: () => hostFacts.containersStatus(),
+      imageInstall: () => true,
+    });
+    const health = await healthSvc.read();
+    expect(health.memoryMissing).toBeNull();
+    expect(health.memoryStaleSince).toBeNull();
+    expect(health.memory?.readAt).toBe(readAt);
+    expect(health.memory?.totalBytes).toBe(800 * MB + 250 * MB + 2 * GB + 70 * MB);
+    expect(health.memory?.noLogLimit).toEqual(["boss-man-db-1"]);
+    expect(health.memory?.logSizeNotMeasured).toBe(true);
+
+    // If the updater briefly restarts (connection refused), containerReadings keeps the last good snapshot while fresh.
+    t.setUpdaterDown(true);
+    const cached = await t.svc.containerReadings();
+    expect(cached).toEqual(parsed);
+
+    // Once the last reading ages past 15 minutes (updater still down, rolled back, or Docker reads failing), stop
+    // returning it as current and report memoryStaleSince instead of old figures.
+    nowMs += 20 * 60_000;
+    expect(await t.svc.containerReadings()).toBeNull();
+    expect(t.svc.lastContainerReadingsAt()).toBe(readAt);
+    const staleHealth = await healthSvc.read();
+    expect(staleHealth.memory).toBeNull();
+    expect(staleHealth.memoryStaleSince).toBe(readAt);
+
+    // Even if the updater answers HTTP 200 with an old checkedAt (e.g. Docker reads failing for a week), it stays stale.
+    t.setUpdaterDown(false);
+    expect(await t.svc.containerReadings()).toBeNull();
+    expect((await healthSvc.read()).memory).toBeNull();
+    expect((await healthSvc.read()).memoryStaleSince).toBe(readAt);
   });
 });

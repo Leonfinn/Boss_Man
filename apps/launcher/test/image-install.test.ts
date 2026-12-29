@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkSocket, prepareLauncherKeyDir, prepareUpdaterKey, runSetup, setupLines } from "../src/setup.js";
+import { checkSocket, prepareLauncherKeyDir, prepareUpdaterKey, readSetupCode, runSetup, setupCodeLines, setupLines } from "../src/setup.js";
 import { containerSpec, netguardSpec, parseImageRef, type LauncherConfig } from "../src/spec.js";
 import { dropToUnprivileged, hostPathOfMount, noteSocketGroup } from "../src/startup.js";
 
@@ -25,27 +25,35 @@ describe("setup", () => {
     const dbDir = tmp();
     const owner: string[] = [];
     const chown = (f: string, uid: number, gid: number) => owner.push(`${path.basename(f).replace(/\.tmp$/, "")} ${uid}:${gid}`);
-    expect(runSetup(dir, dbDir, chown)).toEqual({ created: ["master.key", "db_password"], kept: [] });
+    expect(runSetup(dir, dbDir, chown)).toEqual({ created: ["master.key", "db_password", "setup.code"], kept: [] });
     const key = readFileSync(path.join(dir, "master.key"), "utf8");
     const pw = readFileSync(path.join(dbDir, "db_password"), "utf8");
+    const code = readFileSync(path.join(dir, "setup.code"), "utf8");
     expect(Buffer.from(key.trim(), "base64")).toHaveLength(32);
     expect(pw.trim()).toMatch(/^[0-9a-f]{48}$/);
-    // The master key stays out of the database's folder; the password file is readable by the database's group (999) and not by others.
+    expect(code.trim()).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){3}$/);
+    expect(readSetupCode(dir)).toBe(code.trim());
+    expect(setupCodeLines(code.trim())[0]).toBe(`One-time setup code: ${code.trim()}`);
+    // The master key stays server-only (0400); setup.code is 0440 with gid 0 so setup (0:0 without CAP_DAC_OVERRIDE) can read it back to print it; the password file is readable by the database's group (999) and not by others.
     expect(statSync(path.join(dir, "master.key")).mode & 0o777).toBe(0o400);
+    expect(statSync(path.join(dir, "setup.code")).mode & 0o777).toBe(0o440);
     expect(statSync(path.join(dbDir, "db_password")).mode & 0o777).toBe(0o440);
     expect(existsSync(path.join(dbDir, "master.key"))).toBe(false);
+    expect(existsSync(path.join(dbDir, "setup.code"))).toBe(false);
     expect(existsSync(path.join(dir, "db_password"))).toBe(false);
-    expect(owner).toEqual(["master.key 1000:1000", "db_password 1000:999"]);
-    expect(runSetup(dir, dbDir, chown)).toEqual({ created: [], kept: ["master.key", "db_password"] });
+    expect(owner).toEqual(["master.key 1000:1000", "db_password 1000:999", "setup.code 1000:0"]);
+    expect(runSetup(dir, dbDir, chown)).toEqual({ created: [], kept: ["master.key", "db_password", "setup.code"] });
     expect(readFileSync(path.join(dir, "master.key"), "utf8")).toBe(key);
     expect(readFileSync(path.join(dbDir, "db_password"), "utf8")).toBe(pw);
+    expect(readFileSync(path.join(dir, "setup.code"), "utf8")).toBe(code);
     // The fake chown changes nothing, so the second run sees files with the wrong owner and gives them theirs again (and only that).
     // (db_password's group 999 never matches a test user; master.key is skipped when the test user is already 1000:1000.)
-    expect(owner.slice(2)).toContain("db_password 1000:999");
+    expect(owner.slice(3)).toContain("db_password 1000:999");
   });
   it("gives a kept key its owner again when an earlier run died between the link and the chown", () => {
     const dir = tmp();
     const dbDir = tmp();
+    writeFileSync(path.join(dir, "master.key"), "mine\n", { mode: 0o400 });
     writeFileSync(path.join(dbDir, "db_password"), "mine\n", { mode: 0o440 });
     const owner: string[] = [];
     runSetup(dir, dbDir, (f, uid, gid) => owner.push(`${path.basename(f)} ${uid}:${gid}`));
@@ -55,15 +63,26 @@ describe("setup", () => {
   it("keeps a master key the owner already has, and makes only what is missing", () => {
     const dir = tmp();
     writeFileSync(path.join(dir, "master.key"), "mine\n");
-    expect(runSetup(dir, tmp(), () => {})).toEqual({ created: ["db_password"], kept: ["master.key"] });
+    expect(runSetup(dir, tmp(), () => {})).toEqual({ created: ["db_password", "setup.code"], kept: ["master.key"] });
     expect(readFileSync(path.join(dir, "master.key"), "utf8")).toBe("mine\n");
+  });
+  it("stops, and makes no new master key, when the database password is there but the key is lost", () => {
+    for (const leftBehind of [null, ""]) {
+      const dir = tmp();
+      const dbDir = tmp();
+      writeFileSync(path.join(dbDir, "db_password"), "mine\n");
+      if (leftBehind !== null) writeFileSync(path.join(dir, "master.key"), leftBehind);
+      expect(() => runSetup(dir, dbDir, () => {})).toThrow(/made no new key.*lost its master key.*Put your saved master\.key back/);
+      expect(existsSync(path.join(dir, "master.key")) ? readFileSync(path.join(dir, "master.key"), "utf8") : null).toBe(leftBehind);
+      expect(readFileSync(path.join(dbDir, "db_password"), "utf8")).toBe("mine\n");
+    }
   });
   it("makes again a key file left empty by a crashed run, and clears a stray temp file", () => {
     const dir = tmp();
     const dbDir = tmp();
     writeFileSync(path.join(dir, "master.key"), "");
     writeFileSync(path.join(dbDir, "db_password.tmp"), "half");
-    expect(runSetup(dir, dbDir, () => {})).toEqual({ created: ["master.key", "db_password"], kept: [] });
+    expect(runSetup(dir, dbDir, () => {})).toEqual({ created: ["master.key", "db_password", "setup.code"], kept: [] });
     expect(readFileSync(path.join(dir, "master.key"), "utf8").trim()).not.toBe("");
     expect(existsSync(path.join(dbDir, "db_password.tmp"))).toBe(false);
   });
@@ -127,6 +146,28 @@ describe("updater key", () => {
     expect(prepareUpdaterKey(d, () => {})).toBe(false);
     expect(readFileSync(path.join(d, "key"), "utf8")).toBe(first);
     expect(prepareUpdaterKey(path.join(d, "nope"), () => {})).toBe(false);
+  });
+
+  // BOS-5125: a TrueNAS `up -d` leaves the new volume owned by uid 1000, and setup has no DAC_OVERRIDE. A folder with no write bit
+  // stands for that here, and the fake chown opens it while setup owns it.
+  it("takes a folder it can't write in to make the key, then gives it back", () => {
+    const d = tmp();
+    const { uid, gid } = statSync(d);
+    chmodSync(d, 0o500);
+    const calls: string[] = [];
+    let taken = false;
+    const chown = (f: string, u: number, g: number) => {
+      calls.push(`${f === d ? "folder" : path.basename(f)} ${u}:${g}`);
+      if (f === d) chmodSync(d, (taken = !taken) ? 0o700 : 0o500);
+    };
+    try {
+      expect(prepareUpdaterKey(d, chown)).toBe(true);
+      expect(calls).toEqual([`folder ${process.getuid!()}:${process.getgid!()}`, "key 1000:1000", `folder ${uid}:${gid}`]);
+      expect(readFileSync(path.join(d, "key"), "utf8").trim()).toHaveLength(43);
+      expect(statSync(d).mode & 0o777).toBe(0o500);
+    } finally {
+      chmodSync(d, 0o700);
+    }
   });
 });
 

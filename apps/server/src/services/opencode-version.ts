@@ -15,10 +15,14 @@ import { settings } from "../db/schema.js";
 /** One step of a runner's OpenCode version history: a whole major version from `at` on. */
 export type OpencodeTransition = { major: number; at: string };
 
+/** One step of a runner's OpenCode store-count history: whether it counts a run's tokens from OpenCode's own store from `at` on (BOS-4508). */
+export type OpencodeStoreTransition = { store: boolean; at: string };
+
 /** How many transitions a runner's history keeps (about 1 KB a runner); older steps are dropped. */
 export const MAX_TRANSITIONS = 20;
 
 const key = (runnerId: string) => `opencode-version-log:${runnerId}`;
+const storeKey = (runnerId: string) => `opencode-store-log:${runnerId}`;
 
 const VALID_TRANSITION = (v: unknown): v is OpencodeTransition =>
   !!v && typeof v === "object" && Number.isInteger((v as OpencodeTransition).major) && (v as OpencodeTransition).major >= 1 && typeof (v as OpencodeTransition).at === "string" && !Number.isNaN(Date.parse((v as OpencodeTransition).at));
@@ -68,4 +72,42 @@ export function majorAt(history: readonly OpencodeTransition[], at: Date): numbe
     else break;
   }
   return current.major;
+}
+
+const VALID_STORE_TRANSITION = (v: unknown): v is OpencodeStoreTransition =>
+  !!v && typeof v === "object" && typeof (v as OpencodeStoreTransition).store === "boolean" && typeof (v as OpencodeStoreTransition).at === "string" && !Number.isNaN(Date.parse((v as OpencodeStoreTransition).at));
+
+/** A runner's OpenCode store-count history, oldest first; an empty list when none is stored yet. */
+export async function opencodeStoreTransitions(db: Db, runnerId: string): Promise<OpencodeStoreTransition[]> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, storeKey(runnerId)));
+  const list = row?.value as unknown;
+  return Array.isArray(list) ? list.filter(VALID_STORE_TRANSITION) : [];
+}
+
+/**
+ * BOS-4508: a runner reported at `at` whether it counts OpenCode runs from OpenCode's own store (the
+ * `opencode-store-usage` feature in its hello). Writes a transition only when it changes; a runner that never
+ * announced it is not counting from the store, so a rollback to an older runner stops the credit for later runs.
+ */
+export async function recordOpencodeStore(db: Db, runnerId: string, store: boolean, at = new Date()): Promise<void> {
+  const list = await opencodeStoreTransitions(db, runnerId);
+  const last = list[list.length - 1];
+  if (last?.store === store) return;
+  // Before the first transition a runner is not counting from the store (the old behaviour): no row needed for false.
+  if (!list.length && !store) return;
+  const next = [...list, { store, at: at.toISOString() }].slice(-MAX_TRANSITIONS);
+  await db.insert(settings).values({ key: storeKey(runnerId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
+}
+
+/** Whether a runner at `at` counted OpenCode runs from its own store. Before the first recorded step (or empty): false, the old last-call-only count. */
+export function storeCountedAt(history: readonly OpencodeStoreTransition[], at: Date): boolean {
+  if (!history.length) return false;
+  const t = at.getTime();
+  let current: OpencodeStoreTransition = history[0]!;
+  if (t < Date.parse(current.at)) return false;
+  for (const step of history) {
+    if (Date.parse(step.at) <= t) current = step;
+    else break;
+  }
+  return current.store;
 }

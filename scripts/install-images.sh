@@ -4,7 +4,7 @@
 # beside docker-compose.images.yml and images.env, so nothing needs a checkout of the source:
 #
 #   curl -fsSL "https://github.com/<owner>/<repo>/releases/download/<newest tag>/install-images.sh" | bash
-#   (the guide's command finds the newest tag itself; to give options, end it with: | bash -s -- --host <address>)
+#   (the guide's command finds the newest tag itself and passes it on: | bash -s -- --version <tag>, with any other options after it)
 #
 # It needs only Docker with the Compose plugin, curl and bash: no openssl, git, sudo or source code. It makes the folder, downloads
 # the release's compose file and images.env (and checks their signatures when cosign is installed), asks for the address the web
@@ -29,13 +29,17 @@
 # images.env), BOSSMAN_INSTALL_REPO (the GitHub repository to read releases from), BOSSMAN_INSTALL_WAIT (seconds to wait for the server).
 # Test hooks: BOSSMAN_INSTALL_HOST (lxc, truenas or plain, instead of looking), BOSSMAN_INSTALL_POOLS (the folder that holds the
 # TrueNAS pools, default /mnt), BOSSMAN_INSTALL_FILES (a folder holding docker-compose.images.yml and images.env, used instead of a download),
-# BOSSMAN_INSTALL_TTY (the file the question is read from, default /dev/tty), BOSSMAN_INSTALL_COSIGN (the cosign command, default cosign).
+# BOSSMAN_INSTALL_TTY (the file the question is read from, default /dev/tty), BOSSMAN_INSTALL_COSIGN (the cosign command, default cosign),
+# BOSSMAN_INSTALL_MEMINFO (the memory file to read, default /proc/meminfo), BOSSMAN_INSTALL_CGROUP (the cgroup folder to read a container
+# memory limit from, default /sys/fs/cgroup).
 set -euo pipefail
 
 repo="${BOSSMAN_INSTALL_REPO:-Leonfinn/Boss_Man}"
 sock="${BOSSMAN_DOCKER_SOCK:-/var/run/docker.sock}"
 tty_file="${BOSSMAN_INSTALL_TTY:-/dev/tty}"
 cosign="${BOSSMAN_INSTALL_COSIGN:-cosign}"
+meminfo="${BOSSMAN_INSTALL_MEMINFO:-/proc/meminfo}"
+cgroup_dir="${BOSSMAN_INSTALL_CGROUP:-/sys/fs/cgroup}"
 host="" port="" dir="" version="" yes=0
 kept=() made=()
 
@@ -94,6 +98,56 @@ case "$hostkind" in lxc|truenas|plain) ;; *) die "BOSSMAN_INSTALL_HOST should be
 # The default folder is in the home folder, except on TrueNAS, where it is asked for (below, after the Docker checks).
 if [ -z "$dir" ] && [ "$hostkind" != truenas ]; then dir="${HOME:?HOME is not set; use --dir <folder>}/boss-man"; fi
 
+# BOS-4989: the machine's memory, as /proc/meminfo gives it, unless its own cgroup is held to a smaller limit (an LXC without lxcfs).
+mem_total_kb() {
+  local key val _rest
+  { while read -r key val _rest || [ -n "$key" ]; do
+      if [ "$key" = "MemTotal:" ] && [[ $val =~ ^[0-9]+$ ]]; then printf '%s' "$val"; return 0; fi
+    done <"$meminfo"; } 2>/dev/null || true
+}
+cgroup_memory_max_bytes() {
+  local f v
+  for f in "$cgroup_dir/memory.max" "$cgroup_dir/memory/memory.limit_in_bytes"; do
+    [ -r "$f" ] || continue
+    v=""
+    IFS= read -r v <"$f" 2>/dev/null || true
+    v="${v//[[:space:]]/}"
+    if [[ $v =~ ^[0-9]+$ ]]; then printf '%s' "$v"; return 0; fi
+  done
+  return 0
+}
+machine_memory_kb() {
+  local kb limit
+  kb="$(mem_total_kb)"
+  [ -n "$kb" ] && [ "$kb" -gt 0 ] || return 0
+  limit="$(cgroup_memory_max_bytes)"
+  if [ -n "$limit" ] && [ "$limit" -gt 0 ] && [ "$limit" -lt $((kb * 1024)) ]; then kb=$((limit / 1024)); fi
+  printf '%s' "$kb"
+}
+format_gb() { # kB to a short figure in GB, e.g. 3.8, 8, 0.5 or "less than 0.1"
+  local tenths=$(($1 * 10 / 1048576))
+  if [ "$tenths" -le 0 ]; then printf 'less than 0.1'
+  elif [ $((tenths % 10)) -eq 0 ]; then printf '%s' $((tenths / 10))
+  else printf '%s.%s' $((tenths / 10)) $((tenths % 10)); fi
+}
+warn_low_memory() {
+  local kb="$1" gb
+  [ -n "$kb" ] && [ "$kb" -gt 0 ] || return 0
+  # Warn under 7.5 GB, not the 8 GB minimum: a machine sold as 8 GB reports a little less. BOS-5081 and BOS-4399 may change the figures.
+  [ "$kb" -lt $((15 * 1048576 / 2)) ] || return 0
+  gb="$(format_gb "$kb")"
+  local size="What size to choose: https://bossman.website/guides/install-boss-man#what-machine-do-i-need"
+  # Under 2 GB there is no room for even one agent beside the runner's own share.
+  if [ "$kb" -lt $((2 * 1048576)) ]; then
+    say "WARNING: this machine has ${gb} GB of memory, and we recommend at least 8 GB. Boss Man may be very slow or not start at all. The install carries on, but a bigger machine is the better choice. $size"
+  else
+    say "WARNING: this machine has ${gb} GB of memory, and we recommend at least 8 GB. An agent may be slow or stop part-way. The install carries on, and you can try one small task. $size"
+  fi
+}
+warn_no_memory_limits() {
+  say "NOTE: this machine's Docker can't limit how much memory Boss Man uses. If memory runs out, an agent or Boss Man itself may stop. You don't need to do anything now. Docker may print messages below that start \"Your kernel does not support memory\": they mean the same thing."
+}
+
 # Preflight: everything that is missing, at once, with what to do.
 missing=()
 for t in docker curl; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
@@ -102,7 +156,7 @@ if [ "${#missing[@]}" -gt 0 ] && [ "$hostkind" = truenas ] && [[ " ${missing[*]}
 fi
 [ "${#missing[@]}" -eq 0 ] || die "missing on this machine: ${missing[*]}. Install Docker first (https://github.com/$repo/blob/main/docs/35-install-from-images.md, \"Install Docker\"), then run this again."
 docker compose version >/dev/null 2>&1 || die "'docker compose' (Compose v2) does not work. Install the Docker Compose plugin and run this again."
-if ! docker info >/dev/null 2>&1; then
+if ! docker_info="$(docker info 2>&1)"; then
   case "$hostkind" in
     truenas) die "Docker does not answer. On TrueNAS, Docker starts only after a storage pool is chosen for apps: open Apps → Configuration → Choose Pool, pick a pool, wait until Apps says it is deployed, then run this again. If it says 'permission denied' instead, run this as root (System → Shell is root) or with sudo." ;;
     lxc) die "Docker does not answer. In an LXC container Docker needs Nesting: in the Proxmox web page select this container, open Options → Features, tick Nesting and keyctl, then stop and start the container. Also check that Docker is running (systemctl status docker). If it says 'permission denied', add yourself to the docker group or run this with sudo." ;;
@@ -110,6 +164,8 @@ if ! docker info >/dev/null 2>&1; then
   esac
 fi
 [ -e "$sock" ] || die "no Docker socket at $sock. If Docker keeps it elsewhere, run this again with BOSSMAN_DOCKER_SOCK=<path>."
+warn_low_memory "$(machine_memory_kb)"
+if grep -qi 'No memory limit support' <<<"$docker_info"; then warn_no_memory_limits; fi
 
 # TrueNAS: the folder is on a storage pool (/mnt/<pool>/...), never the home folder or the boot disk, and never the apps' own hidden
 # folder. Asked for like the address; with no terminal and no --dir it stops before it makes anything.
@@ -128,7 +184,7 @@ if [ "$hostkind" = truenas ]; then
       read -r dir <"$tty_file" || true
       [ -n "$dir" ] || die "no folder given. Nothing was made; run this again."
     else
-      die "there is no terminal to ask for the folder on. Run this again and give it: add '-s -- --dir /mnt/<your pool>/boss-man' after 'bash' (TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used). Nothing was made."
+      die "there is no terminal to ask for the folder on. Run this again and give it: in the command you pasted, type '--dir /mnt/<your pool>/boss-man' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used. Nothing was made."
     fi
   fi
   case "$dir" in
@@ -186,6 +242,48 @@ fi
 # from the terminal; with no terminal to ask on (a pipe from another program, a script) and no --host, the command stops here, before
 # it makes the folder, so nothing is left half-installed. --yes says "this machine only" instead of asking.
 loopback() { case "$1" in 127.*|localhost) return 0 ;; esac; return 1; }
+is_ipv4() {
+  local IFS=. a b c d
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  read -r a b c d <<<"$1"
+  [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ]
+}
+# Private, loopback, link-local and Tailscale/CGNAT IPv4 ranges are not public internet addresses (BOS-4208).
+is_private_ipv4() {
+  local IFS=. a b c d
+  is_ipv4 "$1" || return 1
+  read -r a b c d <<<"$1"
+  [ "$a" -eq 127 ] && return 0
+  [ "$a" -eq 10 ] && return 0
+  [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 0
+  [ "$a" -eq 192 ] && [ "$b" -eq 168 ] && return 0
+  [ "$a" -eq 169 ] && [ "$b" -eq 254 ] && return 0
+  [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 0
+  return 1
+}
+public_host_addrs() {
+  local h="$1" ip addrs="" out=()
+  [ "$h" = localhost ] && return 0
+  if [ "$h" = 0.0.0.0 ]; then
+    addrs="$(hostname -I 2>/dev/null || true)"
+  elif is_ipv4 "$h"; then
+    addrs="$h"
+  else
+    addrs="$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+    [ -n "$addrs" ] || addrs="$(getent hosts "$h" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+  fi
+  for ip in $addrs; do
+    if is_ipv4 "$ip" && ! is_private_ipv4 "$ip"; then out+=("$ip"); fi
+  done
+  [ "${#out[@]}" -eq 0 ] || printf '%s\n' "${out[*]}"
+}
+warn_public_host() {
+  local h="$1" addrs="$2" p="${3:-3100}"
+  say "WARNING: $h resolves to a public internet address ($addrs)."
+  say "Boss Man will listen on plain HTTP on the internet. Anyone who can reach port $p can see the sign-in page and your login password in transit."
+  say "Prefer a private network address, Tailscale (100.64.0.0/10), a firewall, or an HTTPS reverse proxy in front of Boss Man."
+  say "A one-time setup code is still required to create the first owner account."
+}
 if [ "$fresh" = 1 ] && [ -z "$host" ]; then
   if [ "$yes" = 1 ]; then
     host=127.0.0.1
@@ -204,7 +302,7 @@ if [ "$fresh" = 1 ] && [ -z "$host" ]; then
     host="${host:-127.0.0.1}"
     valid_host "$host" || die "'$host' is not an address or host name. Nothing was made; run this again."
   else
-    die "there is no terminal to ask for the address on. Run this again and give it: add '-s -- --host <address>' after 'bash' (the address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only). Nothing was made."
+    die "there is no terminal to ask for the address on. Run this again and give it: in the command you pasted, type '--host <address>' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). The address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only. Nothing was made."
   fi
 fi
 
@@ -229,11 +327,12 @@ fetch_release_files() {
     tag="v$version"
   else
     say "looking for the newest release of $repo"
-    local json
-    json="$(curl -fsS "https://api.github.com/repos/$repo/releases")" \
-      || die "GitHub did not answer the question for the newest release, often because it limits how often one address can ask. Wait a few minutes and run this again, or pick one with --version."
-    # The same read as the guide's by-hand line: the API lists releases newest first, pre-releases included.
-    tag="$(grep -m1 '"tag_name"' <<<"$json" | cut -d '"' -f 4 || true)"
+    local feed
+    # The releases feed, not api.github.com: the API answers one address only 60 times an hour, shared by everyone behind it (BOS-4825).
+    feed="$(curl -fsSL "https://github.com/$repo/releases.atom")" \
+      || die "GitHub did not answer the question for the newest release. Wait a few minutes and run this again, or pick one with --version."
+    # The same read as the guide's by-hand line: the feed lists releases newest first, pre-releases included.
+    tag="$(grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' <<<"$feed" | head -n 1 | cut -d / -f 3 || true)"
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "could not read a release tag from GitHub's answer (got '${tag:0:40}'). Run this again with --version <x.y.z>."
   fi
   base="https://github.com/$repo/releases/download/$tag"
@@ -287,6 +386,11 @@ else
   port="$(grep -s '^BOSSMAN_HOST_PORT=' images.env | tail -n 1 | cut -d= -f2- || true)"
 fi
 port="${port:-$(grep -s '^BOSSMAN_HOST_PORT=' images.env | tail -n 1 | cut -d= -f2- || true)}"; port="${port:-3100}"
+public_addrs="$(public_host_addrs "$host" || true)"
+if [ -n "$public_addrs" ]; then
+  echo
+  warn_public_host "$host" "$public_addrs" "$port"
+fi
 
 # 4. The keys. The setup step never replaces a file that exists, and says which it made and which it kept.
 say "making the keys (safe to repeat: it never replaces a key that exists)"
@@ -301,6 +405,7 @@ if ! dc run --rm setup >"$setup_log" 2>&1; then
 fi
 if grep -q '^Created ' "$setup_log"; then made+=("made the keys: $(grep '^Created ' "$setup_log" | sed 's/^Created //' | paste -sd, - | sed 's/,/, /g')"); fi
 if grep -q '^Kept ' "$setup_log"; then kept+=("the keys: $(grep '^Kept ' "$setup_log" | sed 's/^Kept \(.*\) (already.*$/\1/' | paste -sd, - | sed 's/,/, /g') (never replaced)"); fi
+setup_code="$(grep -m1 '^One-time setup code: ' "$setup_log" | sed 's/^One-time setup code: //' || true)"
 
 # 5. Start. Compose starts the database, its backup, the proxy and the updater; the updater makes the server and the launcher.
 say "starting Boss Man (the first start downloads the images and takes a few minutes)"
@@ -340,6 +445,14 @@ if [ "$host" = 0.0.0.0 ]; then
   fi
 else
   say "Boss Man is running. Open http://$shown:$port in a browser and make the owner account."
+fi
+if [ -n "$setup_code" ]; then
+  say "One-time setup code: $setup_code"
+  say 'Enter this code on the "Create owner account" page. If you already have an owner account, ignore it: it no longer works.'
+fi
+if [ -n "$public_addrs" ]; then
+  echo
+  warn_public_host "$host" "$public_addrs" "$port"
 fi
 if [ "$hostkind" = lxc ]; then
   echo

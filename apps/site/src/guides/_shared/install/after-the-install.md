@@ -6,7 +6,7 @@ The runner image does not contain Claude Code. The first time a runner starts, B
 
 Nothing updates by itself. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every part of it and checks each against the signed list, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release. Your data and keys stay, because they are kept in Docker's own storage. The steps on the update screen are in [How updates work](/guides/how-updates-work#on-an-image-install).
 
-You do not run `docker compose pull` or `up -d` for a release any more. Do not run `setup` again: it is only for the first install. The **Build and update runners** button in Settings builds images from source, so it does not apply to this install.
+You do not run `docker compose pull` or `up -d` for a release any more. You do not need `setup` again either: it is only for the first install, or to print a lost setup code before you have made the owner account. The **Build and update runners** button in Settings builds images from source, so it does not apply to this install.
 
 ### Automatic crash recovery and outage alerts
 

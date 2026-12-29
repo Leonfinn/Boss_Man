@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { CHATGPT_PLAN_AUTH_FEATURE, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { costEvents, notifications, quotaSamples, runners, runs, settings, wakes } from "../src/db/schema.js";
@@ -26,6 +26,9 @@ async function setup(opts: { limits?: Partial<Limits>; sweep?: Partial<SweepLimi
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  // This suite is about infinite-mode stalls, not the run time limit: a new company now starts with one (BOS-3666), so
+  // clear it here so the long clock jumps test stall limits only.
+  await req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: null });
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
@@ -33,14 +36,14 @@ async function setup(opts: { limits?: Partial<Limits>; sweep?: Partial<SweepLimi
   built.runners.connect(reg.runnerId, (c) => {
     if (c.type === "run.start") commands.push(c);
     return true;
-  });
+  }, [CHATGPT_PLAN_AUTH_FEATURE]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: clock().toISOString(), event });
   const ticket = async (title: string, assigneeAgentId: string) => (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId })).json() as { id: string };
   const plan = async (name = "Synthetic Big") => (await req("POST", "/api/funding-sources", { name, kind: "subscription", provider: "synthetic" })).json() as { id: string };
   const worker = async (name: string) => (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
   const advance = (ms: number) => (offset += ms);
-  return { ...built, db, close, req, company, ceo, project, commands, emit, ticket, plan, worker, advance, clock };
+  return { ...built, db, close, req, company, ceo, project, runnerId: reg.runnerId, commands, emit, ticket, plan, worker, advance, clock };
 }
 
 /** A full subscription window on the plan: routine work on it would be held (BOS-279 test). */
@@ -52,9 +55,9 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("never pauses an infinite-model agent while the plan's window is full, but holds a normal one on the same plan", async () => {
     ctx = await setup({ limits: { agent: 5 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     const normal = await ctx.worker("Normal");
-    await ctx.req("PATCH", `/api/agents/${normal.id}`, { fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
+    await ctx.req("PATCH", `/api/agents/${normal.id}`, { agentKind: "opencode", fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
     await fillPlan(ctx, p.id);
 
     await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
@@ -78,9 +81,9 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     const { secret } = (await ctx.req("POST", "/api/secrets", { name: "Synthetic key", kind: "generic", value: "sk-syn-test" })).json() as { secret: { id: string } };
     await ctx.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: ctx.company.id, envName: "SYNTHETIC_API_KEY" });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     const normal = await ctx.worker("Normal");
-    await ctx.req("PATCH", `/api/agents/${normal.id}`, { fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
+    await ctx.req("PATCH", `/api/agents/${normal.id}`, { agentKind: "opencode", fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
     await ctx.refreshSyntheticQuota(); // 96% used, past the default 95% hold
 
     await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
@@ -115,7 +118,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     await ctx.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: ctx.company.id, envName: "SYNTHETIC_API_KEY" });
     const p = await ctx.plan();
     const normal = await ctx.worker("Normal");
-    await ctx.req("PATCH", `/api/agents/${normal.id}`, { fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
+    await ctx.req("PATCH", `/api/agents/${normal.id}`, { agentKind: "opencode", fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
     await ctx.refreshSyntheticQuota(); // the weekly allowance is used up
 
     // The default ("hold") is today's behaviour: routine work waits, and the note says how to use top-up credit.
@@ -136,7 +139,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("gives infinite-mode runs their own background slots instead of the normal ones", async () => {
     ctx = await setup({ limits: { instance: 8, company: 8, agent: 5, background: 1 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     await ctx.ticket("One", ctx.ceo.id);
     await ctx.ticket("Two", ctx.ceo.id);
     await ctx.ticket("Three", ctx.ceo.id);
@@ -150,7 +153,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("does not let an infinite run take a normal slot: normal agents still launch with background slots full", async () => {
     ctx = await setup({ limits: { instance: 8, company: 8, agent: 5, background: 1 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     const normal = await ctx.worker("Normal");
     await ctx.ticket("Free one", ctx.ceo.id);
     await ctx.ticket("Free two", ctx.ceo.id);
@@ -169,9 +172,9 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     ctx = await setup({ limits: { instance: 8, company: 2, agent: 5, background: 2 } });
     const p = await ctx.plan();
     // Two infinite agents, so the background slots actually fill.
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     const free2 = await ctx.worker("Free two");
-    await ctx.req("PATCH", `/api/agents/${free2.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${free2.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     const normal = await ctx.worker("Normal");
     await ctx.ticket("Free one", ctx.ceo.id);
     await ctx.ticket("Free two", free2.id);
@@ -191,7 +194,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("honours the owner's background limit from Settings", async () => {
     ctx = await setup({ limits: { instance: 8, company: 8, agent: 5, background: 1 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     await ctx.ticket("One", ctx.ceo.id);
     await ctx.ticket("Two", ctx.ceo.id);
     await ctx.ticket("Three", ctx.ceo.id);
@@ -203,7 +206,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("starts no new background run while a server update waits for a quiet machine, and resumes when the wait ends (BOS-420)", async () => {
     ctx = await setup({ limits: { instance: 8, company: 8, agent: 5, background: 2 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     await ctx.ticket("One", ctx.ceo.id);
     await ctx.db.insert(settings).values({ key: "deploy_wait", value: { phase: "waiting", approvedAt: new Date().toISOString() } });
     expect((await ctx.req("POST", "/api/scheduler/tick")).json()).toMatchObject({ launched: 0 });
@@ -216,9 +219,9 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     ctx = await setup();
     const p = await ctx.plan();
     // An infinite agent and a normal one, both paid from the same plan.
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     const normal = await ctx.worker("Normal");
-    await ctx.req("PATCH", `/api/agents/${normal.id}`, { fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
+    await ctx.req("PATCH", `/api/agents/${normal.id}`, { agentKind: "opencode", fundingSourceId: p.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
     await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { reason: "woken by owner" });
     await ctx.req("POST", `/api/agents/${normal.id}/wake`, { reason: "woken by owner" });
     await ctx.req("POST", "/api/scheduler/tick");
@@ -236,8 +239,11 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     ctx = await setup();
     // An OpenAI (ChatGPT/Codex) plan: the table prices only Claude models, but a Codex run's figure is real cost.
     const codex = (await ctx.req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string };
+    // Work on a ChatGPT plan starts only on a runner signed in for that account (BOS-4886).
+    const now = ctx.clock().toISOString();
+    await ctx.db.update(runners).set({ chatgptFundingSourceId: codex.id, chatgptSignin: { state: "signed_in", reason: null, email: "owner@example.com", consentAt: now, renewedAt: now, readAt: now } }).where(eq(runners.id, ctx.runnerId));
     const agent = await ctx.worker("Codie");
-    await ctx.req("PATCH", `/api/agents/${agent.id}`, { fundingSourceId: codex.id, model: "gpt-5" });
+    await ctx.req("PATCH", `/api/agents/${agent.id}`, { agentKind: "codex", fundingSourceId: codex.id, model: "gpt-5" });
     await ctx.req("POST", `/api/agents/${agent.id}/wake`, { reason: "woken by owner" });
     await ctx.req("POST", "/api/scheduler/tick");
     const run = ctx.commands.find((c) => c.agentId === agent.id)!;
@@ -248,7 +254,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("waits far longer before flagging an infinite run as stalled, but still flags a normal one on time", async () => {
     ctx = await setup({ limits: { agent: 5 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { reason: "woken by owner" });
     await ctx.req("POST", "/api/scheduler/tick");
     const run = ctx.commands.at(-1)!;
@@ -265,7 +271,7 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
   it("keeps the longer check-queue limit for an infinite run waiting 45 minutes in the shared check slot (BOS-279 review)", async () => {
     ctx = await setup({ limits: { agent: 5 } });
     const p = await ctx.plan();
-    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { model: INF, fundingSourceId: p.id });
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { agentKind: "opencode", model: INF, fundingSourceId: p.id });
     await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { reason: "woken by owner" });
     await ctx.req("POST", "/api/scheduler/tick");
     const run = ctx.commands.at(-1)!;

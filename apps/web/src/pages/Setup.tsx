@@ -2,11 +2,11 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, ownerTerm, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, startPromise, type Purpose, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
-import { clearDraft } from "../drafts";
+import { clearDraft, readDraft, useFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { useAction } from "./settings/shared";
 import { Funding } from "./settings/Funding";
@@ -16,7 +16,7 @@ import { useStartBlock } from "../components/StartBlock";
 import { GuideLink, type GuideSlug } from "../guide-links";
 
 type Progress = { dismissed: boolean; left?: boolean; step: number; companyId: string | null; firstMerge?: { ref: string; minutes: number } | null; work?: "docs" | "code" };
-export type ChecklistItem = { id: string; label: string; done: boolean };
+export type ChecklistItem = { id: string; label: string; done: boolean; test?: TokenCheckView; tests?: Record<string, TokenCheckView> };
 
 /** The connect step's title (BOS-2815), also used as the wizard's heading so it reads the same in both places. */
 export const CONNECT_TITLE = "How do you want to connect your first agent?";
@@ -29,7 +29,7 @@ const STEPS = [
   { id: "git", title: "A git token", why: "So agents can clone, push, and open pull requests on the project's repo." },
   { id: "checks", title: "Checks before merging", why: "Boss Man looks at the repo, through the runner, and proposes the check that runs before work merges. High-risk work can add a slower one." },
   { id: "funding", title: "What pays for the CEO", why: "Funding sources track cost and quota. Choose the one the CEO runs on; the Agents page sets the rest." },
-  { id: "ticket", title: "First task", why: "Optional: something for the team to start on." },
+  { id: "ticket", title: "First task", why: "Give your team something to do. You can skip this and add tasks later from the Board." },
   { id: "before", title: "Before you go", why: "What is ready, what still stops agents starting, and how Boss Man reaches you." },
 ] as const;
 
@@ -86,7 +86,7 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
         <p className="muted">Nothing. Your agents can start.</p>
       )}
       <h2 style={{ fontSize: 16, fontWeight: 600 }}>When an agent needs your OK</h2>
-      <p style={{ margin: 0 }}>When an agent needs your OK it asks in Decisions. If nobody answers in 10 minutes it is treated as No.</p>
+      <p style={{ margin: 0 }}>When an agent needs your OK it asks in Decisions. A plan on a ticket waits until you answer it. A request to run something, or a plan from a chat, is treated as No if nobody answers in 10 minutes.</p>
       <p style={{ margin: 0 }}>
         Optional: <a href="#/settings/notifications">Get a push on your phone when agents need you</a>.
       </p>
@@ -94,10 +94,15 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
   );
 }
 
-function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
+export function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
   const [name, setName] = useState(company?.name ?? "");
   const [mission, setMission] = useState(company?.mission ?? "");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // The run time limit (BOS-3666): a new company starts with one so its first runaway run has a stop. The owner can
+  // change it or clear it here; it is the same setting as Settings → Team and CEO → Run time limit.
+  const [typedMins, setMins] = useState<string | null>(null);
+  const mins = typedMins ?? (company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
+  const limitNote = mins.trim() === "" ? "Empty means no limit: an agent can keep going until you stop it." : "An agent still working after this many minutes is stopped, so a stuck agent can't keep going all night. You'll be asked whether to give it more time.";
   // The mission box is kept in this browser as it is typed (DR-045); it goes once the company is saved.
   const missionKey = `setup-mission/${company?.id ?? "new"}`;
   const [busy, setBusy] = useState(false);
@@ -122,6 +127,23 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
       setBusy(false);
     }
   };
+  // The run limit's own save: it is a separate PATCH so the owner can change just it without re-saving the name.
+  const limitNum = Number(mins);
+  const limitEmpty = mins.trim() === "";
+  const limitValid = limitEmpty || (Number.isInteger(limitNum) && limitNum >= 1 && limitNum <= 10_080);
+  const saveLimit = async () => {
+    if (!company || !limitValid) return;
+    setBusy(true);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { maxRunMinutes: limitEmpty ? null : limitNum } });
+      onCreated(company.id);
+      setNote({ ok: true, text: limitEmpty ? "Saved: no run time limit." : "Saved." });
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
       <div className="field">
@@ -138,6 +160,16 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !name.trim()}>
           Create the company
         </button>
+      )}
+      {company && (
+        <div className="field">
+          <label htmlFor="setup-run-limit">Longest an agent may work in one go (minutes)</label>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <input id="setup-run-limit" type="number" min={1} max={10080} step={1} placeholder="No limit" value={mins} onChange={(e) => setMins(e.target.value)} style={{ width: 100 }} />
+            <SaveButton dirty={mins.trim() !== (company.maxRunMinutes != null ? String(company.maxRunMinutes) : "")} saved={false} busy={busy} disabled={!limitValid} ariaLabel="Save run time limit" onClick={() => void saveLimit()} />
+          </div>
+          <p className="muted" style={{ fontSize: 14, margin: 0 }}>{limitNote}</p>
+        </div>
       )}
       {note && (
         <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
@@ -273,6 +305,133 @@ export function StarterTeamCard({ company, purpose, onHired }: { company: Compan
   );
 }
 
+const firstScreenKey = (companyId: string) => `bm-first-screen-left:${companyId}`;
+/** Whether the owner has moved past this company's first screen (skipped, or finished the starter team). */
+export function firstScreenDismissed(companyId: string): boolean {
+  try {
+    return localStorage.getItem(firstScreenKey(companyId)) === "1";
+  } catch {
+    return false;
+  }
+}
+/** Remember, in this browser, that the owner moved past a company's first screen so it doesn't come back on reload. */
+export function dismissFirstScreen(companyId: string) {
+  try {
+    localStorage.setItem(firstScreenKey(companyId), "1");
+  } catch {
+    // Storage blocked: the choice lasts until the page reloads.
+  }
+}
+
+/** Whether every role the purpose offers is already on the active team (so the first screen has nothing left to ask). */
+export function starterTeamAlreadyHired(company: Company): boolean {
+  if (!company.purpose) return false;
+  const active = company.agents.filter((a) => !a.paused);
+  return starterRolesFor(company.purpose).every((role) => active.some((a) => (role.template ? a.template === role.template : !!role.duty && a.duty === role.duty)));
+}
+
+/** Whether the board should show the new-company first screen: a single company with no project yet, the owner hasn't moved past it, and its starter team isn't already hired. */
+export function needsFirstScreen(companies: Company[], hasProject: boolean, left: string | null): Company | null {
+  const c = companies.length === 1 ? companies[0] : undefined;
+  if (!c || hasProject || left === c.id || firstScreenDismissed(c.id)) return null;
+  return c.purpose && starterTeamAlreadyHired(c) ? null : c;
+}
+
+/**
+ * A company's first screen when it is made from the company list (BOS-3864): the create form there asks the name and
+ * maybe the purpose, so this offers the purpose (the same four cards as the setup guide), then what pays for the CEO,
+ * then the starter team, before the board asks for a project name. Picking a purpose stores it and reloads, so the
+ * rest fills in.
+ */
+export function FirstScreenSetup({ company, onChanged, onDone }: { company: Company; onChanged: () => void; onDone: () => void }) {
+  const [purpose, setPurpose] = useState<Purpose | null>(company.purpose ?? null);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [hired, setHired] = useState(false);
+  const [funded, setFunded] = useState(false);
+  const ceo = company.agents.find((a) => a.role === "ceo");
+  const ceoFunded = funded || !!ceo?.fundingSourceId;
+  const showTeam = !!purpose && ceoFunded;
+  const team = usePoll(
+    (signal) => (showTeam ? api<StarterTeamData>(`/api/companies/${company.id}/starter-team`, { signal }) : Promise.resolve<StarterTeamData>({ purpose: null, roles: [], hired: false })),
+    60_000,
+    `first-screen-team-${company.id}-${purpose ?? "none"}-${showTeam ? "funded" : "unfunded"}`,
+  );
+  const pick = async (p: Purpose) => {
+    setPicking(true);
+    setError(null);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { purpose: p } });
+      setPurpose(p);
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPicking(false);
+    }
+  };
+  const done = () => {
+    dismissFirstScreen(company.id);
+    onDone();
+  };
+  if (!purpose) {
+    return (
+      <div className="first-screen-purpose" style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+        <h1 style={{ margin: 0 }}>Pick what this company is for</h1>
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+          This sets the starter team and how the company works, as a starting point you can change later. You do not need to go into Settings for it.
+        </p>
+        <PurposeChoice purpose={purpose} onPick={pick} busy={picking} />
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Skip for now
+        </button>
+      </div>
+    );
+  }
+  if (!ceoFunded) {
+    return (
+      <div className="first-screen-funding" style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+        <h1 style={{ margin: 0 }}>What pays for the CEO</h1>
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+          Choose the account the CEO runs on, or add one above. The starter team will run on the same account.
+        </p>
+        <CeoFunding company={company} onChanged={onChanged} pollKey={`first-screen-sources-${company.id}`} selectId="first-screen-ceo-funding" onPicked={(id) => setFunded(!!id)} />
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Do this later
+        </button>
+      </div>
+    );
+  }
+  const teamReady = hired || !!team.data?.hired;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+      <h1 style={{ margin: 0 }}>Approve your starter team</h1>
+      <StarterTeamCard
+        company={company}
+        purpose={purpose}
+        onHired={() => {
+          setHired(true);
+          onChanged();
+        }}
+      />
+      {teamReady ? (
+        <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Continue to create your first project
+        </button>
+      ) : (
+        <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={done}>
+          Do this later
+        </button>
+      )}
+    </div>
+  );
+}
+
 function ProjectStep({ company, work, onWork, onChanged }: { company: Company; work: Work; onWork: (w: Work) => void; onChanged: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 30_000, `setup-projects-${company.id}`);
   const [name, setName] = useState("");
@@ -376,11 +535,14 @@ function ChecksStep({ company, onChanged }: { company: Company; onChanged: () =>
   );
 }
 
-function TokenHelp({ projects }: { projects: Project[] }) {
+function TokenHelp({ projects, savedName }: { projects: Project[]; savedName?: string }) {
   const hosts = new Set(projects.map((p) => p.gitHost ?? (p.repoUrl ? (/^https?:\/\/(www\.)?github\.com\//i.test(p.repoUrl) ? "github" : "gitea") : null)));
   hosts.delete(null);
   const repo = projects.find((p) => p.repoUrl)?.name ?? "the project";
   const both = hosts.size !== 1;
+  const lastStep = savedName
+    ? `Generate the token and copy it straight away, because it is shown only once. Go to Settings → Secrets, open ${savedName} under All stored secrets, paste the token into "Rotate: new value" and press Rotate. Then come back here and test it again.`
+    : "Generate the token and copy it straight away, because it is shown only once. Paste it here and press Save and test.";
   return (
     <details className="token-help" style={{ fontSize: 14 }} open>
       <summary style={{ cursor: "pointer", color: "var(--link)" }}>How do I get a token?</summary>
@@ -393,7 +555,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
             <li>Name it (e.g. boss-man) and pick an expiry. 90 days is a sensible default.</li>
             <li>Repository access: Only select repositories, then pick {repo}'s repo.</li>
             <li>Repository permissions: Contents read and write; Pull requests read and write; Workflows read and write (so agents can change the repo's CI files); Actions read and write (so Boss Man can read CI runs, and run again a job that failed by chance); Metadata read-only (added automatically).</li>
-            <li>Generate, copy it once, paste it here, then use "Check the token against {repo}".</li>
+            <li>{lastStep}</li>
           </ol>
           <p style={{ margin: "4px 0" }}>
             <a href="https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens" target="_blank" rel="noreferrer">GitHub's own guide</a>
@@ -406,7 +568,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
           <ol style={{ margin: 0, paddingLeft: 20 }}>
             <li>Gitea → Settings → Applications → Generate New Token.</li>
             <li>Name it and set the repository scope to Read and Write (<span className="mono">write:repository</span>).</li>
-            <li>Generate, copy it once, paste it here, then use "Check the token against {repo}".</li>
+            <li>{lastStep}</li>
           </ol>
         </section>
       )}
@@ -414,45 +576,95 @@ function TokenHelp({ projects }: { projects: Project[] }) {
   );
 }
 
-function GitStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
+/** The owner and repo from a repo address, as Soo's copy names it: example/shop. */
+function repoLabelOf(p: Project): string {
+  const path = (p.repoUrl ?? "").replace(/^[a-z]+:\/\/[^/]+\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+  return path || p.name;
+}
+
+function gitResultText(v: TokenCheckView, p: Project): string {
+  const host = v.host === "github" ? "GitHub" : v.host === "gitea" ? "Gitea" : "The git site";
+  if (v.reason === "rate_limited" && v.retryAt) {
+    const time = new Date(v.retryAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    return `Not tested yet. ${host} is limiting how often Boss Man can ask it things. Test it again after ${time}.`;
+  }
+  return v.message || (v.status === "passed" ? `The token works: Boss Man can read ${v.repo ?? repoLabelOf(p)} and save to it.` : "Not tested yet.");
+}
+
+function GitStep({ company, onChanged, checklist }: { company: Company; onChanged: () => void; checklist?: ChecklistItem[] }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-git-${company.id}`);
   const grants = usePoll((signal) => api<{ id: string; envName: string; secretName: string }[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-git-grants-${company.id}`);
-  const [result, setResult] = useState<{ ok: boolean; canPush: boolean; message: string } | null>(null);
+  const [results, setResults] = useState<Record<string, TokenCheckView>>({});
+  const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [value, setValue] = useState("");
   const act = useAction();
   // What a half-finished save already made, so a retry doesn't make a second secret.
   const made = useRef<{ secretId?: string }>({});
   const withRepo = (projects.data ?? []).filter((p) => p.repoUrl);
   const connected = grants.data?.find((g) => g.envName === "GIT_TOKEN");
-  const save = (e: FormEvent) => {
-    e.preventDefault();
-    void act.run(async () => {
-      if (!made.current.secretId) made.current.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} git token`, kind: "generic", value: value.trim() } })).secret.id;
-      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN" } });
-      made.current = {};
-      setValue("");
-      grants.reload();
-      onChanged();
-      return "Saved. The token is stored encrypted and is not shown again. Now use \"Check the token\".";
-    });
-  };
-  const check = (p: Project) =>
-    void act.run(async () => {
-      const r = await api<{ ok: boolean; canPush: boolean; defaultBranch?: string; message: string }>(`/api/projects/${p.id}/check-git-token`, { method: "POST" });
-      setResult(r);
+  const stored = checklist?.find((i) => i.id === "git")?.tests ?? {};
+  const anyTesting = withRepo.some((p) => testing[p.id]);
+  // BOS-5087: the step ticks only when every repo's test passes; a test that couldn't run is not tested yet, not a bad token.
+  const check = async (p: Project) => {
+    setTesting((t) => ({ ...t, [p.id]: true }));
+    try {
+      const r = await api<{ ok: boolean; canPush: boolean; defaultBranch?: string; message?: string; status?: TokenCheckStatus; reason?: TokenCheckView["reason"]; detail?: string; host?: "github" | "gitea"; repo?: string; retryAt?: string; actionsRefused?: boolean }>(`/api/projects/${p.id}/check-git-token`, { method: "POST" });
+      const status: TokenCheckStatus = r.status ?? (r.ok ? (r.canPush ? "passed" : "read_only") : "not_tested");
+      const view: TokenCheckView = {
+        status,
+        message: r.message ?? (status === "passed" ? `The token works: Boss Man can read ${r.repo ?? repoLabelOf(p)} and save to it.` : "Not tested yet."),
+        ...(r.reason ? { reason: r.reason } : {}),
+        ...(r.detail ? { detail: r.detail } : {}),
+        ...(r.host ? { host: r.host } : {}),
+        ...(r.repo ? { repo: r.repo } : {}),
+        ...(r.retryAt ? { retryAt: r.retryAt } : {}),
+        ...(r.actionsRefused ? { actionsRefused: true } : {}),
+      };
+      setResults((m) => ({ ...m, [p.id]: view }));
       // Ask the repo once what its main branch is called, so the owner doesn't have to know.
       if (r.ok && r.defaultBranch && r.defaultBranch !== p.defaultBranch) {
         await api(`/api/projects/${p.id}`, { method: "PATCH", body: { defaultBranch: r.defaultBranch } });
         projects.reload();
       }
+    } catch (err) {
+      setResults((m) => ({ ...m, [p.id]: { status: "not_tested", reason: "no_answer", host: p.gitHost === "github" ? "github" : p.gitHost === "gitea" ? "gitea" : undefined, repo: repoLabelOf(p), message: "Not tested yet. The test didn't finish. Wait a minute, then test it again.", detail: (err as Error).message } }));
+    } finally {
+      setTesting((t) => ({ ...t, [p.id]: false }));
+    }
+  };
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    void act.run(async () => {
+      if (!made.current.secretId) made.current.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} git token`, kind: "generic", value: value.trim() } })).secret.id;
+      // BOS-4444: not asked who gets it, because no agent does: the runner strips the git login from every agent's environment.
+      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN", everyAgent: true } });
+      made.current = {};
+      setValue("");
+      grants.reload();
+      onChanged();
+      if (withRepo.length) {
+        await Promise.all(withRepo.map((p) => check(p)));
+        onChanged();
+      }
+      return undefined;
+    });
+  };
+  const retry = (p: Project) =>
+    void act.run(async () => {
+      await check(p);
       onChanged();
     });
+  const shownOf = (p: Project) => results[p.id] ?? stored[p.id];
+  const multi = withRepo.length > 1;
+  const withProject = (p: Project, text: string) => (multi ? `${p.name}: ${text}` : text);
+  const passedCount = withRepo.filter((p) => shownOf(p)?.status === "passed").length;
+  const anyResult = withRepo.some((p) => !!shownOf(p));
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
       <p style={{ margin: 0 }}>Lets your agents save their work to your GitHub repository.</p>
       {connected ? (
         <p role="status">
-          <span className="tag green">Saved</span> The git token is saved as <strong>{connected.secretName}</strong>. To change it, use Settings → Secrets.
+          <span className="tag green">Saved</span> A git token is saved. To replace it, go to <a href={`#/settings/${company.id}/secrets`}>Settings → Secrets</a>.
         </p>
       ) : (
         <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -464,24 +676,57 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
             }} />
           </div>
           <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
-            Save the token
+            Save and test
           </button>
+          <small className="muted" style={{ fontSize: 13 }}>
+            The token is stored encrypted and won't be shown again. Agents never see it: Boss Man uses it to save their work.
+          </small>
         </form>
       )}
-      {projects.data && <TokenHelp projects={withRepo} />}
+      {projects.data && <TokenHelp projects={withRepo} savedName={connected?.secretName} />}
+      {connected && withRepo.length === 0 && (
+        <p role="status" className="muted" style={{ margin: 0 }}>
+          There is no repo to test the token on yet. Add your project's repo address in step 2, then come back and test it. If you don't have a repo, press Skip this step.
+        </p>
+      )}
       {connected &&
-        withRepo.map((p) => (
-          <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
-            <button type="button" className="btn" disabled={act.busy} onClick={() => check(p)}>
-              Check the token against {p.name}
-            </button>
-            {result && (
-              <span role="status" className={result.ok && result.canPush ? "" : "error"}>
-                {result.message}
-              </span>
-            )}
-          </p>
-        ))}
+        withRepo.map((p) => {
+          const shown = shownOf(p);
+          const isTesting = !!testing[p.id];
+          const busy = act.busy || isTesting;
+          const repo = shown?.repo ?? repoLabelOf(p);
+          const needsButton = !isTesting && (!shown || shown.status !== "passed" || shown.actionsRefused === true);
+          const showDetail = !!shown && !!shown.detail && (shown.reason === "forbidden" || shown.reason === "unreachable" || shown.reason === "host_fault" || shown.reason === "no_answer" || shown.reason === "other");
+          return (
+            <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
+              {(isTesting || shown) && (
+                <span role="status" className={isTesting ? "muted" : shown!.status === "passed" && !shown!.actionsRefused ? "" : shown!.status === "not_tested" ? "muted" : "error"}>
+                  {isTesting
+                    ? withProject(p, `Testing the token on ${repo}…`)
+                    : withProject(p, gitResultText(shown!, p))}
+                  {!isTesting && showDetail && (
+                    <span style={{ display: "block" }}>Technical detail: {shown!.detail}</span>
+                  )}
+                </span>
+              )}
+              {!isTesting && !shown && (
+                <span role="status" className="muted">{withProject(p, "Not tested yet.")}</span>
+              )}
+              {needsButton && (
+                <button type="button" className="btn" disabled={busy} aria-label={withRepo.length > 1 ? `${shown ? "Test again" : "Test the token"}: ${p.name}` : undefined} onClick={() => retry(p)}>
+                  {shown ? "Test again" : "Test the token"}
+                </button>
+              )}
+            </p>
+          );
+        })}
+      {connected && withRepo.length > 1 && !anyTesting && anyResult && passedCount < withRepo.length && (
+        <p style={{ margin: 0 }}>
+          {passedCount === 0
+            ? `This step is ticked once the token works on all ${withRepo.length} repos.`
+            : `So far the token works on ${passedCount} of ${withRepo.length} repos. This step is ticked once it works on all of them.`}
+        </p>
+      )}
       {act.view}
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         Three words you will see: the <strong>default branch</strong> is the main copy of your code that approved work is added to. To <strong>merge</strong> is to add approved work into that copy. A <strong>pull request</strong> is a proposal to merge that you read and accept on GitHub first. Other kinds of key and the full form are in Settings → Secrets.
@@ -490,14 +735,18 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
   );
 }
 
-function FundingStep({ company, onChanged, goTo, saved }: { company: Company; onChanged: () => void; goTo: (to: number) => void; saved: boolean }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 15_000, "setup-sources");
+/**
+ * What pays for the CEO (BOS-2815, BOS-3864): the funding-source form and the CEO's account picker, shared by the setup
+ * guide's funding step and a new company's first screen, so both ask the same way.
+ */
+export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId = "setup-ceo-funding", onPicked }: { company: Company; onChanged: () => void; goTo?: (to: number) => void; saved?: boolean; pollKey: string; selectId?: string; onPicked?: (fundingSourceId: string) => void }) {
+  const sources = usePoll((signal) => api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <>
       {/* Nothing saved from the connect step yet: say where it is set up, above the general form (BOS-2815). */}
-      {!saved && !ceo?.fundingSourceId && (
+      {goTo && !saved && !ceo?.fundingSourceId && (
         <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
           <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Go back to the connect step</button>
         </p>
@@ -505,16 +754,33 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
       <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />
       {ceo && (
         <div className="field" style={{ maxWidth: 420 }}>
-          <label htmlFor="setup-ceo-funding">{ceo.name === "CEO" ? "The CEO" : `${ceo.name} (CEO)`} runs on</label>
+          <label htmlFor={selectId}>{ceo.name === "CEO" ? "The CEO" : `${ceo.name} (CEO)`} runs on</label>
           <select
-            id="setup-ceo-funding"
+            id={selectId}
             value={ceo.fundingSourceId ?? ""}
-            onChange={(e) =>
-              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: e.target.value || null } }).then(
-                () => (setError(null), onChanged()),
+            onChange={(e) => {
+              const fundingSourceId = e.target.value;
+              const picked = (sources.data ?? []).find((s) => s.id === fundingSourceId);
+              // BOS-4794: a chosen account may need another program (and a model it serves); keep the CEO's own
+              // program and model only when that program reads this account's login, and otherwise save a fitting set together.
+              const body =
+                !picked || fundingSourceId === ""
+                  ? { fundingSourceId: fundingSourceId || null }
+                  : ceo.fundingSourceId === picked.id && harnessReadsAccount(picked.provider, picked.kind, ceo.agentKind)
+                    ? { fundingSourceId: picked.id }
+                    : (() => {
+                        const agentKind = harnessForProvider(picked.provider, ceo.agentKind, picked.kind);
+                        return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
+                      })();
+              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body }).then(
+                () => {
+                  setError(null);
+                  onChanged();
+                  onPicked?.(fundingSourceId);
+                },
                 (err) => setError((err as Error).message),
-              )
-            }
+              );
+            }}
           >
             <option value="">Not set</option>
             {(sources.data ?? []).map((s) => (
@@ -526,68 +792,187 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
           {error && <small className="error">{error}</small>}
         </div>
       )}
+    </>
+  );
+}
+
+function FundingStep({ company, onChanged, goTo, saved }: { company: Company; onChanged: () => void; goTo: (to: number) => void; saved: boolean }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <CeoFunding company={company} onChanged={onChanged} goTo={goTo} saved={saved} pollKey="setup-sources" selectId="setup-ceo-funding" />
     </div>
   );
 }
 
-function TicketStep({ company }: { company: Company }) {
+function TicketStep({ company, projectTitle, nextTitle, stepDone, onChanged, onBack, onGoProject, onNext }: { company: Company; projectTitle: string; nextTitle: string; stepDone: boolean; onChanged: () => void; onBack: () => void; onGoProject: () => void; onNext: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when Claude, what pays for the CEO and the runner are all in place.
+  const who = ceo ? (ceo.name === "CEO" ? "the CEO" : ceo.name) : "";
+  const Who = who ? `${who[0]!.toUpperCase()}${who.slice(1)}` : "";
+  // BOS-2814 / BOS-5074: the tick says what will really happen, from the shared start holds (account, runner, fence choice, pauses).
   const block = useStartBlock(company.id);
-  const ready = block !== null && block.items.length === 0;
-  const [form, setForm] = useState({ title: "", body: "", toCeo: false });
+  const promise = ceo ? startPromise({ block, assigneeId: ceo.id, assigneeName: ceo.name, companyName: company.name, companyId: company.id, mode: "wizard" }) : null;
+  const metaKey = `setup-ticket-meta/${company.id}`;
+  const [meta, setMeta, resetMeta, metaRestored] = useFormDraft<{ title: string; toCeo: boolean }>(metaKey, { title: "", toCeo: false }, (v) => !v.title && !v.toCeo);
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
   const bodyKey = `setup-ticket-body/${company.id}`;
+  const [body, setBody] = useState(() => readDraft(bodyKey));
+  const [restoredText, setRestoredText] = useState(() => metaRestored || readDraft(bodyKey) !== "");
+  const [adding, setAdding] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string; taskId?: string } | null>(null);
-  const project = projects.data?.[0];
+  const project = projects.data?.find((p) => !p.archivedAt);
+  const filled = meta.title.trim() !== "" || body.trim() !== "";
+  const done = stepDone || !!note?.ok;
+  useEffect(() => {
+    if (!filled) setRestoredText(false);
+  }, [filled]);
   const add = async (e: FormEvent) => {
     e.preventDefault();
-    if (!project) return;
+    if (!project || adding) return;
+    const toCeo = meta.toCeo && !!ceo;
+    setAdding(true);
     try {
       const t = await api<{ id: string }>(`/api/projects/${project.id}/tickets`, {
         method: "POST",
-        body: { title: form.title.trim(), body: form.body.trim() || null, ...(form.toCeo && ceo ? { assigneeAgentId: ceo.id } : {}) },
+        body: { title: meta.title.trim(), body: body.trim() || null, ...(toCeo ? { assigneeAgentId: ceo!.id } : {}) },
       });
-      setForm({ title: "", body: "", toCeo: false });
+      resetMeta();
+      setBody("");
       clearDraft(bodyKey);
-      setNote({ ok: true, text: "Added.", taskId: t.id });
+      setRestoredText(false);
+      setNote({
+        ok: true,
+        text: toCeo
+          ? `Added to ${project.name} and given to ${who}.`
+          : `Added to ${project.name}. Nobody has it yet: open it and choose who should do it.`,
+        taskId: t.id,
+      });
+      onChanged();
     } catch (err) {
-      setNote({ ok: false, text: (err as Error).message });
+      const reason = (err as Error).message.replace(/\.+$/, "");
+      setNote({ ok: false, text: `The task wasn't added: ${reason}. What you typed is still here. Try again.` });
+    } finally {
+      setAdding(false);
     }
   };
-  if (!project) return <p className="muted">Name a project first (step 2), then come back for this.</p>;
+  if (projects.data === null) {
+    return (
+      <>
+        {projects.error && <p style={{ margin: 0 }}>Boss Man couldn't load your projects. It tries again by itself in about a minute.</p>}
+        <div className="setup-nav">
+          <button type="button" className="btn" onClick={onBack}>
+            Back
+          </button>
+          <button type="button" className="btn primary" onClick={onNext}>
+            Skip for now
+          </button>
+        </div>
+      </>
+    );
+  }
+  if (!project) {
+    return (
+      <>
+        <p style={{ margin: 0 }}>
+          A task needs a project to go in. Name one in the "{projectTitle}" step, then come back.
+        </p>
+        <div className="setup-nav">
+          <button type="button" className="btn" onClick={onBack}>
+            Back
+          </button>
+          <button type="button" className="btn" onClick={onNext}>
+            Skip for now
+          </button>
+          <button type="button" className="btn primary" onClick={onGoProject}>
+            Go to that step
+          </button>
+        </div>
+      </>
+    );
+  }
+  const descriptionOnly = body.trim() !== "" && meta.title.trim() === "";
   return (
-    <form onSubmit={add} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
-      <div className="field">
-        <label htmlFor="setup-ticket-title">Title</label>
-        <input id="setup-ticket-title" required maxLength={200} placeholder="e.g. Draft a one-page proposal template for new clients" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
-      </div>
-      <div className="field">
-        <label htmlFor="setup-ticket-body">Description</label>
-        <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={form.body} onChange={(text) => setForm({ ...form, body: text })} />
-      </div>
-      {ceo && (
-        <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
-          <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once Claude is connected and the runner is running.`}
-        </label>
-      )}
-      <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>
-        Add the task to {project.name}
-      </button>
-      {note && (
-        <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
-          {note.text}
-          {note.taskId && (
-            <>
-              {" "}
-              <a href={`#/tickets/${note.taskId}`}>Open the task</a>
-            </>
-          )}
+    <>
+      <form onSubmit={add} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
+        <p style={{ margin: 0, overflowWrap: "anywhere" }}>
+          This adds a task to the Board, in your project <strong>{project.name}</strong>.
+        </p>
+        <div className="field">
+          <label htmlFor="setup-ticket-title">Title</label>
+          <input id="setup-ticket-title" required maxLength={200} placeholder="e.g. Draft a one-page proposal template for new clients" value={meta.title} onChange={(e) => setMeta({ ...meta, title: e.target.value })} />
+        </div>
+        <div className="field">
+          <label htmlFor="setup-ticket-body">Description</label>
+          <DraftTextarea draftKey={bodyKey} id="setup-ticket-body" rows={4} value={body} onChange={setBody} />
+        </div>
+        {ceo && (
+          <div className="field" style={{ gap: 4 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+              <input id="setup-ticket-to-ceo" type="checkbox" style={{ marginTop: 2, minHeight: 0 }} checked={meta.toCeo} onChange={(e) => setMeta({ ...meta, toCeo: e.target.checked })} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                <label htmlFor="setup-ticket-to-ceo" style={{ minWidth: 0 }}>
+                  {promise?.text ?? `Give it to ${who}.`}
+                </label>
+                {promise?.link && (
+                  <a className="linkish setup-ticket-choose" href={promise.link.href}>
+                    {promise.link.label}
+                  </a>
+                )}
+              </div>
+            </div>
+            <small className="muted">
+              {meta.toCeo
+                ? `${Who} reads the task, plans it and gets it going.`
+                : "If you leave this unticked, the task waits on the Board until you give it to someone."}
+            </small>
+          </div>
+        )}
+        {filled && (
+          <>
+            {descriptionOnly && <small className="muted">Give the task a title first.</small>}
+            <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={adding || descriptionOnly}>
+              {adding ? "Adding…" : "Add this task"}
+            </button>
+          </>
+        )}
+        {note && (!note.ok || !filled) && (
+          <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
+            {note.text}
+            {note.taskId && (
+              <>
+                {" "}
+                <a href={`#/tickets/${note.taskId}`}>Open the task</a>
+              </>
+            )}
+          </p>
+        )}
+      </form>
+      {restoredText && filled && !adding && !(note && !note.ok) && (
+        <p className="muted" style={{ margin: 0 }}>
+          {descriptionOnly ? "You haven't added this task yet." : 'You haven\'t added this task yet. Press "Add this task" to put it on the Board.'}
         </p>
       )}
-    </form>
+      <div className="setup-nav">
+        <button type="button" className="btn" onClick={onBack}>
+          Back
+        </button>
+        {filled ? (
+          adding ? null : (
+            <button type="button" className="btn" onClick={onNext}>
+              Next without adding it
+            </button>
+          )
+        ) : done ? (
+          <button type="button" className="btn primary" onClick={onNext}>
+            Next: {nextTitle}
+          </button>
+        ) : (
+          <button type="button" className="btn primary" onClick={onNext}>
+            Skip for now
+          </button>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -654,7 +1039,7 @@ export function SetupChecklist({ companyId, go, folded = false }: { companyId: s
   );
 }
 
-export function Setup({ companies, go, onChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void }) {
+export function Setup({ companies, go, onChanged, onSetupChanged }: { companies: Company[]; go: (to: string) => void; onChanged: () => void; /** BOS-4987: the sidebar's setup count reloads when a step is saved. */ onSetupChanged?: () => void }) {
   const progress = usePoll((signal) => api<Progress>("/api/setup-progress", { signal }), 0x7fffffff, "setup-progress-page");
   const [step, setStep] = useState<number | null>(null);
   const [companyId, setCompanyId] = useState<string | null>(null);
@@ -694,7 +1079,7 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const CODE_ONLY = ["git", "checks"];
   const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
-  const refresh = () => (list.reload(), onChanged());
+  const refresh = () => (list.reload(), onChanged(), onSetupChanged?.());
   const save = (patch: Partial<Progress>) => void api("/api/setup-progress", { method: "PUT", body: patch }).catch(() => {});
   const move = (to: number) => {
     setStep(to);
@@ -746,46 +1131,60 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
               setCompanyId(id);
               save({ companyId: id, step: 0 });
               onChanged();
+              onSetupChanged?.();
               list.reload();
             }}
           />
         )}
         {step === 1 && company && <ProjectStep company={company} work={work} onWork={setWork} onChanged={refresh} />}
-        {step === 2 && company && <ClaudeStep company={company} onChanged={refresh} onSaved={() => setConnected(true)} />}
+        {step === 2 && company && <ClaudeStep company={company} onChanged={refresh} onSaved={() => setConnected(true)} checklist={list.data ?? []} />}
         {step === 3 && company && <RunnerStep company={company} onChanged={refresh} />}
-        {step === 4 && company && <GitStep company={company} onChanged={refresh} />}
+        {step === 4 && company && <GitStep company={company} onChanged={refresh} checklist={list.data ?? []} />}
         {step === 5 && company && <ChecksStep company={company} onChanged={refresh} />}
         {step === 6 && company && <FundingStep company={company} onChanged={refresh} goTo={move} saved={connected} />}
-        {step === 7 && company && <TicketStep company={company} />}
+        {step === 7 && company && (
+          <TicketStep
+            company={company}
+            projectTitle={STEPS.find((x) => x.id === "project")!.title}
+            nextTitle={STEPS[next]!.title}
+            stepDone={done("ticket")}
+            onChanged={refresh}
+            onBack={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}
+            onGoProject={() => move(STEPS.findIndex((x) => x.id === "project"))}
+            onNext={() => move(next)}
+          />
+        )}
         {step === 8 && company && <BeforeStep items={list.data ?? []} onFix={(id) => move(STEPS.findIndex((x) => x.id === id))} />}
-        <div className="setup-nav">
-          {step > 0 && (
-            <button type="button" className="btn" onClick={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}>
-              Back
-            </button>
-          )}
-          {step < last ? (
-            <>
-              <button type="button" className="btn primary" disabled={!company || !done(s.id)} onClick={() => move(next)}>
-                Next: {STEPS[next]!.title}
+        {step !== 7 && (
+          <div className="setup-nav">
+            {step > 0 && (
+              <button type="button" className="btn" onClick={() => move([...visible].reverse().find(({ i }) => i < step)?.i ?? step - 1)}>
+                Back
               </button>
-              {!done(s.id) && (
-                <button type="button" className="linkish" disabled={!company} onClick={() => move(next)}>
-                  Skip this step
+            )}
+            {step < last ? (
+              <>
+                <button type="button" className="btn primary" disabled={!company || !done(s.id)} onClick={() => move(next)}>
+                  Next: {STEPS[next]!.title}
                 </button>
-              )}
-            </>
-          ) : (
-            <button type="button" className="btn primary" onClick={finish}>
-              Leave setup for now
-            </button>
-          )}
-          {step === 0 && (
-            <button type="button" className="linkish" onClick={finish}>
-              Skip setup for now
-            </button>
-          )}
-        </div>
+                {!done(s.id) && (
+                  <button type="button" className="linkish" disabled={!company} onClick={() => move(next)}>
+                    Skip this step
+                  </button>
+                )}
+              </>
+            ) : (
+              <button type="button" className="btn primary" onClick={finish}>
+                Leave setup for now
+              </button>
+            )}
+            {step === 0 && (
+              <button type="button" className="linkish" onClick={finish}>
+                Skip setup for now
+              </button>
+            )}
+          </div>
+        )}
       </section>
     </>
   );

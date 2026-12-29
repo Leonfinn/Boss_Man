@@ -6,6 +6,7 @@
 // test (test/docker.test.ts) fails until the new line is added to it too.
 import http from "node:http";
 import { UpdaterError } from "./config.js";
+import { UPDATER_TMPFS } from "./spec.js";
 
 export type Allowed = { method: "GET" | "POST" | "DELETE"; pattern: RegExp; what: string };
 
@@ -36,6 +37,8 @@ export const ALLOWED_CALLS: readonly Allowed[] = [
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/exec$`), what: "create the fixed pg_dump command in the database container" },
   { method: "POST", pattern: /^\/exec\/[0-9a-f]{64}\/start$/, what: "run that command" },
   { method: "GET", pattern: /^\/exec\/[0-9a-f]{64}\/json$/, what: "read that command's exit code" },
+  // BOS-4655: one-shot memory usage reading for containers of this install (checked by ours() first).
+  { method: "GET", pattern: new RegExp(`^/containers/${ID}/stats\\?stream=false&one-shot=true$`), what: "read one container's memory usage once (BOS-4655)" },
 ];
 
 export class DockerError extends Error {
@@ -49,23 +52,40 @@ export class DockerError extends Error {
 
 export type Raw = { status: number; body: Buffer };
 /** The transport: a unix socket in production, a recording fake in tests. */
-export type Transport = (method: string, path: string, body: unknown) => Promise<Raw>;
+export type Transport = (method: string, path: string, body: unknown, opts?: { timeoutMs?: number }) => Promise<Raw>;
 
 export function socketTransport(socketPath: string, timeoutMs = 60_000): Transport {
-  return (method, path, body) =>
+  return (method, path, body, callOpts) =>
     new Promise((resolve, reject) => {
+      const hardTimeoutMs = callOpts?.timeoutMs !== undefined ? Math.max(1, callOpts.timeoutMs) : undefined;
+      const limitMs = hardTimeoutMs ?? Math.max(1, timeoutMs);
       const payload = body === undefined ? undefined : JSON.stringify(body);
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        fn();
+      };
       const req = http.request(
-        { socketPath, method, path, headers: { host: "docker", ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}) }, timeout: timeoutMs },
+        { socketPath, method, path, headers: { host: "docker", ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}) }, timeout: limitMs },
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
-          res.on("error", reject);
+          res.on("end", () => done(() => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) })));
+          res.on("error", (err) => done(() => reject(err)));
         },
       );
+      // Only enforce a hard total-duration cap when the caller asks for one (such as one-shot /stats reads).
+      // Other calls (notably streaming image pulls) rely on the socket inactivity timeout above so long downloads
+      // that keep sending progress are never cut off at 60 s.
+      if (hardTimeoutMs !== undefined) {
+        timer = setTimeout(() => req.destroy(new Error(`Docker did not answer ${method} ${path}`)), hardTimeoutMs);
+        timer.unref();
+      }
       req.on("timeout", () => req.destroy(new Error(`Docker did not answer ${method} ${path}`)));
-      req.on("error", reject);
+      req.on("error", (err) => done(() => reject(err)));
       if (payload) req.write(payload);
       req.end();
     });
@@ -129,7 +149,12 @@ export function assertSafeServerCreate(spec: unknown, allow: ServerAllow): void 
   if (Array.isArray(h["Binds"]) && h["Binds"].length > 0) {
     if (!socketKind || !allow.socketBind || h["Binds"].length !== 1 || h["Binds"][0] !== allow.socketBind) refuse("it asks for a host folder");
   } else if (socketKind && allow.socketBind) refuse("it would have no Docker socket");
-  if (allow.kind === "launcher" && h["ReadonlyRootfs"] !== true) refuse("the launcher must have a read-only root");
+  if (socketKind && h["ReadonlyRootfs"] !== true) refuse(`the ${allow.kind} must have a read-only root`);
+  // BOS-4805: one temporary folder, for the updater only, in memory and with its size limit. No other path, option or container.
+  if (h["Tmpfs"] !== undefined) {
+    const t = (h["Tmpfs"] ?? {}) as Record<string, unknown>;
+    if (allow.kind !== "updater" || Object.keys(t).join() !== Object.keys(UPDATER_TMPFS).join() || t["/tmp"] !== UPDATER_TMPFS["/tmp"]) refuse("it asks for a temporary folder other than the updater's own");
+  }
   const mounts = Array.isArray(h["Mounts"]) ? (h["Mounts"] as Record<string, unknown>[]) : [];
   for (const m of mounts) if (m["Type"] !== "volume" || typeof m["Source"] !== "string" || !allow.volumes.includes(m["Source"])) refuse("it mounts something the install does not list");
   if (!(allow.kind === "migrate") && h["RestartPolicy"] === undefined) refuse("it has no restart policy");
@@ -142,21 +167,34 @@ export type ContainerInfo = {
   Created?: string;
   RestartCount?: number;
   Config: { Labels: Record<string, string> | null; Image?: string; Env?: string[] | null };
+  HostConfig?: { Memory?: number; LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
   State: { Status?: string; Running?: boolean; ExitCode?: number; OOMKilled?: boolean; StartedAt?: string; FinishedAt?: string; Health?: { Status?: string } };
   NetworkSettings?: { Networks?: Record<string, { Aliases?: string[] | null }> };
 };
 export type ImageInfo = { Id: string; Architecture?: string; RepoDigests?: string[] };
+/** BOS-4655: the memory fields Docker returns for GET /containers/{id}/stats?stream=false&one-shot=true. */
+export type ContainerStats = {
+  memory_stats?: {
+    usage?: number;
+    limit?: number;
+    stats?: {
+      inactive_file?: number;
+      total_inactive_file?: number;
+      cache?: number;
+    };
+  };
+};
 
 export type DockerOptions = { installLabel: string; volume: string; network: string; /** Networks the swap may attach containers to. */ networks?: string[]; /** Named volumes a colour may mount. */ volumes?: string[]; socketBind?: string; /** Named volumes only the launcher may mount (BOS-1227): its data, key folder and the updater's state folder. */ launcherVolumes?: string[] };
 
 export function dockerClient(transport: Transport, opts: DockerOptions) {
   const [labelKey = "", labelValue = ""] = opts.installLabel.split("=", 2);
-  const call = async (method: Allowed["method"], path: string, body?: unknown): Promise<Raw> => {
+  const call = async (method: Allowed["method"], path: string, body?: unknown, callOpts?: { timeoutMs?: number }): Promise<Raw> => {
     if (!ALLOWED_CALLS.some((a) => a.method === method && a.pattern.test(path))) {
       console.error(`[updater] refused a Docker call it is not allowed to make: ${method} ${path}`);
       throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
     }
-    return transport(method, path, body);
+    return transport(method, path, body, callOpts);
   };
   const json = <T>(r: Raw): T | null => {
     try {
@@ -218,6 +256,26 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
         if (info) out.push(info);
       }
       return out;
+    },
+    /** BOS-4655: every container carrying this install's label (compose services, colours, launcher, runners, guards, updater). */
+    async listOurs(): Promise<ContainerInfo[]> {
+      const filters = encodeURIComponent(JSON.stringify({ label: [`${labelKey}=${labelValue}`] }));
+      const r = await call("GET", `/containers/json?all=1&filters=${filters}`);
+      const rows = r.status === 200 ? (json<{ Id: string }[]>(r) ?? []) : fail(r, "Listing the containers failed");
+      const out: ContainerInfo[] = [];
+      for (const row of rows) {
+        const info = await inspectOurs(row.Id);
+        if (info) out.push(info);
+      }
+      return out;
+    },
+    /** BOS-4655: one-shot stats reading of a container of this install (never streams, never touches another install). */
+    async stats(id: string, callOpts?: { timeoutMs?: number }): Promise<ContainerStats | null> {
+      await ours(id);
+      const r = await call("GET", `/containers/${encodeURIComponent(id)}/stats?stream=false&one-shot=true`, undefined, callOpts);
+      if (r.status === 404) return null;
+      if (r.status !== 200) fail(r, "Reading the container's memory usage failed");
+      return json<ContainerStats>(r);
     },
     async stop(id: string, graceSeconds: number) {
       await ours(id);

@@ -30,7 +30,7 @@ function answer(p: string): unknown {
   if (p === "/api/notifications") return { items: [], unread: 0 };
   if (p === "/api/notifications/unseen") return { count: 0 };
   if (["/api/runs", "/api/decisions", "/api/decisions/advised", "/api/decisions/with-team", "/api/decisions/closed-notices", "/api/devices", "/api/agent-templates"].includes(p)) return p === "/api/agent-templates" ? { templates: [] } : [];
-  if (p === "/api/funding-sources") return sources;
+  if (p === "/api/funding-sources" || p === "/api/companies/c1/funding-sources") return sources;
   if (p === "/api/health") return { role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: now() };
   if (p === "/api/bluegreen" || p === "/api/self-deploy") return { enabled: false };
   if (p === "/api/kill-switch") return { paused: false };

@@ -95,23 +95,29 @@ out="$("$S" check-release-assets workflow_run 0.1.0-beta.5 "$A" 2>"$T/err")" \
 # temporarily absent only while BOS-4140's take-down is on main ahead of BOS-4137), verify direct extraction on it too.
 SITE_OUT="$T/site-real" node "$repo_root/apps/site/scripts/build.mjs" >"$T/site-build.log" 2>&1 \
   || fail "real site build failed: $(cat "$T/site-build.log")"
-if grep -qF '/install-images.sh" | bash' "$repo_root/apps/site/src/guides/_shared/install/one-command.md"; then
+if grep -qF '/install-images.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md"; then
   cmd_real="$("$S" extract-guide-command "$T/site-real/guides/install-on-linux.html")" \
     || fail "extract-guide-command failed on real built install-on-linux.html"
-  [[ "$cmd_real" == *"/install-images.sh\" | bash" ]] || fail "unexpected command from real built page: $cmd_real"
+  # shellcheck disable=SC2016 # the extracted command holds literal $S and $V
+  [[ "$cmd_real" == *'printf '"'"'%s\n'"'"' "$S" | bash -s -- --version "$V";'* ]] || fail "unexpected command from real built page: $cmd_real"
   [[ "$cmd_real" != *"&quot;"* ]] || fail "HTML entities left in extracted command: $cmd_real"
 fi
 
-# Always test the real site builder on a known one-command fixture (including the ?per_page=1 shape from BOS-4137),
+# Always test the real site builder on a known one-command fixture (the releases-feed + buffered-download shape from BOS-4825/BOS-4828),
 # so extraction + execution are always verified end-to-end regardless of whether BOS-4140's temporary take-down is merged.
 cp -a "$repo_root/apps/site/src" "$T/site-src"
-cat > "$T/site-src/guides/_shared/install/one-command.md" <<'EOF'
-Paste this command:
-
-```sh Run on the machine
-curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsS "https://api.github.com/repos/example/boss-man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
-```
+cat > "$T/cmd" <<'EOF'
+V=$(curl -fsSL https://github.com/example/boss-man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ] && S=$(curl -fsSL "https://github.com/example/boss-man/releases/download/$V/install-images.sh") && [ -n "$S" ]; then printf '%s\n' "$S" | bash -s -- --version "$V"; else echo "Nothing was installed: the Boss Man installer could not be downloaded. Wait a few minutes and paste the command again."; false; fi
 EOF
+# The guide also shows the command with --host, which the extractor must not take for the primary one.
+# shellcheck disable=SC2016 # the backticks are Markdown and the $V is the command's own text
+{
+  printf 'Paste this command:\n\n```sh Run on the machine\n'
+  cat "$T/cmd"
+  printf '```\n\nOr this one:\n\n```sh Run on the machine\n'
+  sed 's/--version "\$V"/& --host 127.0.0.1/' "$T/cmd"
+  printf '```\n'
+} > "$T/site-src/guides/_shared/install/one-command.md"
 node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const { build } = await import(pathToFileURL(process.argv[1]).href);
@@ -120,8 +126,7 @@ build({ srcDir: process.argv[2], outDir: process.argv[3] });
   || fail "fixture site build failed"
 FIXTURE_HTML="$T/site-fixture/guides/install-on-linux.html"
 extracted="$("$S" extract-guide-command "$FIXTURE_HTML")" || fail "extract-guide-command failed on built fixture page"
-# shellcheck disable=SC2016 # expected command text holds a literal $(...)
-want_cmd='curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsS "https://api.github.com/repos/example/boss-man/releases?per_page=1" | grep -m1 '\''"tag_name"'\'' | cut -d '\''"'\'' -f 4)/install-images.sh" | bash'
+want_cmd="$(cat "$T/cmd")"
 [ "$extracted" = "$want_cmd" ] || fail "extracted command mismatch: got [$extracted] want [$want_cmd]"
 
 # Extraction failure cases: missing command, placeholder in command, ambiguous two commands.
@@ -186,8 +191,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$url" in
-  https://api.github.com/repos/*/releases*)
-    printf '[{"tag_name": "%s"}]\n' "${FAKE_TAG:?}" ;;
+  https://github.com/*/releases.atom)
+    printf '<entry><link rel="alternate" type="text/html" href="%s/tag/%s"/></entry>\n' "${url%.atom}" "${FAKE_TAG:?}" ;;
   https://github.com/*/releases/download/*/*)
     rest="${url#*/releases/download/}"
     tag="${rest%%/*}"
@@ -215,7 +220,7 @@ env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.
   EXPECT_VERSION="0.1.0-beta.5" INSTALL_SECONDS_FILE="$T/secs" \
   "$S" run-guide-command "$FIXTURE_HTML" >"$T/run.out" 2>&1 \
   || fail "run-guide-command failed on valid beta.5 release: $(cat "$T/run.out")"
-grep -q 'https://api.github.com/repos/example/boss-man/releases?per_page=1' "$T/fake.log" || fail "guide command did not query releases API"
+grep -q 'https://github.com/example/boss-man/releases.atom' "$T/fake.log" || fail "guide command did not read the releases feed"
 grep -q 'https://github.com/example/boss-man/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "guide command did not download install-images.sh"
 grep -q 'cosign verify-blob' "$T/fake.log" || fail "install-images.sh did not verify release files with cosign"
 grep -Eq 'docker compose -p (bmguide[0-9]+) .*down -v --remove-orphans \(COMPOSE_PROJECT_NAME=\1\)' "$T/fake.log" \
@@ -228,11 +233,11 @@ env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.
   GITHUB_REPOSITORY="fork-owner/custom-boss" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
   "$S" run-guide-command "$FIXTURE_HTML" >"$T/fork.out" 2>&1 \
   || fail "run-guide-command failed on fork repo: $(cat "$T/fork.out")"
-grep -q 'https://api.github.com/repos/fork-owner/custom-boss/releases?per_page=1' "$T/fake.log" || fail "fork repo did not query fork releases API"
+grep -q 'https://github.com/fork-owner/custom-boss/releases.atom' "$T/fake.log" || fail "fork repo did not read the fork's releases feed"
 grep -q 'https://github.com/fork-owner/custom-boss/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "fork repo did not download from fork release"
 grep -q 'https://github.com/fork-owner/custom-boss/.github/workflows/release.yml@refs/heads/main' "$T/fake.log" || fail "fork repo did not pass BOSSMAN_INSTALL_REPO for cosign identity"
 
-# 5c. Failing run against v0.1.0-beta.4 (404 on install-images.sh): must FAIL loudly, never pass on `curl 404 | bash`.
+# 5c. Failing run against v0.1.0-beta.4 (404 on install-images.sh): must FAIL loudly with the plain message and non-zero exit.
 : > "$T/fake.log"
 if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.4" \
   GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
@@ -240,6 +245,18 @@ if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0
   fail "run-guide-command must fail when install-images.sh returns 404 (beta.4)"
 fi
 grep -q '404' "$T/fail404.out" || fail "404 output missing from failed run: $(cat "$T/fail404.out")"
+grep -q 'Nothing was installed: the Boss Man installer could not be downloaded.' "$T/fail404.out" || fail "404 run did not say nothing was installed: $(cat "$T/fail404.out")"
+grep -q 'exited 1\.' "$T/fail404.out" || fail "404 run must exit non-zero directly (not exit 0): $(cat "$T/fail404.out")"
+
+# 5c2. No release can be found (the feed is not answered): the command downloads nothing, says so and fails.
+: > "$T/fake.log"
+if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/nofeed.out" 2>&1; then
+  fail "run-guide-command must fail when no release can be found"
+fi
+grep -q 'Nothing was installed: the Boss Man installer could not be downloaded.' "$T/nofeed.out" || fail "a release that could not be found was not said: $(cat "$T/nofeed.out")"
+if grep -q 'releases/download' "$T/fake.log"; then fail "something was downloaded with no release found: $(cat "$T/fake.log")"; fi
 
 # 5d. Failing run when EXPECT_VERSION does not match BOSSMAN_VERSION in images.env (workflow_run API lag / stale release).
 : > "$T/fake.log"
@@ -290,7 +307,7 @@ if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
   # release.yml checks check-commit both in resolve (before tagging) and in release, and states the manual beta.4 legacy path.
   [ "$(grep -c 'scripts/release-install-script.sh check-commit' "$REL_WF")" -ge 2 ] \
     || fail "release.yml must call scripts/release-install-script.sh check-commit in both resolve and release jobs"
-  awk '/scripts\/release-install-script\.sh check-commit/{if(!g)g=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(g && c && g < c)}' "$REL_WF" \
+  awk '/scripts\/release-install-script\.sh check-commit/{if(!g)g=NR} /imagetools create .*-t /{if(!c)c=NR} END{exit !(g && c && g < c)}' "$REL_WF" \
     || fail "release.yml must refuse a commit missing scripts/install-images.sh before tagging images"
   grep -q '0.1.0-beta.4 and older' "$REL_WF" || fail "release.yml must state the manual beta.4 and older legacy path"
   if grep -q 'so this release carries no one-command install script' "$REL_WF"; then

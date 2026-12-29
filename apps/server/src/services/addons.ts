@@ -4,14 +4,14 @@
 // Penpot, and Tailscale's own container and login, stay `unknown` until the host reports them (BOS-419).
 // server_status shows these facts, and the card lint (R9) refuses owner steps that rely on an add-on
 // that isn't running.
-import { desc, isNotNull, or } from "drizzle-orm";
+import { desc, isNotNull, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { notifications } from "../db/schema.js";
 import type { notificationsService } from "./notifications.js";
 
 export const ADDONS = ["tailscale", "ntfy", "penpot"] as const;
 export type Addon = (typeof ADDONS)[number];
-export type AddonState = "not_set_up" | "stopped" | "needs_login" | "running" | "unknown";
+export type AddonState = "not_set_up" | "taken_down" | "stopped" | "needs_login" | "running" | "unknown";
 /** One add-on's state, when it was last seen in it (null when that isn't known) and what the state was read from. */
 export type AddonFact = {
   state: AddonState;
@@ -44,12 +44,12 @@ export function unknownAddons(why: string): AddonFacts {
 }
 
 /** How bad each state is; "unknown" knows nothing, so it never beats a known state. */
-const SEVERITY: Record<AddonState, number> = { running: 0, needs_login: 1, stopped: 2, not_set_up: 3, unknown: -1 };
+const SEVERITY: Record<AddonState, number> = { running: 0, needs_login: 1, stopped: 2, taken_down: 2, not_set_up: 3, unknown: -1 };
 
 /**
  * Merge what the host deployer reported (BOS-419, DR-023 ticket 2) into the server's own signals. When both know
  * and disagree, the worse state wins, so a card never relies on an add-on one side says isn't working. A host
- * state outside the four it may report is ignored.
+ * state outside the known ones is ignored.
  */
 export function mergeHostAddons(own: AddonFacts, reported: Record<string, string>, at: string): AddonFacts {
   const out = { ...own };
@@ -90,16 +90,17 @@ export function addonsService(db: Db, deps: { trustedProxies: string[]; notifySe
       if (!s.ntfy) ntfy = { state: "not_set_up", since: null, source: "The Notifications page has no ntfy server" };
       else {
         const [last] = await db
-          .select({ createdAt: notifications.createdAt, pushedAt: notifications.pushedAt, pushError: notifications.pushError })
+          .select({ createdAt: notifications.createdAt, pushedAt: notifications.pushedAt, pushAttemptedAt: notifications.pushAttemptedAt, pushError: notifications.pushError })
           .from(notifications)
-          .where(or(isNotNull(notifications.pushedAt), isNotNull(notifications.pushError)))
-          .orderBy(desc(notifications.createdAt))
+          .where(or(isNotNull(notifications.pushedAt), isNotNull(notifications.pushAttemptedAt), isNotNull(notifications.pushError)))
+          .orderBy(desc(sql`coalesce(${notifications.pushAttemptedAt}, ${notifications.pushedAt}, ${notifications.createdAt})`))
           .limit(1);
+        const attemptedAt = last?.pushAttemptedAt ?? last?.pushedAt ?? last?.createdAt;
         ntfy = !last
           ? { state: "unknown", since: null, source: "ntfy is set up but no phone push has been sent yet" }
-          : last.pushedAt
-            ? { state: "running", since: last.pushedAt.toISOString(), source: "ntfy accepted the last push, which doesn't show the phone got it" }
-            : { state: "stopped", since: last.createdAt.toISOString(), source: "the last phone push failed", detail: last.pushError ?? undefined };
+          : last.pushError
+            ? { state: "stopped", since: attemptedAt!.toISOString(), source: "the last phone push failed", detail: last.pushError }
+            : { state: "running", since: attemptedAt!.toISOString(), source: "ntfy accepted the last push, which doesn't show the phone got it" };
         const test = deps.phoneTest ? await deps.phoneTest().catch(() => null) : null;
         ntfy.phone = { testSentAt: test?.sentAt ?? null, confirmedAt: test?.confirmedAt ?? null, ...(test?.url ? { testedUrl: test.url } : {}) };
         ntfy.phoneType = s.phoneType ?? "unknown";

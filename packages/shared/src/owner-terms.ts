@@ -129,11 +129,18 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bchecking live\b/i,
   },
   {
-    // BOS-3211: the Merges tab's line and a held row's label while workflow-file changes wait for the next Release.
+    // BOS-3211: the Merges tab's line and a held row's label while workflow-file changes wait for a Release to release or be refused.
     id: "release-window",
     term: "Release window",
-    meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files wait in it, so the Release can use that docs check. They merge by themselves when it closes.",
+    meaning: "The time from the docs check reaching main until a Release run releases or is refused (36 hours at most). A scheduled run that skips its release leaves the window open. Changes to the workflow files and to the docs-check line in the changelog wait in it, so the Release can use that docs check. If a Release fails after adding the version tags, the window stays open until a later Release run finishes the release, up to 36 hours. Held changes merge by themselves when it closes.",
     pattern: /\brelease window\b/i,
+  },
+  {
+    // BOS-4157: the Release window line and why text name the CHANGELOG.md record line.
+    id: "docs-check-line",
+    term: "Docs-check line",
+    meaning: "The line in the changelog that records which docs check a Release can use. Changing it while a Release window is open waits until the window closes, like a workflow-file change.",
+    pattern: /\bdocs-check line\b/i,
   },
   {
     // BOS-3256: the Company settings page. A purpose is only a starting point the owner can change.
@@ -247,6 +254,34 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
     pattern: /\blanding turn\b/i,
   },
+  {
+    // BOS-3462: the lesson card's scope choice, shown as "Every project in this company" on Decisions.
+    id: "every-project",
+    term: "Every project in this company",
+    meaning: "A lesson you keep for the whole company, not one project: every project's agents read it from then on, including projects you start later.",
+    pattern: /\bevery project in this company\b/i,
+  },
+  {
+    // BOS-3729: the "Updates and held starts" table on Settings → Server and runner → Updates.
+    id: "held-starts",
+    term: "Held starts",
+    meaning: "How long, over a day, new agent runs and checks were kept from starting while a server or runner update was going on. Two waits that overlap are counted once.",
+    pattern: /\bheld starts\b/i,
+  },
+  {
+    // BOS-3729: the "Merges restarted" column of the same table.
+    id: "merges-restarted",
+    term: "Merges restarted",
+    meaning: "How many times a new server had to start a merge attempt again after it took charge, because that attempt was in the middle of landing.",
+    pattern: /\bmerges restarted\b/i,
+  },
+  {
+    // BOS-3726: the "A cheaper model for look-only wakes" section on Settings → Team and CEO.
+    id: "look-only-wake",
+    term: "Look-only wake",
+    meaning: "A run Boss Man starts by itself, such as a scheduled re-check or a nudge, that only reads what is going on and posts a reply or chat answer. A run that nudges, moves a ticket, raises a card, requests a check, writes the wiki or commits counts as real work, not look-only.",
+    pattern: /\blook-only wake/i,
+  },
 ];
 
 /**
@@ -307,7 +342,10 @@ export const OWNER_FAMILIES: readonly OwnerFamily[] = [
     word: "Merge check",
     meaning: "The code check. A quick check runs before reviewers are asked; the merge check is the full test run on approved work just before it merges; the after-merge check runs once the change is live.",
     refused: [/\bpre-merge check\b/i, /\blive check\b/i],
-    allowed: [],
+    allowed: [
+      // The internal wake reason key; the owner sees its label, "An after-merge check finished".
+      { file: "apps/web/src/pages/settings/WakeModels.tsx", text: "live check result", why: "A stored wake reason key, not owner-facing wording: the label beside it says after-merge check." },
+    ],
     saysInstead: "Say \"merge check\" for the full test run before a ticket merges, and \"after-merge check\" for the check once it is live.",
   },
   {

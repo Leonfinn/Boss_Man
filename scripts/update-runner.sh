@@ -87,7 +87,8 @@ rebuild_launcher() {
   echo "Rebuilding the launcher, the part that starts the company runners..."
   local lp="${profiles:-runners}"
   case ",$lp," in *,launcher,*) ;; *) lp="$lp,launcher" ;; esac
-  COMPOSE_PROFILES="$lp" docker compose build launcher
+  # BOS-4512: stamped with the checkout's commit (an image label), so Boss Man can tell a by-hand update's launcher step is done.
+  BOSSMAN_COMMIT="${commit:-}" COMPOSE_PROFILES="$lp" docker compose build launcher
   COMPOSE_PROFILES="$lp" docker compose up -d --no-deps launcher
 }
 
@@ -245,7 +246,7 @@ bash scripts/prune-build-cache.sh || true # BOS-2924: drop build cache older tha
 
 echo "Running the safety check on the new image (no network): Codex, OpenCode and each add-on. Claude Code is checked when it installs on first start, not here..."
 if ! docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
-  "$IMAGE:candidate" node_modules/.bin/tsx src/canary-main.ts; then
+  "$IMAGE:candidate" node --disable-sigusr1 --import tsx src/canary-main.ts; then
   if docker image inspect "$IMAGE:current" >/dev/null 2>&1; then
     echo "The safety check failed, so nothing changed: the runners keep running the image they have now." >&2
     echo "The failed build is kept under the name $IMAGE:candidate if you want to look at it." >&2

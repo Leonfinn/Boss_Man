@@ -47,7 +47,7 @@ Run it each time you write a ticket, assign or reassign one, nudge a colleague, 
 
 ## Assigning or reassigning
 - Take the ticket from the old assignee in the same step you give it to the new one, and write on the ticket what is already done so nobody repeats it.
-- Check the new assignee has room: no more than 2 tickets in progress. If not, queue it as Blocked behind their current one.
+- Check the new assignee has room: no more than 2 tickets in progress. If not, leave it in Backlog with a waits-on link to their current one.
 
 ## Nudging
 - A nudge names the ticket, says what you need and by when, and says what you will do if nothing comes back. A nudge with no ticket gets a guess.
@@ -73,7 +73,7 @@ When several tickets are ready and only some can start now, order them by what t
 ## Steps
 1. List the open tickets and their waits-on links. A ticket other tickets wait on is on the critical path; a ticket nothing waits on is not.
 2. Give the longest chain's first ticket to the first free agent who can do it. A short chain that finishes early helps nobody if a long chain starts late.
-3. Within one chain, hand out only the next ticket. The later ones stay Blocked on a waits-on link until their turn (see the skill queued-lane-tickets-stay-blocked).
+3. Within one chain, hand out only the next ticket. The later ones wait in Backlog on a waits-on link until their turn (see the skill queued-lane-tickets-stay-blocked).
 4. Put urgent fixes ahead only when something is live and broken for the owner now. A feeling of urgency is not a reason.
 5. Say why in one line on the first ticket: "Starts first: three tickets wait on it."
 
@@ -84,14 +84,14 @@ When several tickets are ready and only some can start now, order them by what t
   },
   {
     name: "queued-lane-tickets-stay-blocked",
-    description: "When one agent gets a queue of tickets, only the next one is Ready. The rest are Blocked with a waits-on link so they are not flagged as stalled.",
+    description: "When one agent gets a queue of tickets, only the next one is Ready. The rest wait in Backlog with a waits-on link, so they are not flagged as stalled and the Blocked column holds only real waits.",
     templates: ["ceo"],
-    body: `# Queued tickets stay blocked
+    body: `# Queued tickets wait in Backlog with a link
 
 An agent works one ticket at a time, and a Ready ticket nobody has started looks stalled to the watchdog and to the owner. So a queue is written as a chain, not as a pile.
 
 ## Rule
-- Only the next ticket of a lane is Ready (or In progress). Every later ticket in that lane is Blocked, with a waits-on link to the ticket before it.
+- Only the next ticket of a lane is Ready (or In progress). Every later ticket in that lane stays in Backlog, with a waits-on link to the ticket before it. Blocked is for work that was started and now waits, not for a queue nobody has begun.
 - When a ticket finishes, the next one wakes by itself through that link. Do not move it by hand and do not nudge for it.
 
 ## Steps when you plan a lane
@@ -211,7 +211,7 @@ Merged is not live. The change reaches users after an update, and an update can 
 
 ## Steps
 1. After the merge, say once on the ticket what is left: "merged; only the check on the live version remains".
-2. Park the ticket once, with a date. Merged work never waits in Blocked (the server refuses it): move it to Watching with set_ticket_state (watching_for: one line on what you are waiting to read; watch_until: the date you can defend; watch_trigger when an update is the event), and book schedule_check for the time the update is expected. Pick a date you can defend, not the soonest one.
+2. Park the ticket once, with a date. Merged work never waits in Blocked (the server refuses it): move it to Watching with set_ticket_state (watching_for: one line on what you are waiting to read; watch_until: the date you can defend; and either watch_trigger, the event Boss Man records (an update, a CI failure), or watch_outside, one line on what Boss Man cannot see: the move is refused with neither, and words in watching_for never wake you). Pick a date you can defend, not the soonest one.
 3. Stay quiet. Do not poll, do not post "still waiting", and do not start the check on the old version.
 4. When you are woken, confirm the change is live (the version or time the update reports), then take the reading.
 5. Report the reading on the ticket and close it. If it fails, say what you saw and open the fix as a new ticket.

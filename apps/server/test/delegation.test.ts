@@ -103,14 +103,15 @@ describe("CEO delegation", () => {
     await c.close();
   });
 
-  it("a QA task that waitsOn its build waits blocked and wakes its assignee when the build is done", async () => {
+  // BOS-3890: unstarted work that waits on a ticket stays in Backlog with its link (it used to be put in Blocked).
+  it("a QA task that waitsOn its build waits in Backlog and wakes its assignee when the build is done", async () => {
     const build = await ctx.ticket({ assigneeAgentId: ctx.co.ceo.id });
     const c = await agent(ctx.co.ceo.id);
     expect((await c.callTool({ name: "create_ticket", arguments: { size: 3, title: "x", waitsOn: randomUUID() } })).isError).toBe(true);
     const res = await c.callTool({ name: "create_ticket", arguments: { size: 3, title: "QA the limiter", assignee: "Dev", waitsOn: build.id } });
     expect(res.isError).toBeFalsy();
     const [qa] = await ctx.db.select().from(tickets).where(eq(tickets.title, "QA the limiter"));
-    expect(qa).toMatchObject({ systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    expect(qa).toMatchObject({ systemState: "backlog", assigneeAgentId: ctx.dev.id });
     expect(await assignedWakes(ctx.dev.id)).toHaveLength(0);
     await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, build.id));
     await ctx.scheduler.onTicketDone(build.id);

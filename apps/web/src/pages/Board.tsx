@@ -2,12 +2,14 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, startHoldButton, startHoldShort, startHoldTone, startPromise, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
+import { linked, plainText } from "../components/MessageText";
+import type { LinkContext } from "../links";
 import { art } from "../brand";
-import { watchingWords } from "../ticket-wait-line";
+import { checkDeferredReason, checkDeferredStarts, watchingWords } from "../ticket-wait-line";
 import { dayWords } from "../dates";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
@@ -22,6 +24,7 @@ import { away } from "../server-watch";
 import { GoalSelect, STATUS_TONE, type GoalLink, type Tree } from "./Features";
 import { StarButton } from "./Agents";
 import { ProjectBudget } from "./ProjectBudget";
+import { FirstScreenSetup, needsFirstScreen } from "./Setup";
 import { WatchdogHealth } from "../components/WatchdogHealth";
 import { QueuedBehindLine } from "../components/QueuedBehindLine";
 import { ArchiveProject, ProjectBrief, ProjectRow } from "./settings/Projects";
@@ -39,13 +42,19 @@ import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
+import { StartHoldAction } from "../components/StartHoldAction";
+import { useStartBlock } from "../components/StartBlock";
 
 const DONE_SHOWN = 8;
 const PARKED_SHOWN = 4;
 /** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in the Merged lane. */
 const watchPastEnd = (t: { watchEndsAt?: string | null }) => !!t.watchEndsAt && Date.parse(t.watchEndsAt) < Date.now();
 /** Past the 14-day default with no date from the agent: the amber "No date" tag; whole days since the watch began. */
-const watchNoDateDays = (t: { watchEndsAt?: string | null; watchUntil?: string | null }) => (t.watchEndsAt && !t.watchUntil && watchPastEnd(t) ? 14 + Math.floor((Date.now() - Date.parse(t.watchEndsAt)) / 86_400_000) : null);
+const watchNoDateDays = (t: { watchEndsAt?: string | null; watchEndDefault?: boolean; watchStartedAt?: string | null }, now = Date.now()) => {
+  if (!t.watchEndDefault || !t.watchEndsAt || Date.parse(t.watchEndsAt) >= now) return null;
+  const start = t.watchStartedAt ? Date.parse(t.watchStartedAt) : Date.parse(t.watchEndsAt) - 14 * 86_400_000;
+  return Math.floor((now - start) / 86_400_000);
+};
 /** "3 days", or hours when it has been less than a day. */
 const stuckFor = (ms: number) => {
   const days = Math.floor(ms / 86_400_000);
@@ -199,8 +208,9 @@ type Adding = { mode: "feature" | "task"; featureId: string };
 type FormDraft = { mode: "feature" | "task"; title: string; body: string; risk: Risk | "none"; assignee: string; feature: string; plan: boolean; goal: GoalLink; criteria: string; after: number[]; attached: string[] };
 
 /** Add form: a new feature (the top-level card) or a new task, optionally part of a feature. */
-function AddForm({ companyId, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
+function AddForm({ companyId, companyName, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; companyName: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
   const hasCode = useHasCode();
+  const startBlock = useStartBlock(companyId);
   const blank = { title: "", body: "", risk: "none" as Risk | "none", assignee: "", feature: initial.featureId, plan: hasCeo, goal: { objectiveId: null, milestoneId: null } as GoalLink, criteria: "", after: new Set<number>() };
   const draftKey = (mode: "feature" | "task") => `new-${mode}/${companyId}/${projectId}`;
   // Restoring is worked out once, before the first save, or the save would write the blank form over it.
@@ -330,6 +340,8 @@ function AddForm({ companyId, projectId, initial, agents, features, goals, tiers
     }
   };
   const agentChosen = !isFeature && !!form.assignee && form.assignee !== "owner";
+  const chosenAgent = agents.find((a) => a.id === form.assignee);
+  const startText = agentChosen && chosenAgent ? startPromise({ block: startBlock, assigneeId: chosenAgent.id, assigneeName: chosenAgent.name, companyName: companyName || startBlock?.companyName || "the company", companyId, mode: "board" }) : null;
   return (
     <form
       className="card"
@@ -478,9 +490,9 @@ function AddForm({ companyId, projectId, initial, agents, features, goals, tiers
           </div>
         </div>
       )}
-      {agentChosen && (
+      {agentChosen && startText && (
         <p role="note" style={{ fontSize: 14, margin: 0 }}>
-          <strong>Starts straight away:</strong> {agents.find((a) => a.id === form.assignee)?.name ?? "The agent"} begins as soon as you add the task.
+          {startText.text} {startText.link && <a href={startText.link.href}>{startText.link.label}</a>}
         </p>
       )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -606,6 +618,17 @@ export function buildTitle(b: BuildResult): string {
   return b.state === "failed" && b.failing.length ? `Failing: ${b.failing.join(", ")}` : buildWords(b);
 }
 
+/** BOS-4470: the server's line for a held ticket, with the clashing file's folders left out: "clashes with BOS-12 in app.ts". */
+export function heldWords(line: string): string {
+  return line.replace(/^(clashes with .+ in )(?:.*\/)([^/]+)$/, "$1$2");
+}
+
+/** The tag's tooltip: what the hold is, with the file's full path. A hold from before the trial merge has no clash to name. */
+export function heldTitle(line: string): string {
+  const why = line.startsWith("clashes with ") ? `Boss Man tried the merge, and this branch ${line}` : `this ticket ${line}`;
+  return `Finished, and held before review: ${why}. Its reviews open after that merges.`;
+}
+
 /** The Board's "Download CSV": one row per ticket shown, in the order the lanes show them. */
 export function boardToCsv(rows: Array<{ t: BoardTicket; column: string; assignee: string; ref: string; waiting?: number }>): string {
   return buildCsv(
@@ -686,14 +709,14 @@ function FeatureChip({ title, href, open, onCut }: { title: string; href: string
   return href ? <a className="fchip" href={href}>{inner}</a> : <span className="fchip">{inner}</span>;
 }
 
-export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tickets, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select, onStartHoldDone }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; /** The board's tickets, so a reference in the card's first line can open that ticket (BOS-4167). */ tickets?: LinkContext["tickets"]; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void; /** BOS-5074: reload the board at once after Resume succeeds. */ onStartHoldDone?: () => void }) {
   const [open, setOpen] = useState(false);
   const [featureCut, setFeatureCut] = useState(false);
   const bodyId = useId();
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
   const waitsRef = useRef<HTMLSpanElement>(null);
-  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
+  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : t.noRepo ? `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your approval to finish it.` : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
   const blockers = t.blockedBy.filter((b) => b.ticketId);
   const refOf = (b: (typeof blockers)[number]) => {
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
@@ -713,6 +736,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const waitsCut = useCut(waitsRef, waitsFull, open);
   const ticketRefText = t.number ? ticketRef(prefix, t.number) : t.title;
   const hover = (cut: boolean, text: string) => (cut && !open ? text : undefined);
+  const shareHold = readShareHold(t.quotaHeldReason); // DR-099
   const first = who ? name.split(" ")[0]! : name;
   return (
     <article className={`ticket${quiet ? " quietcard" : ""}${mine ? " mine" : ""}${t.working?.length ? " live" : ""}${open ? " open" : ""}`} id={bodyId} data-ticket-id={t.id} data-shortcut-card tabIndex={-1}>
@@ -744,10 +768,16 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
-        {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "checking" && (t.checkDeferred ? (
+          <span className="tag" title={`${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)}`}>
+            {t.checkDeferred.why === "fix" ? `Held · waits on ${t.checkDeferred.fixes.length ? t.checkDeferred.fixes.join(", ") : "a fix"}` : "Held · GitHub CI"}
+          </span>
+        ) : (
+          <span className="tag" title={reviewStageWords("checking")}>Being checked</span>
+        ))}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
-          <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
-            Held · {t.heldBeforeReview}
+          <span className="tag amber wraps" title={heldTitle(t.heldBeforeReview)}>
+            Held · {heldWords(t.heldBeforeReview)}
           </span>
         )}
         {t.systemState === "review" && t.build && (
@@ -777,9 +807,17 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       <h3>
         <a ref={titleRef} className={open ? undefined : "clamp2"} href={`#/tickets/${t.id}`} data-shortcut-open title={hover(titleCut, t.title)}>{t.title}</a>
       </h3>
-      {mine && <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>}
+      {/* BOS-4167: in Your review the owner's question keeps the links a decision card has (a wiki page opens in one
+          click, a ticket reference opens its ticket); the line stays plain text, never wrapped in the card's own link,
+          because a link inside a link is invalid and the button below still opens the card. */}
+      {mine && t.ownerQuestion ? (
+        <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, plainText(noteText))}>
+          {linked(noteText, companyId, { prefix, tickets })}
+        </span>
+      ) : mine ? (
+        <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>
+      ) : null}
       {mine && sameAs && sameAs.length > 0 && <SameQuestionLine text={sameQuestionText(sameAs, (n) => ticketRef(prefix, n) ?? `#${n}`)} />}
-      {t.recheckingBy && !mine && <span className="note" data-testid="board-rechecking">Card being re-checked by {t.recheckingBy}</span>}
       {mine && (
         <a className="btn primary small" href={t.ownerQuestion ? (t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions") : `#/tickets/${t.id}`} style={{ justifyContent: "center" }}>
           {t.ownerQuestion ? "Answer in Decisions" : "Review and approve"}
@@ -818,6 +856,30 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span>Starts by itself when {first} finishes what they are running. Counts toward no limit until then.</span>
         </span>
       )}
+      {/* BOS-5074: why a task given to an agent has not started yet, in the shared words, with its fix button.
+          Leave the line out when the card already says the same thing (Sooty's layout note). */}
+      {t.startHold &&
+        !t.working?.length &&
+        !(
+          (t.startHold.code === "blocked" && t.startHold.variant !== "question" && blockers.length > 0) ||
+          (["quota", "used_up", "share"].includes(t.startHold.code) && t.startHold.variant !== "firm" && !!t.quotaHeldUntil && !t.working?.length) ||
+          (t.startHold.code === "working_hours" && !!t.workingHoursNote && !t.working?.length) ||
+          (t.startHold.code === "next_up" && !!t.nextUp && t.systemState === "ready")
+        ) && (
+          <span className={`state-line start-hold${startHoldTone(t.startHold) === "act" ? " act" : ""}`} data-testid="board-start-hold">
+            <span className="start-hold-main">
+              <span className="ico" aria-hidden="true">{t.startHold.code === "starting" ? "…" : "○"}</span>
+              <span>{startHoldShort(t.startHold)}</span>
+            </span>
+            <StartHoldAction
+              hold={t.startHold}
+              companyId={companyId ?? ""}
+              className="btn small"
+              ariaLabel={startHoldButton(t.startHold) ? `${startHoldButton(t.startHold)}, ${ticketRefText}` : undefined}
+              onDone={onStartHoldDone}
+            />
+          </span>
+        )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
       {/* BOS-3880: back to BOS-1157's compact card: the feature name is cut to one line (two when it can't fit one),
           in full once the card is expanded, and on hover. The chip still opens its feature (BOS-3600). */}
@@ -856,8 +918,8 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         ))}
       {t.quotaHeldUntil && !t.working?.length && (
-        <span className="note" role="status">
-          Held by the quota hold{t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.{" "}
+        <span className="note" role="status" data-testid="board-quota-hold">
+          {shareHold ? shareHoldLine(shareHold) : `Held by the quota hold${t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.`}{" "}
           <button type="button" className="linkish" disabled={runState?.busy} onClick={() => onRunNow(t.id)}>
             Run now
           </button>
@@ -870,7 +932,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {t.reviewStage === "checking" && (
         <span className="state-line" data-testid="board-being-checked-note">
           <span className="ico" aria-hidden="true">⧗</span>
-          <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          {t.checkDeferred ? (
+            <span>Quick check passed, held for GitHub CI: {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}</span>
+          ) : (
+            <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          )}
         </span>
       )}
       {mergeLine && <span className="note" data-testid="board-merge-line">{statusLineText(mergeLine)}</span>}
@@ -895,7 +961,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
                 Merged and live. Waiting for your answer on a card. <a href={`#/decisions/${t.ownerQuestionId}`}>Open the card</a>
               </>
             ) : (
-              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past 14 days with no date. The watchdog and then the CEO are told, not you." : ""}`
+              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past the watch end with no date from the agent. The watchdog and then the CEO are told, not you." : ""}`
             )}
           </span>
         </span>
@@ -1315,6 +1381,17 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const openForm = (a: Adding) => setAdding({ ...a, n: (adding?.n ?? 0) + 1 });
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
+  const [setupLeft, setSetupLeft] = useState<string | null>(null);
+  const [firstScreenId, setFirstScreenId] = useState<string | null>(null);
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
+  // name first (and rather than burying the purpose in Settings).
+  // BOS-4646: hooks stay above the empty-company early return; companies load as [] then [company], so a hook after
+  // the return would throw "Rendered more hooks than during the previous render".
+  const neededFirstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  useEffect(() => {
+    if (neededFirstScreen) setFirstScreenId(neededFirstScreen.id);
+  }, [neededFirstScreen?.id]);
 
   if (companies.length === 0) {
     return (
@@ -1330,6 +1407,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         />
       </State>
     );
+  }
+  // BOS-4646: hiring the starter team makes the company "already hired", so needsFirstScreen would drop the screen at
+  // once (and show "No projects yet") before the owner saw who was hired. Hold it until the owner moves on.
+  const heldFirstScreen = !current && !setupLeft && companies.length === 1 && firstScreenId === companies[0]!.id ? companies[0]! : null;
+  const firstScreen = neededFirstScreen ?? heldFirstScreen;
+  if (projects.data && firstScreen) {
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => { setSetupLeft(firstScreen.id); setFirstScreenId(null); }} />;
   }
   if (projects.data && !current) {
     return (
@@ -1410,6 +1494,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         <AddForm
           key={adding.n}
           companyId={current.companyId}
+          companyName={company?.name ?? ""}
           projectId={current.id}
           initial={adding}
           agents={company?.agents ?? []}
@@ -1649,9 +1734,14 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 name={named(t)}
                 prefix={company?.ticketPrefix}
                 companyId={company?.id}
+                tickets={(board.data?.columns ?? []).flatMap((c) => c.tickets).map((x) => ({ id: x.id, number: x.number ?? null, prefix: company?.ticketPrefix }))}
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}
+                onStartHoldDone={() => {
+                  board.reload();
+                  onCompaniesChanged?.();
+                }}
                 runState={runState[t.id]}
                 mergeLine={t.reviewStage === "merging" || t.reviewStage === "held" ? mergeLineOf(t.id) : undefined}
               />
@@ -1691,7 +1781,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.{shown.some((t) => t.checkDeferred) ? " A task held for GitHub CI has passed its quick check and starts by itself once the hold clears." : ""}</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />

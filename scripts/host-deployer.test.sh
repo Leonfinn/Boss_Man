@@ -78,6 +78,7 @@ exit "${STUB_RC:-0}"
 STUB
 cp "$(dirname "$0")/prune-images.sh" "$T/w/scripts/" # the real one: BOS-2925 checks the swap calls it once it has finished
 cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
+cp "$(dirname "$0")/prune-backups.sh" "$T/w/scripts/" # the real one: BOS-4053 shared backup prune
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
@@ -292,7 +293,7 @@ if(!h.paths.src||!h.paths.deployer||!h.paths.install)bad("paths");
 if(!Array.isArray(h.compose.files)||typeof h.compose.bluegreen!=="boolean")bad("compose");
 if(!Array.isArray(h.network.addresses)||typeof h.network.ports!=="object")bad("network");
 if(!(h.memory.totalKb>0)||h.memory.availableKb>h.memory.totalKb)bad("memory");
-for(const a of ["tailscale","ntfy","penpot"])if(!["not_set_up","stopped","needs_login","running"].includes(h.addons[a]))bad("addon "+a);
+for(const a of ["tailscale","ntfy","penpot"])if(!["not_set_up","taken_down","stopped","needs_login","running"].includes(h.addons[a]))bad("addon "+a);
 if(Object.keys(h.addons).length!==3)bad("addons list");
 if(!h.checks.state_file_sizes)bad("checks");
 ' "$D/outbox/host.json" || fail "host.json extra facts are malformed: $(cat "$D/outbox/host.json")"
@@ -896,6 +897,16 @@ if [[ $(id -u) == 0 ]]; then
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a shared .env (BOS-3347)"; }
   has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": false, "lines": []}'
   rm -f "$RO/src/.env"
+  # BOS-4485: on a root-owned checkout, root reads whether Penpot's settings exist in the private .env and hands over
+  # only that yes/no fact. An empty value is not a setting; a secret value is never part of what is handed over.
+  pp_fns="$(sed -n '/^report_penpot_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  pp_run() { (REPO="$RO/src" bash -c "$pp_fns"$'\n''report_penpot_facts; printf "%s" "$BOSSMAN_REPORT_PENPOT_CONFIGURED"'); }
+  printf 'SECRET_TOKEN=abc123\nPENPOT_BIND=\n' >"$RO/src/.env"; chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  [[ -z $(pp_run) ]] || fail "root treated an empty Penpot setting as configured (BOS-4485)"
+  printf 'SECRET_TOKEN=abc123\nPENPOT_SECRET_KEY=never-printed-secret\n' >"$RO/src/.env"; chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  pp_out="$(pp_run)"
+  [[ $pp_out == yes ]] || fail "root did not hand over that Penpot's settings exist in the private .env (BOS-4485): got '$pp_out'"
+  rm -f "$RO/src/.env"
   # A host with no usable `nobody` account (the lookup finds none) still refuses, with a stale line saying why.
   mkdir -p "$T/nonb"
   # shellcheck disable=SC2016 # this is the fake getent's own script body: its "$1"/"$2"/"$@" expand when it runs
@@ -913,7 +924,7 @@ if [[ $(id -u) == 0 ]]; then
   usermod -aG docker "$TEST_OWNER"
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
-  if id -nG "$TEST_OWNER" | tr ' ' '\n' | grep -qx docker; then
+  if id -nG "$TEST_OWNER" | tr ' ' '\n' | grep -x docker >/dev/null; then
     [[ -e $RO/deployer/outbox/host.json ]] || fail "a docker-group checkout owner published no report (BOS-2890, the run clears groups, so it is safe)"
     hasnt "$T/out" "docker group"
     gpasswd -d "$TEST_OWNER" docker
@@ -1097,22 +1108,27 @@ has "$D/outbox/status.json" '"soak_seconds": "0"' # not blue/green: no standby w
 [[ $(wc -l <"$D/outbox/history.jsonl") == 1 ]] || fail "history"
 [[ ! -s $T/hook.out ]] || fail "webhook posted on success while off"
 
-# 3. The same request id again is refused.
+# 3. The same request id again is refused. BOS-5101: a replay refusal goes to replayed.json, leaves status.json and refused.json
+# alone, and posts nothing to the webhook (it is not a failed update).
 req server "$c1" 11111111-1111-1111-1111-111111111111
 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/replayed.json" "already handled"
+has "$D/outbox/replayed.json" '"replayed": "true"'
+[[ $(status result) == deployed ]] || fail "a replay refusal replaced the last real result: $(cat "$D/outbox/status.json")"
+[[ ! -e $D/outbox/refused.json ]] || fail "a replay refusal wrote refused.json: $(cat "$D/outbox/refused.json")"
+[[ ! -s $T/hook.out ]] || fail "a replay refusal was posted to the webhook"
 
 # 3b. A history line written with a space after the colon is still recognised.
 printf '{"id": "22222222-2222-2222-2222-222222222222", "result": "deployed"}\n' >>"$D/outbox/history.jsonl"
 req server "$c1" 22222222-2222-2222-2222-222222222222
 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/replayed.json" "already handled"
 
 # 3c. A compact history line (no space) is still recognised.
 printf '{"id":"33333333-3333-3333-3333-333333333333","result":"deployed"}\n' >>"$D/outbox/history.jsonl"
 req server "$c1" 33333333-3333-3333-3333-333333333333
 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/replayed.json" "already handled"
 
 # 3d. BOS-4101: history.jsonl has a size limit. Past BOSSMAN_HISTORY_MAX_BYTES (here 4000 bytes, 5 MB by default) the next entry
 # cuts it to its newest half from a whole line: the oldest entries go, the newest stay, and the cut is logged. On the old code the
@@ -1121,7 +1137,7 @@ for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "resul
 [[ $(stat -c %s "$D/outbox/history.jsonl") -gt 10000 ]] || fail "3d: the fixture history is not over the limit"
 req server "$c1" 33333333-3333-3333-3333-333333333333
 BOSSMAN_HISTORY_MAX_BYTES=4000 host
-has "$D/outbox/status.json" "already handled"
+has "$D/outbox/replayed.json" "already handled"
 [[ $(stat -c %s "$D/outbox/history.jsonl") -le 4000 ]] || fail "3d: history.jsonl was not cut: $(stat -c %s "$D/outbox/history.jsonl") bytes"
 has "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000200"'
 hasnt "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000001"'
@@ -1141,7 +1157,7 @@ host
 # BOS-1469: the refusal is its own record and never replaces the last real result in status.json.
 [[ $(jget "$D/outbox/refused.json" result) == rejected ]] || fail "rate limit result"
 has "$D/outbox/refused.json" "only one server deploy every 10 minutes"
-has "$D/outbox/status.json" "already handled" # the step before's result is still there
+[[ $(status result) == deployed ]] || fail "the last real result was overwritten: $(cat "$D/outbox/status.json")"
 ! grep -q "only one server deploy" "$D/outbox/status.json" || fail "refusal text leaked into status.json"
 [[ $(calls) == 1 ]] || fail "deploy ran despite the rate limit"
 has "$T/hook.out" '"result": "rejected"'
@@ -1205,16 +1221,16 @@ infra_re="$(grep -o "^INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^INFRA='/
 compose_re="$(grep -o "^COMPOSE_FILES='[^']*'" "$here/host-deployer.sh" | sed "s/^COMPOSE_FILES='//; s/'\$//")"
 not_re="$(grep -o "^NOT_INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^NOT_INFRA='//; s/'\$//")"
 # Hand-only whatever the host's settings say: deploy scripts, .env*, and the files under deploy/ that are not Compose files.
-for p in scripts/deploy.sh scripts/rebuild-live.sh scripts/update-runner.sh scripts/host-deployer.sh scripts/install-deployer.sh scripts/daily-backup.sh .env.example .dockerignore apps/runner/Dockerfile.dockerignore apps/server/Dockerfile.dockerignore deploy/caddy/Caddyfile deploy/tailscale/serve.json deploy/x.toml deploy/cfg/app.xml deploy/index.html deploy/l; do # daily-backup.sh runs as root in the backup container (BOS-2176)
-  if ! echo "$p" | grep -Eq "$infra_re" || echo "$p" | grep -Eq "$compose_re" || echo "$p" | grep -Eq "$not_re"; then fail "$p should count as infra"; fi
+for p in scripts/deploy.sh scripts/rebuild-live.sh scripts/update-runner.sh scripts/host-deployer.sh scripts/install-deployer.sh scripts/daily-backup.sh scripts/prune-backups.sh .env.example .dockerignore apps/runner/Dockerfile.dockerignore apps/server/Dockerfile.dockerignore deploy/caddy/Caddyfile deploy/tailscale/serve.json deploy/x.toml deploy/cfg/app.xml deploy/index.html deploy/l; do # daily-backup.sh and prune-backups.sh run as root (BOS-2176, BOS-4053)
+  if ! grep -Eq "$infra_re" <<<"$p" || grep -Eq "$compose_re" <<<"$p" || grep -Eq "$not_re" <<<"$p"; then fail "$p should count as infra"; fi
 done
 # Compose files are candidates: hand only when the rendered settings say so (BOS-2885). needs_hand takes them out of INFRA's deploy/ clause.
 for p in docker-compose.yml docker-compose.images.yml deploy/x.yml deploy/truenas-bluegreen.yml deploy/check-worker/compose.yaml; do
-  if ! echo "$p" | grep -Eq "$compose_re"; then fail "$p should be a compose candidate"; fi
+  if ! grep -Eq "$compose_re" <<<"$p"; then fail "$p should be a compose candidate"; fi
 done
 # CI files, build inputs (Dockerfiles, .npmrc) and the Penpot and ntfy add-ons don't touch Boss Man's containers.
 for p in .github/workflows/ci.yml deploy/penpot.yml scripts/make-app-icons.mjs scripts/check-all.sh scripts/lint-migrations.mjs scripts/restore-test.sh deploy/ntfy.yml deploy/ntfy-bluegreen.yml apps/server/Dockerfile apps/updater/Dockerfile .npmrc; do
-  if { echo "$p" | grep -Eq "$infra_re" && ! echo "$p" | grep -Eq "$compose_re" || echo "$p" | grep -Eq "$compose_re"; } && ! echo "$p" | grep -Eq "$not_re"; then fail "$p should not count as infra"; fi
+  if { grep -Eq "$infra_re" <<<"$p" && ! grep -Eq "$compose_re" <<<"$p" || grep -Eq "$compose_re" <<<"$p"; } && ! grep -Eq "$not_re" <<<"$p"; then fail "$p should not count as infra"; fi
 done
 
 # The host's .env must stay out of every image (BOS-2908): .dockerignore excludes it, at the top and in any folder.
@@ -1560,7 +1576,7 @@ live_is() { grep -q "Live colour: $1" "$D/proxy/active.caddy" || fail "proxy inc
 order() { # log-file pattern...: each pattern must appear after the previous one
   local f=$1 n=0 m; shift
   for pat in "$@"; do
-    m=$(tail -n +"$((n + 1))" "$f" | grep -n -m1 -- "$pat" | cut -d: -f1) || true
+    m=$(tail -n +"$((n + 1))" "$f" | grep -n -- "$pat" | awk -F: 'NR==1 { print $1 }') || true
     [[ -n $m ]] || fail "order: '$pat' not found after line $n in $f"
     n=$((n + m))
   done
@@ -1600,7 +1616,7 @@ conf 0; : >"$D/inbox/check"; bg
 
 # 14b. BOS-562: a checkout with files the server (user node) can't read is refused before the backup and build; nothing changes.
 reset_world blue "$cur"
-(cd "$T/src" && chmod 600 "$(git ls-files | head -1)")
+(cd "$T/src" && chmod 600 "$(git ls-files | awk 'NR==1')")
 bgreq "$b1"; bg --dry-run; has "$T/out" "the real run would stop"; rm -f "$D/inbox/request.json"
 bgreq "$b1"; bg
 has "$D/outbox/status.json" '"result": "failed"'
@@ -1609,7 +1625,7 @@ has "$D/outbox/status.json" "can't be read by the server"
 ! grep -q "umask" "$D/outbox/status.json" || fail "the unreadable-files message still mentions umask"
 [[ "$(git -C "$T/src" rev-parse HEAD)" == "$cur" ]] || fail "moved the checkout despite unreadable files"
 grep -q 'pg_dump' "$STUB_LOG" && fail "backed up despite unreadable files"
-(cd "$T/src" && chmod 644 "$(git ls-files | head -1)")
+(cd "$T/src" && chmod 644 "$(git ls-files | awk 'NR==1')")
 reset_world blue "$cur"
 unset COMPOSE_FILE
 bgreq "$b1"; bg --dry-run; has "$T/out" "would run: scripts/deploy.sh --yes --no-runner --commit ${b1:0:8}"; rm -f "$D/inbox/request.json"
@@ -2464,9 +2480,9 @@ has "$STUB_LOG" "deploy-staging.sh $s1 production_dirs=$(cd "$T/src" && pwd)"
 has "$STUB_LOG" "smoke-staging.sh $s1 before="
 has "$STUB_LOG" "deploy-staging.sh --stop production_dirs=$(cd "$T/src" && pwd)"
 # Order: deploy -> smoke -> stop (BOS-4484: default STAGING_IDLE_SECONDS=0 stops staging right after smoke checks).
-l_dep="$(grep -n "^deploy-staging.sh $s1 " "$STUB_LOG" | head -n 1 | cut -d: -f1)"
-l_smk="$(grep -n "^smoke-staging.sh $s1 " "$STUB_LOG" | head -n 1 | cut -d: -f1)"
-l_stp="$(grep -n "^deploy-staging.sh --stop " "$STUB_LOG" | head -n 1 | cut -d: -f1)"
+l_dep="$(grep -n -m 1 "^deploy-staging.sh $s1 " "$STUB_LOG" | cut -d: -f1)"
+l_smk="$(grep -n -m 1 "^smoke-staging.sh $s1 " "$STUB_LOG" | cut -d: -f1)"
+l_stp="$(grep -n -m 1 "^deploy-staging.sh --stop " "$STUB_LOG" | cut -d: -f1)"
 ((l_dep < l_smk && l_smk < l_stp)) || fail "staging order wrong (deploy=$l_dep smoke=$l_smk stop=$l_stp): $(cat "$STUB_LOG")"
 has "$D/outbox/staging-status.json" "stopped to free host memory"
 has "$D/outbox/staging-history.jsonl" "$sid"

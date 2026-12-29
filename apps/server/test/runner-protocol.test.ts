@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import WebSocket from "ws";
 import { Journal, RunnerConnection } from "@boss-man/runner";
 import type { RunnerCommand } from "@boss-man/shared";
@@ -13,6 +13,8 @@ import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { PROTOCOL_VERSION } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, costEvents, runnerEvents, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { opencodeStoreTransitions } from "../src/services/opencode-version.js";
+import { RunnerGone } from "../src/services/runners.js";
 
 const HEARTBEAT = 100;
 
@@ -74,13 +76,79 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  it("records that this runner counts OpenCode runs from OpenCode's own store from its hello (BOS-4508)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const history = await waitFor(() => opencodeStoreTransitions(ctx.db, ctx.reg.runnerId), (h) => h.length > 0);
+    expect(history[history.length - 1]!.store).toBe(true);
+    conn.stop();
+  });
+
+  it("stores the per-run storeCounted mark a newer runner sends on run.ended (BOS-4618)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const complete = randomUUID();
+    const fallback = randomUUID();
+    await ctx.db.insert(runs).values([
+      { id: complete, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() },
+      { id: fallback, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() },
+    ]);
+    conn.emit({ type: "run.ended", runId: complete, stopReason: "end_turn", error: null, storeCounted: true });
+    conn.emit({ type: "run.ended", runId: fallback, stopReason: "end_turn", error: null, storeCounted: false });
+    const rows = await waitFor(() => ctx.db.select().from(runs).where(inArray(runs.id, [complete, fallback])), (r) => r.length === 2 && r.every((x) => x.endedAt != null));
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.opencodeStoreCounted]))).toEqual({ [complete]: true, [fallback]: false });
+    conn.stop();
+  });
+
+  it("keeps an older runner's run mark null so the server falls back to its store-use history (BOS-4618)", async () => {
+    // An older runner announces the old store-use feature but not the per-run one, and sends no storeCounted field.
+    const ws = new WebSocket(ctx.url, { headers: { authorization: `Bearer ${ctx.reg.token}` } });
+    await new Promise((r) => ws.once("open", r));
+    ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "old", imageVersion: null, features: ["opencode-store-usage"] }));
+    const history = await waitFor(() => opencodeStoreTransitions(ctx.db, ctx.reg.runnerId), (h) => h.length > 0);
+    expect(history[history.length - 1]!.store).toBe(true);
+    const runId = randomUUID();
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() });
+    ws.send(JSON.stringify({ type: "event", entry: { seq: 1, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null } } }));
+    const [run] = await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    expect(run!.opencodeStoreCounted).toBeNull();
+    ws.close();
+  });
+
+  it("marks a started OpenCode run the server ends as not store-counted, leaving a never-started run and other agents unmarked (BOS-4618)", async () => {
+    const [ocAgent] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Ollie", role: "worker", agentKind: "opencode" }).returning();
+    const [clAgent] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Claude", role: "worker", agentKind: "claude" }).returning();
+    const started = randomUUID();
+    const never = randomUUID();
+    const other = randomUUID();
+    await ctx.db.insert(runs).values([
+      { id: started, companyId: ctx.companyId, agentId: ocAgent!.id, acpSessionId: "ses-started", fundingSourceId: ctx.fundingId, startedAt: new Date() },
+      { id: never, companyId: ctx.companyId, agentId: ocAgent!.id, fundingSourceId: ctx.fundingId, startedAt: new Date() },
+      { id: other, companyId: ctx.companyId, agentId: clAgent!.id, acpSessionId: "ses-other", fundingSourceId: ctx.fundingId, startedAt: new Date() },
+    ]);
+    await ctx.built.runners.endRun(started, "lost: runner offline", new Date(), { interrupted: true });
+    await ctx.built.runners.endRun(never, "lost: never started", new Date());
+    await ctx.built.runners.endRun(other, "lost: runner offline", new Date(), { interrupted: true });
+    const rows = await waitFor(
+      () => ctx.db.select().from(runs).where(inArray(runs.id, [started, never, other])),
+      (r) => r.length === 3 && r.every((x) => x.endedAt != null),
+    );
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.opencodeStoreCounted]))).toEqual({ [started]: false, [never]: null, [other]: null });
+  });
+
   it("updates the harness versions when a later message re-sends them, without a restart (BOS-3995)", async () => {
     const { conn } = runner();
     conn.start();
     await waitFor(async () => conn.isLive, Boolean);
     // agy is installed by the first sign-in, after hello, so the runner sends the whole list again.
-    conn.sendDirect({ type: "harness.versions", harnessVersions: { "claude-code": "2.1.316", agy: "1.5.23" } });
-    const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    // Sent on every look (BOS-4770): a slow machine can drop the link here, and a message sent once is then lost for good.
+    // The hello of a new link carries no versions, so only this message can store them.
+    const status = await waitFor(() => {
+      conn.sendDirect({ type: "harness.versions", harnessVersions: { "claude-code": "2.1.316", agy: "1.5.23" } });
+      return ctx.built.serverStatus.status(ctx.companyId);
+    }, (s) => !!s.runner?.harnessVersions?.agy);
     expect(status.runner?.harnessVersions).toEqual({ "claude-code": "2.1.316", agy: "1.5.23" });
     conn.stop();
   });
@@ -348,9 +416,20 @@ describe("runner protocol (R31)", () => {
     conn.start();
     await waitFor(async () => ctx.built.runners.isConnected(ctx.reg.runnerId), Boolean);
     const projectId = randomUUID();
-    const ok = await ctx.built.runners.request(ctx.reg.runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId: "00000000-0000-4000-8000-000000000001" }));
-    expect(ok).toEqual({ files: [] });
-    await expect(ctx.built.runners.request(ctx.reg.runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId: randomUUID() }))).rejects.toThrow("no such workspace");
+    // Asked again only when the link itself was cut (BOS-4770): a slow machine can drop it here, which fails the request
+    // before the runner answers. Any answer from the runner, an error included, comes straight back.
+    const ask = async (ticketId: string, end = Date.now() + 10_000): Promise<unknown> => {
+      for (;;) {
+        try {
+          return await ctx.built.runners.request(ctx.reg.runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId }));
+        } catch (err) {
+          if (!(err instanceof RunnerGone) || Date.now() > end) throw err;
+          await waitFor(async () => ctx.built.runners.isConnected(ctx.reg.runnerId), Boolean);
+        }
+      }
+    };
+    expect(await ask("00000000-0000-4000-8000-000000000001")).toEqual({ files: [] });
+    await expect(ask(randomUUID())).rejects.toThrow("no such workspace");
     expect(journal.lastSeq).toBe(0);
     conn.stop();
   });

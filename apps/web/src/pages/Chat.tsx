@@ -63,8 +63,10 @@ function markSeen(agentId: string, at: string) {
   }
 }
 
-function busyText(state: string, name: string) {
+export function busyText(state: string, name: string) {
   if (state === "answering") return `${name} is replying…`;
+  // BOS-3656: "answering: your new message has been passed to it" (the server's words for a message handed to the run that is already replying).
+  if (state.startsWith("answering: ")) return `${name} is replying. ${state.slice("answering: ".length).replace(/^./, (c) => c.toUpperCase())}.`;
   if (state === "queued") return "Waiting for the runner…";
   return state.replace(/^waiting: /, "Waiting: ");
 }
@@ -104,7 +106,7 @@ export function UpdateNote({ m }: { m: Maintenance | null }) {
       {m.runs === 0 && m.unknownWait
         ? "Update running late: Boss Man cannot say what it is waiting for. Chat stays open; see Settings → Server and runner → Updates to stop waiting or cancel."
         : m.runs === 0 && (m.merges ?? 0) > 0 && !(m.checks ?? 0)
-          ? `Update waiting for ${m.merges === 1 ? "a merge" : `${m.merges} merges`} being pushed to main${expected}. Chat stays open.`
+          ? `Update waiting for ${m.merges === 1 ? "a merge" : `${m.merges} merges`} going into main${expected}. Chat stays open.`
           : m.runs === 0 && (m.checks ?? 0) > 0
             ? `Update waiting for running checks to finish${expected}. Chat stays open.`
             : m.runs > 0

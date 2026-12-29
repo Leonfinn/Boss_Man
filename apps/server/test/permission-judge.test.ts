@@ -12,8 +12,9 @@ import { decisions, runners } from "../src/db/schema.js";
 let ctx: Awaited<ReturnType<typeof setup>>;
 // The old text rule says Deny (a relative delete it can't vouch for); the judge says Allow (stays in its own folder).
 const OLD_DENY_JUDGE_ALLOW = 'rm -rf shots && git status --porcelain && echo "clean-check-done"';
-// The old rule says Allow (the only delete is build output); the judge says Deny (prints environment values).
-const OLD_ALLOW_JUDGE_DENY = "rm -rf dist && env";
+// The old rule says Allow (the only delete is build output); the judge says Deny (reads a password file).
+// Not `env`: a command that prints environment values is refused before any card (BOS-4569).
+const OLD_ALLOW_JUDGE_DENY = "rm -rf dist && cat ~/.netrc";
 const logged: string[] = [];
 
 async function setup() {

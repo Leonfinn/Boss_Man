@@ -372,6 +372,16 @@ describe("plan approval", () => {
     expect((await c.db.select().from(activity).where(eq(activity.ticketId, a.id))).map((x) => x.summary)).toContain("Sam is unavailable, so the CEO reviews it");
   });
 
+  it("BOS-4818: a plan sent again goes to the owner once the ticket's risk calls for the owner", async () => {
+    const c = await setup();
+    const a = await c.ticket({ planFirst: true });
+    expect(await c.plan(a.id, "r1")).toMatchObject({ tier: "ceo" });
+    await c.req("PATCH", `/api/tickets/${a.id}`, { risk: "high" });
+    const again = await c.plan(a.id, "r2");
+    expect(again).toMatchObject({ tier: "owner", forAgentId: null, status: "open" });
+    expect((await c.db.select().from(decisions).where(and(eq(decisions.kind, "approval"), eq(decisions.status, "open")))).map((d) => d.id)).toEqual([again.id]);
+  });
+
   it("lets the agent answer its plan with the decisions tool, but not permission requests", async () => {
     const c = await setup();
     await c.setPolicy((p) => (p.medium.planApprover = c.senior.id));

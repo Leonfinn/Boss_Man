@@ -112,6 +112,21 @@ describe("leaveClosedNotice and the opened beacon (BOS-739)", () => {
     expect((await c.row(todo.id)).context).toMatchObject({ closedNotice: { why: "live" } });
   });
 
+  it("BOS-4167: the feed note names a wiki page by its title, not a cut-off Markdown address", async () => {
+    const c = (ctx = await setup());
+    const link = `[Where the 253 GB on the data disk goes](#/wiki/${c.co.id}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)`;
+    const [todo] = await c.db.insert(decisions).values({ companyId: c.co.id, kind: "question", tier: "owner", question: `Apply the update from ${link} and reply when it is done.`, options: ["Done"], recommendedOption: "Done", context: { type: "owner_todo", ofDecisionId: randomUUID(), steps: ["Apply it."], target: "server", commit: C, fromCommit: A } as never }).returning();
+    await c.req("POST", `/api/decisions/${todo!.id}/opened`, {});
+    await c.db.update(decisions).set({ status: "answered", answer: "Marked done.", answeredAt: new Date() }).where(eq(decisions.id, todo!.id));
+    const got: Array<{ title: string; body?: string | null }> = [];
+    const { leaveClosedNotice } = await import("../src/services/closed-notice.js");
+    const notice = liveNotice({ commit: C, liveAt: new Date(), steps: ["Apply it."], now: new Date() });
+    expect(await leaveClosedNotice(c.db, todo!.id, notice, { notify: async (n) => { got.push(n); }, title: "The update closed" })).toBe(true);
+    expect(got).toHaveLength(1);
+    expect(got[0]!.body).toContain("Where the 253 GB on the data disk goes");
+    expect(got[0]!.body).not.toContain("](#/wiki/");
+  });
+
   it("lists cards closed in the last 30 days, newest first, and skips an older, open or non-owner card", async () => {
     const c = (ctx = await setup());
     const now = new Date();
@@ -218,8 +233,8 @@ describe("self-deploy closes leave a notice (BOS-739)", () => {
     expect(closed.status).toBe("withdrawn");
     const notice = (closed.context as { closedNotice?: { why: string; commit: string; text: string } }).closedNotice;
     expect(notice).toMatchObject({ why: "live", commit: B });
-    // BOS-2783: a hand card says what of its steps outside the server is left, from the host's evidence; here nothing is.
-    expect(notice!.text).toContain("Nothing else is left to do: the host runs the current deployer script.");
+    // BOS-4512: a hand card that was never approved and has nothing outside the server left says so in its notice.
+    expect(notice!.text).toContain("Nothing else is left to do.");
     // And the owner's Decisions page can read it back.
     expect((await c.req("GET", "/api/decisions/closed-notices")).json()).toMatchObject([{ id: card!.id, notice: { why: "live" } }]);
   });

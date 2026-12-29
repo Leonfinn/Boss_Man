@@ -33,7 +33,7 @@ check apps/server/package.json no
 cd /; t="$(mktemp -d)"; trap 'rm -rf "$d" "$t"' EXIT
 git init -q --bare -b main "$t/origin.git"
 git clone -q "$t/origin.git" "$t/src" 2>/dev/null; cd "$t/src"; git config user.email t@t; git config user.name t
-mkdir scripts; cp "$here/deploy.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" scripts/; echo 1 >f; git add -A; git commit -qm one; git push -q origin HEAD:main 2>/dev/null; git fetch -q
+mkdir scripts; cp "$here/deploy.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" "$here/prune-backups.sh" scripts/; echo 1 >f; git add -A; git commit -qm one; git push -q origin HEAD:main 2>/dev/null; git fetch -q
 git branch -q --set-upstream-to=origin/main main; git remote set-head origin main >/dev/null
 one="$(git rev-parse HEAD)"; echo 2 >f; git commit -qam two; two="$(git rev-parse HEAD)"; echo 3 >f; git commit -qam three; three="$(git rev-parse HEAD)"
 git push -q origin HEAD:main 2>/dev/null; git reset -q --hard "$one"
@@ -60,16 +60,16 @@ grep -q "compose up -d" "$FAKE_LOG" || { echo "FAIL: did not restart"; exit 1; }
 grep -qx "build-commit=$two" "$FAKE_LOG" || { echo "FAIL: the build did not get BOSSMAN_COMMIT=$two"; exit 1; }
 # BOS-2924: the build cache is pruned once, after the build finished and before anything restarts.
 [[ $(grep -c "builder prune --force --filter until=168h" "$FAKE_LOG") == 1 ]] || { echo "FAIL: did not prune the build cache once"; exit 1; }
-b=$(grep -n "compose build" "$FAKE_LOG" | head -1 | cut -d: -f1); p=$(grep -n "builder prune" "$FAKE_LOG" | head -1 | cut -d: -f1); u=$(grep -n "compose up -d" "$FAKE_LOG" | head -1 | cut -d: -f1)
+b=$(grep -n -m 1 "compose build" "$FAKE_LOG" | cut -d: -f1); p=$(grep -n -m 1 "builder prune" "$FAKE_LOG" | cut -d: -f1); u=$(grep -n -m 1 "compose up -d" "$FAKE_LOG" | cut -d: -f1)
 ((b < p && p < u)) || { echo "FAIL: the prune was not between the build and the restart ($b, $p, $u)"; exit 1; }
 # BOS-2925: old untagged images are pruned once, after the restart (the old image is then unused), and never with --all.
 [[ $(grep -c "image prune --force --filter until=72h" "$FAKE_LOG") == 1 ]] || { echo "FAIL: did not prune images once"; exit 1; }
 ! grep -Eq "image prune.* (-a|--all)( |$)|rmi" "$FAKE_LOG" || { echo "FAIL: the image prune removes tagged images"; exit 1; }
-u=$(grep -n "compose up -d" "$FAKE_LOG" | head -1 | cut -d: -f1); i=$(grep -n "image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
+u=$(grep -n -m 1 "compose up -d" "$FAKE_LOG" | cut -d: -f1); i=$(grep -n -m 1 "image prune" "$FAKE_LOG" | cut -d: -f1)
 ((u < i)) || { echo "FAIL: the image prune ran before the restart ($u, $i)"; exit 1; }
 # BOS-2176: an update also starts the daily backup service (an older install would never get it otherwise).
 grep -q "compose up -d --no-deps backup" "$FAKE_LOG" || { echo "FAIL: did not ensure the daily backup service"; exit 1; }
-! grep -E "compose (up|run) " "$FAKE_LOG" | grep -v -- "--no-deps" | grep -q . || { echo "FAIL: a compose up/run without --no-deps"; exit 1; }
+! grep -E "compose (up|run) " "$FAKE_LOG" | grep -v -- "--no-deps" | grep . >/dev/null || { echo "FAIL: a compose up/run without --no-deps"; exit 1; }
 for f in "$t"/backups/bossman-*.sql.gz; do [[ "$(stat -c %a "$f")" == 600 ]] || { echo "FAIL: backup is not mode 600 under umask 022"; exit 1; }; done
 git reset -q --hard "$three"
 if PATH="$t/bin:$PATH" scripts/deploy.sh --no-runner --commit "$two" >/dev/null 2>&1; then echo "FAIL: went backwards"; exit 1; fi

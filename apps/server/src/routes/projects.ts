@@ -5,15 +5,15 @@
 import type { FastifyInstance } from "fastify";
 import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGateOn, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGateOn, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type ClaudeCheckReason, type DetectResult, type GitCheckReason, type TokenCheckStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
-import type { gitHostService } from "../services/git-hosts.js";
+import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, secrets, settings, tickets } from "../db/schema.js";
+import { GitHostError, type gitHostService } from "../services/git-hosts.js";
 import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
-import { githubCiChanged, type GithubCiChangeDeps } from "../services/github-ci-setting.js";
+import { githubCiChanged, unchosenGithubCi, type GithubCiChangeDeps } from "../services/github-ci-setting.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
@@ -22,7 +22,7 @@ import { approveHeldCostRepair, COST_REPAIR_HELD, REPAIR_MONTHS, repairReadout, 
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
-import type { runnersService } from "../services/runners.js";
+import { RunnerGone, RunnerTimeout, type runnersService } from "../services/runners.js";
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
 import { importChecklist } from "../services/import-checklist.js";
@@ -242,18 +242,18 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
-    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined ? await db.select({ githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost }).from(projects).where(eq(projects.id, id)) : [];
+    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined ? await db.select({ companyId: projects.companyId, githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost }).from(projects).where(eq(projects.id, id)) : [];
     // BOS-4243: "before a release only" is "the full check runs at the merge gate instead of GitHub". With no full check command
     // there is nothing to run, so the project would merge on its quick check alone with GitHub gone: refused, in plain words, in
     // both directions (choosing it with no command, and clearing the command while it is chosen).
     // BOS-4389: the setting only has an effect, and Settings only shows it, on a GitHub project. On any other host a stored
     // "before a release only" is inert, so it must not refuse clearing the command there (the owner cannot see the setting to
-    // change it). A move back to GitHub with that stored value and no command, when the request does not choose a setting, resets it to "every
-    // merge" (the behaviour before the setting) rather than refusing the move or landing on GitHub in a state it refuses.
+    // change it). A move back to GitHub with that stored value and no command, when the request does not choose a setting, resets it to
+    // what a project nobody chose for gets (unchosenGithubCi) rather than refusing the move or landing on GitHub in a state it refuses.
     if (before) {
       const nextHost = fields.gitHost !== undefined ? fields.gitHost : before.gitHost;
       const nextDeep = fields.deepVerifyCommand !== undefined ? fields.deepVerifyCommand : before.deepVerifyCommand;
-      if (fields.githubCi === undefined && before.gitHost !== "github" && fullCheckAtGateOn(nextHost, before.githubCi) && !nextDeep) fields.githubCi = "every_merge";
+      if (fields.githubCi === undefined && before.gitHost !== "github" && fullCheckAtGateOn(nextHost, before.githubCi) && !nextDeep) fields.githubCi = await unchosenGithubCi(db, before.companyId);
       const nextMode = githubCiMode(fields.githubCi ?? before.githubCi);
       if (fullCheckAtGateOn(nextHost, nextMode) && !nextDeep) return reply.code(409).send({ error: "no_full_check", message: `"${GITHUB_CI_LABELS.before_release.label}" runs the project's full check at every merge, and this project has none. Fill in "For high-risk work, also" (the full check command) first, or choose "${GITHUB_CI_LABELS.off.label}" or "${GITHUB_CI_LABELS.every_merge.label}".` });
     }
@@ -268,6 +268,8 @@ export function projectRoutes(
     // Names the fields only, never their values: a repo address or command could carry something private (BOS-1987).
     const changed = Object.keys(b);
     if (changed.length) await record(db, { companyId: p.companyId, kind: "settings", summary: `Owner changed project ${p.name}: ${changed.join(", ")}` });
+    // BOS-4632: with no repo its unmerged builds get no merge commit, so their checks stop waiting on one.
+    if (fields.repoUrl === null) await work.alignProjectCheckLinks(p.id);
     // BOS-4243: leaving "every merge" releases what waited on GitHub and tells the owner what no longer happens.
     if (fields.githubCi !== undefined && before && p.gitHost === "github") await githubCiChanged(db, deps.githubCi, p, before.githubCi, fields.githubCi);
     return p;
@@ -381,6 +383,7 @@ export function projectRoutes(
       if (r.error === "no_purpose") return reply.code(409).send({ error: "no_purpose", message: "Pick the company's purpose first, then the starter team shows here." });
       if (r.error === "nothing_ticked") return reply.code(400).send({ error: "nothing_ticked", message: "Tick at least one role to hire." });
       if (r.error === "unknown_roles") return reply.code(400).send({ error: "unknown_roles", message: `These roles are not part of this purpose's starter team: ${r.unknown?.join(", ")}.` });
+      if (r.error === "ceo_mismatch") return reply.code(409).send({ error: "ceo_mismatch", message: r.message });
       return reply.code(409).send({ error: "no_model", message: "Set what pays for the CEO first, so the starter team can run on the same account." });
     }
     return r;
@@ -423,23 +426,57 @@ export function projectRoutes(
     return { ok: true, skipped };
   });
 
-  // BOS-2814: what keeps this company's agents from starting (a Claude account, who pays for the CEO, a running workspace).
+  // BOS-2814: what keeps this company's agents from starting (a working account, who pays for the CEO, a running workspace).
   owner.get("/api/companies/:id/start-block", async (req, reply) => (await setup.startBlock(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
+
+  // The company-wide secret a check tested, so a pass only counts for the value it really tested (BOS-5087).
+  const checkSecretRef = async (companyId: string, envName: string) => {
+    const [g] = await db
+      .select({ secretId: secretGrants.secretId, version: secrets.version })
+      .from(secretGrants)
+      .innerJoin(secrets, eq(secrets.id, secretGrants.secretId))
+      .where(and(eq(secretGrants.companyId, companyId), eq(secretGrants.envName, envName), isNull(secretGrants.deployTargetId)));
+    return g ? { secretId: g.secretId, version: g.version } : null;
+  };
 
   // Is the company's git token good for this repo (R58, R56)? One read of the repo, with its permissions.
   owner.post("/api/projects/:id/check-git-token", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const [p] = await db.select().from(projects).where(eq(projects.id, id));
     if (!p) return reply.code(404).send({ error: "not_found" });
+    type CheckResult = { ok: boolean; canPush: boolean; defaultBranch?: string; message: string; status: TokenCheckStatus; reason?: GitCheckReason; detail?: string; host?: "github" | "gitea"; repo?: string; retryAt?: string; actionsRefused?: boolean };
+    const ref = await checkSecretRef(p.companyId, "GIT_TOKEN");
     const a = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-    if (!a || (p.gitHost !== "github" && p.gitHost !== "gitea") || !p.gitApiBase) return { ok: false, canPush: false, message: "Boss Man doesn't know this project's git host yet; save its repo address first." };
-    const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
-    if (!token) return { ok: false, canPush: false, message: "The company has no GIT_TOKEN yet." };
-    try {
-      return await gitHosts.checkAccess({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
-    } catch (err) {
-      return { ok: false, canPush: false, message: `Couldn't reach the host: ${(err as Error).message}` };
+    const kind: "github" | "gitea" | undefined = p.gitHost === "github" || p.gitHost === "gitea" ? p.gitHost : undefined;
+    const host = kind === "github" ? "GitHub" : kind === "gitea" ? "Gitea" : "The git site";
+    const repo = a ? `${a.owner}/${a.repo}` : undefined;
+    let result: CheckResult;
+    if (!a || !kind || !p.gitApiBase)
+      result = { ok: false, canPush: false, status: "not_tested", reason: "no_host", message: "Not tested yet. Boss Man doesn't recognise the git site at this repo address. Check the address in step 2, then test it again." };
+    else {
+      const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
+      const scrub = (s: string | undefined) => (token && token.length >= 4 && s ? s.split(token).join("[removed]") : s);
+      if (!token) result = { ok: false, canPush: false, status: "not_tested", reason: "no_token", host: kind, repo, message: "There is no git token saved yet. Add one first, then test it." };
+      else if (/[\u0000-\u001f\u007f-\u009f]/.test(token))
+        result = { ok: false, canPush: false, status: "refused", reason: "unauthorized", host: kind, repo, message: `${host} didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under "How do I get a token?" above.` };
+      else
+        try {
+          result = await gitHosts.checkAccess({ kind, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
+        } catch (err) {
+          // A rate-limit or host fault thrown as GitHostError is not a bad token; a network failure means the site couldn't be reached.
+          if (err instanceof GitHostError && err.rateLimited)
+            result = { ok: false, canPush: false, status: "not_tested", reason: "rate_limited", host: kind, repo, ...(err.retryAt ? { retryAt: err.retryAt.toISOString() } : {}), message: `${host} is limiting how often Boss Man can ask it things. Wait an hour, then test it again.` };
+          else if (err instanceof GitHostError)
+            result = { ok: false, canPush: false, status: "not_tested", reason: "host_fault", host: kind, repo, detail: err.message, message: `Not tested yet. ${host} had a problem of its own. Wait a few minutes, then test it again.` };
+          else
+            result = { ok: false, canPush: false, status: "not_tested", reason: "unreachable", host: kind, repo, detail: (err as Error).message, message: `Not tested yet. Boss Man couldn't reach ${host}. Check the repo address and your internet connection, then test it again.` };
+        }
+      // BOS-5087 security review: never store or show a token a host error quoted back.
+      if (result.detail) result.detail = scrub(result.detail);
     }
+    const stored = { status: result.status, message: result.message, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}), ...(result.host ? { host: result.host } : {}), ...(result.repo ? { repo: result.repo } : {}), ...(result.retryAt ? { retryAt: result.retryAt } : {}), ...(result.actionsRefused ? { actionsRefused: true } : {}) };
+    await setup.recordGitCheck(p.companyId, p.id, stored, ref);
+    return result;
   });
 
   // Does the company's Claude setup-token work (R58)? Only Claude Code can tell, so the runner
@@ -448,15 +485,32 @@ export function projectRoutes(
     const { id } = IdParam.parse(req.params);
     const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, id));
     if (!c) return reply.code(404).send({ error: "not_found" });
-    const [grant] = await db.select({ id: secretGrants.id }).from(secretGrants).where(and(eq(secretGrants.companyId, id), eq(secretGrants.envName, "CLAUDE_CODE_OAUTH_TOKEN")));
-    if (!grant) return { ok: false, message: "The company has no Claude setup-token yet." };
-    const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
-    if (!runner || !runners.isConnected(runner.id)) return { ok: false, message: "The company's runner isn't connected, and the check runs there." };
-    try {
-      return await runners.request<{ ok: boolean; message: string }>(runner.id, (requestId) => ({ type: "credential.check", requestId }), 2 * 60_000);
-    } catch (err) {
-      return { ok: false, message: `The runner couldn't run the check: ${(err as Error).message}` };
+    const ref = await checkSecretRef(id, "CLAUDE_CODE_OAUTH_TOKEN");
+    if (!ref) {
+      const result = { ok: false, status: "not_tested" as const, reason: "no_token" as const, message: "There is no Claude setup token saved yet. Add one first, then test it." };
+      await setup.recordClaudeCheck(id, { status: result.status, reason: result.reason, message: result.message }, null);
+      return result;
     }
+    const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
+    type ClaudeResult = { ok: boolean; message: string; status: TokenCheckStatus; reason?: ClaudeCheckReason; detail?: string };
+    const STOPPED = "The test stopped before Claude answered. Wait a minute, then test it again.";
+    const RUNNER_OLD = "Your agents' workspace needs an update before it can run this test. Update the runner in Settings → Server and runner → Updates, then test it again.";
+    let result: ClaudeResult;
+    if (!runner || !runners.isConnected(runner.id)) result = { ok: false, status: "not_tested", reason: "runner_offline", message: "The test runs in your agents' workspace, which isn't connected. Once it is connected, test it again." };
+    else
+      try {
+        const data = await runners.request<{ ok: boolean; message: string; status?: TokenCheckStatus; reason?: ClaudeCheckReason; detail?: string }>(runner.id, (requestId) => ({ type: "credential.check", requestId }), 2 * 60_000);
+        // An older runner sends no status: treat only ok as a pass and anything else as not tested needing a runner update, never as a refused token.
+        if (!data.status) result = data.ok ? { ok: true, status: "passed", message: "Claude answered, so your token works." } : { ok: false, status: "not_tested", reason: "runner_old", message: RUNNER_OLD, ...(data.message ? { detail: data.message } : {}) };
+        else result = { ok: data.ok, status: data.status, ...(data.reason ? { reason: data.reason } : {}), message: data.ok ? "Claude answered, so your token works." : data.message, ...(data.detail ? { detail: data.detail } : {}) };
+      } catch (err) {
+        if (err instanceof RunnerGone) result = { ok: false, status: "not_tested", reason: "restarted", message: "Your agents' workspace restarted during the test. Wait a minute, then test it again." };
+        else if (err instanceof RunnerTimeout) result = { ok: false, status: "not_tested", reason: "timeout", message: "Claude didn't answer in time. Make sure the computer running Boss Man can reach the internet, then test it again." };
+        else if (/too old/i.test((err as Error).message)) result = { ok: false, status: "not_tested", reason: "runner_old", message: RUNNER_OLD };
+        else result = { ok: false, status: "not_tested", reason: "other", message: STOPPED, detail: (err as Error).message };
+      }
+    await setup.recordClaudeCheck(id, { status: result.status, message: result.message, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}) }, ref);
+    return result;
   });
 
   // Merge check presets (R57): the runner proposes checks from the repo, alongside the standard ones.
@@ -496,7 +550,7 @@ export function projectRoutes(
     if (open) return open;
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, b.p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     if (!ceo) throw new WorkError(400, "This company has no CEO to write the brief. Add one first.");
-    const ticket = await work.createTicket(b.p.id, { title: b.exists ? BRIEF_TITLES[1]! : BRIEF_TITLES[0]!, body: briefTicketBody(b.p, b.exists), assigneeAgentId: ceo.id, noCode: true });
+    const ticket = await work.createTicket(b.p.id, { title: b.exists ? BRIEF_TITLES[1]! : BRIEF_TITLES[0]!, body: briefTicketBody(b.p, b.exists), assigneeAgentId: ceo.id, noCode: true, createdBySystem: true });
     return reply.code(201).send(ticket);
   });
 }

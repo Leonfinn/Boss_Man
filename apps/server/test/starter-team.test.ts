@@ -168,12 +168,50 @@ describe("starter team at setup (BOS-3258)", () => {
     }
   });
 
+  it("BOS-4794: refuses a CEO setup whose account and program don't fit, naming what to fix and hiring nobody", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Code Co");
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    // Stored as an older save could leave it: an OpenAI source saved onto a Claude Code CEO directly (bypassing the
+    // save check, as older rows could be).
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "claude", fundingSourceId: openai.id }).where(eq(agents.id, co.ceoId));
+    const before = (await c.live(co.id)).length;
+    const res = await c.hirePost(co.id, ["scrum-master", "product-manager"]);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain("Claude Code can't run on OpenAI");
+    expect((await c.live(co.id)).length).toBe(before);
+    expect((await c.live(co.id)).some((a) => a.template === "scrum-master" || a.template === "product-manager")).toBe(false);
+    // The same for an OpenCode CEO on a Claude plan: its provider fits, but the plan's sign-in is Claude Code's.
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude plan only", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "opencode", fundingSourceId: plan.id }).where(eq(agents.id, co.ceoId));
+    const planRes = await c.hirePost(co.id, ["scrum-master"]);
+    expect(planRes.statusCode).toBe(409);
+    expect(planRes.json().message).toContain("OpenCode can't use a Claude plan");
+    expect((await c.live(co.id)).length).toBe(before);
+  });
+
   it("refuses to hire before what pays for the CEO is set, so no role runs on an unknown account", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Code Co");
     await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     expect((await c.hirePost(co.id, ["scrum-master"])).statusCode).toBe(409);
     expect((await c.live(co.id)).filter((a) => a.template === "scrum-master").length).toBe(0);
+  });
+
+  it("BOS-3864: a company created from the company list can set what pays for the CEO and then hire its starter team through the real routes", async () => {
+    const c = (ctx = await setup());
+    const created = (await c.req("POST", "/api/companies", { name: "Created Co", purpose: "code" })).json() as { company: { id: string; purpose: string }; ceo: { id: string } };
+    const co = { id: created.company.id, ceoId: created.ceo.id };
+    expect(created.company.purpose).toBe("code");
+    // The new company has no account paying for its CEO yet, so the hire explains what is missing.
+    expect((await c.hirePost(co.id, ["scrum-master"])).statusCode).toBe(409);
+    const f = await c.funding();
+    await c.setUpCeo(co, f.id);
+    const roles = (await c.team(co.id)).roles;
+    const hired = await c.hirePost(co.id, roles.map((r) => r.id));
+    expect(hired.statusCode, hired.body).toBe(200);
+    expect((await c.team(co.id)).hired).toBe(true);
   });
 
   it("starts the Wiki Maintainer on the normal model instead of skipping the paused one", async () => {

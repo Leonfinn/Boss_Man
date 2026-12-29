@@ -5,21 +5,26 @@
 import { eq } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { z } from "zod";
-import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
+import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, harnessLabel, harnessProviderProblem, providerLabel, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
-import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
+import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, settings, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
+import { NEW_COMPANY_TOKEN_CHECKS, tokenChecksKey } from "./setup.js";
 import { EXPORT_FORMAT } from "./company-export.js";
+import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
-import { MAX_BODY, slugify } from "./wiki.js";
+import { COMPANY_LESSONS_SLUG, MAX_BODY, LESSON_MAX, LESSONS_CAP, companyLessonsWriteProblem, normalizeLesson, slugify } from "./wiki.js";
 import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
 import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
+import { fittingSubscriptionForCompany } from "./company-funding.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
 import { oldToolLines, resolveChoice, rewriteTicket, suggestTemplate, templateChoices, templateInstructions } from "./import-role-templates.js";
+import { markSystemTicket } from "./system-tickets.js";
+import { DEFAULT_MAX_RUN_MINUTES } from "./run-time-limit.js";
 
 export class ImportError extends Error {
   constructor(
@@ -105,7 +110,14 @@ const DeployTarget = z.object({
   secrets: z.array(Secret).max(100).default([]),
 });
 const PermissionRule = z.object({ name: z.string().trim().min(1).max(200), trigger: str(64).default("permission"), condition: z.record(z.string(), z.unknown()).default({}), outcome: z.enum(["allow", "ceo", "owner", "deny"]), position: z.number().int().min(0).max(100_000).default(0) });
-const WikiMeta = z.object({ slug: z.string().min(1).max(300), title: z.string().trim().min(1).max(300), folder: str(300).default(""), ticket: opt(100) });
+const WikiMeta = z.object({
+  slug: z.string().min(1).max(300),
+  title: z.string().trim().min(1).max(300),
+  folder: str(300).default(""),
+  ticket: opt(100),
+  /** BOS-3462: company-wide lessons in the reserved page's front matter, capped and one-line like a saved list. */
+  companyLessons: z.array(z.string()).max(LESSONS_CAP).optional(),
+});
 const Ticket = z.object({
   ref: z.string().min(1).max(100),
   /** Its number in the company's sequence, kept so references like HOL-12 still point at it. */
@@ -310,7 +322,11 @@ export function readPackage(zip: Uint8Array): Package {
         throw new ImportError(400, `${p}'s frontmatter isn't valid JSON.`);
       }
       if (m[2]!.length > MAX_BODY) throw new ImportError(400, `${p} is over ${MAX_BODY} characters.`);
-      return { ...parse(WikiMeta, meta, p), body: m[2]! };
+      const parsed = parse(WikiMeta, meta, p);
+      const problem = companyLessonsWriteProblem(parsed.companyLessons ?? []);
+      if (problem) throw new ImportError(400, `${p}: ${problem}`);
+      const companyLessons = (parsed.companyLessons ?? []).map(normalizeLesson).filter((x) => x.length > 0 && x.length <= LESSON_MAX);
+      return { ...parsed, ...(parsed.companyLessons ? { companyLessons } : {}), body: m[2]! };
     });
   const lines = (text("tickets.jsonl") ?? "").split("\n").filter((l) => l.trim());
   // Every bad line is reported together (up to 20 problems), not just the first.
@@ -631,7 +647,17 @@ function remapPolicy(policy: unknown, ids: Map<string, string>, marks: Partial<R
 /** Cheap DB preconditions checked before any external pointer fetches or writes (BOS-3613). */
 export async function checkImportPreconditions(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null } = {}) {
   const name = opts.name?.trim() || pkg.company.name;
-  if (opts.fundingSourceId && !(await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId))).length) throw new ImportError(400, "No such funding source.");
+  if (opts.fundingSourceId) {
+    const [source] = await db.select({ name: fundingSources.name, provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId));
+    if (!source) throw new ImportError(400, "No such funding source.");
+    // BOS-4794: the chosen account must fit every imported agent's program, the same rule the agent form saves with.
+    const misfits = pkg.agents.filter((a) => harnessProviderProblem(a.agentKind, source.provider, source.kind));
+    if (misfits.length) {
+      const names = misfits.map((a) => `${a.name} (${harnessLabel(a.agentKind)})`).join(", ");
+      const first = harnessProviderProblem(misfits[0]!.agentKind, source.provider, source.kind);
+      throw new ImportError(400, `The account ${source.name} (${providerLabel(source.provider)}) can't run these agents: ${names}. ${first} Pick an account that fits them, or import without an account and set each agent's account afterwards.`);
+    }
+  }
   if ((await db.select({ id: companies.id }).from(companies).where(eq(companies.name, name))).length) throw new ImportError(409, `There's already a company called ${name}. Pick another name.`);
 }
 
@@ -709,18 +735,26 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       .insert(companies)
       // BOS-3269: importedAt marks this as an import after the "Finish moving in" list existed, so the list shows and no
       // separate card is raised. importWishes is written below, once the parked tickets have their new ids.
-      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date(), watchdog: watchdog.settings })
+      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date(), watchdog: watchdog.settings, maxRunMinutes: DEFAULT_MAX_RUN_MINUTES })
       .returning();
     // companies.id is the database's own default (gen_random_uuid), so a missing row means the insert did not
     // take at all, not that the id was blank. Say so plainly instead of dereferencing undefined and letting
     // the caller read a generic failure or a company with no id (BOS-927).
     if (!c) throw new ImportError(500, "The import could not create the company: the database returned no row for it, so nothing was saved. Try the import again.");
     const companyId = c.id;
+    // BOS-5087 review: an imported company is a new company too, so its tokens need a real test before they tick.
+    await tx.insert(settings).values({ key: tokenChecksKey(companyId), value: NEW_COMPANY_TOKEN_CHECKS }).onConflictDoNothing();
 
+    // BOS-3586: when the owner names no account for the import, each imported agent is saved paid from a
+    // subscription that can run it when one is connected, so none starts unpaid. A named account is kept as given;
+    // a pay-as-you-go account is never linked automatically. BOS-3586 review: only an account the imported company
+    // can use is linked (the import grants no secrets, so a source with another company's secret is not usable).
+    const fundingRows = opts.fundingSourceId ? [] : await tx.select().from(fundingSources);
     for (const { a, templateId } of plans) {
+      const fundingSourceId = opts.fundingSourceId ?? (await fittingSubscriptionForCompany(tx, companyId, a.agentKind, a.model ?? "", fundingRows))?.id ?? null;
       const [row] = await tx
         .insert(agents)
-        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId: opts.fundingSourceId ?? null, paused: true, avatarAt: a.avatar ? new Date() : null })
+        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId, paused: true, avatarAt: a.avatar ? new Date() : null })
         .returning();
       agentId.set(a.slug, row!.id);
       if (a.ref) agentRef.set(a.ref, row!.id);
@@ -746,11 +780,12 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       if (holders.length) await tx.insert(agentSkills).values(holders.map((id) => ({ agentId: id, skillId: row!.id })));
     }
 
+    const githubCi = await unchosenGithubCi(tx as unknown as Db, companyId);
     for (const [pi, p] of pkg.projects.entries()) {
       const { slug, columns, reviewPolicy, ...fields } = p;
       const [row] = await tx
         .insert(projects)
-        .values({ companyId, ...fields, allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
+        .values({ companyId, githubCi, ...fields,allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
         .returning();
       projectId.set(slug, row!.id);
       columnsOf.set(row!.id, await tx.insert(workflowColumns).values(columns.map((col, i) => ({ projectId: row!.id, name: col.name, systemState: col.systemState, wipLimit: col.wipLimit ?? null, position: i }))).returning({ id: workflowColumns.id, systemState: workflowColumns.systemState }));
@@ -864,18 +899,23 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         continue;
       }
       const t = rewriteTicket(a.name, oldToolLines(a.instructions));
-      await tx.insert(tickets).values({
-        companyId,
-        projectId: firstProject,
-        title: t.title,
-        number: nextNumber++,
-        body: t.body,
-        systemState: "backlog",
-        columnId: columnsOf.get(firstProject)!.find((col) => col.systemState === "backlog")?.id ?? null,
-        assigneeAgentId: ceoId ? agentId.get(ceoId.slug)! : null,
-        assignedToOwner: false,
-        acceptanceCriteria: [],
-      });
+      const [rewrite] = await tx
+        .insert(tickets)
+        .values({
+          companyId,
+          projectId: firstProject,
+          title: t.title,
+          number: nextNumber++,
+          body: t.body,
+          systemState: "backlog",
+          columnId: columnsOf.get(firstProject)!.find((col) => col.systemState === "backlog")?.id ?? null,
+          assigneeAgentId: ceoId ? agentId.get(ceoId.slug)! : null,
+          assignedToOwner: false,
+          acceptanceCriteria: [],
+        })
+        .returning({ id: tickets.id });
+      // BOS-4987 review: Boss Man opened this ticket on import, so it is not the owner's first task.
+      if (rewrite) await markSystemTicket(tx as unknown as Db, companyId, rewrite.id);
     }
     // The old instructions of an agent that got a template stay on a wiki page, for reference.
     const oldPages = plans
@@ -884,7 +924,21 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     const pages = pkg.wiki.length + oldPages.length
       ? await tx
           .insert(wikiPages)
-          .values([...pkg.wiki, ...oldPages].map((w) => ({ companyId, slug: w.slug.split("/").map(slugify).join("/"), folder: w.folder, title: w.title, body: w.body, ticketId: (w.ticket && ticketId.get(w.ticket)) || null })))
+          .values(
+            [...pkg.wiki, ...oldPages].map((w) => {
+              const slug = w.slug.split("/").map(slugify).join("/");
+              return {
+                companyId,
+                slug,
+                folder: w.folder,
+                title: w.title,
+                body: w.body,
+                // BOS-3462: restore the company-wide lessons only on their reserved row, never on an arbitrary page.
+                ...(slug === COMPANY_LESSONS_SLUG && "companyLessons" in w && w.companyLessons ? { companyLessons: w.companyLessons } : {}),
+                ticketId: (w.ticket && ticketId.get(w.ticket)) || null,
+              };
+            }),
+          )
           .onConflictDoNothing()
           .returning({ id: wikiPages.id, title: wikiPages.title, body: wikiPages.body })
       : [];

@@ -26,6 +26,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, expectations, reviewRequests, runs, tickets } from "../db/schema.js";
 import { nothingToDoFor } from "./agent-wip.js";
 import { openBlockers } from "./ticket-links.js";
+import { faultHasKey } from "./fault-match.js";
 import { productManager } from "./stuck-ledger-readback.js";
 import type { ExpectRule } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
@@ -137,6 +138,7 @@ export const SUPPLY_RULES: Record<SupplyKind, ExpectRule> = {
     dueAfterMin: SUPPLY_DUE_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "Ready holds at least as many tickets that could start now as there are builders with nothing to start",
     async met(db, row, { now }) {
       const r = await readSupply(db, row.companyId, now);
       if (!r.demand.length) return "no builder is waiting for work";
@@ -206,7 +208,7 @@ export async function startSupplyKinds(db: Db, at: Date): Promise<SupplyStart[]>
     const [card] = await db
       .select({ id: decisions.id })
       .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'key' = ${key}`))
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), faultHasKey(decisions.context, key)))
       .limit(1);
     if (card) continue;
     // A new episode replaces the answered one, so the answered row stops counting as the latest.

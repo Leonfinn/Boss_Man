@@ -126,9 +126,10 @@ describe("do-nothing sed -i (BOS-680)", () => {
   it("reads sed -i on /dev/null or with no file as changing nothing", () => {
     expect(explainCommand("sed -i 's/a/b/' /dev/null; git status").effect).toBe("reads");
     expect(explainCommand("sed -i 's/a/b/'").effect).toBe("reads");
+    expect(explainCommand("sed -i -es/a/b/ /dev/null").effect).toBe("reads");
   });
   it("keeps the edit for w/e scripts, -f and real files", () => {
-    for (const c of ["sed -i 's/a/b/w out' /dev/null", "sed -i 's/a/b/e' /dev/null", "sed -i -f s.sed /dev/null", "sed -i 's/a/b/' /dev/null x.txt", "sed -i 's/a/b/' x.txt"]) expect(explainCommand(c).effect).toBe("changes");
+    for (const c of ["sed -i 's/a/b/w out' /dev/null", "sed -i 's/a/b/e' /dev/null", "sed -i 'eid' /dev/null", "sed -i -es/a/b/e# /dev/null", "sed -i -f s.sed /dev/null", "sed -i 's/a/b/' /dev/null x.txt", "sed -i 's/a/b/' x.txt"]) expect(explainCommand(c).effect).toBe("changes");
   });
 });
 
@@ -359,6 +360,161 @@ describe("removesReservedTmpEntry (BOS-1948)", () => {
     // Without a cd into /tmp a bare name is only a name in the current folder.
     expect(removes("rm bossman-x")).toBe(false);
   });
+
+  it("joins backslash-newline continuations with no space across rm, unlink, rmdir, paths and cd /tmp (BOS-4783)", () => {
+    const splits = (word: string) => Array.from({ length: word.length - 1 }, (_, i) => `${word.slice(0, i + 1)}\\\n${word.slice(i + 1)}`);
+    for (const c of [
+      ...splits("rm").map((w) => `${w} /tmp/bossman-check-all.slot.1`),
+      ...splits("unlink").map((w) => `${w} /tmp/bossman-x`),
+      ...splits("rmdir").map((w) => `${w} /tmp/tmp.abc123`),
+      "r\\\n\\\nm /tmp/bossman-x",
+      "u\\\nn\\\nl\\\ni\\\nn\\\nk /tmp/bossman-x",
+      '"r\\\nm" "/tm\\\np/boss\\\nman-x"',
+      "rm /tm\\\np/boss\\\nman-check-all.slot.1",
+      "rm /tmp/bm\\\n-tmp",
+      "rm $TMP\\\nDIR/bossman-x",
+      "c\\\nd /tm\\\np && r\\\nm boss\\\nman-x",
+      "push\\\nd /tm\\\np; un\\\nlink clau\\\nde-0",
+      "(c\\\nd /tm\\\np && r\\\nm boss\\\nman-x)",
+    ]) {
+      expect(removes(c), c).toBe(true);
+    }
+    // End-to-end: the split form routes to the CEO just like the one-line form, at every position and between words.
+    for (const c of [
+      ...splits("rm").map((w) => `${w} /tmp/bossman-check-all.slot.1`),
+      ...splits("unlink").map((w) => `${w} /tmp/bossman-x`),
+      ...splits("rmdir").map((w) => `${w} /tmp/tmp.abc123`),
+      "rm \\\n/tmp/bossman-check-all.slot.1",
+      "c\\\nd /tm\\\np && r\\\nm boss\\\nman-x",
+      "# x\\\nrm /tmp/bossman-check-all.slot.1",
+    ]) {
+      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
+    }
+    // A line continuation between two words on a non-reserved path stays allowed, like the one-line form.
+    expect(removes("rm \\\n/tmp/report.log")).toBe(false);
+    expect(evaluatePermission({ title: "rm \\\n/tmp/report.log", kind: "execute", rawInput: { command: "rm \\\n/tmp/report.log" } }, []).outcome).toBe("allow");
+    expect(explainCommand("rm \\\n/tmp/report.log")).toMatchObject({ effect: "deletes", summary: "Deletes files (/tmp/report.log)." });
+    // Non-reserved paths and an escaped backslash (not a continuation) stay false.
+    expect(removes("r\\\nm /tmp/report.log")).toBe(false);
+    expect(removes("c\\\nd /tm\\\np && r\\\nm report.log")).toBe(false);
+    expect(removes("r\\\\\nm /tmp/bossman-check-all.slot.1")).toBe(false);
+  });
+
+  it("never lets a comment's trailing backslash or sourced heredoc hide a reserved delete (BOS-4783)", () => {
+    for (const c of [
+      "# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "echo hi # x\\\nrm /tmp/bossman-check-all.slot.1",
+      "echo hi;# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "echo a\\\\\nrm /tmp/bossman-check-all.slot.1",
+      "(true)# c\\\nrm /tmp/bossman-check-all.slot.1",
+      "((1))# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "(echo a)# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "case x in x)# c\\\nrm /tmp/bossman-x;; esac",
+      'echo "$(# x\\\nrm /tmp/bossman-check-all.slot.1)"',
+      'echo "$(echo a # x\\\nrm /tmp/bossman-check-all.slot.1)"',
+      'cd /tmp\necho "$(# x\\\nrm bossman-x)"',
+      "source /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-check-all.slot.1",
+      ". /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-x",
+      "source /dev/stdin <<EOF\nc\\\nd /tm\\\np\nEOF\nr\\\nm bossman-x",
+      "echo <(true)#; r\\\nm /tmp/bossman-x",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(removes(c), c).toBe(true);
+      expect(evaluatePermission(info, []).outcome, c).toBe("ceo");
+    }
+    for (const c of [
+      "source /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-check-all.slot.1",
+      ". /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-x",
+      "source /dev/stdin <<EOF\nc\\\nd /tm\\\np\nEOF\nr\\\nm bossman-x",
+      "echo <(true)#; r\\\nm /tmp/bossman-x",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    const splitInfo = { title: "r\\\nm /tmp/bossman-check-all.slot.1", kind: "execute", rawInput: { command: "r\\\nm /tmp/bossman-check-all.slot.1" } };
+    expect(explainCommand(splitInfo.title).effect).toBe("unknown");
+    expect(alwaysChoices(splitInfo, explainPermission(splitInfo, "A"))).toEqual([]);
+  });
+
+  it("keeps main's card wording, effect and Always choices on # after escapes, NBSP, $( ), ${ }, <( ), @( ) and backticks (BOS-4783)", () => {
+    const deleteOutcome = evaluatePermission({ title: "rm -rf /home/x", kind: "execute", rawInput: { command: "rm -rf /home/x" } }, []).outcome;
+    for (const c of [
+      "echo a\\ #; rm -rf /home/x",
+      "echo a\\(#; rm -rf /home/x",
+      "echo $(echo hi)#; rm -rf /home/x",
+      "echo ${x:- #}; rm -rf /home/x",
+      "echo <(true)#; rm -rf /home/x",
+      "diff <(ls a) <(ls b)#; rm -rf /home/x",
+      "echo @(a)#; rm -rf /home/x",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("deletes");
+      expect(evaluatePermission(info, []).outcome, c).toBe(deleteOutcome);
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    for (const c of [
+      "echo $(echo hi)#; rm /etc/passwd",
+      "cat <(echo a)#; rm /etc/passwd",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("deletes");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    for (const c of [
+      "cat <(echo a)#; rm /tmp/bossman-check-all.slot.1",
+      "echo <(true)#; rm /tmp/bossman-x",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("deletes");
+      expect(evaluatePermission(info, []).outcome, c).toBe("ceo");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    for (const c of [
+      'echo \\ # "\n<<EOF\n"\nrm /tmp/bossman-check-all.slot.1',
+      'echo a\u00a0# "\n<<EOF\n"\nrm /tmp/bossman-check-all.slot.1',
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(removes(c), c).toBe(true);
+      expect(evaluatePermission(info, []).outcome, c).toBe("ceo");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    for (const c of [
+      'echo \\ # "\n<<EOF\n"\ntouch /srv/example',
+      "echo \\ #; touch /srv/example",
+      "cat <(echo a)#; touch /srv/example",
+      "echo `true #`; touch /srv/example",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("changes");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+  });
+
+  // Catches a quadratic lookback on `#` characters inside segments() (round 1 took ~6.8 s of CPU on 200,000 chars,
+  // against milliseconds for linear scanning). CPU time, best of three, so a busy CI host does not flake.
+  const HASH_LIMIT_MS = 1_000;
+  it("stays linear on a long command full of # characters (BOS-4783)", () => {
+    const measureCpuMs = (fn: () => void) => {
+      let best = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const start = process.cpuUsage();
+        fn();
+        const used = process.cpuUsage(start);
+        best = Math.min(best, (used.user + used.system) / 1000);
+      }
+      return best;
+    };
+    const manyHashes = "a#".repeat(100_000);
+    const rmManyHashes = `rm \\\n${manyHashes}`;
+    const explainCpuMs = measureCpuMs(() => {
+      explainCommand(manyHashes);
+    });
+    const judgeCpuMs = measureCpuMs(() => {
+      evaluatePermission({ title: rmManyHashes, kind: "execute", rawInput: { command: rmManyHashes } }, []);
+    });
+    expect(explainCpuMs, `explainCommand=${Math.round(explainCpuMs)}ms CPU`).toBeLessThan(HASH_LIMIT_MS);
+    expect(judgeCpuMs, `evaluatePermission=${Math.round(judgeCpuMs)}ms CPU`).toBeLessThan(HASH_LIMIT_MS);
+  });
 });
 
 describe("repository promise (BOS-126)", () => {
@@ -413,5 +569,23 @@ describe("round-5 regression pins (BOS-153)", () => {
     expect(explainCommand("find /tmp/x -delete").scratch).toBeUndefined();
     expect(explainCommand("shred /tmp/a").scratch).toBeUndefined();
     expect(explainCommand("rm -rf /tmp/a").scratch?.note).toMatch(/^Works only in a temporary folder/);
+  });
+});
+
+describe("delete-word pattern on one long word with no spaces (BOS-4620)", () => {
+  // An optional path prefix (`(?:\S*\/)?`) in front of rm/unlink/rmdir rescans the word from every start position: seconds of
+  // CPU here, against milliseconds for the linear pattern. CPU time, best of three, so a busy machine doesn't count against it.
+  const LIMIT_MS = 1_000;
+  it("judges a 100,000-character inline script in under a second of CPU", () => {
+    const command = `node -e '${`writeFileSync("/tmp/x",/[);`.repeat(3_704)}'`;
+    expect(command.length).toBeGreaterThanOrEqual(100_000);
+    let cpuMs = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const start = process.cpuUsage();
+      evaluatePermission({ title: command, kind: "execute", rawInput: { command } }, []);
+      const used = process.cpuUsage(start);
+      cpuMs = Math.min(cpuMs, (used.user + used.system) / 1000);
+    }
+    expect(cpuMs, `${Math.round(cpuMs)} ms CPU`).toBeLessThan(LIMIT_MS);
   });
 });

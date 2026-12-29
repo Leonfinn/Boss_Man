@@ -7,7 +7,7 @@ import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
@@ -15,6 +15,7 @@ import { releaseWindowHold } from "./release-window.js";
 import { openSignoffCard } from "./signoff.js";
 import { reviewHoldKey, type DetectedFault } from "./stuck-ledger-detectors.js";
 import { openHoldingCard, ticketBlockerFinished } from "./ticket-links.js";
+import { checkTimedOutForSlot } from "./check-slot-wait.js";
 
 export type ReviewHold = typeof reviewHolds.$inferSelect;
 export const HOLD_WAKE_REASON = "review hold ready";
@@ -82,7 +83,7 @@ export async function closeHold(db: Db, hold: ReviewHold, how: "released" | "can
   const closed = await db.update(reviewHolds).set({ status: how, closedBy: by, closedAt: new Date() }).where(and(eq(reviewHolds.id, hold.id), eq(reviewHolds.status, "open"))).returning({ id: reviewHolds.id });
   if (!closed.length) return false;
   if (how === "cancelled" && hold.reviewRequestId) {
-    await db.update(reviewRequests).set({ status: "pending", decidedAt: null }).where(and(eq(reviewRequests.id, hold.reviewRequestId), eq(reviewRequests.status, "approved")));
+    await db.update(reviewRequests).set({ status: "pending", decidedAt: null, createdAt: new Date() }).where(and(eq(reviewRequests.id, hold.reviewRequestId), eq(reviewRequests.status, "approved")));
   }
   return true;
 }
@@ -206,18 +207,47 @@ export async function mergeWaits(db: Db, t: { id: string; projectId: string; fix
     .select({ id: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
     .from(ticketDependencies)
     .where(and(eq(ticketDependencies.blockedTicketId, t.id), isNotNull(ticketDependencies.blockerTicketId)));
-  const gate = t.fixesMergeCheck
-    ? []
-    : await db
-        .select({ id: tickets.id })
-        .from(tickets)
-        .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
-  const holding: string[] = [];
-  for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
-  const waits = [...linked.map((l) => ({ id: l.id!, until: l.until === "done" ? ("done" as const) : ("merged" as const) })), ...holding.map((id) => ({ id, until: "merged" as const }))].filter((w) => w.id !== t.id);
+  // BOS-4565: a ticket's own after-merge check (checksTicketId = t.id) can't finish before t merges, so never hold t's merge on it.
+  const ownChecks = linked.length
+    ? (
+        await db
+          .select({ id: tickets.id })
+          .from(tickets)
+          .where(and(inArray(tickets.id, linked.map((l) => l.id!)), eq(tickets.checksTicketId, t.id)))
+      ).map((r) => r.id)
+    : [];
+  const holding = await holdingFixes(db, t);
+  const waits = [...linked.filter((l) => !ownChecks.includes(l.id!)).map((l) => ({ id: l.id!, until: l.until === "done" ? ("done" as const) : ("merged" as const) })), ...holding.map((id) => ({ id, until: "merged" as const }))].filter((w) => w.id !== t.id);
   const out: string[] = [];
   for (const w of waits) if (!out.includes(w.id) && !(await ticketInForce(db, w.id, w.until))) out.push(w.id);
   return out;
+}
+
+/** The other open tickets of the project marked as fixing the merge check that `t` waits on (R40 scope applied). A fix never waits on another. */
+async function holdingFixes(db: Db, t: { id: string; projectId: string; fixesMergeCheck: boolean }): Promise<string[]> {
+  if (t.fixesMergeCheck) return [];
+  const gate = await db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
+  const holding: string[] = [];
+  for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
+  return holding;
+}
+
+/**
+ * BOS-4231: the open merge-check fixes (fixesMergeCheck, not yet merged and live) the ticket waits on, as "BOS-n" references.
+ * GitHub's CI before review pushes through the same account as the merge gate, so while the gate is known broken it is held
+ * on these too (ci-preflight). Only these fixes: the ticket's own waits-on links order its merge, not its CI. Empty: nothing holds it.
+ */
+export async function openMergeFixRefs(db: Db, ticketId: string): Promise<string[]> {
+  const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return [];
+  const open: string[] = [];
+  for (const id of await holdingFixes(db, t)) if (!(await ticketInForce(db, id))) open.push(id);
+  if (!open.length) return [];
+  const rows = await db.select({ id: tickets.id, number: tickets.number, prefix: companies.ticketPrefix, title: tickets.title }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inArray(tickets.id, open));
+  return rows.map((r) => ticketRef(r.prefix, r.number) ?? r.title).sort();
 }
 
 /** The wording a hold on the ticket's own quick check shows (BOS-2303). */
@@ -257,8 +287,9 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
 export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string; at: Date } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
   if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
-  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_DEFERRED_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
   // BOS-4243: a result row ends the wait, and so does the "not applicable" row a change of the project's GitHub CI setting writes.
+  // BOS-4231: a deferral newer than the start ended it too (no run is going while it is held; a retry writes a newer start).
   if (ended && ended.at >= started.at) return null;
   return { id: started.id, commit: started.sha, at: started.at };
 }
@@ -277,9 +308,12 @@ export async function pendingOwnCheck(db: Db, ticketId: string): Promise<{ id: s
  * replaced says nothing about what would merge (the gate's own check covers that).
  */
 export async function failedQuickCheck(db: Db, ticketId: string, head: string): Promise<{ id: string; commit: string; reason: string | null; logTail: string | null } | null> {
-  const jobs = await db.select({ id: checkJobs.id, state: checkJobs.state, reason: checkJobs.reason, logTail: checkJobs.logTail, commit: checkJobs.commit }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"), eq(checkJobs.commit, head))).orderBy(desc(checkJobs.queuedAt));
+  const jobs = await db.select({ id: checkJobs.id, state: checkJobs.state, reason: checkJobs.reason, logTail: checkJobs.logTail, commit: checkJobs.commit, exitCode: checkJobs.exitCode }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"), eq(checkJobs.commit, head))).orderBy(desc(checkJobs.queuedAt));
   if (!jobs.length || jobs[0]!.state !== "failed" || jobs.some((j) => j.state === "passed")) return null;
-  return jobs[0]!;
+  const last = jobs[0]!;
+  // BOS-4902: a check that only gave up waiting for a slot never ran, so nothing in the code failed and there is nothing to send back.
+  if (checkTimedOutForSlot({ exitCode: last.exitCode, output: last.logTail ?? "" })) return null;
+  return last;
 }
 
 /** One thing that holds an approved ticket's merge (DR-061 Q2b). */
@@ -290,8 +324,8 @@ export type MergeHold =
   /** `github` (BOS-3118): the check still going is the GitHub CI before review, not the quick check. */
   | { kind: "check"; id: string; commit: string; github?: boolean }
   | { kind: "waits"; ids: string[] }
-  /** BOS-3211: the project's release window is open and the ticket changes workflow files. */
-  | { kind: "release_window"; label: string; closesBy: string };
+  /** BOS-3211 / BOS-4157: the project's release window is open and the ticket changes workflow files or the docs-check line in CHANGELOG.md. */
+  | { kind: "release_window"; label: string; closesBy: string; because: "workflows" | "docs_record" };
 
 /**
  * Everything that holds this ticket's merge, in the order the merge paths refuse it (DR-061 Q2b): the owner's open
@@ -315,7 +349,7 @@ export async function mergeHolds(db: Db, ticketId: string): Promise<MergeHold[]>
     if (ids.length) out.push({ kind: "waits", ids });
   }
   const window = await releaseWindowHold(db, ticketId);
-  if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy });
+  if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy, because: window.because });
   return out;
 }
 
@@ -351,7 +385,7 @@ export async function ensurePauseHold(db: Db, ticketId: string, until: Date, rea
 
 /**
  * BOS-4238: ends the date ensurePauseHold gave Boss Man's own open holds (those with no reviewer and no review row), for one
- * company or, with no id, every company: the pause is over, or "Wait for GitHub CI" was turned off. Only the date goes: a hold
+ * company or, with no id, every company: the pause is over, or the project's GitHub CI setting moved away from "Every merge". Only the date goes: a hold
  * that also waits on a ticket keeps that wait, and one with nothing else left is released by releaseReadyHolds. No other
  * system hold sets a date, so every dated one is a pause's (even one that began as a hold for something else). Returns the count.
  */

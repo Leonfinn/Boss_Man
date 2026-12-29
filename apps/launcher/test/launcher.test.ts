@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOpencodeTotalMaxGb, parsePackageImportMethod, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -212,6 +212,11 @@ describe("the runner launcher (R55)", () => {
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_SESSION_DAYS");
     expect(containerSpec({ ...config(), opencodeSessionDays: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_SESSION_DAYS=0");
     expect([parseOpencodeSessionDays(undefined), parseOpencodeSessionDays(" "), parseOpencodeSessionDays("0"), parseOpencodeSessionDays("30")]).toEqual([undefined, undefined, 0, 30]);
+    // BOS-3475: the same for the Claude transcript keep-for in agents' homes.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_AGENT_HISTORY_DAYS");
+    expect(containerSpec({ ...config(), agentHistoryDays: 30 }, "app-co").Env).toContain("BOSSMAN_AGENT_HISTORY_DAYS=30");
+    expect([parseAgentHistoryDays(undefined), parseAgentHistoryDays("0"), parseAgentHistoryDays("30")]).toEqual([undefined, 0, 30]);
+    expect(() => parseAgentHistoryDays("soon")).toThrow(/BOSSMAN_AGENT_HISTORY_DAYS/);
     expect(() => parseOpencodeSessionDays("-1")).toThrow();
     expect(() => parseOpencodeSessionDays("two weeks")).toThrow();
     // BOS-4049: the OpenCode per-database size cap reaches the runner only when set; 0 (size cap off) is passed on too.
@@ -222,11 +227,26 @@ describe("the runner launcher (R55)", () => {
     expect(() => parseOpencodeMaxDbGb("-1")).toThrow();
     expect(() => parseOpencodeMaxDbGb("2.5")).toThrow();
     expect(() => parseOpencodeMaxDbGb("1025")).toThrow();
+    // BOS-4776: the combined OpenCode database limit reaches the runner only when set; 0 (limit off) is passed on too.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_TOTAL_MAX_GB");
+    expect(containerSpec({ ...config(), opencodeTotalMaxGb: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_TOTAL_MAX_GB=0");
+    expect(containerSpec({ ...config(), opencodeTotalMaxGb: 35 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_TOTAL_MAX_GB=35");
+    expect([parseOpencodeTotalMaxGb(undefined), parseOpencodeTotalMaxGb(" "), parseOpencodeTotalMaxGb("0"), parseOpencodeTotalMaxGb("35")]).toEqual([undefined, undefined, 0, 35]);
+    expect(() => parseOpencodeTotalMaxGb("-1")).toThrow();
+    expect(() => parseOpencodeTotalMaxGb("2.5")).toThrow();
+    expect(() => parseOpencodeTotalMaxGb("1025")).toThrow();
     // BOS-3871: CPU lanes for queued checks reach the company runner only when switched on; a typo is refused, not read as off.
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_CHECK_CPU_LANES");
     expect(containerSpec({ ...config(), cpuLanes: "on" }, "app-co").Env).toContain("BOSSMAN_CHECK_CPU_LANES=on");
     expect([parseCpuLanes(undefined), parseCpuLanes(" "), parseCpuLanes("off"), parseCpuLanes("ON")]).toEqual([undefined, undefined, undefined, "on"]);
     expect(() => parseCpuLanes("yes")).toThrow(/on or off/);
+    // BOS-3938: the hard links' off switch reaches the runner under pnpm's own name, only when set; a method pnpm doesn't know is refused.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("package_import_method");
+    expect(containerSpec({ ...config(), packageImportMethod: "auto" }, "app-co").Env).toContain("npm_config_package_import_method=auto");
+    expect([parsePackageImportMethod(undefined), parsePackageImportMethod(" "), parsePackageImportMethod(" Auto ")]).toEqual([undefined, undefined, "auto"]);
+    expect(["auto", "hardlink", "copy", "clone", "clone-or-copy"].map(parsePackageImportMethod)).toEqual(["auto", "hardlink", "copy", "clone", "clone-or-copy"]);
+    expect(() => parsePackageImportMethod("hardlnk")).toThrow(/BOSSMAN_PACKAGE_IMPORT_METHOD should be one of auto, hardlink/);
+    expect(() => parsePackageImportMethod("off")).toThrow(/should be one of/);
     expect(parseCpuShares(undefined)).toBe(512);
     expect(parseCpuShares("1024")).toBe(1024);
     expect(() => parseCpuShares("1")).toThrow();
@@ -318,6 +338,106 @@ describe("the runner launcher (R55)", () => {
     expect(err.message).toContain("already uses the name Boss Man needs for app-co's network guard");
     expect(err.message).toContain("Rename or remove it, then press Start again");
     expect(err.message).not.toContain("boss-man-netguard-app-co");
+  });
+
+  describe("BOS-3869: purge (a company being deleted)", () => {
+    it("removes the runner, its guard, a left installer, the token and the whole folder; another company is untouched; a second call is a no-op", async () => {
+      const s = await serve();
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      await s.call("PUT", "/runners/other-co", { token: TOKEN });
+      const dir = path.join(s.cfg.dataRoot, "companies/app-co");
+      writeFileSync(path.join(dir, "workspaces", "notes.txt"), "x".repeat(1000));
+      mkdirSync(path.join(dir, "runner-data", "deep", "er"), { recursive: true });
+      writeFileSync(path.join(dir, "runner-data", "deep", "er", "journal"), "y".repeat(500));
+      // A one-shot installer left by a crash.
+      s.containers.set("boss-man-claude-pack-app-co", { id: "pack1", labels: { "boss-man.claude-pack": "1", "boss-man.company": "app-co" }, spec: {}, state: "exited", imageId: "x", startedAt: 0, networks: new Set() });
+      const removes = () => s.calls.filter((c) => c.startsWith("remove "));
+      const before = removes().length;
+
+      const res = await s.call("POST", "/runners/app-co/purge");
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { slug: string; removed: boolean; guardRemoved: boolean; freedBytes: number };
+      expect(body).toMatchObject({ slug: "app-co", removed: true, guardRemoved: true });
+      expect(body.freedBytes).toBeGreaterThanOrEqual(1500);
+      expect(removes().length - before).toBe(3);
+      // Nothing of app-co is left: no container by name or label, no folder.
+      expect([...s.containers.entries()].filter(([name, c]) => name.endsWith("app-co") || c.labels["boss-man.company"] === "app-co")).toEqual([]);
+      expect(existsSync(dir)).toBe(false);
+      // The other company keeps its runner, guard and folder.
+      expect(s.containers.has("boss-man-runner-other-co")).toBe(true);
+      expect(s.containers.has("boss-man-netguard-other-co")).toBe(true);
+      expect(existsSync(path.join(s.cfg.dataRoot, "companies/other-co/runner.token"))).toBe(true);
+      expect(await (await s.call("GET", "/wanted")).json()).toEqual(expect.not.arrayContaining(["app-co"]));
+
+      const again = await s.call("POST", "/runners/app-co/purge");
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual({ slug: "app-co", removed: false, guardRemoved: false, freedBytes: 0 });
+    });
+
+    it("purges the folder of a company whose runner is already gone (stopped)", async () => {
+      const s = await serve();
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      await s.call("DELETE", "/runners/app-co");
+      const dir = path.join(s.cfg.dataRoot, "companies/app-co");
+      expect(existsSync(path.join(dir, "workspaces"))).toBe(true);
+      const res = await s.call("POST", "/runners/app-co/purge");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ removed: false });
+      expect(existsSync(dir)).toBe(false);
+    });
+
+    it("refuses a bad slug, a body, the wrong method and a container it didn't make, and then keeps the folder", async () => {
+      const s = await serve();
+      expect((await s.call("POST", "/runners/..%2Fetc/purge")).status).toBe(400);
+      expect((await s.call("POST", "/runners/App_Co/purge")).status).toBe(400);
+      expect((await s.call("DELETE", "/runners/app-co/purge")).status).toBe(405);
+      expect((await s.call("POST", "/runners/app-co/purge", { all: true })).status).toBe(400);
+      expect((await s.call("POST", "/runners/app-co/purge", undefined, null)).status).toBe(401);
+      mkdirSync(path.join(s.cfg.dataRoot, "companies/app-co/workspaces"), { recursive: true });
+      s.containers.set("boss-man-runner-app-co", { id: "theirs", labels: {}, spec: {}, state: "running", imageId: "x", startedAt: 0, networks: new Set() });
+      expect((await s.call("POST", "/runners/app-co/purge")).status).toBe(409);
+      expect(s.containers.get("boss-man-runner-app-co")!.id).toBe("theirs");
+      expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/workspaces"))).toBe(true);
+    });
+
+    it("removes a folder holding a read-only directory (a package cache), and reports a purge as running then done", async () => {
+      const s = await serve();
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      const dir = path.join(s.cfg.dataRoot, "companies/app-co");
+      const ro = path.join(dir, "workspaces", "cache");
+      mkdirSync(ro, { recursive: true });
+      writeFileSync(path.join(ro, "mod.go"), "x".repeat(50));
+      chmodSync(ro, 0o555);
+      const res = await s.call("POST", "/runners/app-co/purge");
+      expect(res.status).toBe(200);
+      expect(existsSync(dir)).toBe(false);
+      // The status endpoint reports the finished purge; a wrong method is still refused.
+      const status = (await (await s.call("GET", "/runners/app-co/purge")).json()) as { state: string; freedBytes: number };
+      expect(status.state).toBe("done");
+      expect(status.freedBytes).toBeGreaterThanOrEqual(50);
+      expect((await s.call("DELETE", "/runners/app-co/purge")).status).toBe(405);
+    });
+
+    it("a late allow-list push behind a purge does not recreate the folder; starting the slug again clears that and allows it", async () => {
+      const s = await serve();
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      const dir = path.join(s.cfg.dataRoot, "companies/app-co");
+      // In flight together, purge first: the allow push waits behind it and must not make netguard/ again.
+      await Promise.all([s.call("POST", "/runners/app-co/purge"), s.call("PUT", "/runners/app-co/allow", { allow: ["example.com:443"] })]);
+      expect(existsSync(dir)).toBe(false);
+      // A put starts the runner again (a new company may get the same slug): its allow list is written again.
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      expect((await s.call("PUT", "/runners/app-co/allow", { allow: ["example.com:443"] })).status).toBe(200);
+      expect(existsSync(path.join(dir, "netguard", "allow"))).toBe(true);
+    });
+
+    it("leaves another install's installer container alone", async () => {
+      const s = await serve();
+      s.containers.set("boss-man-claude-pack-app-co", { id: "pack2", labels: { "boss-man.claude-pack": "1", "boss-man.company": "app-co", "com.bossman.install": "elsewhere" }, spec: {}, state: "exited", imageId: "x", startedAt: 0, networks: new Set() });
+      const s2 = launcher({ ...s.cfg, installLabel: "com.bossman.install=acme" }, s.docker);
+      await s2.purge("app-co");
+      expect(s.containers.has("boss-man-claude-pack-app-co")).toBe(true);
+    });
   });
 
   it("BOS-3777: a failed Claude Code install is reported on the runner list, kept across a launcher restart, and cleared when an install works or the runner is removed", async () => {
@@ -503,7 +623,15 @@ describe("the runner launcher (R55)", () => {
       expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 10 * GIB });
     });
 
-    it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
+    it("BOS-5070: reports whether Docker can apply memory limits", async () => {
+    const fake = fakeDocker();
+    const api = launcher(config(), { ...fake.docker, hostInfo: async () => ({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false }) });
+    expect((await api.checks()).memoryLimitSupported).toBe(false);
+    const unknown = launcher(config(), fake.docker);
+    expect((await unknown.checks()).memoryLimitSupported).toBeNull();
+  });
+
+  it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
       const s = await serve();
       const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };
       expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies })).status).toBe(200);

@@ -4,8 +4,10 @@ import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { mcpServers } from "../src/db/schema.js";
+import { agents, companies, fundingSources, mcpServers, wikiPages } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
+import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
+import { COMPANY_LESSONS_SLUG, companyLessons } from "../src/services/project-brief.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -37,7 +39,7 @@ async function setup() {
 
 describe("company import (docs/11, step 2)", () => {
   it("previews, then recreates an exported company as a new one: paused agents, remapped reviewers, no secrets", async () => {
-    const { req } = await setup();
+    const { req, db } = await setup();
     const { company } = (await req("POST", "/api/companies", { name: "Holiday Hours", mission: "Help people work out leave." })).json() as { company: { id: string } };
     const cid = company.id;
     const worker = (await req("POST", `/api/companies/${cid}/agents`, { name: "Celebrimbor", template: "engineer" })).json() as { id: string };
@@ -68,6 +70,9 @@ describe("company import (docs/11, step 2)", () => {
     expect(res.statusCode).toBe(201);
     const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
     expect(checklist).toEqual(expect.arrayContaining(['Add the secret "Gitea token" and grant it as GITEA_TOKEN.', "Read the scripts in the skill deploy before agents use it."]));
+    // BOS-3666: an imported company is a new company, so it starts with the default run time limit too.
+    const [importedLimit] = await db.select({ v: companies.maxRunMinutes }).from(companies).where(eq(companies.id, companyId));
+    expect(importedLimit!.v).toBe(DEFAULT_MAX_RUN_MINUTES);
 
     const copy = ((await req("GET", "/api/companies")).json() as Array<{ id: string; name: string; mission: string; agents: Array<{ id: string; name: string; paused: boolean }> }>).find((c) => c.id === companyId)!;
     expect(copy).toMatchObject({ name: "Holiday Hours Copy", mission: "Help people work out leave." });
@@ -92,6 +97,70 @@ describe("company import (docs/11, step 2)", () => {
     const decisions = JSON.stringify((await req("GET", "/api/decisions")).json());
     expect(decisions).not.toContain("Holiday Hours Copy was imported");
     expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(200);
+  });
+
+  // BOS-3586: imported agents with no account named are paid from a connected plan, so none starts unpaid.
+  it("links imported agents with no account named to a connected subscription plan (BOS-3586)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Plan Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const plan = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Plan Co Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const [claude] = await db.select().from(fundingSources).where(eq(fundingSources.id, plan.id));
+    expect(claude).toBeTruthy();
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) expect(a.fundingSourceId).toBe(plan.id);
+  });
+
+  // BOS-3586 review: an import links only an account the new company can use, never another company's.
+  it("does not link imported agents to another company's account, only to a shared plan (BOS-3586 review)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Source Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    // Source Co's own plan: its secret is granted to Source Co only.
+    const { secret } = (await req("POST", "/api/secrets", { name: "Source Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-source-co-token" })).json();
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const own = (await db.insert(fundingSources).values({ name: "A Source Co Claude", kind: "subscription", provider: "anthropic", secretId: secret.id }).returning())[0]!;
+    // A plan with no stored secret can pay for any company, including the imported one.
+    const shared = (await req("POST", "/api/funding-sources", { name: "Z Shared Claude", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Imported Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) {
+      expect(a.fundingSourceId).toBe(shared.id);
+      expect(a.fundingSourceId).not.toBe(own.id);
+    }
+  });
+
+  // BOS-4794: a named account must fit every imported agent's program, the same rule the agent form saves with.
+  it("refuses a named account that can't run the imported agents' programs (BOS-4794)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Mismatch Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const openai = (await req("POST", "/api/funding-sources", { name: "OpenAI key", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Mismatch Copy", fundingSourceId: openai.id });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().message).toContain("Celebrimbor");
+    expect(res.json().message).toContain("Claude Code can't run on OpenAI");
+    expect((await db.select().from(companies).where(eq(companies.name, "Mismatch Copy"))).length).toBe(0);
+    // A Claude plan can't run an OpenCode agent, though the plan's provider is allowed for OpenCode's program.
+    const planSrc = (await req("POST", "/api/funding-sources", { name: "Plan source", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const second = (await req("POST", "/api/companies", { name: "OpenCode Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${second.company.id}/agents`, { name: "Fern", agentKind: "opencode" });
+    const planZip = Buffer.from((await req("GET", `/api/companies/${second.company.id}/export`)).rawPayload).toString("base64");
+    const planRes = await req("POST", "/api/companies/import", { zip: planZip, name: "Plan Mismatch Copy", fundingSourceId: planSrc.id });
+    expect(planRes.statusCode).toBe(400);
+    expect(planRes.json().message).toContain("Fern");
+    expect(planRes.json().message).toContain("OpenCode can't use a Claude plan");
+    expect((await db.select().from(companies).where(eq(companies.name, "Plan Mismatch Copy"))).length).toBe(0);
   });
 
   // BOS-763: standing rules travel as plain text and the checklist lists them.
@@ -130,6 +199,57 @@ describe("company import (docs/11, step 2)", () => {
     expect(res.statusCode).toBe(201);
     const { companyId } = res.json() as { companyId: string };
     expect(((await req("GET", `/api/companies/${companyId}/standing-rules`)).json() as { text: string }).text).toBe(text);
+  });
+
+  // BOS-3462: company-wide lessons live on the reserved row's column, so export writes them in the front matter
+  // and import reads them back; only the reserved row may carry them, and the cap and line limit still hold.
+  it("carries company-wide lessons through export and import, refusing an oversized list or line", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Lessons Co" })).json() as { company: { id: string } };
+    const cid = company.id;
+    await req("POST", `/api/companies/${cid}/wiki`, { folder: "", title: "Runbook", body: "How to deploy." });
+    await db.insert(wikiPages).values({
+      companyId: cid,
+      slug: COMPANY_LESSONS_SLUG,
+      folder: "",
+      title: "Company-wide lessons",
+      body: "Owner-approved lessons that apply to every project in this company.",
+      companyLessons: ["Run the migration check locally.", "Keep secrets out of logs."],
+    });
+    const zip = Buffer.from((await req("GET", `/api/companies/${cid}/export?wiki=1&tickets=none`)).rawPayload);
+    const files = unzipSync(new Uint8Array(zip));
+    const pageText = strFromU8(files[`wiki/${COMPANY_LESSONS_SLUG}.md`]!);
+    const meta = JSON.parse(/^---\n(.*)\n---\n/.exec(pageText)![1]!) as { companyLessons?: string[] };
+    expect(meta.companyLessons).toEqual(["Run the migration check locally.", "Keep secrets out of logs."]);
+
+    const res = await req("POST", "/api/companies/import", { zip: zip.toString("base64"), name: "Lessons Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    expect(await companyLessons(db, companyId)).toEqual(["Run the migration check locally.", "Keep secrets out of logs."]);
+
+    // A companyLessons list on any other page is ignored on import: only the reserved row can hold company lessons.
+    const runbookPath = Object.keys(files).find((f) => f.startsWith("wiki/") && !f.endsWith(`${COMPANY_LESSONS_SLUG}.md`))!;
+    const runbookText = strFromU8(files[runbookPath]!);
+    const runbookMeta = JSON.parse(/^---\n(.*)\n---\n/.exec(runbookText)![1]!) as Record<string, unknown>;
+    const planted = { ...files, [runbookPath]: strToU8(runbookText.replace(/^---\n(.*)\n---\n/, `---\n${JSON.stringify({ ...runbookMeta, companyLessons: ["Planted lesson."] })}\n---\n`)) };
+    const plantedRes = await req("POST", "/api/companies/import", { zip: Buffer.from(zipSync(planted)).toString("base64"), name: "Planted Copy" });
+    expect(plantedRes.statusCode).toBe(201);
+    const plantedId = (plantedRes.json() as { companyId: string }).companyId;
+    expect(await companyLessons(db, plantedId)).toEqual(["Run the migration check locally.", "Keep secrets out of logs."]);
+    const plantedPages = await db.select().from(wikiPages).where(eq(wikiPages.companyId, plantedId));
+    expect(plantedPages.every((p) => p.slug !== COMPANY_LESSONS_SLUG ? p.companyLessons.length === 0 : JSON.stringify(p.companyLessons) === JSON.stringify(["Run the migration check locally.", "Keep secrets out of logs."]))).toBe(true);
+
+    // Over the cap (21 lines) is refused on preview.
+    const tooMany = pageText.replace(/^---\n(.*)\n---\n/, `---\n${JSON.stringify({ ...meta, companyLessons: Array.from({ length: 21 }, (_, i) => `Lesson ${i + 1}`) })}\n---\n`);
+    const tooManyZip = zipSync({ ...files, [`wiki/${COMPANY_LESSONS_SLUG}.md`]: strToU8(tooMany) });
+    const capRes = await req("POST", "/api/companies/import/preview", { zip: Buffer.from(tooManyZip).toString("base64") });
+    expect(capRes.statusCode).toBe(400);
+
+    // One line over 240 characters is refused too.
+    const tooLong = pageText.replace(/^---\n(.*)\n---\n/, `---\n${JSON.stringify({ ...meta, companyLessons: ["x".repeat(241)] })}\n---\n`);
+    const longRes = await req("POST", "/api/companies/import/preview", { zip: Buffer.from(zipSync({ ...files, [`wiki/${COMPANY_LESSONS_SLUG}.md`]: strToU8(tooLong) })).toString("base64") });
+    expect(longRes.statusCode).toBe(400);
+    expect(longRes.json().message).toMatch(/240 characters/);
   });
 
   // BOS-2169: deploy targets and the company's own permission rules travel; Allow comes back as Ask me.
@@ -222,6 +342,23 @@ describe("deploy targets and permission rules in a package (BOS-2169)", () => {
     expect(checklist.filter((l) => /Deploy target|Rule "|deploy target/.test(l))).toEqual([]);
     expect(((await req("GET", `/api/companies/${companyId}/deploy-targets`)).json() as unknown[]).length).toBe(0);
     expect((await req("GET", `/api/policy-rules?companyId=${companyId}`)).json().company).toEqual([]);
+  });
+
+  it("BOS-5087 review: an imported company's token needs a real test before it ticks", async () => {
+    const { req } = await setup();
+    const zip = Buffer.from(
+      zipSync({
+        "manifest.json": strToU8('{"format":"bossman-company/1"}'),
+        "company.json": strToU8('{"name":"Imported Token Co"}'),
+      }),
+    ).toString("base64");
+    const res = await req("POST", "/api/companies/import", { zip });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const { secret } = (await req("POST", "/api/secrets", { name: "Imported Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const checklist = (await req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean; label: string }>;
+    expect(checklist.find((i) => i.id === "credential")).toMatchObject({ done: false, label: "Test your Claude setup token" });
   });
 });
 
@@ -789,7 +926,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
     expect(await step("secrets")).toBe(true);
 
     // (2) Give each imported agent a funding source.
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     const team = ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
     for (const a of team) expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id })).statusCode).toBe(200);
     expect(await step("funding")).toBe(true);
@@ -854,7 +991,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
   it("still ticks the unpause and funding steps after an imported agent is renamed", async () => {
     const { req } = await setup();
     const { companyId, step, agentsOf } = await importMoving(req);
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     for (const a of await agentsOf()) {
       expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id, paused: false })).statusCode).toBe(200);
     }

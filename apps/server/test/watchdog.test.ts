@@ -1,15 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray, like, sql } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { REPORT_TITLE, REPORT_TITLE_2, reportCardQuestion } from "./helpers/report-card.js";
 import { readWatchdogSettings } from "@boss-man/shared";
-import { WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
+import { rewakeBlocked, WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 import { REVIEW_REASON } from "../src/services/review-kinds.js";
 import { openLongWatchChecks } from "../src/services/after-merge-check-tickets.js";
 
@@ -115,9 +116,8 @@ describe("the ticket state clock and 'blocked until' (BOS-58, BOS-59 shape)", ()
 });
 
 describe("the watchdog sweep (BOS-58)", () => {
-  it("is on by default (BOS-762), the owner can switch it off, and switching on needs a Scrum Master", async () => {
-    // A new company starts with the watchdog on (DR-041), but nobody has been picked to wake yet, so
-    // it reaches nobody until the owner picks a Scrum Master.
+  it("is on by default (BOS-762), and the owner can switch it off and on again with or without a Scrum Master", async () => {
+    // A new company starts with the watchdog on (DR-041) and nobody picked: Boss Man takes the fixed steps itself (BOS-5038).
     const st = await ctx.watchdog.status(ctx.companyId);
     expect(st.settings.enabled).toBe(true);
     expect(st.scrumMaster).toBeNull();
@@ -129,10 +129,10 @@ describe("the watchdog sweep (BOS-58)", () => {
     // The owner can switch it off, and past a pause it stays off.
     expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}/watchdog`, { enabled: false })).statusCode).toBe(200);
     expect((await ctx.watchdog.status(ctx.companyId)).settings.enabled).toBe(false);
-    // Switching it back on with nobody to wake is refused.
+    // Switching it back on needs nobody picked: Boss Man acts by itself then (BOS-5038).
     const r = await ctx.req("PATCH", `/api/companies/${ctx.companyId}/watchdog`, { scrumMasterAgentId: null, enabled: true });
-    expect(r.statusCode).toBe(422);
-    expect(r.json().message).toContain("Pick the Scrum Master");
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ settings: { enabled: true }, scrumMaster: null });
     const bad = await ctx.req("PATCH", `/api/companies/${ctx.companyId}/watchdog`, { inProgressHours: -1 });
     expect(bad.statusCode).toBe(400);
   });
@@ -190,7 +190,7 @@ describe("the watchdog sweep (BOS-58)", () => {
   });
 
   it("a Scrum Master hired from the template, with nobody picked, is the one the next sweep wakes (BOS-3257)", async () => {
-    // Nobody picked: the default-on watchdog reaches nobody. (Unassigned: a rule that needs the Scrum Master's choice, BOS-3448.)
+    // Nobody picked: no Scrum Master is woken; the ticket goes on a card for the CEO instead (BOS-5038). (Unassigned: a rule that needs a choice, BOS-3448.)
     await ctx.ticket({ title: "Fix login", assigneeAgentId: null, stateChangedAt: ctx.ago(60) });
     await ctx.watchdog.run();
     expect(await ctx.smWakes()).toHaveLength(0);
@@ -316,6 +316,96 @@ describe("the watchdog sweep (BOS-58)", () => {
     const told = () => ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`);
     expect(await told()).toHaveLength(1);
     expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "owner_reminder"))).toHaveLength(1);
+  });
+
+  it("rule 2: a reminder about an open card updates the card's one Notifications row and adds no flag (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Penpot export", systemState: "blocked", stateChangedAt: ctx.ago(600) });
+    const [waiting] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: ctx.ago(479) }).returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: waiting!.id });
+    // The card already has its one row in Notifications, which the owner read.
+    expect(await ctx.notes.syncDecisions()).toBe(1);
+    await ctx.db.update(notifications).set({ readAt: ctx.now() }).where(eq(notifications.decisionId, waiting!.id));
+    await ctx.watchdog.run();
+    ctx.advance(2);
+    await ctx.watchdog.run();
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    // No separate "has waited ... for your decision" flag: the card's own row counts the reminder and is unread again.
+    expect(await ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`)).toHaveLength(0);
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remindedCount: 1, readAt: null });
+    expect(rows[0]!.remindedAt).not.toBeNull();
+    expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "owner_reminder"))).toHaveLength(1);
+    // Answering the card clears that same row, and nothing else is left open for it.
+    await ctx.decisions.answer(waiting!.id, "Done");
+    const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(after!.readAt).not.toBeNull();
+    // A reminder after the answer touches nothing.
+    expect(await ctx.notes.remindCard(waiting!.id)).toBe(false);
+  });
+
+  // BOS-3724: one card holding several tickets is still one reminder, not one per ticket.
+  it("rule 2: one card holding three tickets counts one reminder (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const [waiting] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: ctx.ago(479) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Penpot export ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(600) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: waiting!.id });
+    }
+    expect(await ctx.notes.syncDecisions()).toBe(1);
+    await ctx.db.update(notifications).set({ readAt: ctx.now() }).where(eq(notifications.decisionId, waiting!.id));
+    await ctx.watchdog.run();
+    ctx.advance(2);
+    await ctx.watchdog.run();
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`)).toHaveLength(0);
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remindedCount: 1, readAt: null });
+  });
+
+  // BOS-3724: the "holding up N tickets" page is the card's own row, and answering the card clears it.
+  it("urgent page: a decision holding up 3 tickets uses the card's one row, and answering clears it (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const [big] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Pick a layout?", options: ["A", "B"], recommendedOption: "A", createdAt: ctx.ago(5) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Held ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
+    }
+    await ctx.watchdog.run();
+    const thisCard = () => ctx.db.select().from(notifications).where(or(eq(notifications.decisionId, big!.id), like(notifications.title, "%holding up%")));
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ title: "Your decision is holding up 3 tickets", readAt: null });
+    expect(rows[0]!.body).toContain("Pick a layout?");
+    expect(await thisCard()).toHaveLength(1);
+    await ctx.decisions.answer(big!.id, "A");
+    const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(after!.readAt).not.toBeNull();
+    expect(await thisCard()).toHaveLength(1);
+  });
+
+  // BOS-4167: the holding-up page quotes a card's question at 140 characters: a real one-line report card (two pages,
+  // over 300 characters) shows its page titles, never a raw or cut-off Markdown address.
+  it("urgent page: a long report card holding up 3 tickets shows words, never half a link (BOS-4167)", async () => {
+    await ctx.switchOn();
+    const question = await reportCardQuestion(ctx.db, ctx.companyId, ctx.now());
+    expect(question.length).toBeGreaterThan(300);
+    const [big] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question, options: ["Got it"], recommendedOption: "Got it", createdAt: ctx.ago(5) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Held ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
+    }
+    await ctx.watchdog.run();
+    const [row] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(row).toBeTruthy();
+    expect(row!.title).toBe("Your decision is holding up 3 tickets");
+    expect(row!.body).toContain(REPORT_TITLE);
+    expect(row!.body).toContain(REPORT_TITLE_2);
+    expect(row!.body).not.toMatch(/\]\(|#\/wiki\/|\[\[|\]\]/);
   });
 
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {
@@ -709,6 +799,80 @@ describe("the hourly cap (BOS-58)", () => {
     expect(await ctx.smWakes()).toHaveLength(2);
     expect(isError(await call({ action: "nudge", ticketId: t.id, reason: "back on, chasing it" }))).toBe(false);
     expect(await ctx.db.select().from(watchdogActions).where(and(eq(watchdogActions.ticketId, t.id), eq(watchdogActions.kind, "nudge")))).toHaveLength(1);
+  });
+});
+
+describe("BOS-4702: no re-wake for a ticket already in review, watching or done, or with a wake queued", () => {
+  it("rewakeBlocked names the reason for each case and lets active work with no queued wake through", async () => {
+    for (const state of ["review", "watching", "done"] as const) {
+      const t = await ctx.ticket({ title: `In ${state}`, systemState: state });
+      expect(await rewakeBlocked(ctx.db, t.id, ctx.dev.id)).toContain(state);
+    }
+    const t = await ctx.ticket({ title: "Working" });
+    expect(await rewakeBlocked(ctx.db, t.id, ctx.dev.id)).toBeNull();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: WATCHDOG_REWAKE_REASON, status: "queued", createdAt: ctx.now() });
+    expect(await rewakeBlocked(ctx.db, t.id, ctx.dev.id)).toContain("wake queued");
+  });
+
+  it("the Scrum Master's rewake refuses each case without creating a wake, spending an action or pausing", async () => {
+    await ctx.switchOn();
+    const handed = (ticketId: string) =>
+      ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { runOutcome: "error: boom" } });
+    for (const state of ["review", "watching", "done"] as const) {
+      const t = await ctx.ticket({ title: `No rewake ${state}`, systemState: state });
+      await handed(t.id);
+      await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "skip it" })).rejects.toThrow(/No re-wake was sent/);
+    }
+    const t = await ctx.ticket({ title: "Already queued" });
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: "assigned", status: "queued", createdAt: ctx.now() });
+    await handed(t.id);
+    await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "skip it" })).rejects.toThrow(/already has a wake queued/);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, WATCHDOG_REWAKE_REASON))).toHaveLength(0);
+    expect(await ctx.db.select().from(watchdogActions).where(inArray(watchdogActions.kind, ["rewake", "tripped"]))).toHaveLength(0);
+    expect((await ctx.watchdog.status(ctx.companyId)).trippedAt).toBeNull();
+  });
+
+  it("twelve skipped re-wakes do not count towards the cap or pause the watchdog", async () => {
+    await ctx.switchOn();
+    const states = ["review", "watching", "done"] as const;
+    for (let i = 0; i < 12; i++) {
+      const t = await ctx.ticket({ title: `Skip ${i}`, systemState: states[i % states.length]! });
+      await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: {} });
+      await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "skip me" })).rejects.toThrow(/No re-wake was sent/);
+    }
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, WATCHDOG_REWAKE_REASON))).toHaveLength(0);
+    expect(await ctx.db.select().from(watchdogActions).where(inArray(watchdogActions.kind, ["rewake", "tripped"]))).toHaveLength(0);
+    expect((await ctx.watchdog.status(ctx.companyId)).trippedAt).toBeNull();
+  });
+
+  it("twelve re-wakes whose wakes were dropped later do not count: a real re-wake still goes through and does not pause", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "To rewake" });
+    for (let i = 0; i < 12; i++) {
+      const [w] = await ctx.db
+        .insert(wakes)
+        .values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: WATCHDOG_REWAKE_REASON, status: "dropped", statusReason: "the ticket is already in review, so there was nothing to do", createdAt: ctx.now() })
+        .returning();
+      await ctx.db.insert(watchdogActions).values({ companyId: ctx.companyId, kind: "rewake", ticketId: t.id, targetAgentId: ctx.dev.id, reason: "fixed step", after: { wakeIds: [w!.id], auto: true }, createdAt: ctx.now() });
+    }
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: {} });
+    await ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: t.id, reason: "a real one now" });
+    const st = await ctx.watchdog.status(ctx.companyId);
+    expect(st.trippedAt).toBeNull();
+    expect((await ctx.db.select().from(wakes)).filter((w) => w.reason === WATCHDOG_REWAKE_REASON && w.status === "queued")).toHaveLength(1);
+  });
+
+  it("the cap still pauses the watchdog when more than 12 actions really reach someone in an hour", async () => {
+    await ctx.switchOn();
+    const ts = [];
+    for (let i = 0; i < 13; i++) ts.push(await ctx.ticket({ title: `Live ${i}` }));
+    for (const t of ts) await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "run_crashed", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: {} });
+    for (let i = 0; i < 12; i++) await ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: ts[i]!.id, reason: "real action" });
+    expect((await ctx.watchdog.status(ctx.companyId)).trippedAt).toBeNull();
+    await expect(ctx.watchdog.rewake(ctx.companyId, ctx.sm.id, randomUUID(), { ticketId: ts[12]!.id, reason: "thirteenth trips it" })).rejects.toThrow(/hourly limit/);
+    const st = await ctx.watchdog.status(ctx.companyId);
+    expect(st.trippedAt).not.toBeNull();
+    expect(st.trippedReason).toContain("more than 12 actions");
   });
 });
 
@@ -1583,8 +1747,8 @@ describe("the owner's watchdog changes leave activity lines (BOS-2150)", () => {
 
   it("records each change once, and nothing for a save that changes nothing or is refused", async () => {
     await ctx.db.update(companies).set({ watchdog: { ...readWatchdogSettings(null), enabled: false } }).where(eq(companies.id, ctx.companyId));
-    // Refused (no Scrum Master yet): no line.
-    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}/watchdog`, { enabled: true })).statusCode).toBe(422);
+    // Refused (a limit out of range): no line.
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}/watchdog`, { enabled: true, inProgressHours: -1 })).statusCode).toBe(400);
     expect(await lines()).toEqual([]);
 
     await patch({ scrumMasterAgentId: ctx.sm.id, enabled: true });
@@ -1949,15 +2113,197 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
     expect(isError(await call({ action: "snooze", flagId: flag!.id, hours: 4, reason: "Being checked: reviews open when the quick check passes." }))).toBe(false);
   });
 
-  it("in record-only mode writes the step down and reaches nobody; with no Scrum Master picked it takes no step at all", async () => {
-    await ctx.ticket({ title: "Fix login", stateChangedAt: ctx.ago(130) }).then((t) => ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: t.stateChangedAt, endedAt: t.stateChangedAt, outcome: "end_turn" }));
-    // Default-on with nobody picked: nothing is spent and nobody is woken.
-    await ctx.watchdog.run();
-    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
-    expect(await autoRows()).toHaveLength(0);
+  it("BOS-4231: for a held ticket whose quick check passed, the refusal names the git host or the fix, not the quick check", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const push = await ctx.ticket({ title: "Push refused", systemState: "review", stateChangedAt: ctx.ago(230), checkHoldAt: ctx.ago(229) });
+    await quickJob(push.id, { state: "passed", queuedAt: ctx.ago(229), endedAt: ctx.ago(229) });
+    await ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId: push.id, sha: "aaa", kind: "ci_preflight_deferred", passed: false, detail: `${ctx.dev.id}||push|${ctx.ago(200).getTime()}|GitHub refused the push` });
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: push.id, rule: "stale_review", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { idleMs: 230 * 60_000 } });
+    const chase = await call({ action: "chase_review", ticketId: push.id, reason: "In review 3.8h with no movement." });
+    expect(isError(chase)).toBe(true);
+    expect(textOf(chase)).toContain("GitHub refused Boss Man's push or could not be reached");
+    expect(textOf(chase)).not.toContain("quick check is");
 
-    await ctx.switchOn({ fixedSteps: true, recordOnly: true });
+    const fix = await ctx.ticket({ title: "Waits on fix", systemState: "review", stateChangedAt: ctx.ago(230), checkHoldAt: ctx.ago(229) });
+    await quickJob(fix.id, { state: "passed", queuedAt: ctx.ago(229), endedAt: ctx.ago(229) });
+    await ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId: fix.id, sha: "aaa", kind: "ci_preflight_deferred", passed: false, detail: `${ctx.dev.id}||fix|${ctx.ago(200).getTime()}|Waits on BOS-4230, which fixes the merge check: x` });
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: fix.id, rule: "stale_review", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { idleMs: 230 * 60_000 } });
+    const chaseFix = await call({ action: "chase_review", ticketId: fix.id, reason: "In review 3.8h with no movement." });
+    expect(isError(chaseFix)).toBe(true);
+    expect(textOf(chaseFix)).toContain("waits on BOS-4230");
+    expect(textOf(chaseFix)).not.toContain("quick check is");
+  });
+
+  // BOS-5038: nobody picked as Scrum Master. On main the sweep returned before the fixed steps, so none of these did anything.
+  const unpicked = (extra: Record<string, unknown> = {}) => ctx.req("PATCH", `/api/companies/${ctx.companyId}/watchdog`, { scrumMasterAgentId: null, enabled: true, fixedSteps: true, ...extra });
+  const ruleCards = async () => (await ctx.db.select().from(decisions).where(sql`${decisions.context} ? 'ruleCard'`).orderBy(decisions.createdAt)).map((d) => ({ ...d, on: (d.context as { ruleCard: { rule: string; flagIds: string[]; ticketIds: string[] } }).ruleCard }));
+  const loose = (title: string) => ctx.ticket({ title, assigneeAgentId: null, stateChangedAt: ctx.ago(60) });
+  const endedUnmoved = async (title: string) => {
+    const t = await ctx.ticket({ title, stateChangedAt: ctx.ago(300) });
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: ctx.ago(200), endedAt: ctx.ago(60), outcome: "end_turn" });
+    return t;
+  };
+  const sendBack = (ticketId: string, minsAgo: number) => ctx.db.insert(ticketReviews).values({ ticketId, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(minsAgo) });
+  const looping = async (title: string) => {
+    const t = await ctx.ticket({ title, systemState: "review", stateChangedAt: ctx.ago(60) });
+    for (const m of [50, 45, 40]) await sendBack(t.id, m);
+    return t;
+  };
+
+  for (const c of cases)
+    it(`${c.rule}, nobody picked: the same step as with a Scrum Master, once, with no agent run and no card (BOS-5038)`, async () => {
+      expect((await unpicked()).statusCode).toBe(200);
+      await c.make();
+      await ctx.watchdog.run();
+      const reached = () => ctx.db.select().from(wakes).where(and(eq(wakes.agentId, c.target()), eq(wakes.reason, c.reason)));
+      expect(await reached()).toHaveLength(1);
+      const [flag] = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"));
+      expect(await autoRows()).toEqual([expect.objectContaining({ kind: c.kind, flagId: flag!.id, actorAgentId: null, targetAgentId: c.target() })]);
+      await stillStuck(2 * 60);
+      expect(await reached()).toHaveLength(1);
+      expect(await ruleCards()).toHaveLength(0);
+      expect(await ctx.smWakes()).toHaveLength(0);
+    });
+
+  it("nobody picked: each rule that needs a choice raises one card listing its tickets, and so does a step that can't be taken (BOS-5038)", async () => {
+    await unpicked();
+    const [a, b] = [await loose("Design the filter bar"), await loose("Write the guide")];
+    const [e1, e2] = [await endedUnmoved("Ended one"), await endedUnmoved("Ended two")];
+    const [l1, l2] = [await looping("Bounced one"), await looping("Bounced two")];
+    // In review with no reviewer to chase: the step can't be taken.
+    const quiet = await ctx.ticket({ title: "Quiet review", systemState: "review", stateChangedAt: ctx.ago(240) });
+    await ctx.watchdog.run();
+    const cards = await ruleCards();
+    const listed = Object.fromEntries(cards.map((x) => [x.on.rule, [...x.on.ticketIds].sort()]));
+    expect(cards).toHaveLength(4);
+    expect(listed).toEqual({ unassigned: [a.id, b.id].sort(), run_ended_unmoved: [e1.id, e2.id].sort(), review_loop: [l1.id, l2.id].sort(), stale_review: [quiet.id] });
+    const unassigned = cards.find((x) => x.on.rule === "unassigned")!;
+    expect(unassigned.question).toMatch(/^2 tickets have nobody assigned\./);
+    expect(unassigned.question).toContain('"Design the filter bar"');
+    expect(unassigned.question).toContain('"Write the guide"');
+    // Each is with the CEO, never the owner, and the settings page says so.
+    for (const card of cards) expect((card.context as { ladder: { rung: string } }).ladder.rung).toBe("ceo");
+    expect(await ctx.smWakes()).toHaveLength(0);
+    const issues = await ctx.watchdog.issues(ctx.companyId);
+    expect(new Set(issues.map((i) => i.holder))).toEqual(new Set(["ceo"]));
+    expect(issues.find((i) => i.ticketId === a.id)!.done[0]!.label).toBe("Listed the stuck tickets on a card for the CEO");
+  });
+
+  it("nobody picked: an open card takes in new tickets, drops those that moved on, and closes when none is left (BOS-5038)", async () => {
+    await unpicked();
+    const a = await loose("First");
+    await ctx.watchdog.run();
+    const b = await loose("Second");
     ctx.advance(5);
+    await ctx.watchdog.run();
+    let [card, ...more] = await ruleCards();
+    expect(more).toHaveLength(0);
+    expect([...card!.on.ticketIds].sort()).toEqual([a.id, b.id].sort());
+    expect(card!.question).toMatch(/^2 tickets have/);
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, a.id));
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    [card] = await ruleCards();
+    expect(card!.status).toBe("open");
+    expect(card!.on.ticketIds).toEqual([b.id]);
+    expect(card!.question).toMatch(/^1 ticket has/);
+    expect(card!.question).not.toContain('"First"');
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, b.id));
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    await ctx.sweeps.run();
+    [card, ...more] = await ruleCards();
+    expect(more).toHaveLength(0);
+    expect(card!.status).not.toBe("open");
+  });
+
+  it("nobody picked: a first pass over many old flags takes 10 steps, and later passes raise no second card and never pause the watchdog (BOS-5038)", async () => {
+    await unpicked();
+    for (let i = 0; i < 25; i++) await ctx.stalled({ title: `Stalled ${i}`, stateChangedAt: ctx.ago(200 + i) });
+    for (let i = 0; i < 40; i++) await loose(`Loose ${i}`);
+    await ctx.watchdog.run();
+    expect(await autoRows()).toHaveLength(10);
+    const [card, ...more] = await ruleCards();
+    expect(more).toHaveLength(0);
+    expect(card!.on.ticketIds).toHaveLength(40);
+    expect(card!.question).toContain("10 more are not listed here");
+    const first = card!.question;
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    // The hourly limit (12) leaves room for 2 more; reaching it holds the rest instead of pausing the watchdog.
+    expect(await autoRows()).toHaveLength(12);
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    expect(await autoRows()).toHaveLength(12);
+    expect(await ruleCards()).toHaveLength(1);
+    expect((await ruleCards())[0]!.question).toBe(first);
+    expect((await ctx.watchdog.status(ctx.companyId)).pausedUntil).toBeNull();
+    // An hour on, the rest follow, still at most 10 a pass.
+    ctx.advance(60);
+    await ctx.watchdog.run();
+    expect((await autoRows()).length).toBeLessThanOrEqual(22);
+    expect((await autoRows()).length).toBeGreaterThan(12);
+  });
+
+  it("a Scrum Master picked: every fixed step in the pass, one wake for the rest, and no card, as before (BOS-5038)", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    for (let i = 0; i < 12; i++) await ctx.stalled({ title: `Stalled ${i}`, stateChangedAt: ctx.ago(200) });
+    await loose("Design the filter bar");
+    await endedUnmoved("Ended unmoved");
+    await looping("Bounced often");
+    await ctx.watchdog.run();
+    expect(await autoRows()).toHaveLength(12);
+    const [w, ...more] = await ctx.smWakes();
+    expect(more).toHaveLength(0);
+    for (const title of ["Design the filter bar", "Ended unmoved", "Bounced often"]) expect(w!.note).toContain(`"${title}"`);
+    expect(await ruleCards()).toHaveLength(0);
+  });
+
+  it("nobody picked: answering the review-loop card settles its send-backs, and new ones raise a card again (BOS-5038)", async () => {
+    await unpicked();
+    // In review with nobody to chase, the ticket also gets a "no movement in review" card; only the send-backs matter here.
+    const loopCards = async () => (await ruleCards()).filter((c) => c.on.rule === "review_loop");
+    const t = await looping("Bounced often");
+    await ctx.watchdog.run();
+    const [card] = await loopCards();
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: ctx.now() }).where(eq(decisions.id, card!.id));
+    ctx.advance(90);
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")))).toHaveLength(0);
+    expect(await loopCards()).toHaveLength(1);
+    for (const m of [40, 30, 20]) await sendBack(t.id, m);
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    expect(await loopCards()).toHaveLength(2);
+  });
+
+  it("nobody picked, fixed steps off: every rule goes on its own card; record only raises none (BOS-5038)", async () => {
+    await unpicked({ fixedSteps: false, recordOnly: true });
+    await ctx.stalled({ title: "Fix login", stateChangedAt: ctx.ago(130) });
+    await loose("Design the filter bar");
+    await ctx.watchdog.run();
+    expect(await ruleCards()).toHaveLength(0);
+    expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "record_rule_card"))).toHaveLength(2);
+    await unpicked({ fixedSteps: false, recordOnly: false });
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    expect((await ruleCards()).map((c) => c.on.rule).sort()).toEqual(["stale_in_progress", "unassigned"]);
+    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
+  });
+
+  it("a paused Scrum Master: nothing is taken and no card is raised, as before (BOS-5038)", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.sm.id));
+    await ctx.stalled({ title: "Fix login", stateChangedAt: ctx.ago(130) });
+    await loose("Design the filter bar");
+    await ctx.watchdog.run();
+    expect(await autoRows()).toHaveLength(0);
+    expect(await ruleCards()).toHaveLength(0);
+  });
+
+  it("in record-only mode writes the step down and reaches nobody", async () => {
+    await ctx.stalled({ title: "Fix login", stateChangedAt: ctx.ago(130) });
+    await ctx.switchOn({ fixedSteps: true, recordOnly: true });
     await ctx.watchdog.run();
     expect(await rewakes(ctx.dev.id)).toHaveLength(0);
     expect(await ctx.smWakes()).toHaveLength(0);

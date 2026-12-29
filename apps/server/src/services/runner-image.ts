@@ -5,6 +5,7 @@
 // change goes live. The server has no git, so "contains" is read from merge order, the same way DR-011 places a
 // ticket: the merge gate merges one ticket at a time, so a commit that merged at or before the image's commit is
 // inside it. A commit Boss Man can't place is never assumed to be inside the image.
+import { plainSetupStep } from "@boss-man/shared";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { runners, tickets } from "../db/schema.js";
@@ -56,12 +57,20 @@ export function splitSteps(text: string): string[] {
 export const stepKey = (step: string) => step.replace(/\s+/g, " ").trim();
 
 /**
- * A step that only asks for the runner update (BOS-741): Boss Man's own runner-update card covers it, so it
+ * A step that only asks for the runner update (BOS-741, BOS-4666): Boss Man's own runner-update card covers it, so it
  * doesn't get a card of its own. Exact after normalising whitespace, never a guess: a step that asks for the
  * runner update and something else is not just about the runners and keeps its card.
  */
-const RUNNER_ONLY_STEPS = new Set(["Build and update runners", "Rebuild the runners: Settings → Server and runner → Updates → Build and update runners"]);
-export const isRunnerOnlyStep = (step: string) => RUNNER_ONLY_STEPS.has(stepKey(step));
+export const RUNNER_UPDATE_STEP = "Settings → Server and runner → Updates → Build and update runners";
+const RUNNER_ONLY_STEPS = new Set([
+  "Build and update runners",
+  "Rebuild the runners: Settings → Server and runner → Updates → Build and update runners",
+  RUNNER_UPDATE_STEP,
+]);
+export const isRunnerOnlyStep = (step: string) => RUNNER_ONLY_STEPS.has(stepKey(plainSetupStep(step)));
+
+/** True when a step names the "Build and update runners" button in any wording (BOS-4666: write-time refusal for unlisted wording). */
+export const namesRunnerUpdate = (step: string) => /\bbuild and update runners\b/i.test(stepKey(plainSetupStep(step)));
 
 export type RunnerOnlyTicket = { ticketId: string; title: string; mergeCommit: string };
 

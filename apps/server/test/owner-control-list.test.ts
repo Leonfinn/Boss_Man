@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, type OwnerScreen } from "@boss-man/shared";
+import { DEFAULT_COLUMNS, OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, type OwnerScreen } from "@boss-man/shared";
 import { checkAsk } from "../src/services/decisions.js";
 import { buttonLabels, fieldLabels, shown } from "../src/services/guard-scan.js";
 import { lintOwnerSteps } from "../src/services/steps.js";
@@ -87,10 +87,14 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669 ticket 3: the Edit shortcuts dialog, opened from the menu on any screen.
   "shortcuts-editor.tsx": "Any screen",
   "components/ImageAttach.tsx": "Any screen",
+  // BOS-4444: the choice of who gets a key, on the Secrets page's Add form and the Penpot form.
+  "components/AgentChoice.tsx": "Secrets",
   // The "Finish moving in" list an import leaves on the Dashboard: its per-step Skip and "Hide this list" (BOS-3269).
   "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
   "components/DashboardPanels.tsx": "Any screen",
+  // BOS-5074: the one button for a start hold (fix link, or Resume for a paused company), shown on any screen.
+  "components/StartHoldAction.tsx": "Any screen",
   // Opened from a picture in any Markdown text.
   "components/Lightbox.tsx": "Any screen",
   "components/LoadError.tsx": "Any screen",
@@ -149,6 +153,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/Notifications.tsx": "Notifications",
   // The "Other places to send alerts" card on the Notifications page (BOS-2199).
   "components/AlertDestinations.tsx": "Notifications",
+  // Signing in with ChatGPT, on an OpenAI subscription's card (BOS-4885).
+  "components/ChatgptAccount.tsx": "Funding",
   "pages/Plan.tsx": "Plan",
   // The Search page (BOS-2378); its first field is the Open tickets only tick box (BOS-2477).
   "pages/Search.tsx": "Search",
@@ -184,6 +190,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/ServerCompany.tsx": "Server and runner",
   "pages/settings/Tools.tsx": "Tools and deploys",
   "pages/settings/Transfer.tsx": "Import and export",
+  "pages/settings/DeleteCompany.tsx": "Delete a company",
   "pages/settings/Account.tsx": "Account",
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
@@ -217,6 +224,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669: the Add to shortcuts chip beside every Settings page's title; its words are listed under "Any screen".
   "pages/Settings.tsx>AddToShortcuts": "Any screen",
   "pages/Settings.tsx>StopAllWork": "Server and runner",
+  "pages/Settings.tsx>UpdateImpact": "Server and runner",
   "pages/Settings.tsx>ServerHealth": "Server and runner",
   "pages/Settings.tsx>ServerPanel": "Server and runner",
   "pages/Settings.tsx>SelfDeploy": "Server and runner",
@@ -233,6 +241,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>EmailSetting": "Server and runner",
   "pages/Settings.tsx>ImportCompany": "Import and export",
   "pages/Settings.tsx>ExportCompany": "Import and export",
+  "pages/Settings.tsx>DeleteCompany": "Delete a company",
   "pages/Settings.tsx>Account": "Account",
   "pages/Settings.tsx>NotificationSettings": "Notifications",
   "pages/Settings.tsx>ToolServers": "Tools and deploys",
@@ -249,6 +258,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>CeoApprovals": "Team and CEO",
   "pages/Settings.tsx>NudgeCap": "Team and CEO",
   "pages/Settings.tsx>RunTimeLimit": "Team and CEO",
+  "pages/Settings.tsx>WakeModels": "Team and CEO",
   "pages/Settings.tsx>WorkspaceDisk": "Server and runner",
   "pages/Settings.tsx>AdviceTimeout": "Team and CEO",
   "pages/Settings.tsx>StandingRules": "Team and CEO",
@@ -291,7 +301,8 @@ const NOT_FROM_BUTTONS: Partial<Record<OwnerScreen, string[]>> = {
   Notifications: ["Unread", "Read"],
   // The Updates card's buttons come from updateStatus() in settings/updates.tsx as `label:` values and are drawn by
   // one loop in System.tsx, so no <button> holds their text (BOS-1238). The tests in updates.test.tsx check the labels.
-  "Server and runner": ["Review and deploy", "Check for updates now", "Cancel queued runner update", "Cancel the update", "Stop making room", "Lift the hold now"],
+  // The fence and guard panels draw theirs from safetyPanel() in shared/src/safety-words.ts (BOS-5076); safety-cards.test.tsx checks them.
+  "Server and runner": ["Review and deploy", "Check for updates now", "Cancel queued runner update", "Cancel the update", "Stop making room", "Lift the hold now", "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence", "Stop agents"],
 };
 
 // The label scanner (buttonLabels, fieldLabels, shown) is in src/services/guard-scan.ts (BOS-2522), shared with the
@@ -430,10 +441,98 @@ describe("OWNER_CONTROLS matches the web app", () => {
       ...[...settingsText.matchAll(/<h3[^>]*>([A-Z][^<{]+)<\/h3>/g)].map((m) => m[1]!.trim()),
     ];
     expect(shown.length).toBeGreaterThan(20); // the scan found the headings, so an empty pass can't hide a miss
-    // Headings of other screens (a project's brief, an agent's page) are not on a Settings tab: leave those out here.
-    const OTHER = new Set(["New project", "Archive this project", "Archived", "Project brief", "Cost correction", "Export", "Your devices"]);
+    // Headings of other screens are not on a Settings tab: leave those out here.
+    // (The Projects page's, its Edit settings row form's and a project's Config tab's headings are listed, BOS-3680.)
+    const OTHER = new Set(["Export", "Your devices"]);
     const missing = shown.filter((h) => !listedSections.includes(h) && !OTHER.has(h) && !h.startsWith("Export "));
     expect(missing, `add each to OWNER_SECTIONS under its tab in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
+  });
+
+  // BOS-3680: each project surface checks against its own list, not the flat union. A heading the row form shows
+  // used to pass because the Config tab listed it, and template or conditional titles were skipped.
+  const sectionTitles = (src: string): string[] => {
+    const out: string[] = [];
+    const addTitleExpr = (expr: string) => {
+      if (expr.includes("`")) {
+        for (const t of expr.matchAll(/`([^`]*)`/g)) out.push(t[1]!.replace(/\$\{[^}]*\}/g, "").replace(/\s*\(\s*\)\s*$/, "").trim());
+      } else {
+        for (const t of expr.matchAll(/"([^"]+)"/g)) out.push(t[1]!);
+      }
+    };
+    for (const m of src.matchAll(/<Section\b[^>]*>/g)) {
+      const tag = m[0];
+      const lit = /\btitle="([^"]+)"/.exec(tag);
+      if (lit) { out.push(lit[1]!); continue; }
+      const start = tag.indexOf("title={");
+      if (start < 0) continue;
+      let depth = 0;
+      let end = start + "title=".length;
+      for (; end < tag.length; end++) {
+        if (tag[end] === "{") depth++;
+        else if (tag[end] === "}" && --depth === 0) break;
+      }
+      addTitleExpr(tag.slice(start + "title={".length, end));
+    }
+    for (const m of src.matchAll(/<h3[^>]*>([A-Z][^<{]+)<\/h3>/g)) out.push(m[1]!.trim());
+    // The GitHub feedback watcher panel titles itself with a bold <p>, not a Section or h3 (Projects.tsx:282).
+    for (const m of src.matchAll(/<p[^>]*\bfontWeight:\s*600\b[^>]*>([A-Z][^<{]+)<\/p>/g)) out.push(m[1]!.trim());
+    for (const m of src.matchAll(/<summary>([A-Z][^<]+)<\/summary>/g)) {
+      const t = m[1]!.replace(/\s*\(\s*\{[^}]*\}.*$/s, "").replace(/\{.*$/s, "").trim();
+      if (t) out.push(t);
+    }
+    return out.filter(Boolean);
+  };
+
+  it("lists each project surface's own headings under that surface (BOS-3680)", () => {
+    const projectSrc = readFileSync(join(WEB, "pages/settings/Projects.tsx"), "utf8");
+    const projectChunks = chunks("pages/settings/Projects.tsx", projectSrc);
+    const part = (name: string) => projectChunks.find((c) => c.name === name)?.src ?? "";
+    const surfaces: Array<[keyof typeof OWNER_SECTIONS, string, string]> = [
+      ["Projects", "the Projects page", [part("ProjectsPage"), part("ProjectCard")].join("\n")],
+      ["Projects → Edit settings", "the project Edit settings row form", [part("ProjectCard"), part("ProjectRow"), part("CostRepairReadout"), part("ArchiveProject"), part("GithubWatch")].join("\n")],
+      ["Config", "the project Config tab", [part("ProjectRow"), part("ProjectBrief"), part("ArchiveProject")].join("\n")],
+    ];
+    const expected: Partial<Record<keyof typeof OWNER_SECTIONS, string[]>> = {
+      Projects: ["New project", "Projects", "Archived"],
+      "Projects → Edit settings": ["Cost correction", "GitHub feedback watcher", "Archive this project", "Archived"],
+      Config: ["Project brief", "Archive this project", "Archived"],
+    };
+    for (const [key, label, src] of surfaces) {
+      const shown = sectionTitles(src);
+      expect(shown.length, label).toBeGreaterThan(0);
+      // The scan found each real heading, so a missing list entry cannot pass silently.
+      for (const h of expected[key] ?? []) expect(shown, `${label} should show "${h}"`).toContain(h);
+      const listed = OWNER_SECTIONS[key] as readonly string[];
+      const missing = shown.filter((h) => !listed.includes(h));
+      expect(missing, `add each to OWNER_SECTIONS["${key}"] in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
+    }
+  });
+
+  // BOS-3680: the Kanban tab's headings are the Board's column names and lane headings, including the default review
+  // column's displayed "In review" (Board.tsx label()), which the list lacked before round 2 of the review. The Board
+  // itself and the two lane-head components are scanned, so a heading the app shows cannot be missing from the list.
+  it("lists the Kanban headings the Board shows, from its default columns, label() and lane headings (BOS-3680)", () => {
+    const boardSrc = readFileSync(join(WEB, "pages/Board.tsx"), "utf8");
+    const laneHeadSrcs = [boardSrc, readFileSync(join(WEB, "components/OwnerAsks.tsx"), "utf8"), readFileSync(join(WEB, "components/WatchLaneCounts.tsx"), "utf8")];
+    const h2Texts = (src: string) =>
+      [...src.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/g)].flatMap((m) => {
+        const inner = m[1]!;
+        const quoted = [...inner.matchAll(/"([^"]+)"/g)].map((x) => x[1]!);
+        const literal = inner.replace(/\{[^}]*\}/g, "").replace(/<[^>]*>/g, "").trim();
+        return [...quoted, ...(literal ? [literal] : [])];
+      });
+    const defaults = [...(/const DEFAULT_LABEL: Record<string, string> = \{([^}]*)\}/.exec(boardSrc)?.[1] ?? "").matchAll(/:\s*"([^"]+)"/g)].map((m) => m[1]!);
+    expect(defaults.map((d) => d.toLowerCase()).sort(), "Board's DEFAULT_LABEL and the server's DEFAULT_COLUMNS agree").toEqual(DEFAULT_COLUMNS.map((c) => c.name.toLowerCase()).sort());
+    const labelSrc = /const label = \([^)]*\) => ([^;]+);/.exec(boardSrc)?.[1] ?? "";
+    // The displayed names (capitalised), not the system state compared in label()'s condition ("review").
+    const labelNames = [...labelSrc.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).filter((s) => /^[A-Z]/.test(s));
+    expect(labelNames, "label() shows In review for the default review column").toContain("In review");
+    const shown = [...new Set([...defaults, ...labelNames, ...laneHeadSrcs.flatMap(h2Texts)])];
+    for (const h of ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Done", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Your review"])
+      expect(shown, `the scan should find the Board's "${h}" heading`).toContain(h);
+    const listed = OWNER_SECTIONS.Kanban as readonly string[];
+    const missing = shown.filter((h) => !listed.includes(h));
+    expect(missing, `add each to OWNER_SECTIONS.Kanban in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
   });
 
   it("knows every screen a step can name: the side menu, the Settings tabs and the project tabs", () => {
@@ -462,8 +561,8 @@ describe("OWNER_CONTROLS matches the web app", () => {
     expect([...screensOf("pages/settings/Projects.tsx#ProjectRow")].sort()).toEqual(["Config", "Projects", "Setup"]);
     expect([...screensOf("pages/settings/Runner.tsx#Runner")].sort()).toEqual(["Server and runner"]);
     expect([...screensOf("pages/Funding.tsx#Funding")]).toEqual(["Funding"]);
-    // A funding source is added on Funding (and in Setup), the place for it since BOS-1019.
-    expect([...screensOf("pages/settings/Funding.tsx#Funding")].sort()).toEqual(["Funding", "Setup"]);
+    // A funding source is added on Funding (and in Setup), and on a new company's first screen on the Board (BOS-3864).
+    expect([...screensOf("pages/settings/Funding.tsx#Funding")].sort()).toEqual(["Board", "Funding", "Setup"]);
     // Since BOS-2815 the connect step sets up the CEO's account with its own rows, so the shared Credentials panel is
     // no longer shown on Setup; it stays on Secrets.
     expect([...screensOf("pages/settings/Credentials.tsx#Credentials")].sort()).toEqual(["Secrets"]);

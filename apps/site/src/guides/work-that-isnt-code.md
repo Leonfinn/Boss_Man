@@ -66,7 +66,7 @@ The review fits your purpose. For **Documents and wiki** the reviewer checks tha
 
 With any of those three purposes, a task can't be closed until its review is approved, so the agent moves it to **Review** first. A company whose purpose is not set closes these tasks as it did before. You can change this with the **Work with no repo: review before closing** toggle in **Settings → Company → Purpose and toggles**.
 
-For high and critical work, you sign off too: a card on **Decisions** asks you after the reviewer approves. You can also review any task in Review yourself: open it and choose **Approve** or **Request changes**.
+For high and critical work, you sign off too: a card on **Decisions** asks "Approve this work?" after the reviewer approves. Choose **Approve** or **Send it back**. You can also review any task in Review yourself: open it and choose **Approve** or **Request changes**.
 
 :::worked
 Your first task is finished when it shows in the **Done** column and **First task finished** is ticked on **Decisions**. Its page or files are under **What it produced** on the task.
@@ -79,7 +79,9 @@ Write the task as you would brief a person. Say what you want back and where. Fo
 - **Title**: "Compare the three biggest garden centres near us"
 - **Description**: "Write a one-page summary as a wiki page: opening hours, prices for compost and bedding plants, and what each does better than us."
 
-Tick **Give it to** your CEO **now (it starts straight away)**, then choose **Add the task to** your project.
+Tick **Give it to the CEO now**, then choose **Add this task**. If you renamed your CEO, the box shows that name. If you leave it unticked, the task waits on the Board until you give it to someone. If you don't want a first task yet, leave the form empty and choose **Skip for now**.
+
+In older releases the button is called **Add the task to**, followed by your project's name. Press it before **Next**, or the task isn't added.
 
 The CEO plans the work and may suggest hiring a researcher or a writer. See [Hiring your first team](/guides/hiring-your-first-team).
 

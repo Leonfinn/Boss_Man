@@ -220,4 +220,37 @@ describe("runner memory over the machine", () => {
     expect(why).toBe("the runners' memory limits fit the machine again (on 40 GB with 6 GB kept back and 4.6 GB for other containers, each runner can reach its limit while the other runners are idle at 1 GB each)");
     expect(why).not.toContain("37 GB");
   });
+
+  it("BOS-5070: where Docker can't limit memory, the card gives its own words and raises only when a runner is short", async () => {
+    const host = {
+      ...ceiling,
+      hostBytes: 3.7 * GB,
+      reserveBytes: 1.5 * GB,
+      runnerCount: 1,
+      short: ["fernfield-reports"],
+      shortCanLowerAgents: false,
+      over: true,
+    };
+    expect(runnerMemoryOverText(host, false)).toBe(
+      "This machine has 3.7 GB of memory, and we recommend at least 8 GB. Its Docker can't limit memory, so agents can use as much as is free. If memory runs out, an agent or Boss Man itself may stop.\n\n" +
+        "What to do: add memory to this machine. This card closes itself once there is enough memory.",
+    );
+    expect(runnerMemoryOverText({ ...host, hostBytes: 8 * GB, runnerCount: 2 }, false)).toBe(
+      "This machine has 8 GB of memory, less than your settings need. Its Docker can't limit memory, so agents can use as much as is free. If memory runs out, an agent or Boss Man itself may stop.\n\n" +
+        "What to do: move a company to another machine or add memory to this machine. This card closes itself once there is enough memory.",
+    );
+    const q = runnerMemoryOverText({ ...host, envMemoryCap: 9 * GB, shortCanLowerAgents: true }, false);
+    expect(q).not.toContain("BOSSMAN_RUNNER_MEMORY");
+    expect(q).not.toContain("smaller memory limit");
+    expect(q).not.toContain("Agents at once");
+
+    // A limit that is too big (over true, short empty) raises nothing where limits are ignored, and closes an open card.
+    const raised: Array<Record<string, unknown>> = [];
+    const watch = runnerBudgetWatch(db, { now: () => T0, homeCompany: async () => "co-1", raise: async (i) => raised.push(i as unknown as Record<string, unknown>), isOpen: async () => false });
+    expect(await watch({ ...host, short: [], over: true }, false)).toBe("fits");
+    expect(raised).toEqual([]);
+    expect(await runnerMemoryFitsReason(db, T0)).not.toBeNull();
+    expect(await watch(host, false)).toBe("raised");
+    expect(String(raised[0]!.question)).toContain("This machine has 3.7 GB of memory, and we recommend at least 8 GB.");
+  });
 });

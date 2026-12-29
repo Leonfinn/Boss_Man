@@ -1,6 +1,6 @@
 // A small stateful fake of the Docker daemon, for the swap tests: containers with labels, networks and aliases, signals that
 // change a colour's role, exec, and a recording of every call. It also answers the updater's /api/ready probe from the same state.
-import { dockerClient, type Raw, type Transport } from "../src/docker.js";
+import { dockerClient, type ContainerStats, type Raw, type Transport } from "../src/docker.js";
 import type { Probe, Clock } from "../src/swap.js";
 import { framed, testConfig, tmpDir, type Call } from "./helpers.js";
 import { stateStore } from "../src/state.js";
@@ -14,6 +14,8 @@ export type Fc = {
   running: boolean;
   exitCode: number;
   role: "leader" | "standby";
+  /** Set on a moved-away copy (BOS-4041): it stays on standby on purpose. */
+  standbyReason?: string | null;
   commit: string;
   healthy: boolean;
   networks: Record<string, string[]>;
@@ -24,6 +26,10 @@ export type Fc = {
   logs?: string;
   oomKilled?: boolean;
   restartCount?: number;
+  startedAt?: string;
+  logConfig?: { Type?: string; Config?: Record<string, string> | null } | null;
+  memoryLimit?: number;
+  memoryStats?: ContainerStats;
 };
 
 export const PACK_HASH = "0123456789abcdef01234567";
@@ -140,7 +146,17 @@ export class FakeDaemon {
       Image: c.image,
       RestartCount: c.restartCount ?? 0,
       Config: { Labels: c.labels, Image: c.image, Env: c.env },
-      State: { Running: c.running, Status: c.running ? "running" : "exited", ExitCode: c.exitCode, OOMKilled: c.oomKilled ?? false, ...health },
+      ...(c.logConfig !== undefined || c.memoryLimit !== undefined
+        ? { HostConfig: { ...(c.memoryLimit !== undefined ? { Memory: c.memoryLimit } : {}), ...(c.logConfig !== undefined ? { LogConfig: c.logConfig } : {}) } }
+        : {}),
+      State: {
+        Running: c.running,
+        Status: c.running ? "running" : "exited",
+        ExitCode: c.exitCode,
+        OOMKilled: c.oomKilled ?? false,
+        ...(c.startedAt ? { StartedAt: c.startedAt } : {}),
+        ...health,
+      },
       NetworkSettings: { Networks: Object.fromEntries(Object.entries(c.networks).map(([n, a]) => [n, { Aliases: a }])) },
     };
   }
@@ -149,7 +165,7 @@ export class FakeDaemon {
     const c = this.holder(host);
     if (!c) return null;
     if (!c.healthy) return { ok: false, role: c.role, commit: c.commit };
-    return { ok: true, role: c.role, commit: c.commit };
+    return { ok: true, role: c.role, commit: c.commit, standbyReason: c.standbyReason };
   };
 
   clock: Clock = { now: () => this.time, sleep: async (ms) => void (this.time += ms) };
@@ -174,10 +190,19 @@ export class FakeDaemon {
       const c = this.find(m[1]!);
       return c ? j(200, this.info(c)) : j(404, { message: "no such container" });
     }
+    if (method === "GET" && (m = /^\/containers\/([^/]+)\/stats\?stream=false&one-shot=true$/.exec(path))) {
+      const c = this.find(m[1]!);
+      return c ? j(200, c.memoryStats ?? {}) : j(404, { message: "no such container" });
+    }
     if (method === "POST" && (m = /^\/containers\/create\?name=(.+)$/.exec(path))) {
       const name = decodeURIComponent(m[1]!);
       if (this.containers.has(name)) return j(409, { message: "name in use" });
-      const b = body as { Image: string; Labels: Record<string, string>; Env?: string[]; HostConfig: { NetworkMode: string; RestartPolicy?: { Name: string } } };
+      const b = body as {
+        Image: string;
+        Labels: Record<string, string>;
+        Env?: string[];
+        HostConfig: { NetworkMode: string; RestartPolicy?: { Name: string }; LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
+      };
       const colour = b.Labels["com.bossman.colour"];
       const c: Fc = {
         id: `id${this.nextId++}`.padEnd(12, "0"),
@@ -193,6 +218,7 @@ export class FakeDaemon {
         networks: { [b.HostConfig.NetworkMode]: [] },
         restart: b.HostConfig.RestartPolicy?.Name ?? "",
         created: this.nextId,
+        ...(b.HostConfig.LogConfig !== undefined ? { logConfig: b.HostConfig.LogConfig } : {}),
       };
       void colour;
       this.containers.set(name, c);
@@ -202,6 +228,7 @@ export class FakeDaemon {
       const c = this.find(m[1]!);
       if (!c) return j(404, { message: "no such container" });
       c.running = true;
+      c.startedAt = new Date(this.time).toISOString();
       if (c.name.endsWith("-migrate")) {
         c.running = false;
         c.exitCode = this.migrateExit;

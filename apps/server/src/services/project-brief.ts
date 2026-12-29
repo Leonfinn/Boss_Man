@@ -1,16 +1,39 @@
 // The project brief (R-brief): one wiki page per project, written by the CEO from the code, so
 // agents read the section they need instead of exploring the whole codebase.
-import { and, eq, isNull, ne, inArray } from "drizzle-orm";
+import { and, eq, isNull, ne, inArray, sql } from "drizzle-orm";
 import { parseRepoUrl } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, projects, settings, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
 import type { gitHostService } from "./git-hosts.js";
 import type { workService } from "./work.js";
-import { LESSONS_CAP, LESSONS_HEADING, addLesson, liveWikiPage, lessonsFrom, removeLessonLine, serialiseWrite, splitSections, withStarterLessons } from "./wiki.js";
+import { COMPANY_LESSONS_SLUG, LESSONS_CAP, LESSONS_HEADING, addLesson, addLessonToList, liveWikiPage, lessonsFrom, removeLessonFromList, removeLessonLine, serialiseWrite, splitSections, withStarterLessons } from "./wiki.js";
 
 // The lessons helpers and their decision answers live in wiki.ts beside the section parsing
 // (the brief-write guard needs them there); re-exported so callers find them at the brief.
-export { LESSONS_HEADING, LESSONS_CAP, LESSON_ADD, LESSON_EDIT, LESSON_DROP, LESSON_DONT_ADD, LESSON_REPLACE_PREFIX, LESSON_MAX, lessonLine, lessonsSection, lessonsFrom, addLesson, removeLessonLine, normalizeLesson } from "./wiki.js";
+export {
+  LESSONS_HEADING,
+  LESSONS_CAP,
+  LESSON_ADD,
+  LESSON_EDIT,
+  LESSON_DROP,
+  LESSON_DONT_ADD,
+  LESSON_REPLACE_PREFIX,
+  LESSON_MAX,
+  LESSON_SCOPE_PROJECT,
+  LESSON_SCOPE_COMPANY,
+  lessonLine,
+  lessonsSection,
+  lessonsFrom,
+  addLesson,
+  addLessonToList,
+  removeLessonFromList,
+  removeLessonLine,
+  normalizeLesson,
+  companyLessonsWriteProblem,
+} from "./wiki.js";
+
+/** The address of the company's company-wide lessons row (BOS-3462); re-exported so callers share its one name. */
+export { COMPANY_LESSONS_SLUG } from "./wiki.js";
 
 // A stub brief keeps its parse-off first line ("unknown" is no hex commit), so the upkeep loop
 // doesn't open refresh tickets for a page nobody has mapped yet.
@@ -56,6 +79,61 @@ export async function writeLesson(db: Db, ctx: { companyId: string; projectId: s
   });
 }
 
+/** The row holding a company's company-wide lessons, or null when it has none yet (BOS-3462). */
+export async function companyLessonsRow(db: Db, companyId: string) {
+  // Read the list as text and parse it here: a fresh connection hands a just-added jsonb array back unparsed
+  // the first time a table is read, so a plain select can see it as absent (PGlite in the tests).
+  const [p] = await db
+    .select({ id: wikiPages.id, lessons: sql<string | null>`${wikiPages.companyLessons}::text` })
+    .from(wikiPages)
+    .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG), isNull(wikiPages.deletedAt)));
+  return p ? { id: p.id, companyLessons: parseLessonList(p.lessons) } : null;
+}
+
+/** A stored JSON array of lessons, as text, back as a list (never throws on a bad row: it reads as empty). */
+function parseLessonList(text: string | null): string[] {
+  if (!text) return [];
+  try {
+    const v = JSON.parse(text);
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The company's company-wide lessons, in the order they were added (BOS-3462). */
+export async function companyLessons(db: Db, companyId: string) {
+  return (await companyLessonsRow(db, companyId))?.companyLessons ?? [];
+}
+
+/**
+ * Puts an approved company-wide lesson on the company once, so every project sees it (BOS-3462). The 20
+ * cap is the caller's; `replaced` swaps out the line the owner chose to drop. Kept in the lessons row, not a
+ * page, so two projects can't each hold a copy. Its own row, not a wiki revision: it is set only by a lesson card.
+ */
+export async function writeCompanyLesson(db: Db, companyId: string, lesson: string, replaced?: string) {
+  await serialiseWrite(async () => {
+    // Include a binned row (one deleted before this row was reserved): reuse and restore it rather than letting
+    // onConflictDoNothing lose the lesson while the feed says it was added (BOS-3462 review round 3).
+    const [row] = await db
+      .select({ id: wikiPages.id, deletedAt: wikiPages.deletedAt, lessons: sql<string | null>`${wikiPages.companyLessons}::text` })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+    if (!row) {
+      await db.insert(wikiPages).values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company.", companyLessons: addLessonToList([], lesson) });
+      return;
+    }
+    const before = parseLessonList(row.lessons);
+    const after = addLessonToList(replaced ? removeLessonFromList(before, replaced) : before, lesson);
+    if (row.deletedAt || JSON.stringify(after) !== JSON.stringify(before)) {
+      await db
+        .update(wikiPages)
+        .set({ companyLessons: after, ...(row.deletedAt ? { deletedAt: null, deletedByAgentId: null } : {}), updatedAt: new Date() })
+        .where(eq(wikiPages.id, row.id));
+    }
+  });
+}
+
 /**
  * Changes a project's existing brief through `edit` (BOS-3265: the checklist adds or takes out the starter lessons),
  * keeping the old text as a revision. Returns false when there is no live brief or nothing changed.
@@ -96,7 +174,9 @@ export async function findBrief(db: Db, companyId: string, projectId: string) {
   if (!p) return null;
   // The headings go into wake prompts and an agent wrote them, so they're capped.
   const headings = splitSections(p.body).filter((s) => s.level === 2).slice(0, 12).map((s) => s.heading.slice(0, 60));
-  return { slug, headings, updatedAt: p.updatedAt, ...(parseCommitLine(p.body) ?? { commit: null, branch: null }) };
+  // BOS-3462: the company's company-wide lessons come with the brief, so every project's runs see them.
+  const company = await companyLessons(db, companyId);
+  return { slug, headings, updatedAt: p.updatedAt, ...(parseCommitLine(p.body) ?? { commit: null, branch: null }), ...(company.length ? { companyLessons: company } : {}) };
 }
 
 // shortcut: a brief ticket is one in this project whose title is one of these; an owner who
@@ -186,7 +266,7 @@ async function startFirstBrief(
     return;
   }
   const assignee = (await briefAssignee(db, p.companyId))!;
-  await deps.work.createTicket(p.id, { title: BRIEF_TITLES[0]!, body: briefTicketBody(p, false), assigneeAgentId: assignee.id, noCode: true });
+  await deps.work.createTicket(p.id, { title: BRIEF_TITLES[0]!, body: briefTicketBody(p, false), assigneeAgentId: assignee.id, noCode: true, createdBySystem: true });
   const value = (deps.now ?? (() => new Date()))().toISOString();
   await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
   await setAutoNote(db, p.id, null);
@@ -223,7 +303,7 @@ export async function refreshBriefs(
       const assignee = await briefAssignee(db, p.companyId);
       if (!assignee) throw new Error("the company has no wiki maintainer or CEO");
       const extra = `${p.defaultBranch} moved from ${brief.commit} to ${head}. Run \`git log --oneline ${brief.commit}..${head}\` and \`git diff --stat ${brief.commit}..${head}\` in your workspace, and update only the sections those changes affect. Then set the first line to the new commit. If nothing relevant changed, only update the first line.`;
-      await deps.work.createTicket(p.id, { title: BRIEF_TITLES[1]!, body: briefTicketBody(p, true, extra), assigneeAgentId: assignee.id, noCode: true });
+      await deps.work.createTicket(p.id, { title: BRIEF_TITLES[1]!, body: briefTicketBody(p, true, extra), assigneeAgentId: assignee.id, noCode: true, createdBySystem: true });
       const value = now().toISOString();
       await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
     } catch (err) {
@@ -236,5 +316,7 @@ export async function refreshBriefs(
 export async function lessonsForCeo(db: Db, companyId: string, projectId: string) {
   const page = await lessonsPageRow(db, companyId, projectId);
   const lines = page ? lessonsFrom(page.body) : [];
-  return `Current Lessons section (${lines.length} of ${LESSONS_CAP}):\n${lines.length ? lines.map((l, i) => `${i + 1}. ${l}`).join("\n") : "(empty)"}`;
+  const shared = await companyLessons(db, companyId);
+  // BOS-3462: the CEO judges a new lesson against the company's lessons too, so it doesn't add one twice.
+  return `Current Lessons section (${lines.length} of ${LESSONS_CAP}):\n${lines.length ? lines.map((l, i) => `${i + 1}. ${l}`).join("\n") : "(empty)"}${shared.length ? `\n\nCompany-wide lessons, already on every project (${shared.length} of ${LESSONS_CAP}):\n${shared.map((l, i) => `${i + 1}. ${l}`).join("\n")}` : ""}`;
 }

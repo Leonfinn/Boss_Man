@@ -3,15 +3,15 @@
 // moved to its own file takes it as `ctx`. The two values reassigned after building (the wake hook and the running
 // missed-merge sweep) live on `state`, because a destructured `let` can't be reassigned from another file.
 import { and, eq, gte, inArray, isNotNull, ne, sql } from "drizzle-orm";
-import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, readCriteria, riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
+import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, plainSetupStep, readCriteria,riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, deployTargets, projects, runners, runs, settings, tickets, wakes } from "../db/schema.js";
-import { moveTicket } from "./ticket-moves.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused } from "./ticket-moves.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
 import { openLongWatchChecks } from "./after-merge-check-tickets.js";
-import type { runnersService } from "./runners.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, type runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
@@ -19,6 +19,7 @@ import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import type { GithubCallEvent } from "./github-calls.js";
+import type { AlertInput } from "./alert-ladder.js";
 import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
@@ -28,18 +29,20 @@ import { checkGate } from "./check-gate.js";
 import { checkQueue } from "./check-queue.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { record } from "./activity.js";
+import { releaseAnsweredKey } from "./card-keys.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
 import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureFaultHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
 import { releaseWindowHold } from "./release-window.js";
 import { overlapLinkBlockers } from "./overlap-hold.js";
+import { clearClashesOf } from "./branch-clashes.js";
 import { CARRIED_NOTE_PREFIX, type TurnWait } from "./merge-queue.js";
 import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mergeFacts, recordTicketMerge } from "./ticket-merges.js";
 import { landingTurns } from "./landing-turn.js";
-import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, WAIT_FOR_CI_KEY, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
+import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type MainClash,type NotifyHook } from "./review-common.js";
 
 export type ReviewDeps = {
     runners: ReturnType<typeof runnersService>;
@@ -57,8 +60,12 @@ export type ReviewDeps = {
     scanList?: () => Promise<string | null>;
     /** Where a set list that can't be read says so: one warning and one owner notification per failure streak (BOS-1093). */
     scanListWarning?: ScanListWarning;
-    /** A ticket's merge commit is on main: frees the tickets that wait on it "until merged" (BOS-989). */
+    /** BOS-3211: reads the release window now that a ticket merged, before the ticket moves on and its held tickets are released. */
+    releaseWindow?: (ticketId: string) => Promise<unknown>;
+    /** The quick one-off steps after a merge (BOS-989): clash clear, until-done wake, cards and features; no releases yet. */
     onMerged?: (ticketId: string) => Promise<unknown>;
+    /** BOS-989/BOS-4612: frees the tickets that wait on a merged ticket, each guarded; run last, after every merge is recorded. */
+    releaseAfterMerge?: (ticketId: string, causedByRunId?: string | null) => Promise<unknown>;
     /** BOS-1070: shorter CI waits for tests. */
     ciTiming?: Partial<CiTiming>;
     /** Ends a check job with a reason and stops it on the runner if it runs (the check dispatcher's cancel). Used to drop a merge check left over from before a restart. */
@@ -84,6 +91,14 @@ export type ReviewDeps = {
     githubRateLimit?: GithubRateLimitGate;
     /** Where background review work logs a failure that would otherwise be silent (BOS-4242: a CI branch delete pass that could not delete). */
     log?: (message: string) => void;
+    /** BOS-4308: raises a CEO alert card when a CI branch sweep sees > 25 live branches or > 5 consecutive delete failures. */
+    alert?: (input: AlertInput) => Promise<unknown>;
+    /** BOS-4308: true while this process has an active GitHub CI pre-review run for the ticket, so the sweep keeps its branch. */
+    preflightActive?: (ticketId: string) => boolean;
+    /** Clock override for tests (used by the CI branch sweep and batcher). */
+    now?: () => Date;
+    /** BOS-4575: opens a review round the move-to-review hook missed (a restart or a failed open in between). */
+    openReviewRound?: (ticketId: string) => Promise<unknown>;
 };
 
 /**
@@ -152,6 +167,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // Tickets held by another ticket's open CI access or billing card in the same project: started again once CI reads work.
   // shortcut: lost on restart, harmless because the unmerged-approvals sweep starts the held tickets again and they rejoin the open card.
   const ciCardWaiting = new Map<string, Set<string>>();
+  // BOS-4308: per-repo consecutive CI branch-delete failure streak; shortcut: in memory, lost on restart, harmless because persistent failures hit the >5 threshold again across the next passes.
+  const ciSweepFailures = new Map<string, number>();
   const ciTiming = { ...CI_TIMING, ...deps.ciTiming };
   const beatNow = (ticketId: string) => {
     landingBeat.set(ticketId, Date.now());
@@ -181,17 +198,19 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
 
   /**
    * A read-only trial merge of the ticket's branch on the default branch (the runner's `workspace.clash`: tryMerge on origin's
-   * tip, with the gate's BOS-690 migration renumbering, writing nothing). The clashing files (a real clash with no list is []),
-   * or null when it merges cleanly or can't be told (no runner, an older runner, a timeout, an error). Null must always read as
-   * "carry on": branchClash (BOS-426) and the merge train's waiting trial (BOS-1515) both rely on that.
+   * tip, with the gate's BOS-690 migration renumbering, writing nothing). The clashing files (a real clash with no list is [])
+   * and, when a migration couldn't be renumbered, why (BOS-4982); or null when it merges cleanly or can't be told (no runner,
+   * an older runner, a timeout, an error). Null must always read as "carry on": branchClash (BOS-426) and the merge train's
+   * waiting trial (BOS-1515) both rely on that.
    */
-  async function clashOnMain(t: { id: string; companyId: string; projectId: string }, defaultBranch: string): Promise<string[] | null> {
+  async function clashOnMain(t: { id: string; companyId: string; projectId: string }, defaultBranch: string): Promise<MainClash | null> {
     try {
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "clash-check")) return null;
-      const r = await deps.runners.request<{ clashes?: boolean; files?: string[] }>(runner.id, (requestId) => ({ type: "workspace.clash", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch }), 15_000);
+      const r = await deps.runners.request<{ clashes?: boolean; files?: string[]; why?: string }>(runner.id, (requestId) => ({ type: "workspace.clash", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
       if (typeof r?.clashes !== "boolean") return null;
-      return r.clashes ? (Array.isArray(r.files) ? r.files : []) : null;
+      if (!r.clashes) return null;
+      return { files: Array.isArray(r.files) ? r.files : [], ...(typeof r.why === "string" && r.why ? { why: r.why } : {}) };
     } catch {
       return null;
     }
@@ -364,6 +383,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await lineEvent(db, t, { event: "hold_started", hold: "carried", carried: carried.map((c) => ({ ticketId: c.ticketId, title: c.title })) });
     const policy = await effectivePolicy(db, t);
     if (carried.some((c) => ruleFor(policy, c.risk).ownerSignoff)) {
+      const key = `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`;
+      await releaseAnsweredKey(db, key);
       const [d] = await db
         .insert(decisions)
         .values({
@@ -374,7 +395,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
           recommendedOption: "Got it",
           raisedByAgentId: o.reviewerAgentId,
           tier: "owner",
-          dedupeKey: `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`,
+          dedupeKey: key,
           context: { type: "carried", ticketId: t.id, carried: carried.map((c) => c.ticketId), risk: theirRisk },
         })
         .onConflictDoNothing()
@@ -391,8 +412,13 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * the ticket goes back to its assignee to show those before it can close.
    */
   async function announceMerged(ticketId: string) {
-    // The merge has landed; a failure to free a waiting ticket must not undo it. The release sweep catches it later.
+    // The merge has landed; a failure in these quick steps must not undo it. The release sweep catches a missed release.
     await deps.onMerged?.(ticketId).catch(() => undefined);
+  }
+
+  /** Frees the tickets that waited on a merged ticket. Never throws: each release is guarded and the sweeps catch a miss. */
+  async function releaseMerged(ticketId: string, causedByRunId?: string | null) {
+    await deps.releaseAfterMerge?.(ticketId, causedByRunId).catch(() => undefined);
   }
 
   /** `at`: when the merge landed, for one recorded late (BOS-1645); mergedAt places it in merge order, so it must not be "now". */
@@ -404,23 +430,32 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await db
       .update(tickets)
       // mergedAt and touchesRunner (BOS-1021) place the merge and say whether the runners need a rebuild for it.
-      .set({ mergeCommit: commit, pullRequestNote: null, ...(commit ? { mergedAt, ...mergeFacts(files) } : {}), ...(carry ? { acceptanceCriteria: carry.criteria, stateNote: carry.note, stateNoteAt: new Date() } : {}) })
+      // BOS-4626: a no-code ticket whose approved work landed has no commit, but still records mergedAt so its watch
+      // has a start and an end date.
+      .set({ mergeCommit: commit, pullRequestNote: null, mergedAt, ...(commit ? { ...mergeFacts(files) } : {}), ...(carry ? { acceptanceCriteria: carry.criteria, stateNote: carry.note, stateNoteAt: new Date() } : {}) })
       .where(eq(tickets.id, t.id));
     // BOS-2653: kept beside every earlier merge of this ticket, which the line above overwrites on a second merge.
     if (commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: t.id, commit, at: mergedAt, files });
-    await announceMerged(t.id);
     if (carry) t = { ...t, acceptanceCriteria: carry.criteria, stateNote: carry.note };
     // BOS-4460: open long-watch and event-watch check tickets when the build merges, not at creation (BOS-3016:
     // also covers criteria carried over as after merge on this merge). The merge has landed, so a failure here
     // must not undo it: the criterion then stays on the ticket as before.
     if (commit) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null, onMerge: true }).catch(() => undefined);
-    await lineEvent(db, t, { event: "merged", commit });
+    // BOS-3211: read main now, before the ticket moves on and its held tickets are released, so a workflow-file merge
+    // right behind it is already held. BOS-4470: a merge ends every open clash record it is part of.
+    await deps.releaseWindow?.(t.id).catch(() => undefined);
+    await clearClashesOf(db, t.id, mergedAt);
     if (commit) await tellCeoLiveFix(t, commit).catch(() => undefined);
     if (commit) await pagePriorityMerge(t).catch(() => undefined);
     const left = afterMergeLeft(t);
+    // BOS-4612: record the merge and move the ticket on before releasing dependents. Releasing them can wait on
+    // runner work for each held ticket; the merge record and ticket state must not stay "merging" behind that.
+    // The row is written last, right before the move, so a server stop rarely falls between the two (lineEvent covers it if it does).
+    await lineEvent(db, t, { event: "merged", commit });
     // With a live check still to show, the ticket isn't finished: go straight to the assignee without a
     // brief done state in between, so done hooks (worktree release, notifications) never fire for it.
-    if (!left) await deps.work.updateTicket(t.id, { state: "done", outcome: "completed", overLimit: true });
+    // BOS-4612: its waiting tickets are released last, after every ticket in this merge is recorded and closed.
+    if (!left) await deps.work.updateTicket(t.id, { state: "done", outcome: "completed", overLimit: true }, { deferDependents: true });
     return { outcome: "merged" as const, delivered: null, detail: { commit, ...(left ? { afterMerge: left } : {}), ...(carry ? { carried: carry.carried } : {}) } };
   }
 
@@ -450,14 +485,22 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const text = `${t.mergeCommit ? `Merged as ${t.mergeCommit.slice(0, 12)}, and it is live now` : "It is live now"}${marked ? ` (the CEO marked it live: ${marked})` : runners ? ", with the runners rebuilt" : ""}. These checks can only be made now: ${quoted}. Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`;
     // DR-080: the ticket stays in Watching, where it counts toward no limit: the agent is woken to report what it can now
     // see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
-    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
+    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see), either watch_trigger (an event Boss Man records that wakes you) or watch_outside (one line on what Boss Man cannot see), and watch_until (an end date; if you give none, 14 days after go-live, or 7 for an event): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
     return !!(await tellAgent({ ...t, systemState: "in_progress" }, text + watch, "after merge").catch(() => null));
   }
 
-  /** After a real merge: close the ticket, or send it back to show the checks only a live host can settle. */
-  async function closeAfterMerge(t: typeof tickets.$inferSelect, commit: string | null, causedByRunId?: string | null, files?: string[], at?: Date) {
+  /**
+   * BOS-4612: after a real merge, record and close the ticket and run the quick one-off steps (telling its assignee and
+   * the CEO, clearing clashes, reading the release window), returning its held tickets' release for the caller to run
+   * last. With riders, every ticket's merge record is written before any release starts.
+   */
+  async function prepareMerged(t: typeof tickets.$inferSelect, commit: string | null, causedByRunId?: string | null, files?: string[], at?: Date) {
     const r = await finishMerged(t, commit, files, at);
-    if (!r.detail.afterMerge) return { outcome: "merged" as const, delivered: null, detail: r.detail };
+    const release = () => releaseMerged(t.id, causedByRunId);
+    if (!r.detail.afterMerge) {
+      await announceMerged(t.id);
+      return { outcome: "merged" as const, delivered: null, detail: r.detail, release };
+    }
     const merged = commit ? `Merged as ${commit.slice(0, 12)}. ` : "Merged. ";
     // The branch is merged, so its working copy would be released (and checking on it would need a fresh
     // clone): it's kept for this pass so the agent can show the live result where it was.
@@ -479,9 +522,12 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       await db.update(tickets).set({ goLiveWait: waitsFor, goLiveWaitSince: new Date(), liveMarkedAt: null, liveEvidence: null }).where(eq(tickets.id, t.id));
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: "go_live_wait", summary: `Merged as ${commit!.slice(0, 12)}; ${goLiveWaitWords(waitsFor)}. The after-merge checks (${quoted(r.detail.afterMerge!)}) start when it is live; the assignee is woken then.` });
       if (carried.length) await tellCeo(t, "after merge carried", `"${t.title}" merged with ${quoted(carried)} still at fail. It stays open as after-merge ${carried.length > 1 ? "checks" : "check"} and starts when the change is live (${goLiveWaitWords(waitsFor)}). Nothing to do unless it stalls.`).catch(() => undefined);
-      return { outcome: "merged" as const, delivered: null, detail: { ...r.detail, commit, goLiveWait: waitsFor } };
+      await announceMerged(t.id);
+      return { outcome: "merged" as const, delivered: null, detail: { ...r.detail, commit, goLiveWait: waitsFor }, release };
     }
     const carriedWhy = carried.length ? ` ${quoted(carried)} ${carried.length > 1 ? "were" : "was"} still at fail when it merged, so ${carried.length > 1 ? "they stay" : "it stays"} on this ticket as after-merge ${carried.length > 1 ? "checks" : "check"}, not a separate ticket.` : "";
+    // Tell the assignee (and the CEO about carried checks) before any release starts, so a server stop mid-release
+    // cannot lose the wake for checks that are due now (BOS-4612).
     const delivered = await tellAgent(
       { ...t, systemState: "in_progress" },
       `${merged}The work is live, so these checks can only be made now: ${quoted(r.detail.afterMerge!)}.${carriedWhy} Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`,
@@ -490,7 +536,15 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     ).catch(() => null);
     // The CEO hears when a merge leaves a put-off check on its ticket (BOS-575): that is the moment BOS-542 was lost.
     if (carried.length) await tellCeo(t, "after merge carried", `"${t.title}" merged with ${quoted(carried)} still at fail. Boss Man kept it open with its assignee as after-merge ${carried.length > 1 ? "checks" : "check"} until ${carried.length > 1 ? "they are" : "it is"} reported; no follow-up ticket is needed. Nothing to do unless it stalls.`).catch(() => undefined);
-    return { outcome: "merged" as const, delivered, detail: { ...r.detail, commit } };
+    await announceMerged(t.id);
+    return { outcome: "merged" as const, delivered, detail: { ...r.detail, commit }, release };
+  }
+
+  /** After a real merge: close the ticket, or send it back to show the checks only a live host can settle. */
+  async function closeAfterMerge(t: typeof tickets.$inferSelect, commit: string | null, causedByRunId?: string | null, files?: string[], at?: Date) {
+    const { release, ...result } = await prepareMerged(t, commit, causedByRunId, files, at);
+    await release();
+    return result;
   }
 
   /**
@@ -527,7 +581,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!(await priorityGroup(db, t.id)).every((m) => m.finished)) return;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const ref = ticketRef(c?.prefix ?? null, t.number);
-    const next = t.ownerSetup?.trim().split("\n")[0]?.slice(0, 200);
+    const next = plainSetupStep(t.ownerSetup?.trim().split("\n")[0] ?? "").slice(0, 200);
     await deps.notes?.notify({
       companyId: t.companyId,
       agentId: null,
@@ -608,12 +662,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   async function tellAgent(ticket: typeof tickets.$inferSelect, text: string, reason: string, causedByRunId?: string | null) {
     if (!ticket.assigneeAgentId || !state.wake) throw new ReviewError(409, "The ticket has no assignee to send this to.");
     return deliveredWords((await state.wake(ticket.assigneeAgentId, { ticketId: ticket.id, reason, priority: 3, note: text, causedByRunId })) as { status: string; statusReason?: string | null });
-  }
-
-  /** BOS-1070: whether the merge gate waits for the git host's CI on the merge commit. Off until the owner turns it on; off keeps today's path. */
-  async function waitForCi(): Promise<boolean> {
-    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
-    return row?.value === true;
   }
 
   /** BOS-1762: whether finish may carry a passed merge across a file-disjoint main move. On unless the owner turned it off. */
@@ -722,7 +770,12 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       const [ran] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, o.id), gte(runs.startedAt, e.at))).limit(1);
       if (ran) return;
       const now = new Date();
-      const moved = await moveTicket(db, o.id, "review", { from: ["in_progress"], internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same check failure is on other tickets and not from this branch, so it is held on that fault", now }).then((r) => r.changed, () => false);
+      let moved = false;
+      try {
+        moved = (await moveTicket(db, o.id, "review", { from: ["in_progress"], internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same check failure is on other tickets and not from this branch, so it is held on that fault", now })).changed;
+      } catch (err) {
+        if (isPlanApprovalError(err)) await notePlanMoveRefused(db, o, { source: "shared_failure", at: now });
+      }
       if (!moved) return;
       await ensureFaultHold(db, o.id, cardId, "The same check failure is on other tickets; this one is held on that fault and tried again when it closes.");
       await db.update(wakes).set({ status: "dropped", statusReason: "the failure is a shared fault (the ticket is held on it), not this author's to fix" }).where(and(eq(wakes.ticketId, o.id), eq(wakes.status, "queued"), gte(wakes.createdAt, e.at)));
@@ -739,7 +792,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * to throw, or null when the failure is this branch's own (or the fault could not be raised): the caller sends it back as
    * before. A failure to judge never stops the send-back.
    */
-  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string }): Promise<ReviewHeldError | null> {
+  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string; signature?: string | null }): Promise<ReviewHeldError | null> {
     try {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return null;
@@ -790,20 +843,28 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   }
 
   /**
-   * BOS-3211: the project's release window is open and this ticket changes workflow files. Boss Man's own hold, with no
-   * waits, puts it in "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the
-   * window is open, and the window's close starts the merge again. Null when the window doesn't hold it.
+   * BOS-3211 / BOS-4157: the project's release window is open and this ticket changes workflow files or the
+   * "Docs checked up to" line in CHANGELOG.md. Boss Man's own hold, with no waits, puts it in
+   * "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the window is open,
+   * and the window's close (or a CEO override with a reason) starts the merge again. Null when the window doesn't hold it.
    */
   async function holdForWindow(ticketId: string): Promise<ReviewHeldError | null> {
     const w = await releaseWindowHold(db, ticketId);
     if (!w) return null;
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    const text = `Passed, held: ${w.label}. The Release Manager's docs check is on main, and a Release can't use it if main's workflow files change before the Release runs, so this change to the workflow files waits. It stays approved and merges by itself when the window closes; leave it in review.`;
+    const what = w.because === "docs_record" ? 'the "Docs checked up to" line in CHANGELOG.md' : "workflow files";
+    const whyHalfMade = w.halfMade
+      ? `A half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, and resuming it requires ${what} to stay as they are.`
+      : `The Release Manager's docs check is on main, and a Release can't use it if ${what} change before the Release runs.`;
+    const text = `Passed, held: ${w.label}. ${whyHalfMade} It stays approved and merges by itself when the window closes; leave it in review.`;
     if (!t) return new ReviewHeldError(text);
-    const { added } = await ensureSystemHold(db, t.id, [], `Release window: it changes workflow files, so it merges by itself once the next Release run ends.`);
+    const holdReason = w.halfMade
+      ? `Release window: a half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, so this change to ${what} waits until a Release run finishes the release.`
+      : `Release window: it changes ${what}, so it merges by itself once a Release run releases or is refused.`;
+    const { added } = await ensureSystemHold(db, t.id, [], holdReason);
     if (added) {
       await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
-      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. It changes workflow files, which would stop the next Release from using the docs check now on main. It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. ${whyHalfMade} It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
     }
     return new ReviewHeldError(text);
   }
@@ -876,6 +937,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     gitRetried,
     ciPassedTrees,
     ciCardWaiting,
+    ciSweepFailures,
     ciTiming,
     beatNow,
     ticketWithRepo,
@@ -891,9 +953,11 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     refuseUnchecked,
     refuseCarried,
     announceMerged,
+    releaseMerged,
     finishMerged,
     afterMergeLeft,
     releaseGoLive,
+    prepareMerged,
     closeAfterMerge,
     tellCeoLiveFix,
     pagePriorityMerge,
@@ -904,7 +968,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     setGitNote,
     wait,
     tellAgent,
-    waitForCi,
     mergeCarry,
     mergeRetarget,
     mergeTurnMinutes,

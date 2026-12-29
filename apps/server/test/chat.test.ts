@@ -263,6 +263,8 @@ describe("owner chat", () => {
     expect((await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Are you there?" })).statusCode).toBe(201);
     await c.scheduler.tick();
     expect(c.sent.find((x): x is Start => x.type === "run.start")).toMatchObject({ agentId: c.ceo.id, boardToolsOnly: true });
+    // BOS-4818: no plan answer wakes a chat, so an unanswered plan in one is refused as before.
+    expect(c.sent.find((x): x is Start => x.type === "run.start")).not.toHaveProperty("planWakes");
     expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().state).toBe("answering");
   });
 
@@ -325,7 +327,7 @@ describe("owner chat", () => {
 
     // Its MCP server has the board tools, plus looking up tickets, the wiki and skills (R77).
     const client = await c.mcp(start.runId);
-    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "board", "clear_check", "create_feature", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "features", "feedback", "handoff", "link_tickets", "list_my_work", "log_feedback", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "schedule_check", "server_status", "set_agent_picture", "set_milestone", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision"]);
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "board", "clear_check", "create_feature", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "features", "feedback", "figures_reading", "handoff", "link_tickets", "list_my_work", "log_feedback", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "schedule_check", "server_status", "set_agent_picture", "set_milestone", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision"]);
     // The CEO can build the roadmap from chat too.
     expect(textOf(await client.callTool({ name: "roadmap", arguments: { action: "add_objective", title: "Grow search traffic", reason: "Owner asked in chat." } }))).toMatch(/^Added the objective "Grow search traffic"/);
     // It asks a colleague itself, rather than asking the owner to pass a message on.
@@ -466,8 +468,10 @@ describe("owner chat", () => {
     // Its chat doesn't claim the CEO's run tools.
     expect(start.prompt).not.toContain("same tools here as in your ticket runs");
     const client = await c.mcp(start.runId, c.worker.id);
+    // BOS-3722: the tools every call to which a non-CEO is refused (agent_instructions, model_options, notes, propose_*, rename_agent,
+    // roadmap, set_agent_picture, update_instructions) are no longer in this list; they used to be offered and then refused.
+    // figures_reading is out too: this agent holds no ticket with a branch.
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
-      "agent_instructions",
       "agent_setup",
       "board",
       "create_feature",
@@ -476,24 +480,14 @@ describe("owner chat", () => {
       "link_tickets",
       "list_my_work",
       "log_feedback",
-      "model_options",
-      "notes",
       "nudge",
       "open_attachment",
       "owner_answers",
-      "propose_hire",
-      "propose_model_change",
-      "propose_rule",
-      "propose_team",
-      "rename_agent",
       "request_note",
-      "roadmap",
-      "set_agent_picture",
       "set_milestone",
       "set_ticket_state",
       "skills",
       "tickets",
-      "update_instructions",
       "update_ticket",
       "whats_new",
       "wiki",

@@ -53,7 +53,7 @@ export function ticketHref(ref: string, ctx: LinkContext): string | null {
   if (!m) return null;
   const number = Number(m[2]);
   // A ticket in this screen's list already covers "this ticket" too, so one lookup is enough.
-  const known = ctx.tickets?.find((t) => t.number === number && (t.prefix ?? ctx.prefix ?? "T") === m[1]);
+  const known = ctx.tickets?.find((t) => t.number === number && (t.prefix ?? ctx.prefix ?? "T").toUpperCase() === m[1]!.toUpperCase());
   if (known) return `#/tickets/${known.id}`;
   return null;
 }
@@ -66,22 +66,36 @@ export function linkContext(companyId?: string, prefix?: string | null, opts: { 
 const IMG = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
 // One pattern, in order of what wins: a pasted image or file, a Markdown link whose text and
-// address are both written out, a bare in-app route, a page name in double brackets, and a
-// ticket reference. A bare route must start the text or follow whitespace, an opening bracket or
-// punctuation (not sit inside a URL or a word), and stops before whitespace or closing punctuation.
+// address are both written out, a bare in-app route, a page name in double brackets, a ticket
+// reference, and the legacy report-card page address. A bare route must start the text or follow
+// whitespace, an opening bracket or punctuation (not sit inside a URL or a word), and stops before
+// whitespace or closing punctuation.
+// BOS-4167: a slash or dash before a ticket reference, or one inside a path with a word or digit
+// before it, is a piece of a page name or address (engineering/bos-3455-…,
+// #/wiki/<company>/bos-3455-…), never a ticket; a standalone one still links. A slash-separated
+// list ("BOS-12/BOS-13") is one match split into its references below, and a number is capped at 9
+// digits like the server's resolver.
+// BOS-4494: cards raised before BOS-4167 name a wiki page as plain "(page <slug>)". That literal
+// form, followed by a lowercase wiki slug with a folder or hyphenated name, is the one legacy shape
+// the server wrote; anything else, such as ordinary prose "(page 12)", stays plain text. It wins
+// over a ticket reference inside the slug, so the slug's number never becomes a ticket link.
+const REF_PATTERN = `(?<![\\w/\\-])(?<!\\[\\[)((?:[A-Za-z][A-Za-z0-9]*-\\d{1,9})(?:\\/(?:[A-Za-z][A-Za-z0-9]*-\\d{1,9}))*)(?![\\w-]|\\/[A-Za-z])`;
+const LEGACY_SLUG = `[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*`;
 const PATTERN = new RegExp(
   [
     `(!?)\\[([^\\]]*)\\]\\((/api/ticket-images/${IMG})\\)`,
-    `\\[([^\\]]+)\\]\\((#[\\/][a-z]+(?:\\/[^\\s)\\]]*)?)\\)`,
+    // BOS-4167: a link's text may hold balanced square brackets (a page title like "Report [draft]").
+    `\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]\\((#[\\/][a-z]+(?:\\/[^\\s)\\]]*)?)\\)`,
     `(?<![^\\s([{:;"'*\`])(#[\\/][a-z]+(?:\\/[0-9a-f-]{36})?(?:\\/[^\\s\`]*?(?=[.,;:!?)\\s\\]]|$))?)`,
-    `\\[\\[([^\\]#|]+?)(#[^\\]]*)?\\]\\]`,
-    `(?<![\\w/-])([A-Za-z][A-Za-z0-9]*-\\d+)(?![\\w-])`,
+    `\\[\\[(?![\\s:])([^\\]#|]+?)(#[^\\]]*)?\\]\\]`,
+    REF_PATTERN,
+    `(?<!\\S)\\(page (${LEGACY_SLUG})\\)`,
   ].join("|"),
   "g",
 );
 
-// Groups: 1-3 image/file, 4-5 [text](#/route), 6 bare #/route, 7-8 [[page#section]], 9 ticket ref.
-const [, IMG_BANG, IMG_ALT, IMG_SRC, MD_TEXT, MD_HREF, BARE, PAGE, PAGE_HASH, REF] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+// Groups: 1-3 image/file, 4-5 [text](#/route), 6 bare #/route, 7-8 [[page#section]], 9 ticket ref, 10 legacy page slug.
+const [, IMG_BANG, IMG_ALT, IMG_SRC, MD_TEXT, MD_HREF, BARE, PAGE, PAGE_HASH, REF, LEGACY] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 // Text that must be shown exactly as written: fenced code, inline code, and an existing Markdown
 // link like [read this](https://…). Ranges are found up front and any match inside them is skipped,
@@ -133,13 +147,35 @@ export function linkPieces(text: string, ctx: LinkContext = {}): Piece[] {
       push({ kind: "link", text: shortSlug(page, ctx.companyId), href: wikiHref(page, ctx.companyId) });
       continue;
     }
-    const href = m[BARE] ?? (m[REF] ? ticketHref(m[REF], ctx) : null);
-    // A reference the screen can't place, or a bare route that is only "#/", is left as it was.
+    if (m[LEGACY]) {
+      const slug = m[LEGACY];
+      // Only a stored page address: a lowercase wiki slug with a folder or a hyphenated name, never
+      // ordinary prose like "(page 12)" or "(page two of three)", and never guessed from a title alone.
+      if (!/[a-z]/.test(slug) || !/[-/]/.test(slug) || !ctx.companyId || otherCompany(slug, ctx.companyId)) {
+        push({ kind: "text", text: m[0] });
+        continue;
+      }
+      push({ kind: "link", text: m[0], href: wikiHref(slug, ctx.companyId) });
+      continue;
+    }
+    if (m[REF]) {
+      // One match may be a list like BOS-12/BOS-13: each reference links on its own, and any the
+      // screen cannot place stays plain text exactly as written.
+      m[REF].split("/").forEach((part, i) => {
+        if (i > 0) push({ kind: "text", text: "/" });
+        const refHref = ticketHref(part, ctx);
+        if (refHref) push({ kind: "link", text: part, href: refHref });
+        else push({ kind: "text", text: part });
+      });
+      continue;
+    }
+    const href = m[BARE];
+    // A bare route that is only "#/" is left as it was.
     if (!href || href === "#/") {
       push({ kind: "text", text: m[0] });
       continue;
     }
-    const label = m[BARE] ? (href.startsWith("#/tickets/") ? "task" : href.slice(2)) : m[REF]!;
+    const label = href.startsWith("#/tickets/") ? "task" : href.slice(2);
     push({ kind: "link", text: label, href });
   }
   push({ kind: "text", text: text.slice(at) });

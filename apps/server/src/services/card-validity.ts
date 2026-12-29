@@ -10,6 +10,7 @@
 // Closing never counts as an answer, never touches an approval already given (BOS-371, `planApprovedAt` is only
 // read), and is conditional on the card still being open, so an owner answer that races it leaves one outcome.
 import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { linkWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, runs, ticketDependencies, tickets } from "../db/schema.js";
 import { systemMoveTicket } from "./ticket-transition.js";
@@ -17,12 +18,10 @@ import { openBlockers } from "./ticket-links.js";
 import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { revokeApproveTokens } from "./approve-tokens.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { leaveClosedNotice, systemClosedNotice } from "./closed-notice.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import type { NotifyInput } from "./notifications.js";
-
-/** How long the author, then the CEO, has to settle a card that is being re-checked. */
-export const RECHECK_AUTHOR_MS = 30 * 60_000;
-export const RECHECK_CEO_MS = 30 * 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -42,10 +41,19 @@ export function isCheckableCard(d: { raisedByAgentId: string | null; context: un
 
 /** True when this plan or permission card's run is still alive: that run is waiting on the answer, so only its own end closes the card. */
 export async function holdsLiveRun(db: Db, context: unknown): Promise<boolean> {
-  const c = context as Ctx;
-  if (c.type !== "permission" || typeof c.runId !== "string" || !UUID_RE.test(c.runId)) return false;
-  const [run] = await db.select({ endedAt: runs.endedAt }).from(runs).where(eq(runs.id, c.runId));
-  return !!run && !run.endedAt;
+  return (await cardsHoldingLiveRun(db, [{ id: "", context }])).size > 0;
+}
+
+/** The ids of the cards for which holdsLiveRun is true, in one read however many cards there are. */
+export async function cardsHoldingLiveRun(db: Db, cards: Array<Pick<CardRow, "id" | "context">>): Promise<Set<string>> {
+  const runOf = new Map<string, string>(); // not state: local to this call
+  for (const d of cards) {
+    const c = d.context as Ctx;
+    if (c.type === "permission" && typeof c.runId === "string" && UUID_RE.test(c.runId)) runOf.set(d.id, c.runId.toLowerCase());
+  }
+  if (!runOf.size) return new Set();
+  const live = new Set((await db.select({ id: runs.id }).from(runs).where(and(inArray(runs.id, [...new Set(runOf.values())]), isNull(runs.endedAt)))).map((r) => r.id));
+  return new Set([...runOf].filter(([, runId]) => live.has(runId)).map(([id]) => id));
 }
 
 /**
@@ -58,13 +66,49 @@ export function isOwnerOnly(c: { type?: string; ownerOnly?: unknown; ownerMustDo
 }
 
 /** The tickets a card is about: the one it names, else the ones it holds up. */
-async function cardTickets(db: Db, d: CardRow) {
-  const named = (d.context as Ctx).ticketId ?? (d.context as Ctx).ladder?.ticketId;
-  const ids = typeof named === "string" && UUID_RE.test(named)
-    ? [named]
-    : (await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id))).map((r) => r.id);
-  if (!ids.length) return [];
-  return db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, d.companyId)));
+export async function cardTickets(db: Db, d: CardRow) {
+  return (await ticketsOfCards(db, [d])).get(d.id) ?? [];
+}
+
+/** cardTickets for many cards, in at most two reads however many there are. A card about no ticket has no entry. */
+export async function ticketsOfCards(db: Db, cards: Array<Pick<CardRow, "id" | "companyId" | "context">>) {
+  const idsOf = new Map<string, Set<string>>(); // not state: local to this call
+  const unnamed: string[] = [];
+  for (const d of cards) {
+    const named = (d.context as Ctx).ticketId ?? (d.context as Ctx).ladder?.ticketId;
+    if (typeof named === "string" && UUID_RE.test(named)) idsOf.set(d.id, new Set([named.toLowerCase()]));
+    else unnamed.push(d.id);
+  }
+  if (unnamed.length) {
+    const held = await db.select({ card: ticketDependencies.blockerDecisionId, id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(inArray(ticketDependencies.blockerDecisionId, unnamed));
+    for (const h of held) if (h.card && h.id) idsOf.set(h.card, (idsOf.get(h.card) ?? new Set<string>()).add(h.id));
+  }
+  const ids = [...new Set([...idsOf.values()].flatMap((s) => [...s]))];
+  const rows = ids.length
+    ? await db.select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, planApprovedAt: tickets.planApprovedAt }).from(tickets).where(inArray(tickets.id, ids)).orderBy(tickets.number)
+    : [];
+  const out = new Map<string, typeof rows>(); // not state: local to this call
+  for (const d of cards) {
+    const mine = idsOf.get(d.id);
+    const about = mine ? rows.filter((t) => mine.has(t.id) && t.companyId === d.companyId) : [];
+    if (about.length) out.set(d.id, about);
+  }
+  return out;
+}
+
+/**
+ * BOS-4818: why a plan card is dead because a later plan was sent on its ticket, or null. It holds even while the older
+ * card's run is still going, so an older plan never becomes the approved one over a newer one.
+ */
+export async function replacedPlanReason(db: Db, d: CardRow): Promise<string | null> {
+  const c = d.context as Ctx;
+  if (c.plan !== true || typeof c.ticketId !== "string") return null;
+  const [newer] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(and(eq(decisions.companyId, d.companyId), inArray(decisions.status, ["open", "answered"]), ne(decisions.id, d.id), sql`${decisions.createdAt} > ${d.createdAt}`, sql`${decisions.context}->>'ticketId' = ${c.ticketId}`, sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' in ('permission', 'question')`))
+    .limit(1);
+  return newer ? `superseded by ${newer.id}` : null;
 }
 
 /**
@@ -79,7 +123,7 @@ export async function cardInvalidReason(db: Db, d: CardRow): Promise<string | nu
     const [e] = await db.select({ status: engagements.status }).from(engagements).where(eq(engagements.id, c.engagementId));
     return !e || e.status === "requested" || e.status === "countered" ? null : `the engagement is ${e.status.replace("_", " ")}`;
   }
-  if (await holdsLiveRun(db, d.context)) return null;
+  if (await holdsLiveRun(db, d.context)) return replacedPlanReason(db, d);
   const ts = await cardTickets(db, d);
   const afterMerge = !isPlan && (c.criterionIndexes !== undefined || c.steps !== undefined || c.setsUp !== undefined);
   // BOS-1755: a card only the owner can answer is never closed because its ticket finished: the owner may be reading it
@@ -94,36 +138,7 @@ export async function cardInvalidReason(db: Db, d: CardRow): Promise<string | nu
   const t = ts[0]!;
   if (t.state === "review") return `work already built without this plan: "${t.title}" is in review`;
   if (t.planApprovedAt && t.planApprovedAt.getTime() > d.createdAt.getTime()) return "the plan was already approved on another card";
-  const [newer] = await db
-    .select({ id: decisions.id })
-    .from(decisions)
-    .where(and(eq(decisions.companyId, d.companyId), eq(decisions.status, "open"), ne(decisions.id, d.id), sql`${decisions.createdAt} > ${d.createdAt}`, sql`${decisions.context}->>'ticketId' = ${t.id}`, sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' in ('permission', 'question')`))
-    .limit(1);
-  return newer ? `superseded by ${newer.id}` : null;
-}
-
-/** Card types that are about a ticket's merge or review loop: they stay in the owner's list while being re-checked. */
-const MERGE_OR_REVIEW_TYPES = new Set(["review_loop", "risk_review", "check_stuck", "review_stall"]);
-
-/**
- * Which of these cards are folded away from the owner's list while they are re-checked (BOS-1193, DR-054 point 4): a card in
- * the author's or the CEO's stage, unless it is urgent (a stored urgent mark, or a ladder alert), a request holding a live run,
- * or a merge/review-loop card. A lapsed card is not hidden. The Decisions list and the Board both use this, so they agree.
- */
-export async function hiddenWhileRechecked(db: Db, cards: Array<{ id: string; staleAt: Date | null; recheckStage: string | null; context: unknown }>): Promise<Set<string>> {
-  const checking = cards.filter((c) => c.staleAt && (c.recheckStage === "author" || c.recheckStage === "ceo"));
-  if (!checking.length) return new Set();
-  const runIds = [...new Set(checking.map((c) => (c.context as Ctx).runId).filter((r): r is string => typeof r === "string" && UUID_RE.test(r)))];
-  const live = new Set(runIds.length ? (await db.select({ id: runs.id }).from(runs).where(and(inArray(runs.id, runIds), isNull(runs.endedAt)))).map((r) => r.id) : []);
-  return new Set(
-    checking
-      .filter((c) => {
-        const x = c.context as Ctx & { urgentPush?: unknown; ladder?: unknown };
-        const visible = !!x.urgentPush || !!x.ladder || MERGE_OR_REVIEW_TYPES.has(x.type ?? "") || (x.type === "permission" && typeof x.runId === "string" && live.has(x.runId));
-        return !visible;
-      })
-      .map((c) => c.id),
-  );
+  return replacedPlanReason(db, d);
 }
 
 export type CloseDeps = {
@@ -154,7 +169,7 @@ export async function closeCardBySystem(db: Db, d: { id: string; companyId: stri
   const closed = await db.transaction(async (tx) => {
     const [row] = await tx
       .update(decisions)
-      .set({ status: "withdrawn", answeredAt: at, dedupeKey: null, recheckStage: null, context: mergeContext({ withdrawn: { by: "system", note, at: at.toISOString(), ...(deps.newer ? { newer: deps.newer } : {}) } }) })
+      .set({ status: "withdrawn", answeredAt: at, dedupeKey: null, context: mergeContext({ withdrawn: { by: "system", note, at: at.toISOString(), ...(deps.newer ? { newer: deps.newer } : {}) } }) })
       .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
       .returning({ id: decisions.id });
     if (row) await revokeApproveTokens(tx as unknown as Db, d.id, at);
@@ -166,9 +181,23 @@ export async function closeCardBySystem(db: Db, d: { id: string; companyId: stri
   const freed = await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id)).returning({ ticketId: ticketDependencies.blockedTicketId });
   for (const f of freed) if (f.ticketId) await (deps.release ? deps.release(f.ticketId) : releaseWhenFree(db, f.ticketId, at));
   const ticketId = freed.find((f) => f.ticketId)?.ticketId;
-  await record(db, { companyId: d.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${d.question.slice(0, 120)}" by itself: ${note}`, at });
+  await record(db, { companyId: d.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${linkWords(d.question).slice(0, 120)}" by itself: ${note}`, at });
   await leaveSystemNotice(db, d.id, note, deps, at);
+  await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
   return true;
+}
+
+/**
+ * BOS-4788: the code saw the problem gone. Closes the card still open under `key` (left unanswered it would hide the next
+ * one) and frees an answered one, so the problem's return is a new card with that day's figures.
+ */
+export async function closeClearedCard(db: Db, key: string, note: string, deps: CloseDeps = {}): Promise<void> {
+  const [open] = await db
+    .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question })
+    .from(decisions)
+    .where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open")));
+  if (open) await closeCardBySystem(db, open, note, deps);
+  await releaseClearedKey(db, key);
 }
 
 /**
@@ -197,7 +226,7 @@ async function leaveSystemNotice(db: Db, id: string, note: string, deps: CloseDe
   try {
     const newerId = deps.newer?.id ?? /^superseded by ([0-9a-f-]{36})/i.exec(note)?.[1];
     const [n] = newerId && UUID_RE.test(newerId) ? await db.select({ question: decisions.question }).from(decisions).where(eq(decisions.id, newerId)) : [];
-    const label = n?.question.split("\n")[0]?.slice(0, 120);
+    const label = n ? linkWords(n.question).split("\n")[0]?.slice(0, 120) : undefined;
     const notice = systemClosedNotice({ note, ...(newerId ? { newer: { id: newerId, author: deps.newer?.author ?? null, ...(label ? { label } : {}) } } : {}), now: at });
     await leaveClosedNotice(db, id, notice, { notify: deps.notify ?? (async () => undefined), now: () => at, title: notice.why === "newer" ? "A card you had open was replaced" : "A card you had open was closed" });
   } catch {

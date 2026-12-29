@@ -84,7 +84,7 @@ if run IMAGE_PREFIXES="quay.io/me" $P prefixes 2>/dev/null; then fail "a registr
 if run IMAGE_PREFIXES="docker.io/me" $P prefixes 2>/dev/null; then fail "nothing left to publish to must fail"; fi
 
 # Images: the runner image is not in the default set (it holds Claude Code until BOS-972).
-run $P images | grep -qx boss-man-runner && fail "runner must not be published by default"
+run $P images | grep -x boss-man-runner >/dev/null && fail "runner must not be published by default"
 [ "$(run $P images | wc -l)" = 3 ] || fail "three images by default"
 if run PUBLISH_IMAGES="evil" $P images 2>/dev/null; then fail "unknown image must fail"; fi
 [ "$(run $P dockerfile boss-man-netguard)" = apps/netguard/Dockerfile ] || fail "dockerfile path"
@@ -159,18 +159,18 @@ if run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P rel
 grep -q "Claude pack" "$S/err" || fail "the missing lockfile must be explained"
 # The updater image is a known name with its own Dockerfile, and is not published until PUBLISH_IMAGES lists it.
 [ "$(run $P dockerfile boss-man-updater)" = apps/updater/Dockerfile ] || fail "updater dockerfile path"
-run PUBLISH_IMAGES="boss-man-server boss-man-updater" $P images | grep -qx boss-man-updater || fail "the updater image must be publishable"
-run $P images | grep -qx boss-man-updater && fail "the updater must not be published until PUBLISH_IMAGES lists it"
+run PUBLISH_IMAGES="boss-man-server boss-man-updater" $P images | grep -x boss-man-updater >/dev/null || fail "the updater image must be publishable"
+run $P images | grep -x boss-man-updater >/dev/null && fail "the updater must not be published until PUBLISH_IMAGES lists it"
 echo "$json" | jq -e --arg d "$D1" --arg a "$DA" --arg b "$DB" '.schema == 1 and .version == "0.1.0-beta.1" and (.images | length) == 3 and .images[0].digest == $d and .images[0].platforms["linux/amd64"] == $a and .images[0].platforms["linux/arm64"] == $b and (.images[0].platforms | length) == 2 and (.registries | length) == 2' >/dev/null || fail "release.json shape: $json"
 # BOS-2935: the add-ons runner image is optional. Never in the default list, has the runner's Dockerfile, and a release lists it
 # only when it exists for the tag (the Release workflow builds it and may fail without stopping the release).
 [ "$(run $P dockerfile boss-man-runner-addons)" = apps/runner/Dockerfile ] || fail "add-ons dockerfile path"
-run $P images | grep -qx boss-man-runner-addons && fail "the add-ons image must never be in the merge-time list"
-run "$V" RELEASE_ADDONS=1 $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons && fail "no add-ons image for the tag: it must not be listed"
+run $P images | grep -x boss-man-runner-addons >/dev/null && fail "the add-ons image must never be in the merge-time list"
+run "$V" RELEASE_ADDONS=1 $P release-images sha-0123456789ab | grep -x boss-man-runner-addons >/dev/null && fail "no add-ons image for the tag: it must not be listed"
 echo "$json" | jq -e '[.images[].name] | index("boss-man-runner-addons") == null' >/dev/null || fail "a release without the add-ons build must not list it"
 for r in ghcr.io_me docker.io_me2; do echo "$D1" >"$S/state/${r}_boss-man-runner-addons_sha-0123456789ab"; done
-run "$V" $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons && fail "an add-ons image the workflow did not vouch for (RELEASE_ADDONS=1) must not be listed"
-run "$V" RELEASE_ADDONS=1 $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons || fail "the add-ons image must be listed once it exists for the tag"
+run "$V" $P release-images sha-0123456789ab | grep -x boss-man-runner-addons >/dev/null && fail "an add-ons image the workflow did not vouch for (RELEASE_ADDONS=1) must not be listed"
+run "$V" RELEASE_ADDONS=1 $P release-images sha-0123456789ab | grep -x boss-man-runner-addons >/dev/null || fail "the add-ons image must be listed once it exists for the tag"
 json2=$(run "$V" RELEASE_ADDONS=1 DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0-beta.1 "$REAL_COMMIT" sha-0123456789ab)
 echo "$json2" | jq -e --arg d "$D1" '(.images | length) == 3 and ([.images[].name] | index("boss-man-runner-addons") == null) and .addonsImage.name == "boss-man-runner-addons" and .addonsImage.digest == $d and (.addonsImage.platforms | length) == 2' >/dev/null || fail "release.json with the add-ons image: $json2"
 rm "$S/state/ghcr.io_me_boss-man-runner-addons_sha-0123456789ab" "$S/state/docker.io_me2_boss-man-runner-addons_sha-0123456789ab"
@@ -210,7 +210,7 @@ if wm "$WSAME" 2>/dev/null; then fail "a code-only commit is still behind main's
 git_w update-ref refs/remotes/origin/main "$WSAME"
 wm "$WOLD" || fail "an older commit whose workflow files match main's must pass"
 grep -qF "workflows-match \"\$SHA\"" .github/workflows/release.yml || fail "release.yml must check workflows-match on the commit it releases"
-awk '/workflows-match "\$SHA"/{w=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
+awk '/workflows-match "\$SHA"/{w=NR} /imagetools create .*-t "/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
 # version-commit (BOS-2602): the commit whose images already carry a version, from their revision label.
 C1=$(printf 'c%.0s' {1..40}); C2=$(printf 'd%.0s' {1..40})
 vc() { run IMAGE_PREFIXES="ghcr.io/vc" $P version-commit "$@"; }
@@ -255,7 +255,8 @@ done
 for wf in publish.yml release.yml; do
   grep -q 'use-docker-mirror.sh' ".github/workflows/$wf" || continue
   buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
-  daemon=$(grep -c 'use-docker-mirror.sh' ".github/workflows/$wf")
+  # A "paths:" list entry naming the script (release.yml starts the rehearsal when it changes) is not a step, so it is not counted.
+  daemon=$(grep -v '^ *- "' ".github/workflows/$wf" | grep -c 'use-docker-mirror.sh')
   inline=$(grep -c 'mirrors = \["mirror.gcr.io"\]' ".github/workflows/$wf")
   if [ "$buildx" != "$daemon" ] || [ "$buildx" != "$inline" ]; then
     fail "$wf must use the Docker Hub mirror for the daemon and the builder once per setup-buildx ($buildx boots, $daemon daemon steps, $inline builder configs)"

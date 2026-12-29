@@ -10,6 +10,7 @@ import { OWNER_SETUP_FIX_PREFIX, raiseOwnerSetup, withdrawOwnerSetup } from "./d
 import type { OwnerSetupFacts } from "./owner-setup-check.js";
 import type { NotifyInput } from "./notifications.js";
 import { allMergeOrder, serverIsGoLive } from "./go-live-wait.js";
+import { plainSetupStep } from "@boss-man/shared";
 import { isRunnerOnlyStep, splitSteps, stepKey } from "./runner-image.js";
 import { moveTicket } from "./ticket-moves.js";
 
@@ -39,8 +40,16 @@ const HOW_WORDS: Record<ReleaseHow, string> = {
 function setupStepsOf(steps: string[]) {
   // shortcut: built fresh for each pass and thrown away, so it never outlives a call.
   const unique = new Map<string, string>();
-  for (const step of steps) if (!isRunnerOnlyStep(step)) unique.set(stepKey(step), step);
+  for (const step of steps) if (!isRunnerOnlyStep(step)) keepStep(unique, setupKey(step), step);
   return unique;
+}
+
+/** Two steps that differ only by a `[reread]` marker read the same to the owner, so they group together (BOS-4235). */
+const setupKey = (step: string) => stepKey(plainSetupStep(step));
+/** Keeps the marked wording of a step when one ticket wrote the marker and another didn't, so it is still read back. */
+function keepStep(into: Map<string, string>, key: string, step: string) {
+  const kept = into.get(key);
+  if (kept === undefined || kept === plainSetupStep(kept)) into.set(key, step);
 }
 
 /** A live ticket and the owner steps it still needs after the runner-update-only ones are taken out (BOS-741). */
@@ -76,6 +85,16 @@ export async function findReleaseManager(db: Db, companyId: string) {
   return team.find((a) => a.template === "release-manager") ?? team.find((a) => a.title === "Release Manager") ?? team.find((a) => /^release manager$/i.test(a.name.split(" - ")[0]!.trim())) ?? null;
 }
 
+/** Where a release ticket goes: a project called Releases, else the company's newest open project (BOS-4228: shared with the install-result watch). */
+export async function releasesProjectIdOf(db: Db, companyId: string) {
+  const open = await db
+    .select({ id: projects.id, name: projects.name })
+    .from(projects)
+    .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)))
+    .orderBy(desc(projects.createdAt));
+  return (open.find((p) => p.name.trim().toLowerCase() === RELEASES_PROJECT.toLowerCase()) ?? open[0])?.id ?? null;
+}
+
 export const releaseLogService = (
   db: Db,
   deps: {
@@ -104,14 +123,7 @@ export const releaseLogService = (
   const releaseManagerOf = (companyId: string) => findReleaseManager(db, companyId);
 
   /** Where the ticket goes: a project called Releases, else the company's newest open project. */
-  async function releasesProjectId(companyId: string) {
-    const open = await db
-      .select({ id: projects.id, name: projects.name })
-      .from(projects)
-      .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)))
-      .orderBy(desc(projects.createdAt));
-    return (open.find((p) => p.name.trim().toLowerCase() === RELEASES_PROJECT.toLowerCase()) ?? open[0])?.id ?? null;
-  }
+  const releasesProjectId = (companyId: string) => releasesProjectIdOf(db, companyId);
 
   async function seenOf(companyId: string): Promise<Seen> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${SEEN_PREFIX}${companyId}`));
@@ -302,7 +314,7 @@ export const releaseLogService = (
     for (const group of setupGroups(live)) {
       // A CEO override covers only the exact steps it was given with, so it counts only from a ticket whose own
       // steps are the card's (a bigger card shared with other tickets carries steps it never saw).
-      const same = (t: SetupTicket) => t.steps.size === group.steps.length && group.steps.every((s) => t.steps.has(stepKey(s)));
+      const same = (t: SetupTicket) => t.steps.size === group.steps.length && group.steps.every((s) => t.steps.has(setupKey(s)));
       const override = group.tickets.find((t) => t.override && same(t))?.override ?? null;
       const card = await raiseOwnerSetup(db, { companyId, tickets: group.tickets.map((t) => ({ ticketId: t.id, title: t.title, why: t.why, ifSkipped: t.ifSkipped })), steps: group.steps, commit: to, facts, override });
       if (!card) continue;
@@ -327,7 +339,7 @@ export const releaseLogService = (
     // shows each step as it was written, not as its whitespace-squeezed key.
     const SEP = "\u0000";
     const written = new Map<string, string>();
-    for (const t of withSteps) for (const [k, v] of t.steps) if (!written.has(k)) written.set(k, v);
+    for (const t of withSteps) for (const [k, v] of t.steps) keepStep(written, k, v);
     const signature = (t: SetupTicket) => [...t.steps.keys()].sort().join(SEP);
     const bySignature = new Map<string, SetupTicket[]>();
     for (const t of withSteps) bySignature.set(signature(t), [...(bySignature.get(signature(t)) ?? []), t]);
@@ -341,10 +353,15 @@ export const releaseLogService = (
     }
     // Only tickets with no card yet get a card now; a group whose tickets all have one is done, and is
     // dropped before its steps are read (a later go-live with earlier tickets still live would otherwise
-    // read an empty group and throw, aborting the whole pass so new tickets raised nothing).
+    // read an empty group and throw, aborting the whole pass so new tickets raised nothing). The card
+    // carries only the steps its own tickets still need: a bigger ticket whose card was already answered
+    // can share a group with a fresh smaller ticket, and its old steps must not be copied onto the new card.
     return cards.flatMap((c) => {
       const fresh = c.tickets.filter((t) => !t.decisionId);
-      return fresh.length ? [{ tickets: fresh, steps: [...c.steps].map((k) => written.get(k) ?? k) }] : [];
+      if (!fresh.length) return [];
+      const needed = new Set<string>();
+      for (const t of fresh) for (const k of t.steps.keys()) needed.add(k);
+      return [{ tickets: fresh, steps: [...c.steps].filter((k) => needed.has(k)).map((k) => written.get(k) ?? k) }];
     });
   }
 
@@ -356,12 +373,14 @@ export const releaseLogService = (
    */
   const mergeOrder = (companyId: string) => allMergeOrder(db, companyId);
 
-  /** Whether the CEO has an open card to fix a live ticket's setup steps (DR-052). */
-  async function hasOpenSetupFix(companyId: string) {
+  /** Whether a card to fix a live ticket's setup steps is still unsettled (DR-052): open, or answered and still holding its key (BOS-4788). */
+  async function hasUnsettledSetupFix(companyId: string) {
     const [row] = await db
       .select({ id: decisions.id })
       .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), like(decisions.dedupeKey, `${OWNER_SETUP_FIX_PREFIX}%`)))
+      // An answered card counts only while its ticket still has steps and no owner card, or it would be retried for ever.
+      .innerJoin(tickets, eq(decisions.dedupeKey, sql`${OWNER_SETUP_FIX_PREFIX} || ${tickets.id}::text`))
+      .where(and(eq(decisions.companyId, companyId), ne(decisions.status, "withdrawn"), isNull(tickets.ownerSetupDecisionId), ne(tickets.ownerSetup, "")))
       .limit(1);
     return !!row;
   }
@@ -401,9 +420,9 @@ export const releaseLogService = (
           await deps.afterLive?.(companyId).catch((err: Error) => log(`go-live checks for company ${companyId}: ${err.message}`));
           // BOS-4193: a new live commit can finish a feature whose last ticket closed at merge; re-run its rule now.
           if (isSha(seen.old) && isSha(seen.new) && seen.old !== seen.new) await deps.afterLiveChange?.(companyId, seen.new).catch((err: Error) => log(`feature release recheck for company ${companyId}: ${err.message}`));
-          // DR-052: while the CEO has a card to fix a live ticket's setup steps, retry the owner's card on every pass
-          // (same commit, nothing withdrawn), so fixed steps reach the owner without waiting for the next deploy.
-          if (isSha(seen.new) && seen.old === seen.new && (await hasOpenSetupFix(companyId))) {
+          // DR-052: until a live ticket's refused setup steps reach the owner, retry on every pass (same commit,
+          // nothing withdrawn): fixed steps need no new deploy, and steps still wrong ask the CEO again (BOS-4788).
+          if (isSha(seen.new) && seen.old === seen.new && (await hasUnsettledSetupFix(companyId))) {
             await ownerSetupPass(companyId, seen.new, "deployed").catch((err: Error) => log(`owner setup retry for company ${companyId}: ${err.message}`));
           }
           if (!isSha(seen.old) || !isSha(seen.new) || seen.old === seen.new) continue;

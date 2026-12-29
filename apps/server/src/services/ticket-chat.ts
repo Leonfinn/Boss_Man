@@ -154,11 +154,13 @@ export function ticketChatService(db: Db, deps: { runs: ReturnType<typeof runsSe
       // a run that received it and ended silently re-wakes its agent.
       await deps.replies?.opened({ companyId: t.companyId, ticketId, messageId: m!.id, agentId, delivery, runId });
       await record(db, { companyId: t.companyId, ticketId, kind: "message", summary: `Owner wrote: ${text}` });
-      // The owner acted: anything else we told them about this ticket may be out of date (BOS-123).
-      // The assignee is woken by the message already, so they get one note, not two.
-      await ownerActed(db, { companyId: t.companyId, ticketIds: [ticketId], reason: "the owner wrote on this ticket", skipAgents: [t.assigneeAgentId], wake: (input) => deps.notify(input.agentId, input as { ticketId: string; reason: string; note: string; priority?: number }) });
+      // The owner acted: state notes about this ticket (and what waits on it) may be out of date (BOS-123). Marked only,
+      // nobody woken (BOS-3682); the assignee is woken by the message itself.
+      await ownerActed(db, { companyId: t.companyId, ticketIds: [ticketId], reason: "the owner wrote on this ticket" });
       // One waiting run picks up every message sent before it starts: notify joins a waiting wake.
-      if (delivery === "woken") {
+      // BOS-5074: a message to an assignee busy on another ticket also queues this normal wake, so the task starts
+      // when they are free; the CEO's short reply run alone never starts it.
+      if (delivery === "woken" || delivery === "queued") {
         await deps.notify(agentId!, {
           ticketId,
           reason: "message",
@@ -169,7 +171,7 @@ export function ticketChatService(db: Db, deps: { runs: ReturnType<typeof runsSe
         });
       }
       // A message that went into a long live run, or queued behind one, would wait for it: the CEO also gets a short reply run (BOS-434).
-      // A "woken" message goes through notify above, which offers the lane itself.
+      // A "woken" or "queued" message goes through notify above, which offers the lane itself.
       if (agentId && (delivery === "live" || delivery === "queued")) {
         await deps.replyLane?.(agentId, { ticketId, note: "The owner has written to you on this ticket (the conversation is above). Answer with ticket_reply." });
       }
