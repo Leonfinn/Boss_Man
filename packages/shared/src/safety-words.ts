@@ -61,7 +61,10 @@ export function safetyPanel(feature: SafetyFeature, o: { company: string; states
   const chatgpt = feature === "fence" && o.chatgpt ? ` ${SAFETY_CHATGPT}` : "";
   const said = safetyCheckSaid(o.reason);
   const reason = feature === "guard" && said ? [{ text: said }] : [];
-  const neither = otherState.proven ? [] : [{ lead: `The ${other.name} isn't working either. Tasks start only if you choose to run without both.` }];
+  const neitherLead = otherState.runWithout
+    ? `You already chose to run without the ${other.name}. If you run without the ${w.name} too, agents have neither protection.`
+    : `The ${other.name} isn't working either. Tasks start only if you choose to run without both.`;
+  const neither = otherState.proven ? [] : [{ lead: neitherLead }];
   const run = { label: w.runLabel, run: true };
 
   if (state.runWithout && stopsAgents(otherState)) {

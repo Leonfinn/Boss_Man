@@ -101,6 +101,20 @@ describe("the safety panels", () => {
     expect(text("guard")).toContain("The fence isn't working either. Tasks start only if you choose to run without both.");
   });
 
+  it("doesn't ask again for a choice already made on the other protection", async () => {
+    stub(safety(unchosen, without));
+    render(<Runner company={company} />);
+    await panel("fence");
+    expect(text("fence")).toContain("You already chose to run without the network guard. If you run without the fence too, agents have neither protection.");
+    expect(text("fence")).not.toContain("run without both");
+    cleanup();
+    stub(safety(without, stopped));
+    render(<Runner company={company} />);
+    await panel("guard");
+    expect(text("guard")).toContain("You already chose to run without the fence. If you run without the network guard too, agents have neither protection.");
+    expect(text("guard")).not.toContain("run without both");
+  });
+
   it("doesn't say agents run while the other protection still stops them", async () => {
     stub(safety(unchosen, without));
     render(<Runner company={company} />);

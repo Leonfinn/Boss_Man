@@ -2772,7 +2772,7 @@ export async function buildApp(opts: AppOptions) {
       const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
       if (!r) return reply.code(404).send({ error: "no_runner", message: "No runner is connected, so this can't be saved yet. Try again once the runner is back." });
       // Without a report the choice would have no platform, and so would hold on every machine.
-      if (b.run && !r.sandbox) return reply.code(409).send({ error: "not_checked", message: "Boss Man hasn't finished checking this machine, so nothing was saved. Try again once the check is done." });
+      if (b.run && !r.sandbox) return reply.code(409).send({ error: "not_checked", message: "Your choice wasn't saved, because Boss Man hasn't checked this machine yet. The check usually finishes within a minute of the runner connecting. Then try again." });
       const at = new Date();
       if (b.feature === "guard") await chooseGuard(db, id, b.run, at);
       else await chooseFence(db, id, b.run, at);
