@@ -1,7 +1,9 @@
 import { useState } from "react";
+import type { WorkInHandReport } from "@boss-man/shared";
 import { AddToShortcuts } from "../pinned-pages";
 import { api, type Company, type PricedCoverage } from "../api";
 import { MoneyFigure } from "../components/MoneyFigure";
+import { WorkInHandBar } from "../components/WorkInHandBar";
 import { usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { Loader } from "../components/Loader";
@@ -101,7 +103,7 @@ type StateWaits = {
   leftOut: number;
 };
 const WAIT_LABEL: Record<WaitState, string> = { in_progress: "In progress", checking: "Being checked", in_review: "In review", blocked: "Blocked", merging: "Merging" };
-type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[]; /** BOS-3381: how much of the cost behind these figures has a price; missing from an older server. */ pricedCoverage?: PricedCoverage };
+type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[]; /** BOS-3381: how much of the cost behind these figures has a price; missing from an older server. */ pricedCoverage?: PricedCoverage; /** BOS-4468: live work-in-hand count, limit, 7-day merge rate and daily record. */ workInHand?: WorkInHandReport };
 
 /** "45m", "3.5h", "2d"; a dash for no number. */
 export function span(ms: number | null) {
@@ -392,6 +394,37 @@ export function Workflow({ company }: { company: Company | undefined }) {
       ) : (
         <>
           <Findings d={d} companyId={company.id} setDays={setDays} />
+          {d.workInHand && (
+            <section id="work-in-hand" className="card" data-testid="workflow-work-in-hand">
+              <h2 tabIndex={-1}>Work in hand</h2>
+              <p className="muted" style={{ fontSize: 14, margin: "4px 0 10px" }}>
+                Started tasks not yet merged, done or cancelled across the company, against your limit and this week's merge rate.
+              </p>
+              <WorkInHandBar summary={d.workInHand} />
+              {d.workInHand.daily?.length ? (
+                <div className="table-wrap" tabIndex={0} role="region" aria-label="Work in hand, last 7 days, table, scrolls sideways" style={{ marginTop: 12 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Day (UTC)</th>
+                        <th>Merged</th>
+                        <th>Cancelled</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {d.workInHand.daily.map((r) => (
+                        <tr key={r.date}>
+                          <td>{weekDay(`${r.date}T00:00:00Z`)}</td>
+                          <td>{r.merged}</td>
+                          <td>{r.cancelled}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </section>
+          )}
           {d.trend?.length ? (
             <section id="trend">
               <h2 tabIndex={-1}>Week by week</h2>

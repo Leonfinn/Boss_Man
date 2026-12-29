@@ -27,7 +27,7 @@ import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { planLiveNote, notifyCeoPlansCardClosed } from "./plan-refs.js";
-import { agentWipHold, anyCandidateStartOpen, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { agentWipHold, anyCandidateStartOpen, awaitingPlanApprovalSql, busyAgentIds, canStartNow, fullInHandAgentIds, NEXT_UP_STALE_MS, cantMoveFor, nextInHandToLand, nothingToDoFor, readInHandLimits, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON, workInHandCount } from "./agent-wip.js";
 import { openLinkSql } from "./blocker-sql.js";
 import { startIdleMergeFixes } from "./merge-check-fix.js";
 import { blockedHolds, notOwnCheck, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
@@ -2231,7 +2231,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .orderBy(asc(agents.name));
     const byCompany = new Map<string, typeof idle>();
     const shareHeld = await shareHeldAgentIds(db);
-    for (const a of idle) if (!busy.has(a.id) && !shareHeld.has(a.id)) byCompany.set(a.companyId, [...(byCompany.get(a.companyId) ?? []), a]);
+    // BOS-4468: an agent at or over its own work-in-hand limit counts as full, never as idle, so the CEO isn't asked to hand it work that cannot start.
+    const hand = await readInHandLimits(db);
+    const fullInHand = await fullInHandAgentIds(db, idle.map((a) => a.id), hand.agent);
+    for (const a of idle) if (!busy.has(a.id) && !shareHeld.has(a.id) && !fullInHand.has(a.id)) byCompany.set(a.companyId, [...(byCompany.get(a.companyId) ?? []), a]);
     let asked = 0;
     // Companies whose "nothing can start" clock keeps running (or wasn't judged this pass); every other clock is reset below (BOS-1662).
     const stuckOrUnjudged = new Set<string>();
@@ -2368,8 +2371,14 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // deliberately left out: they change every time any agent's run starts or ends, which repeated the same prompt
       // every minute or two on a busy day while a start hold blocked all new work.
       const startsOpen = await anyCandidateStartOpen(db, companyId, unassignedTickets, t);
+      const inHandAll = await workInHandCount(db, { companyId });
+      const companyInHandFull = inHandAll >= hand.company - hand.kept;
       const idleIds = people.map((p) => p.id).sort();
-      const fingerprint = idleAskFingerprint({ unassigned: unassignedIds, held: heldRows.map((r) => r.ticket.id), parked: parkedIds });
+      // BOS-4468: when the company's work-in-hand limit pauses all ordinary new starts (no unassigned ticket can start),
+      // tell the CEO once with what is next to land instead of asking them to hand out work that cannot start.
+      const fingerprint = companyInHandFull && !startsOpen
+        ? "company_in_hand_full"
+        : idleAskFingerprint({ unassigned: unassignedIds, held: heldRows.map((r) => r.ticket.id), parked: parkedIds });
       const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${IDLE_ASK_KEY}${companyId}`));
       const lastAsk = last?.value as { fingerprint?: string; at?: string; open?: boolean; idle?: string[] } | undefined;
       const lastAt = Date.parse(lastAsk?.at ?? "");
@@ -2387,7 +2396,20 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       const stored = { fingerprint, at: t.toISOString(), open: startsOpen, idle: startsOpen ? idleIds : [] };
-      await opts.wake({ agentId: ceo.id, reason: IDLE_AGENTS_REASON, priority: 1, note: `${free} run slot${free === 1 ? " is" : "s are"} free and ${people.length === 1 ? "an agent has" : `${people.length} agents have`} nothing to work on, and nothing assigned can start.\n${body}` });
+      if (companyInHandFull && !startsOpen) {
+        const next = await nextInHandToLand(db, { companyId });
+        const ordinaryLimit = Math.max(0, hand.company - hand.kept);
+        const keptNote = hand.kept > 0 ? ` (${hand.kept} ${hand.kept === 1 ? "place is" : "places are"} kept for urgent work, so ordinary starts resume under ${ordinaryLimit})` : "";
+        const nextLine = next ? `Next closest to landing: ${next.ref} "${next.title}" (${next.state.replace(/_/g, " ")}).` : "No ticket in hand is currently closest to landing.";
+        const note = [
+          `Ordinary new starts are paused at the company's work-in-hand limit: ${inHandAll} of ${hand.company} tickets in hand${keptNote}.`,
+          nextLine,
+          `Do not hand out ordinary new work while starts are paused; focus on finishing, reviewing, merging or cancelling work already in hand. You are told again once starts reopen.`,
+        ].join("\n");
+        await opts.wake({ agentId: ceo.id, reason: IDLE_AGENTS_REASON, priority: 1, note });
+      } else {
+        await opts.wake({ agentId: ceo.id, reason: IDLE_AGENTS_REASON, priority: 1, note: `${free} run slot${free === 1 ? " is" : "s are"} free and ${people.length === 1 ? "an agent has" : `${people.length} agents have`} nothing to work on, and nothing assigned can start.\n${body}` });
+      }
       await db.insert(settings).values({ key: `${IDLE_ASK_KEY}${companyId}`, value: stored }).onConflictDoUpdate({ target: settings.key, set: { value: stored } });
       asked++;
     }

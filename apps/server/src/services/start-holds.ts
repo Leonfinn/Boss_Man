@@ -221,7 +221,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
                 : wip.inHandFull === "company" ? "hand_company" : "hand_agent";
       let variant: StartHold["variant"] = null;
       if (code === "queue" && wip.queueLimits?.owner) variant = wip.queueLimits.checks ? "ownerQueueBoth" : "ownerQueue";
-      out.set(t.id, hold(code, variant ? { variant } : {}));
+      out.set(t.id, hold(code, { ...(variant ? { variant } : {}), ...(wip.inHand ? { inHand: wip.inHand } : {}) }));
       continue;
     }
     // 3. The task's own wake and its stored reason (account holds, slots, quiet/working hours, update, budget, share...).

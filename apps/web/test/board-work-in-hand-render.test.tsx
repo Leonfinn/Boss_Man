@@ -1,0 +1,262 @@
+import { afterAll, describe, expect, it } from "vitest";
+import type { StartHold, WorkInHandReport, WorkInHandSummary } from "@boss-man/shared";
+import { API, launch, startVite, stubApi, type Page } from "./real-page";
+
+// BOS-4468 (Criterion 3): the Board's work-in-hand, limit and merged-per-day figures, the go-live pause notice,
+// the held card's "Starts when…" line, and the Workflow report's Work in hand section, measured in headless Chromium
+// against the real src/styles.css at laptop (1550, 1667) and phone (390, 380) widths.
+
+const browser = await launch();
+const server = browser ? await startVite() : null;
+const skip = !browser || !server;
+afterAll(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+const geoff = { id: "a1", name: "Geoffrey", role: "worker", agentKind: "claude", status: "idle", companyId: "c1", model: "claude-sonnet-4-5", fundingSourceId: "f1", paused: false, starred: false, duty: null };
+const company = { id: "c1", name: "App Co", mission: "Ship it", paused: false, ticketPrefix: "APP", agents: [geoff] };
+const project = { id: "p1", companyId: "c1", name: "Development", repoUrl: null, defaultBranch: "main", verifyCommand: null, deepVerifyCommand: null, landing: "merge", gitHost: null, gitApiBase: null, starred: false, ticketCostCapMicros: null, monthlyCapMicros: null, archivedAt: null };
+
+const normalSummary: WorkInHandSummary = {
+  count: 18,
+  limit: 40,
+  kept: 3,
+  ordinaryLimit: 37,
+  keptInUse: 0,
+  mergedLast7Days: 38,
+  mergedPerDay: 5.4,
+  nextToLand: { id: "t2", ref: "APP-4402", title: "Merge queue check", state: "review" },
+};
+
+const goLiveSummary: WorkInHandSummary = {
+  count: 169,
+  limit: 40,
+  kept: 3,
+  ordinaryLimit: 37,
+  keptInUse: 1,
+  mergedLast7Days: 308,
+  mergedPerDay: 44,
+  nextToLand: { id: "t2", ref: "APP-4402", title: "Merge queue check", state: "review" },
+};
+
+const agentHold: StartHold = {
+  code: "hand_agent",
+  agentName: "Geoffrey",
+  agentId: "a1",
+  companyName: "App Co",
+  projectName: "Development",
+  inHand: { full: "agent", count: 4, limit: 4, kept: 3, nextRef: "APP-4402" },
+};
+
+const companyHold: StartHold = {
+  code: "hand_company",
+  agentName: "Geoffrey",
+  agentId: "a1",
+  companyName: "App Co",
+  projectName: "Development",
+  inHand: { full: "company", count: 169, limit: 40, ordinaryLimit: 37, kept: 3, nextRef: "APP-4402" },
+};
+
+const boardPayload = (workInHand: WorkInHandSummary, hold: StartHold) => ({
+  project,
+  workingAgents: 2,
+  workInHand,
+  withoutTicket: [],
+  columns: ["backlog", "ready", "in_progress", "blocked", "review", "done"].map((state, i) => ({
+    id: `col${i}`,
+    name: state === "ready" ? "Ready" : state === "in_progress" ? "In progress" : state === "review" ? "In review" : state,
+    systemState: state,
+    wipLimit: null,
+    tickets: state === "ready"
+      ? [{
+          id: "t1", number: 4468, title: "Show why starts pause at the limit", systemState: "ready", outcome: null,
+          assigneeAgentId: "a1", assignedToOwner: false, dueDate: null, blockedBy: [], branch: null, risk: "medium",
+          planFirst: false, planApprovedAt: null, hasPlan: false, featureId: null, featureTitle: null, working: [],
+          startHold: hold,
+        }]
+      : [],
+  })),
+});
+
+const workflowReport: WorkInHandReport = {
+  ...goLiveSummary,
+  daily: [
+    { date: "2026-12-23", merged: 42, cancelled: 3 },
+    { date: "2026-12-24", merged: 45, cancelled: 1 },
+    { date: "2026-12-25", merged: 39, cancelled: 0 },
+    { date: "2026-12-26", merged: 46, cancelled: 2 },
+    { date: "2026-12-27", merged: 44, cancelled: 1 },
+    { date: "2026-12-28", merged: 48, cancelled: 4 },
+    { date: "2026-12-29", merged: 44, cancelled: 2 },
+  ],
+};
+
+const boardApi = (workInHand: WorkInHandSummary, hold: StartHold) => ({
+  ...API,
+  "/api/companies": [company],
+  "/api/companies/c1/projects": [project],
+  "/api/projects/p1/board": boardPayload(workInHand, hold),
+});
+
+const workflowApi = () => ({
+  ...API,
+  "/api/companies": [company],
+  "/api/companies/c1/workflow": {
+    days: 14,
+    costBasis: "estimate",
+    byRole: [],
+    byAgent: [],
+    handoffs: [],
+    features: [],
+    sizes: [],
+    sizeNotes: [],
+    workInHand: workflowReport,
+  },
+  "/api/companies/c1/retros/latest": { retro: null, changes: [] },
+});
+
+type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number };
+const overlaps = (a: Rect, b: Rect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+
+const PROFILES = [
+  { name: "laptop-1550", width: 1550, height: 1000, touch: false },
+  { name: "laptop-1667x724", width: 1667, height: 724, touch: true },
+  { name: "phone-390", width: 390, height: 844, touch: true },
+  { name: "phone-380", width: 380, height: 800, touch: true },
+];
+
+async function open(route: string, api: Record<string, unknown>, p: (typeof PROFILES)[number], selector: string): Promise<Page> {
+  const page = (await browser!.newPage({
+    viewport: { width: p.width, height: p.height },
+    deviceScaleFactor: p.touch ? 2 : 1,
+    hasTouch: p.touch,
+    isMobile: p.width < 700,
+  })) as Page;
+  await stubApi(page, api);
+  await page.goto(`${server!.resolvedUrls.local[0]}${route}`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.waitForSelector(selector, { timeout: 30_000 });
+  await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => undefined);
+  return page;
+}
+
+describe.skipIf(skip)("Board work-in-hand figures, pause notice and Starts when line (BOS-4468)", () => {
+  for (const p of PROFILES) {
+    it(`${p.name}: normal board renders the three figures without overlap and shows the held card's Starts when line`, async () => {
+      const page = await open("#board/p1", boardApi(normalSummary, agentHold), p, '[data-testid="board-work-in-hand"]');
+      try {
+        const g = await page.evaluate(() => {
+          const rect = (sel: string) => {
+            const el = document.querySelector(sel) as HTMLElement | null;
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, text: (el.textContent ?? "").replace(/\s+/g, " ").trim() };
+          };
+          const holdEl = document.querySelector('[data-testid="board-start-hold"]') as HTMLElement | null;
+          const cardEl = holdEl?.closest(".ticket") as HTMLElement | null;
+          const hr = holdEl?.getBoundingClientRect();
+          const cr = cardEl?.getBoundingClientRect();
+          return {
+            count: rect('[data-testid="wih-count"]'),
+            limit: rect('[data-testid="wih-limit"]'),
+            merged: rect('[data-testid="wih-merged-per-day"]'),
+            pause: rect('[data-testid="board-wih-pause"]'),
+            holdText: holdEl?.innerText.trim() ?? "",
+            holdInsideCard: !!hr && !!cr && hr.left >= cr.left - 1 && hr.right <= cr.right + 1,
+            viewport: document.documentElement.clientWidth,
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        });
+        expect(g.count?.text).toContain("Work in hand 18");
+        expect(g.limit?.text).toContain("Limit 40");
+        expect(g.merged?.text).toContain("Merged 5.4/day");
+        expect(g.pause).toBeNull();
+        const figs = [g.count!, g.limit!, g.merged!];
+        for (const f of figs) {
+          expect(f.width).toBeGreaterThan(20);
+          expect(f.height).toBeGreaterThan(16);
+          expect(f.left).toBeGreaterThanOrEqual(-1);
+          expect(f.right).toBeLessThanOrEqual(g.viewport + 1);
+        }
+        expect(overlaps(figs[0]!, figs[1]!)).toBe(false);
+        expect(overlaps(figs[0]!, figs[2]!)).toBe(false);
+        expect(overlaps(figs[1]!, figs[2]!)).toBe(false);
+        expect(g.holdText).toContain("Starts when APP-4402 or another of Geoffrey's 4 in hand is merged, done or cancelled");
+        expect(g.holdInsideCard).toBe(true);
+        expect(g.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+
+    it(`${p.name}: go-live day board shows calm pause/resume notice beside the three figures without overlap`, async () => {
+      const page = await open("#board/p1", boardApi(goLiveSummary, companyHold), p, '[data-testid="board-wih-pause"]');
+      try {
+        const g = await page.evaluate(() => {
+          const rect = (sel: string) => {
+            const el = document.querySelector(sel) as HTMLElement | null;
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, text: (el.textContent ?? "").replace(/\s+/g, " ").trim(), cls: el.className };
+          };
+          return {
+            count: rect('[data-testid="wih-count"]'),
+            limit: rect('[data-testid="wih-limit"]'),
+            merged: rect('[data-testid="wih-merged-per-day"]'),
+            pause: rect('[data-testid="board-wih-pause"]'),
+            holdText: (document.querySelector('[data-testid="board-start-hold"]') as HTMLElement | null)?.innerText.trim() ?? "",
+            viewport: document.documentElement.clientWidth,
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        });
+        expect(g.count?.text).toContain("Work in hand 169");
+        expect(g.limit?.text).toContain("Limit 40");
+        expect(g.merged?.text).toContain("Merged 44/day");
+        expect(g.pause?.cls).toContain("start-wait");
+        expect(g.pause?.cls).not.toContain("start-block");
+        expect(g.pause?.text).toContain("Work in hand is 169 of 40");
+        expect(g.pause?.text).toContain("about 3 days");
+        expect(g.holdText).toContain("Starts when work in hand drops under 37 (now 169; next: APP-4402)");
+        const boxes = [g.count!, g.limit!, g.merged!, g.pause!];
+        for (const b of boxes) {
+          expect(b.width).toBeGreaterThan(20);
+          expect(b.height).toBeGreaterThan(16);
+          expect(b.left).toBeGreaterThanOrEqual(-1);
+          expect(b.right).toBeLessThanOrEqual(g.viewport + 1);
+        }
+        for (let i = 0; i < boxes.length; i++) {
+          for (let j = i + 1; j < boxes.length; j++) {
+            expect(overlaps(boxes[i]!, boxes[j]!)).toBe(false);
+          }
+        }
+        expect(g.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+  }
+
+  for (const p of [PROFILES[0]!, PROFILES[3]!]) {
+    it(`${p.name}: Workflow report shows Work in hand figures, pause line, and 7-day table without overflow`, async () => {
+      const page = await open("#/workflow", workflowApi(), p, '[data-testid="workflow-work-in-hand"]');
+      try {
+        const g = await page.evaluate(() => {
+          const sec = document.querySelector('[data-testid="workflow-work-in-hand"]') as HTMLElement;
+          return {
+            text: (sec.textContent ?? "").replace(/\s+/g, " ").trim(),
+            rows: sec.querySelectorAll("tbody tr").length,
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        });
+        expect(g.text).toContain("Work in hand 169");
+        expect(g.text).toContain("Limit 40");
+        expect(g.text).toContain("Merged 44/day");
+        expect(g.text).toContain("about 3 days");
+        expect(g.rows).toBe(7);
+        expect(g.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+  }
+});

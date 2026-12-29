@@ -34,7 +34,7 @@ import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { keptMarkColumns } from "./kept-mark.js";
-import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
+import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind, workInHandSummary } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
 import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
@@ -724,10 +724,12 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         ),
         };
       });
+      const workInHand = await workInHandSummary(db, p.companyId, now());
       return {
         project: p,
         // Same rule as the Dashboard's "agents working" and the Agents page (DR-061 Q3): every agent with a run going that isn't a chat.
         workingAgents: new Set(everyLive.filter(isWorkingRun).map((r) => r.agentId)).size,
+        workInHand,
         withoutTicket: withoutCard.map((r) => ({ id: r.id, agent: r.agent, ticketId: r.ticketId, ticket: r.ticket, purpose: r.purpose, origin: r.origin, originFrom: r.originFrom, originNote: r.originNote, wakeNote: r.wakeNote, runTicketId: r.runTicketId, startedAt: r.startedAt.toISOString() })),
         otherProjects,
         doneTotal,

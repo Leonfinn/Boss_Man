@@ -570,6 +570,7 @@ sections:
   - Week by week
   - What this shows
   - Where tickets wait
+  - Work in hand
   - Workflow report
 reads: 
   - /api/companies/:id/retros/latest

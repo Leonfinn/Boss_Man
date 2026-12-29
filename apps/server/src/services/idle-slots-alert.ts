@@ -10,7 +10,7 @@ import { SHARE_HELD_LIKE, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { isWorkingRun, queueStartHold, ticketIsBlocked } from "./agent-wip.js";
+import { inHandHold, inHandReads, isWorkingRun, queueStartHold, ticketIsBlocked } from "./agent-wip.js";
 import { USED_UP_LIKE } from "./account-used-up.js";
 import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, openFault, type DetectedFault } from "./stuck-ledger-detectors.js";
@@ -42,11 +42,13 @@ export async function nothingRunningFacts(db: Db, companyId: string, now: Date):
     .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["ready", "in_progress"]), eq(agents.paused, false), isNull(agents.retiredAt)))
     .orderBy(asc(tickets.createdAt));
   const waiting: WaitingTicket[] = [];
+  const handReads = inHandReads(db);
   for (const { ticket: t, agent } of open) {
-    // BOS-4284: a ticket Boss Man itself is holding in Ready (the BOS-1489 new-starts hold, because the merge queue or the
-    // check queue is over its limit) is not waiting for work: Boss Man will start it by itself when the queue is shorter.
+    // BOS-4284 / BOS-4468: a ticket Boss Man itself is holding in Ready (the BOS-1489 queue limit or the BOS-4466
+    // work-in-hand limit) is not waiting for work: Boss Man starts it by itself when there is room.
     // Counting it here raised "no work run" cards the CEO could do nothing about (seen 13 Dec, BOS-4283).
     if (t.systemState === "ready" && (await queueStartHold(db, t))) continue;
+    if (t.systemState === "ready" && !t.firstStartedAt && !t.mergedAt && (await inHandHold(db, t, handReads)).hold) continue;
     waiting.push({ id: t.id, number: t.number ?? null, title: t.title, agent, agentId: t.assigneeAgentId!, why: await whyNotRunning(db, t, now) });
   }
   return { workRuns, waiting };

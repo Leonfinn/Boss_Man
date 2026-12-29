@@ -35,6 +35,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { WorkInHandBar } from "../components/WorkInHandBar";
 import { LiveWorkMark } from "../components/LiveWorkMark";
 import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
@@ -830,7 +831,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span>No movement for {stuckFor(t.looksStuck.idleMs)}.{t.looksStuck.claim ? ` ${t.looksStuck.claim}` : ""}</span>
         </span>
       )}
-      {t.systemState === "ready" && <QueuedBehindLine refs={t.queuedBehind} who={first} />}
+      {t.systemState === "ready" && t.startHold?.code !== "hand_agent" && t.startHold?.code !== "hand_company" && <QueuedBehindLine refs={t.queuedBehind} who={first} />}
       {t.wipExempt && t.wipExempt !== "live" && t.systemState !== "watching" && (
         <span className={t.wipExempt === "busy" ? "state-line" : "note"} title="This ticket can't move right now, so it doesn't count towards the work-in-progress limit.">
           {t.wipExempt === "busy" ? (
@@ -1641,6 +1642,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         </div>
       </div>
       {selecting && view !== "features" && <BulkBar count={selected.size} agents={company?.agents ?? []} busy={bulkBusy} result={bulkResult} onRun={(a) => void runBulk(a)} onClear={() => { setSelected(new Set()); setBulkResult(null); lastPicked.current = null; }} />}
+      {board.data?.workInHand && view !== "features" && <WorkInHandBar summary={board.data.workInHand} companyId={company?.id} />}
       {board.data && view !== "features" && <WorkStands counts={standing} working={workingNow} idle={idleInProgress} targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
       {board.data && view !== "features" && (
         <p style={{ margin: "4px 0 0" }}>

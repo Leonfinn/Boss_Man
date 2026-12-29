@@ -3,6 +3,8 @@
 // short form for the Board card, a full form for the task page and the red bar, and a button where one makes sense.
 // The table is total, so a hold added without words fails the typecheck.
 
+import { inHandStartsWhenFull, inHandStartsWhenShort, type InHandHoldDetail } from "./work-in-hand.js";
+
 export const START_HOLD_CODES = [
   // The owner must act (red).
   "account",
@@ -77,6 +79,8 @@ export type StartHold = {
   attempt?: number | null;
   nextTryAt?: string | null;
   installing?: boolean | null;
+  /** BOS-4468: live work-in-hand detail for `hand_agent` and `hand_company`, so cards and task pages show "Starts when…". */
+  inHand?: InHandHoldDetail | null;
 };
 
 export type StartHoldLink = { companyId: string };
@@ -404,7 +408,7 @@ function resolved(hold: Pick<StartHold, "code" | "variant">): Words {
   return v ? { ...base, ...v } : base;
 }
 
-type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing">;
+type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing" | "inHand">;
 type HoldSourced = Pick<StartHold, "code" | "variant"> & HoldFields;
 
 function fill(template: string, hold: HoldFields, who?: string): string {
@@ -421,10 +425,18 @@ function fill(template: string, hold: HoldFields, who?: string): string {
 }
 
 export function startHoldShort(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields): string {
+  if ((hold.code === "hand_agent" || hold.code === "hand_company") && hold.inHand) {
+    const who = hold.inHand.full === "agent" ? holdWho(hold.agentName ?? hold.inHand.who) : (hold.companyName?.trim() || hold.inHand.who || null);
+    return inHandStartsWhenShort({ ...hold.inHand, who });
+  }
   return fill(resolved(hold).short, hold);
 }
 
 export function startHoldFull(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, who?: string): string {
+  if ((hold.code === "hand_agent" || hold.code === "hand_company") && hold.inHand) {
+    const whoName = hold.inHand.full === "agent" ? (who ?? holdWho(hold.agentName ?? hold.inHand.who)) : (hold.companyName?.trim() || hold.inHand.who || null);
+    return inHandStartsWhenFull({ ...hold.inHand, who: whoName });
+  }
   return fill(resolved(hold).full, hold, who);
 }
 

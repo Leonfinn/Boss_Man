@@ -6,6 +6,7 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, decisions, features, reviewRequests, runs, ticketDependencies, ticketReviews, ticketTransitions, tickets, watchdogFlags } from "../db/schema.js";
 import { pricedCoverage } from "./cost-check.js";
+import { workInHandReport } from "./agent-wip.js";
 
 const DAY = 86_400_000;
 /** Durations for the critical path and the tail flag come from this window, whatever the scorecard's window is. */
@@ -498,7 +499,8 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         return times ? [{ id: r.id, ref: ticketRef(company?.prefix, r.number), title: r.title, times }] : [];
       });
       const stateWaits = { ...whereTicketsWait(timed), timed: timed.length, leftOut: waitRows.length - timed.length };
-      return { days, since: since.toISOString(), costBasis, trend, overall, byRole, byAgent, handoffs, features: featureRows, sizes, sizeNotes, sizeExamples: examples, stateWaits, pricedCoverage: costCoverage };
+      const workInHand = await workInHandReport(db, companyId, t);
+      return { days, since: since.toISOString(), costBasis, trend, overall, byRole, byAgent, handoffs, features: featureRows, sizes, sizeNotes, sizeExamples: examples, stateWaits, pricedCoverage: costCoverage, workInHand };
     },
     /** The scorecard plus `previous`: the whole team's figures and the handoffs for the same length of time just before (as the retro builds its earlier period). */
     async scorecardWithPrevious(companyId: string, days: number) {

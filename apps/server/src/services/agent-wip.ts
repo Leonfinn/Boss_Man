@@ -2,8 +2,8 @@
 // One counting rule decides what counts as WIP, for a board column and for an agent alike:
 // tickets whose state is in_progress (a ticket that only waits on a queued check still counts;
 // review, blocked and done don't). moveTicket asks `agentWipHold` on every move into in_progress.
-import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { figureText, parkedOnPurpose, ticketRef } from "@boss-man/shared";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { figureText, parkedOnPurpose, ticketRef, type InHandHoldDetail, type WorkInHandDailyRow, type WorkInHandNext, type WorkInHandReport, type WorkInHandSummary } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { openBlockers } from "./ticket-links.js";
 import { ticketBlockerOpenSql } from "./blocker-sql.js";
@@ -222,6 +222,132 @@ export const workInHandCount = (db: Db, scope: { agentId?: string; companyId: st
 /** The tickets in hand that took a kept place when they started (`kept_place`, written by the move). */
 const keptPlacesInUse = (db: Db, scope: { agentId?: string; companyId: string; exceptId?: string }) => countWip(db, and(inHandWhere(scope), eq(tickets.keptPlace, true)));
 
+/**
+ * BOS-4468: agents among `agentIds` currently at or over their per-agent work-in-hand limit (`workInHandCount >= limit`).
+ * One grouped query using the same `inHandWhere` counting rule as enforcement, so supply and idle-agent alarms never
+ * list a full builder as idle.
+ */
+export async function fullInHandAgentIds(db: Db, agentIds: string[], agentLimit?: number): Promise<Set<string>> {
+  const out = new Set<string>(); // not state: built and returned for this call
+  if (!agentIds.length) return out;
+  const limit = agentLimit ?? (await readInHandLimits(db)).agent;
+  const rows = await db
+    .select({ agentId: tickets.assigneeAgentId, n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(inArray(tickets.assigneeAgentId, agentIds), isNotNull(tickets.firstStartedAt), isNull(tickets.mergedAt), ne(tickets.systemState, "done"), eq(tickets.assignedToOwner, false)))
+    .groupBy(tickets.assigneeAgentId);
+  for (const r of rows) if (r.agentId && r.n >= limit) out.add(r.agentId);
+  return out;
+}
+
+/**
+ * BOS-4468: the single ticket in hand closest to merging or finishing in this scope: an active merge job first, then
+ * in review (not held for a quick check), then being checked, then in progress, then anything else; oldest state change
+ * and lowest number first. Used by the live "Starts when…" line, the Board pause notice, and the CEO company-limit note.
+ */
+export async function nextInHandToLand(
+  db: Db,
+  scope: { companyId: string; agentId?: string; keptOnly?: boolean; exceptId?: string },
+): Promise<WorkInHandNext | null> {
+  const rank = sql<number>`case
+    when exists (select 1 from check_jobs cj where cj.ticket_id = ${tickets.id} and cj.kind = 'merge' and cj.state in ('running', 'queued')) then 0
+    when ${tickets.systemState} = 'review' and ${tickets.checkHoldAt} is null then 1
+    when ${tickets.systemState} = 'review' then 2
+    when ${tickets.systemState} = 'in_progress' then 3
+    else 4
+  end`;
+  const [r] = await db
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, prefix: companies.ticketPrefix })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(inHandWhere(scope), scope.keptOnly ? eq(tickets.keptPlace, true) : undefined))
+    .orderBy(asc(rank), asc(tickets.stateChangedAt), asc(tickets.number))
+    .limit(1);
+  if (!r) return null;
+  return { id: r.id, ref: ticketRef(r.prefix, r.number) ?? `#${r.number ?? r.id.slice(0, 6)}`, title: r.title, state: r.state };
+}
+
+const DAY_MS = 86_400_000;
+const roundPerDay = (merged7: number) => Math.round((merged7 / 7) * 10) / 10;
+
+/**
+ * BOS-4468: company-wide work-in-hand summary for the Board, Reports, and Settings: current count, limit, kept places,
+ * 7-day merge rate, and the ticket closest to landing.
+ */
+export async function workInHandSummary(db: Db, companyId: string, now: Date = new Date()): Promise<WorkInHandSummary> {
+  const hand = await readInHandLimits(db);
+  const count = await workInHandCount(db, { companyId });
+  const keptInUse = await keptPlacesInUse(db, { companyId });
+  const since = new Date(now.getTime() - 7 * DAY_MS);
+  const [m] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(eq(tickets.companyId, companyId), isNotNull(tickets.mergedAt), gte(tickets.mergedAt, since), lte(tickets.mergedAt, now)));
+  const mergedLast7Days = m?.n ?? 0;
+  const nextToLand = count > 0 ? await nextInHandToLand(db, { companyId }) : null;
+  return {
+    count,
+    limit: hand.company,
+    kept: hand.kept,
+    ordinaryLimit: Math.max(0, hand.company - hand.kept),
+    keptInUse,
+    mergedLast7Days,
+    mergedPerDay: roundPerDay(mergedLast7Days),
+    nextToLand,
+  };
+}
+
+/** BOS-4468: work-in-hand summary plus the last 7 UTC days of merges and cancellations for the Workflow report. */
+export async function workInHandReport(db: Db, companyId: string, now: Date = new Date()): Promise<WorkInHandReport> {
+  const summary = await workInHandSummary(db, companyId, now);
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const firstDay = new Date(todayUtc - 6 * DAY_MS);
+  const mergedRows = await db
+    .select({ day: sql<string>`to_char(${tickets.mergedAt} at time zone 'UTC', 'YYYY-MM-DD')`, n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(eq(tickets.companyId, companyId), isNotNull(tickets.mergedAt), gte(tickets.mergedAt, firstDay), lte(tickets.mergedAt, now)))
+    .groupBy(sql`to_char(${tickets.mergedAt} at time zone 'UTC', 'YYYY-MM-DD')`);
+  const cancelledRows = await db
+    .select({ day: sql<string>`to_char(${tickets.stateChangedAt} at time zone 'UTC', 'YYYY-MM-DD')`, n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "done"), eq(tickets.outcome, "cancelled"), gte(tickets.stateChangedAt, firstDay), lte(tickets.stateChangedAt, now)))
+    .groupBy(sql`to_char(${tickets.stateChangedAt} at time zone 'UTC', 'YYYY-MM-DD')`);
+  const mergedBy = new Map(mergedRows.map((r) => [r.day, r.n]));
+  const cancelledBy = new Map(cancelledRows.map((r) => [r.day, r.n]));
+  const daily: WorkInHandDailyRow[] = Array.from({ length: 7 }, (_, i) => {
+    const date = new Date(todayUtc - (6 - i) * DAY_MS).toISOString().slice(0, 10);
+    return { date, merged: mergedBy.get(date) ?? 0, cancelled: cancelledBy.get(date) ?? 0 };
+  });
+  return { ...summary, daily };
+}
+
+/** BOS-4468: per-company measured work in hand and 7-day merge rate, shown beside the company limit in Settings. */
+export async function workInHandByCompany(
+  db: Db,
+  now: Date = new Date(),
+): Promise<Record<string, { count: number; mergedLast7Days: number; mergedPerDay: number }>> {
+  const since = new Date(now.getTime() - 7 * DAY_MS);
+  const cos = await db.select({ id: companies.id }).from(companies);
+  const counts = await db
+    .select({ companyId: tickets.companyId, n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(isNotNull(tickets.firstStartedAt), isNull(tickets.mergedAt), ne(tickets.systemState, "done"), eq(tickets.assignedToOwner, false)))
+    .groupBy(tickets.companyId);
+  const merges = await db
+    .select({ companyId: tickets.companyId, n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(isNotNull(tickets.mergedAt), gte(tickets.mergedAt, since), lte(tickets.mergedAt, now)))
+    .groupBy(tickets.companyId);
+  const countBy = new Map(counts.map((r) => [r.companyId, r.n]));
+  const mergeBy = new Map(merges.map((r) => [r.companyId, r.n]));
+  const out: Record<string, { count: number; mergedLast7Days: number; mergedPerDay: number }> = {};
+  for (const c of cos) {
+    const mergedLast7Days = mergeBy.get(c.id) ?? 0;
+    out[c.id] = { count: countBy.get(c.id) ?? 0, mergedLast7Days, mergedPerDay: roundPerDay(mergedLast7Days) };
+  }
+  return out;
+}
+
 /** The tickets behind the count, oldest first, as "BOS-4" refs: the reason a held start names. */
 export async function workInHandRefs(db: Db, scope: { agentId?: string; companyId: string; exceptId?: string }): Promise<string[]> {
   const rows = await db.select({ number: tickets.number, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inHandWhere(scope)).orderBy(asc(tickets.number));
@@ -279,6 +405,8 @@ export type WipHold = {
   second?: boolean;
   /** `in_hand` only: whether the agent's own count or the company's holds it. */
   inHandFull?: "agent" | "company";
+  /** BOS-4468: live detail for `in_hand` holds so the Board and Ticket page show "Starts when…". */
+  inHand?: InHandHoldDetail;
   /** BOS-5074 review: which queue limits were over, so the shared start words pick the right sentence. */
   queueLimits?: { checks: boolean; owner: boolean };
 };
@@ -441,7 +569,7 @@ async function waitedOnAmong(db: Db, ids: string[]): Promise<Set<string | null>>
  * What `inHandHold` reads, each fact once: one of these per question, or one for a whole board, so many unstarted tasks
  * don't repeat the counts. `waitedOn` (from `waitedOnAmong`) spares a wait walk for a ticket nothing waits on.
  */
-function inHandReads(db: Db, waitedOn?: Set<string | null>) {
+export function inHandReads(db: Db, waitedOn?: Set<string | null>) {
   const memo = new Map<string, Promise<unknown>>(); // not state: lives for one call or one board read
   const once = <T>(key: string, read: () => Promise<T>): Promise<T> => {
     let found = memo.get(key) as Promise<T> | undefined;
@@ -454,6 +582,7 @@ function inHandReads(db: Db, waitedOn?: Set<string | null>) {
     count: (s: InHandScope) => once(`count:${of(s)}`, () => workInHandCount(db, s)),
     keptInUse: (s: InHandScope) => once(`kept:${of(s)}`, () => keptPlacesInUse(db, s)),
     refs: (s: InHandScope) => once(`refs:${of(s)}`, () => workInHandRefs(db, s)),
+    nextToLand: (s: InHandScope & { keptOnly?: boolean }) => once(`next:${of(s)}:${s.keptOnly ? "k" : "a"}`, () => nextInHandToLand(db, s)),
     name: (agentId: string) => once(`name:${agentId}`, async () => (await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId)))[0]?.name ?? "the agent"),
     keptStart: async (t: typeof tickets.$inferSelect) => (waitedOn && !waitedOn.has(t.id) && !hasKeptMark(t) ? null : keptStart(db, t)),
   };
@@ -500,7 +629,18 @@ export async function inHandHold(db: Db, t: typeof tickets.$inferSelect, reads =
     const place = !why ? null : agentKept && !one ? "a" : "the";
     const name = await reads.name(own.agentId);
     const refs = await reads.refs(own);
-    return { hold: { scope: "in_hand", inHandFull: "agent", limit, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent}${why}): ${refs.join(", ")}; ${inHandStarts(mine, place, !!why && agentKept)}` }, keptPlace: false };
+    const next = await reads.nextToLand(own);
+    const keptNext = why ? await reads.nextToLand(agentKept ? { ...company, keptOnly: true } : { ...own, keptOnly: true }) : null;
+    const inHand: InHandHoldDetail = {
+      full: "agent",
+      count: mine,
+      limit: hand.agent,
+      kept: hand.kept,
+      ...(why ? { keptTaken: true, agentKeptTaken: !agentKept } : {}),
+      ...(next ? { nextRef: next.ref } : {}),
+      ...(keptNext ? { keptRef: keptNext.ref } : {}),
+    };
+    return { hold: { scope: "in_hand", inHandFull: "agent", limit, inHand, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent}${why}): ${refs.join(", ")}; ${inHandStarts(mine, place, !!why && agentKept)}` }, keptPlace: false };
   }
   if (companyFull && !companyKept) {
     const limit = hand.company - hand.kept;
@@ -508,7 +648,20 @@ export async function inHandHold(db: Db, t: typeof tickets.$inferSelect, reads =
       ? `, and ${allTaken}`
       : `, with the last ${one ? "place" : `${hand.kept} places`} kept for work the owner or the CEO marks urgent, for a failing check on the main branch, a failed update or a leaked secret, and for tickets that started work is waiting on`;
     const place = kept && hand.kept ? (one ? "the" : "a") : null;
-    return { hold: { scope: "in_hand", inHandFull: "company", limit, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company}${why}); ${inHandStarts(all, place)}` }, keptPlace: false };
+    const next = await reads.nextToLand(company);
+    const keptTaken = !!(kept && hand.kept);
+    const keptNext = keptTaken ? await reads.nextToLand({ ...company, keptOnly: true }) : null;
+    const inHand: InHandHoldDetail = {
+      full: "company",
+      count: all,
+      limit: hand.company,
+      ordinaryLimit: limit,
+      kept: hand.kept,
+      ...(keptTaken ? { keptTaken: true } : {}),
+      ...(next ? { nextRef: next.ref } : {}),
+      ...(keptNext ? { keptRef: keptNext.ref } : {}),
+    };
+    return { hold: { scope: "in_hand", inHandFull: "company", limit, inHand, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company}${why}); ${inHandStarts(all, place)}` }, keptPlace: false };
   }
   return { hold: null, keptPlace: true };
 }

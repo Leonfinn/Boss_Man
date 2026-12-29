@@ -487,6 +487,24 @@ p { margin: 0; }
 .standing-quiet .standing-item { color: var(--muted); padding: 0 8px; }.standing-item:hover { text-decoration: underline; }
 @media (pointer: coarse) { .standing-item { min-height: 44px; } }
 @media (max-width: 640px) { .standing-item { min-height: 44px; } .standing-quiet { padding: 4px 12px; } }
+/* BOS-4468: work-in-hand figures and pause notice on the Board and Workflow report. */
+.wih-wrap { display: flex; flex-direction: column; gap: 8px; max-width: 100%; }
+.wih-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; max-width: 100%; }
+.wih-pill { display: inline-flex; align-items: baseline; gap: 5px; min-height: 32px; padding: 5px 12px; border-radius: 999px; background: var(--lane); border: 1px solid var(--line); font-size: 13px; color: var(--ink); max-width: 100%; }
+.wih-pill b { font-family: var(--mono); color: var(--head); font-weight: 600; }
+.wih-pill .wih-sub { color: var(--muted); font-size: 12px; }
+.wih-pill.paused { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber-ink); }
+.wih-pill.paused b { color: var(--amber-ink); }
+.banner.wih-pause { margin: 0; align-items: flex-start; gap: 8px 14px; }
+.banner.wih-pause .wih-pause-text { display: inline-flex; align-items: flex-start; gap: 8px; flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.banner.wih-pause .wih-pause-link { flex: none; font-size: 13px; white-space: nowrap; }
+@media (max-width: 640px) {
+  .wih-strip { gap: 6px; }
+  .wih-pill { font-size: 12.5px; padding: 4px 10px; }
+}
+@media (pointer: coarse), (max-width: 640px) {
+  .banner.wih-pause .wih-pause-link { min-height: 44px; display: inline-flex; align-items: center; }
+}
 .icon-btn { margin-left: auto; width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; }
 .icon-btn:hover { background: var(--card); color: var(--head); }
 .rename { display: flex; flex-direction: column; gap: 6px; padding: 2px; }
