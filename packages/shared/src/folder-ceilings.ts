@@ -36,10 +36,10 @@ export const FOLDER_CEILINGS: Record<FolderCeilingKey, FolderCeiling> = {
   // No ceiling yet, on purpose (review round 1): on 9 Dec the homes held ~38 GiB that is not OpenCode, and nothing measured what
   // it was, so any number here would be a guess that fires and stays on. The card now splits the homes four ways (disk-folders.ts);
   // BOS-4637 sets the ceiling from a week of that reading. Until then the growth watch (7 days in a row) covers this folder.
-  runnerData: { cleanUp: "apps/runner/src/agent-history.ts and apps/runner/src/opencode-prune.ts", ceilingBytes: null, note: "agent homes (Claude transcripts 14 days, OpenCode databases 3 days / 10 GB each) and 7-day clean-up backups; ceiling set from the live split of the homes (BOS-4637)" },
+  runnerData: { cleanUp: "apps/runner/src/agent-history.ts and apps/runner/src/opencode-prune.ts", ceilingBytes: null, note: "agent homes (Claude transcripts 14 days, OpenCode databases 3 days / 10 GB each / 35 GB together across all OpenCode databases) and 7-day clean-up backups; ceiling set from the live split of the homes (BOS-4637)" },
   // BOS-3475 + BOS-4049: runner's own OpenCode folder (opencode.db capped at 10 GB + WAL, snapshots, logs, tool-output).
   // At 3 days keep-for and 10 GB DB cap plus non-DB headroom, the whole folder stays under 15 GB.
-  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for and 10 GB DB cap with hourly incremental vacuum and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
+  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for and 10 GB DB cap (35 GB together across all OpenCode databases, BOS-4776) with hourly incremental vacuum and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
   // BOS-4102: the runner's own Claude folder. Only runs with no fence write their transcripts here (a fenced agent's are in its home,
   // under runnerData), so where the fence is on it holds only leftovers from before (5.7 GB on 9 Dec 2026, the same two days later).
   // With the fence off every agent writes here: one busy agent made about 0.4 GB in 14 days, so 3 GB is room for about seven of

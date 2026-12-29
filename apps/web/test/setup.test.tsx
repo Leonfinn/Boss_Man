@@ -301,7 +301,7 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
       }),
     );
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
-    expect((await screen.findByTestId("setup-runner-memory")).textContent).toBe(`Memory: ${line}`);
+    expect((await screen.findByTestId("setup-runner-memory")).textContent).toBe(line);
   });
 
   const runnerWith = async (runner: object) => {

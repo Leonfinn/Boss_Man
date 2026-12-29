@@ -108,7 +108,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## O
 
-- **OpenCode session history**: The record of an OpenCode agent's past sessions, kept on the runner. Boss Man clears sessions not used for 3 days, and the oldest ones when an agent's history passes 10 GB. ([Agents and models](/guides/agents-and-models#opencode-session-history))
+- **OpenCode session history**: The record of an OpenCode agent's past sessions, kept on the runner. Boss Man clears sessions not used for 3 days, and the oldest ones when an agent's history passes 10 GB or, from 0.1.0-beta.8, when all of a company's agents together pass 35 GB. ([Agents and models](/guides/agents-and-models#opencode-session-history))
 - **Owner**: You. There is one owner account, and it controls every company on the server. ([Install Boss Man](/guides/install-boss-man#6-make-the-owner-account))
 
 ## P

@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, count, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { ASK_A_QUESTION, effectiveLevel, inQuietHours, isTimeZone, NOTIFY_LEVELS, sinceHours, type NotifyLevel } from "@boss-man/shared";
+import { ASK_A_QUESTION, effectiveLevel, inQuietHours, isTimeZone, linkWords, NOTIFY_LEVELS, sinceHours, type NotifyLevel } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, notifications, settings } from "../db/schema.js";
 import { summarizeWeek } from "./notification-week.js";
@@ -313,7 +313,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     // even under "All decisions". (A self_deploy card that is not the runner update is unchanged.)
     // BOS-1462: unless it carries a live fix that pages (urgentFix, not a repeat): then it pages like a server card.
     const routineRunner = c.type === "self_deploy" && c.target === "runner" && !(urgentFix && !urgentFix.repeat);
-    return { companyId: d.companyId, agentId: null, level, ...(urgentReason ? { urgentReason } : {}), title: d.tier === "ceo" ? `${company}: for the CEO` : urgentFix ? urgentFix.heading : `${company} needs a decision`, body: d.question, link: evidenceLink(c), decisionId: d.id, ...(routineRunner ? { noPush: true } : {}) };
+    return { companyId: d.companyId, agentId: null, level, ...(urgentReason ? { urgentReason } : {}), title: d.tier === "ceo" ? `${company}: for the CEO` : urgentFix ? urgentFix.heading : `${company} needs a decision`, body: linkWords(d.question), link: evidenceLink(c), decisionId: d.id, ...(routineRunner ? { noPush: true } : {}) };
   }
 
   /** The title and level a card's own row has once it waits on the owner (the same rules syncDecisions uses). */
