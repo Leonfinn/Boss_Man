@@ -734,12 +734,21 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   const DEPLOY_LEAVE_KEY = "self_deploy_leave_for_now";
-  type DeployLeaveMemory = { at: string; mergeLineCount: number };
+  /** BOS-3850: a remembered Leave it for now, with the row that was showing when the owner pressed it. */
+  type DeployLeaveMemory = { at: string; mergeLineCount: number | null; row?: number | null };
 
-  /** The merge queue figure the deploy rule reads: the menu badge's "N in the merge line" and held-behind-fix counts. */
-  async function mergeLineFacts(companyId: string | null): Promise<{ count: number; heldByFix: Map<string, number> }> {
-    if (!companyId || !deps.mergeLine) return { count: 0, heldByFix: new Map() };
-    return deps.mergeLine(companyId).catch(() => ({ count: 0, heldByFix: new Map() }));
+  /**
+   * The merge queue figure the deploy rule reads: the menu badge's "N in the merge queue" and held-behind-fix counts.
+   * Null when the queue can't be read, so the rule never treats a read failure as an empty queue.
+   */
+  async function mergeLineFacts(companyId: string | null): Promise<{ count: number | null; heldByFix: Map<string, number> }> {
+    if (!companyId || !deps.mergeLine) return { count: null, heldByFix: new Map() };
+    try {
+      const line = await deps.mergeLine(companyId);
+      return { count: Number.isFinite(line.count) ? line.count : null, heldByFix: line.heldByFix };
+    } catch {
+      return { count: null, heldByFix: new Map() };
+    }
   }
 
   /** The trial plus the usual wait before the switch, from the last five recorded server updates; null with fewer than three. */
@@ -876,13 +885,15 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       } else runnerNeed = opts.a?.runnerChanged ? "needed" : "not_needed";
     }
     const runnerChanges = changes.filter((c) => c.touchesRunner === true).length;
-    const single = ticketChanges.length === 1 ? ticketChanges[0] : undefined;
-    const smallChange = !!single && single.size != null && single.size <= 2 && (single.risk === "low" || single.risk === "trivial");
+    const smallChange =
+      changes.length > 0 && changes.every((c) => c.size != null && c.size <= 2 && (c.risk === "low" || c.risk === "trivial"));
     const nothingToDeploy = mergeEntries.length > 0 && changes.length > 0 && changes.every((c) => c.deploysNothing === true);
+    const causeUnknown = !!hold && (!hold.releasedAt || hold.outcome === "unknown");
+    const doNotRetry = !!hold && hold.outcome === "do_not_retry" && opts.commit.toLowerCase() === hold.commit.toLowerCase();
     const facts: DeployRuleFacts = {
       ...(opts.variant ? { variant: opts.variant } : {}),
       now: now.toISOString(),
-      ...(holdLead ? { failedUpdate: { causeUnknown: holdLead.notNow, failedAt: holdLead.failedAt ?? hold!.createdAt.toISOString() } } : {}),
+      ...(hold && (causeUnknown || doNotRetry) ? { failedUpdate: { causeUnknown, doNotRetry, failedAt: holdLead?.failedAt ?? hold.createdAt.toISOString() } } : {}),
       ...(liveFixes.length ? { liveFixes } : {}),
       ...(securityFix ? { securityFix } : {}),
       ...(mergeCheckFix ? { mergeCheckFix } : {}),
@@ -1497,6 +1508,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (!range) continue;
       const wasDeploying = d.recommendedOption !== LEAVE_FOR_NOW && d.recommendedOption !== NOT_NOW;
       const built = await deployRangeRule({ companyId: repo, commit: ctx.commit, fromCommit: ctx.fromCommit, a: range, now, wasDeploying, variant: ctx.infra ? "by-hand" : "deploy" });
+      // BOS-3850: when the merge queue can't be read, an open card keeps the last answer and its Why line.
+      if (built.facts.mergeLineCount === null) continue;
       const rec = built.rule;
       const needed = built.facts.runnerNeed !== "not_needed";
       const options = ctx.infra ? (needed ? [APPROVE_HAND_APPLY_AND_RUNNERS, APPROVE_HAND_APPLY, LEAVE_FOR_NOW] : [APPROVE_HAND_APPLY, LEAVE_FOR_NOW]) : needed ? [DEPLOY_AND_RUNNERS, DEPLOY, LEAVE_FOR_NOW] : [DEPLOY, LEAVE_FOR_NOW];
@@ -1515,9 +1528,15 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
   /** BOS-3850: when the remembered Leave it for now should give way to a fresh card. */
   function shouldAskAgain(rule: DeployRuleResult, facts: DeployRuleFacts, leave: DeployLeaveMemory): boolean {
+    // A failed update's own notice card is not suppressed by an older Leave it for now from a busy queue; once the
+    // owner has pressed Leave on the failed update itself, it stays quiet while the cause is still unknown.
+    if (rule.row === 1) return leave.row !== 1;
+    if (rule.action !== "deploy") return false;
+    // The cause of a failed update is now known: the owner asked to be asked at that point, even if the queue is quiet.
+    if (leave.row === 1) return true;
     if (rule.row >= 2 && rule.row <= 6) return true;
     // Row 7 is the quiet line. If it was already quiet when the owner pressed Leave, only an urgent or ceiling state asks again.
-    return rule.row === 7 && facts.mergeLineCount <= DEPLOY_RULE.quietLine && leave.mergeLineCount > DEPLOY_RULE.quietLine;
+    return rule.row === 7 && (leave.mergeLineCount == null || leave.mergeLineCount > DEPLOY_RULE.quietLine);
   }
 
   /** A card closed by the product, not answered: its notification is marked read here (BOS-413). */
@@ -3209,7 +3228,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const need = await (pendingTip && companyId ? runnerUpdateNeed(db, companyId, { liveFallback: live, until: pendingTip }) : runnerNeed(a)).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       // BOS-3850: Settings -> Updates shows what is waiting, the rule's Why line and when Boss Man will ask again.
       const ruleBuild = pendingTip && companyId ? await deployRangeRule({ companyId, commit: pendingTip, fromCommit: live ?? "", a }).catch(() => null) : null;
-      const deployRule = ruleBuild ? { action: ruleBuild.rule.action, button: ruleBuild.rule.button, why: ruleBuild.rule.why, asksAgain: ruleBuild.rule.action === "leave" ? ruleBuild.rule.asksAgain ?? null : null, changeCount: ruleBuild.facts.changeCount } : null;
+      const deployRule = ruleBuild ? { row: ruleBuild.rule.row, action: ruleBuild.rule.action, button: ruleBuild.rule.button, why: ruleBuild.rule.why, asksAgain: ruleBuild.rule.action === "leave" ? ruleBuild.rule.asksAgain ?? null : null, changeCount: ruleBuild.facts.changeCount } : null;
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";
       // BOS-753: when the host deployer last showed it is alive, so Settings only says "not reported" when it really is overdue.
@@ -3368,7 +3387,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       }
       if (answer === LEAVE_FOR_NOW || answer === NOT_NOW) {
         const line = await mergeLineFacts(repo);
-        await putSetting(DEPLOY_LEAVE_KEY, { at: now.toISOString(), mergeLineCount: line.count } satisfies DeployLeaveMemory);
+        await putSetting(DEPLOY_LEAVE_KEY, { at: now.toISOString(), mergeLineCount: line.count, row: built?.rule.row ?? null } satisfies DeployLeaveMemory);
       } else if (answer === DEPLOY || answer === DEPLOY_AND_RUNNERS || answer === APPROVE_HAND_APPLY || answer === APPROVE_HAND_APPLY_AND_RUNNERS) {
         await putSetting(DEPLOY_LEAVE_KEY, null);
       }

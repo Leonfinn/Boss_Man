@@ -49,7 +49,7 @@ const deploy = tick({
   question: "Update Boss Man now? 1 change is ready. The database is backed up first, then Boss Man restarts (a minute or two).\n\nRunners don't need updating for this one.",
   options: ["Deploy", "Leave it for now"],
   recommendedOption: "Deploy",
-  recommendedWhy: "The merge line is quiet (2 in it), so this is the cheapest moment. 1 change goes live.",
+  recommendedWhy: "Only 2 tickets are in the merge queue, so this is a good time to update.",
   context: { type: "self_deploy", target: "server", commit: "b".repeat(40), fromCommit: "a".repeat(40), ruleFacts: FACTS },
 });
 
@@ -58,7 +58,7 @@ const combined = tick({
   question: 'Update Boss Man now? 1 change is ready. The database is backed up first, then Boss Man restarts (a minute or two).\n\nAfter this, update the runners: the merge gate keeps running the old code until you do. Choose "Deploy, then update runners after the trial" to have Boss Man start that by itself once this update\'s trial is over, so you don\'t have to come back for it.',
   options: ["Deploy, then update runners after the trial", "Deploy", "Leave it for now"],
   recommendedOption: "Deploy, then update runners after the trial",
-  recommendedWhy: "The merge line is quiet (2 in it), so this is the cheapest moment. Runner code changed (BOS-3850), so the runners update by themselves after the trial.",
+  recommendedWhy: "Only 2 tickets are in the merge queue, so this is a good time to update. The runners need updating too (BOS-3850).",
   context: {
     type: "self_deploy",
     target: "server",
@@ -73,7 +73,7 @@ const leave = tick({
   question: "Update Boss Man now? 1 change is ready. The database is backed up first, then Boss Man restarts (a minute or two).\n\nRunners don't need updating for this one.",
   options: ["Deploy", "Leave it for now"],
   recommendedOption: "Leave it for now",
-  recommendedWhy: "Nothing in it is urgent (1 change) and 4 are in the merge line; deploying now holds them at least 15 minutes.",
+  recommendedWhy: "Nothing in it is urgent (1 change) and 4 tickets are in the merge queue. Updating now would hold them up for at least 15 minutes.",
   context: {
     type: "self_deploy",
     target: "server",
@@ -83,7 +83,7 @@ const leave = tick({
   },
 });
 
-const ASKS_AGAIN = "Boss Man asks again when 3 or fewer are in the merge line, at once when an urgent fix merges, or by 17:00 at the latest.";
+const ASKS_AGAIN = "Boss Man will ask you when 3 or fewer tickets are in the merge queue, as soon as an urgent fix is merged, or by 5 Dec, 17:00 UTC at the latest.";
 
 const apiFor = (d: unknown) => ({ ...API, "/api/decisions": [d], "/api/decisions/tally": { open: 1, waiting: 0 } });
 
@@ -236,6 +236,7 @@ describe.skipIf(!browser || !server)("BOS-3850 deploy cards and Settings waiting
         runnerUpdate: { state: "not_needed", words: "Runners are up to date.", tickets: [] },
         available: { tip: TIP, deployed: DEPLOYED, checkedAt: "2026-12-05T09:59:00.000Z", commits: [{ sha: TIP, subject: `Merge "Only change" (${id})` }] },
         deployRule: {
+          row: 8,
           action: "leave",
           button: "Leave it for now",
           why: leave.recommendedWhy,
@@ -249,7 +250,7 @@ describe.skipIf(!browser || !server)("BOS-3850 deploy cards and Settings waiting
         await page.goto(`${server!.resolvedUrls.local[0]}#/settings/updates`, { waitUntil: "domcontentloaded", timeout: 60_000 });
         await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
         await page.getByTestId("deploy-waiting").waitFor({ timeout: 20_000 });
-        expect(await page.getByTestId("deploy-waiting-say").textContent()).toBe("Waiting to update: 1 change.");
+        expect(await page.getByTestId("deploy-waiting-say").textContent()).toBe("Boss Man recommends leaving it for now.");
         expect(await page.getByTestId("deploy-waiting-why").textContent()).toBe(`Why: ${leave.recommendedWhy}`);
         expect(await page.getByTestId("deploy-waiting-again").textContent()).toBe(ASKS_AGAIN);
         const g = await page.evaluate(() => {

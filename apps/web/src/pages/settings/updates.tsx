@@ -106,8 +106,8 @@ export type SelfDeployView = {
   runnerImage?: { running: string | null; needed: string | null };
   /** BOS-1648: the server's one answer to "is a runner update needed?", with its words; null when there is no runner. */
   runnerUpdate?: { state: "needed" | "not_needed" | "unknown"; words: string; tickets: string[] } | null;
-  /** BOS-3850: what the deploy rule says about the waiting range (its button, Why line, and asks-again line when Leave it for now). */
-  deployRule?: { action: "deploy" | "leave"; button: string; why: string; asksAgain?: string | null; changeCount: number } | null;
+  /** BOS-3850: what the deploy rule says about the waiting range (its row, button, Why line, and asks-again line when Leave it for now). */
+  deployRule?: { row: number; action: "deploy" | "leave"; button: string; why: string; asksAgain?: string | null; changeCount: number } | null;
   /** A rate-limit refusal counted from its own time (BOS-953): the panel counts down to `until`, then says you can deploy now. */
   deployWait?: { until: string; target?: string } | null;
   /** BOS-1086: the owner's queued runner update and what it waits for (null when none is queued). */
@@ -532,8 +532,8 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     const readyHold = holdFor(view, "server_deploy");
     const waitOnHold = !!readyHold && holdWaits(readyHold);
     const dr = view.deployRule;
-    const waitingCount = dr?.changeCount ?? n;
-    const deployWaiting = dr && dr.action === "leave" ? { say: `Waiting to update: ${plural(waitingCount, "change", "changes")}.`, why: `Why: ${dr.why}`, asksAgain: dr.asksAgain ?? "" } : null;
+    // BOS-3850: after a failed update (row 1) the panel already explains the hold, so this block is left out.
+    const deployWaiting = dr && dr.action === "leave" && dr.row !== 1 ? { say: "Boss Man recommends leaving it for now.", why: `Why: ${dr.why}`, asksAgain: dr.asksAgain ?? "" } : null;
     return {
       tone: "blue",
       tag: "Update ready",

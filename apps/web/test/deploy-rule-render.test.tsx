@@ -46,10 +46,10 @@ afterAll(async () => {
 const now = "2026-12-05T10:00:00.000Z";
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 const facts = { now, oldestMergedAt: "2026-12-05T09:00:00.000Z", changeCount: 1, mergeLineCount: 4, runnerNeed: "not_needed" as const, variant: "deploy" as const };
-const ASKS = "Boss Man asks again when 3 or fewer are in the merge line, at once when an urgent fix merges, or by 17:00 at the latest.";
-const WHY_DEPLOY = "The merge line is quiet (2 in it), so this is the cheapest moment. 1 change goes live.";
-const WHY_COMBINED = "The merge line is quiet (2 in it), so this is the cheapest moment. Runner code changed (BOS-3850), so the runners update by themselves after the trial.";
-const WHY_LEAVE = "Nothing in it is urgent (1 change) and 4 are in the merge line; deploying now holds them at least 15 minutes.";
+const ASKS = "Boss Man will ask you when 3 or fewer tickets are in the merge queue, as soon as an urgent fix is merged, or by 5 Dec, 17:00 UTC at the latest.";
+const WHY_DEPLOY = "Only 2 tickets are in the merge queue, so this is a good time to update.";
+const WHY_COMBINED = "Only 2 tickets are in the merge queue, so this is a good time to update. The runners need updating too (BOS-3850).";
+const WHY_LEAVE = "Nothing in it is urgent (1 change) and 4 tickets are in the merge queue. Updating now would hold them up for at least 15 minutes.";
 
 const base = {
   companyId: "c1",
@@ -73,7 +73,7 @@ const cards: Array<{ name: string; card: Decision }> = [
   { name: "combined", card: { ...base, id: "d2", options: ["Deploy, then update runners after the trial", "Deploy", "Leave it for now"], recommendedOption: "Deploy, then update runners after the trial", recommendedWhy: WHY_COMBINED, context: { type: "self_deploy", target: "server", ruleFacts: { ...facts, mergeLineCount: 2, runnerNeed: "needed", runnerNeedRefs: ["BOS-3850"] } } } as Decision },
   { name: "leave", card: { ...base, id: "d3", options: ["Deploy", "Leave it for now"], recommendedOption: "Leave it for now", recommendedWhy: WHY_LEAVE, context: { type: "self_deploy", target: "server", ruleFacts: facts } } as Decision },
 ];
-const waiting = { say: "Waiting to update: 1 change.", why: `Why: ${WHY_LEAVE}`, asksAgain: ASKS };
+const waiting = { say: "Boss Man recommends leaving it for now.", why: `Why: ${WHY_LEAVE}`, asksAgain: ASKS };
 
 const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style>`;
 const cardHtml = (d: Decision) => `<!doctype html><html><head>${head}</head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} />)}</main></body></html>`;
