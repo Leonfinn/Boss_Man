@@ -20,17 +20,19 @@ docker compose --env-file images.env -f docker-compose.images.yml up -d
 
 ### Start again from nothing
 
-This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Docker keeps your data in named storage areas it calls volumes; the commands below use that word. Every step finds this install's own containers and volumes by its install label, so another install on the same machine is left alone. `boss-man` below is the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command in the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.
+This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Docker keeps your data in named storage areas it calls volumes; the commands below use that word. The commands find this install's own containers, volumes and networks by their labels or names, so another install on the same machine is left alone. `boss-man` below is the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command in the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.
 
 The order matters: the updater and launcher started some containers that Compose does not know, and they hold your volumes (your stored data), so they go first.
 
-1. Remove every container this install owns (`-v` also removes any unnamed volume a container's image made on its own, such as the unused database folder on the backup container):
+If you run the phone notifications or public portal add-on, stop it first: run the command you started it with, ending in `down` instead of `up -d`. Each add-on uses one of this install's networks, and Docker cannot remove a network that is in use.
+
+1. Remove every container this install owns. The `-v` also deletes any unnamed volumes Docker made for those containers:
 
    ```sh Run in the folder with images.env
    docker ps -aq --filter label=com.bossman.install=boss-man | xargs -r docker rm -f -v
    ```
 
-   The database's daily backup container carries the install label only in newer releases. One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
+   Then run this one too. If you first installed with 0.1.0-beta.7 or earlier, your daily backup container may not have the install label, so the first command misses it. This one finds it by the project label that Compose adds:
 
    ```sh Run in the folder with images.env
    docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f -v
@@ -64,7 +66,7 @@ The order matters: the updater and launcher started some containers that Compose
    docker compose -f docker-compose.images.yml --env-file images.env down -v --remove-orphans
    ```
 
-   Compose removes its four private networks (`launcher`, `updater`, `egress` and `front`) and its default one with it, but only when this command can read the compose file and `images.env` of the install. If it could not (the files were deleted first, or you used another project name), remove the project's networks by the project label Compose put on them. A command that finds nothing prints nothing:
+   This normally removes the install's networks as well. If it stopped with an error because `docker-compose.images.yml` or `images.env` is missing, carry on: the next command removes the networks, and step 4 removes the volumes. Run it either way. If the networks are already gone, it prints nothing:
 
    ```sh Run in the folder with images.env
    docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm
@@ -86,7 +88,7 @@ The order matters: the updater and launcher started some containers that Compose
    docker volume ls -q --filter name=^boss-man_ | xargs -r docker volume rm
    ```
 
-5. Check nothing is left. The commands only list, and every one must print nothing:
+5. Check nothing is left. These commands only list what they find. Each should print nothing, except that the third also lists volumes of add-ons you installed (names starting `boss-man-ntfy_` or `boss-man-penpot_`). Leave those if you want to keep the add-on:
 
    ```sh Run in the folder with images.env
    docker ps -a --format '{{.Names}}' --filter label=com.bossman.install=boss-man
@@ -104,6 +106,6 @@ The order matters: the updater and launcher started some containers that Compose
    docker network ls -q --filter label=com.docker.compose.project=boss-man
    ```
 
-If any command prints a name, run `docker ps -a` and remove that container with `docker rm -f -v` and its name, then repeat steps 3 to 5.
+If the first or second command prints a name, remove that container with `docker rm -f -v` followed by the name. Then repeat steps 3 to 5, which also remove leftover volumes and networks. If Docker says a volume or network is still in use, `docker ps -a` lists every container, so you can find the one using it. Stop it if it is an add-on; remove it only if it belongs to this install.
 
-Not yet confirmed on a real host as of 2026-12-29 (the project-label commands and `-v` for unnamed volumes are new); the release install test runs these same steps after each real install.
+These steps are not yet confirmed on a real machine (29 December 2026).
