@@ -1514,7 +1514,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (isGone(pushed)) return settle(pushed);
           if ("stop" in pushed) return pushed.stop!;
           if ("stale" in pushed) {
-                haltWhy = "the merge queue prepared it again on a new base";
+            haltWhy = "the merge queue prepared it again on a new base";
             if (!(await restack(pushed.stale!))) return { status: "main_moved" };
             continue;
           }

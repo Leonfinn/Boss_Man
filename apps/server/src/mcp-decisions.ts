@@ -418,7 +418,8 @@ export function registerDecisionTools(
           // BOS-4234: wake the CEO when this ticket's next check ends, pass or fail.
           await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: input.ticketId, trigger: "prioritise_merge" });
           const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge queue)";
-          return text(`This ${what} is next in the merge queue, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
+          const place = job && job.kind !== "merge" ? "next in line" : "next in the merge queue";
+          return text(`This ${what} is ${place}, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
         }
         if (input.action === "release_hold" || input.action === "cancel_hold") {
           const by = { name: me.name, agentId: scope.agentId, isCeo: me.role === "ceo" };

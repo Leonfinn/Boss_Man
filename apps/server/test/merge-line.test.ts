@@ -232,7 +232,7 @@ describe("recordCancelled (BOS-3542)", () => {
     const rows = await c.line();
     expect(rows.map((r) => r.detail.event)).toEqual(["attempt", "left"]);
     expect(rows[1]!.detail).toMatchObject({ event: "left", to: "cancelled", by: sayWho });
-    expect(rows[1]!.summary).toBe(`Merge queue: the merge attempt was stopped by ${sayWho}; it gave up its place in line`);
+    expect(rows[1]!.summary).toBe(`Merge queue: the merge attempt was stopped by ${sayWho}; it gave up its place in the merge queue`);
     expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
     // A fresh attempt begun after the stop is not ended by it.
     const later = new Date(begun.getTime() + 60 * 60_000);
