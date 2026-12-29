@@ -315,13 +315,6 @@ function readTernary(source: string, q: number): ChainRead | null {
           altEnd = k;
           break;
         }
-      } else if (ch === "\n" && p === 0 && b === 0 && c === 0) {
-        // A chain split over lines continues when the next line starts with ? or : (or a continuation operator).
-        const next = source.slice(k + 1).match(/^\s*(.)/)?.[1] ?? "";
-        if (!"? :&|.".includes(next)) {
-          altEnd = k;
-          break;
-        }
       } else if (ch === "?" && p === 0 && b === 0 && c === 0 && source[k + 1] !== "?" && source[k + 1] !== "." && source[k - 1] !== "?") {
         altQ = k;
         break;
@@ -361,7 +354,7 @@ function ternaryHits(file: string, source: string, add: (at: number, keys: strin
 
 /** Switches whose state cases return stage words, e.g. case "review": return "Review". */
 function switchHits(file: string, source: string, add: (at: number, keys: string[], text: string) => void): void {
-  for (const m of source.matchAll(/\bswitch\s*\(([^)]*)\)\s*\{/g)) {
+  for (const m of source.matchAll(/\bswitch\s*\(([\s\S]*?)\)\s*\{/g)) {
     const open = (m.index ?? 0) + m[0].length - 1;
     const end = closingBrace(source, open);
     const body = source.slice(open + 1, end);
@@ -480,13 +473,19 @@ describe("one stage-to-words function, guarded (BOS-3711)", () => {
     expect(stageMapHits("server/src/x.ts", 'const w = t.state === "done" ? "Done" : t.state === "watching" ? "Watching" : null;')).toHaveLength(1);
     expect(stageMapHits("server/src/x.ts", 'const w = busy.systemState === "review" ? "in review" : "in progress";')).toHaveLength(1);
     expect(stageMapHits("web/src/x.tsx", 'const w = s === "backlog" ? "Backlog" : s === "ready" ? "Ready" : "Blocked";')).toHaveLength(1);
-    const multi = `const w =
+    const multiStart = `const w =
   t.state === "review"
     ? "In review"
     : t.state === "blocked"
       ? "Blocked"
       : "In progress";`;
-    expect(stageMapHits("server/src/x.ts", multi)).toHaveLength(1);
+    expect(stageMapHits("server/src/x.ts", multiStart)).toHaveLength(1);
+    const multiEnd = `const w = t.state === "review" ?
+  "In review" :
+  t.state === "blocked" ?
+    "Blocked" :
+    "In progress";`;
+    expect(stageMapHits("server/src/x.ts", multiEnd)).toHaveLength(1);
   });
 
   it("catches a state switch whatever its subject is called, and replace or replaceAll of a state", () => {
@@ -506,6 +505,7 @@ describe("one stage-to-words function, guarded (BOS-3711)", () => {
     return "Blocked";
 }`;
     expect(stageMapHits("server/src/x.ts", swAny)).toHaveLength(1);
+    expect(stageMapHits("server/src/x.ts", swAny.replace("kind", "stateOf(t)"))).toHaveLength(1);
     expect(stageMapHits("server/src/x.ts", 'const w = t.state.replace("_", " ");')).toHaveLength(1);
     expect(stageMapHits("web/src/x.tsx", 'const w = systemState.replace("_", " ");')).toHaveLength(1);
     expect(stageMapHits("server/src/x.ts", 'const w = t.state.replaceAll("_", " ");')).toHaveLength(1);
