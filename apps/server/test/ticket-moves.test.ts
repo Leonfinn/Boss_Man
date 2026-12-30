@@ -8,7 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { issueRunToken } from "../src/mcp.js";
-import { activity, reviewRequests, tickets, workflowColumns } from "../src/db/schema.js";
+import { activity, reviewRequests, settings, tickets, workflowColumns } from "../src/db/schema.js";
 import { lineEvent, MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { moveTicket } from "../src/services/ticket-moves.js";
 
@@ -22,6 +22,11 @@ afterEach(async () => {
 
 async function setup() {
   const { db, close } = await openPglite();
+  // These tests are about how a move is recorded: one agent takes far more tickets through them than it may hold in hand.
+  await db.insert(settings).values([
+    { key: "work_in_hand_limits", value: { agent: 100, company: 100, kept: 0 } },
+    { key: "wip_limits", value: { agent: null } },
+  ]);
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;

@@ -3,7 +3,7 @@
 // names (a clean filter, an fsmonitor) is held to the clone if it runs (BOS-332's config guard now
 // removes the known ones first, fenced or not); and an agent fenced in a clone can't write the shared repo at all. Needs Landlock.
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -148,17 +148,21 @@ describe.skipIf(!live)("the runner's git in a clone, fenced (BOS-323)", () => {
   });
 });
 
-describe.skipIf(!live)("the merge check, fenced when asked (BOS-323)", () => {
-  /** A ticket's copy on a runner with check-all's queue folder and a fenced check home, as main.ts sets it up. */
-  async function checkable() {
+describe.skipIf(!live)("the check of a pull-request landing, fenced wherever the runner can fence (BOS-323, BOS-4700)", () => {
+  /** A ticket's copy on a runner with check-all's queue folder, its slot script and a fence for checks, as main.ts sets it up. */
+  async function checkable(level = levelFor(probeLandlock().abi).level) {
     const url = mkdtempSync(path.join(tmpdir(), "bm-remote-"));
     git(url, "init", "-q", "-b", "main");
     writeFileSync(path.join(url, "README.md"), "v1\n");
+    mkdirSync(path.join(url, "scripts"));
+    writeFileSync(path.join(url, "scripts", "check-all.sh"), "# takes part in the check line\n");
     git(url, "add", ".");
     git(url, "commit", "-q", "-m", "v1");
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
-    const ws = new Workspaces(root, { ...process.env }, path.join(root, ".bossman-coord"));
-    ws.checkFence = { home: path.join(root, "agents", "merge-check"), pnpmStore: path.join(root, ".pnpm-store") };
+    const slot = path.join(mkdtempSync(path.join(tmpdir(), "bm-slot-")), "check-slot.sh");
+    writeFileSync(slot, 'exec "$@"\n');
+    const PATH = `${process.env.PATH}:${path.dirname(slot)}`; // the fence reads PATH's folders; the real script sits in one it grants
+    const ws = new Workspaces(root, { ...process.env, PATH, BOSSMAN_CHECK_SLOT: slot }, path.join(root, ".bossman-coord"), undefined, { level, pnpmStore: path.join(root, ".pnpm-store") });
     const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: url, baseRef: "main" };
     const dir = (await ws.ensure(spec)).path;
     // Stand-ins for what the daemon holds: its token beside the workspaces, and a sibling folder.
@@ -167,44 +171,47 @@ describe.skipIf(!live)("the merge check, fenced when asked (BOS-323)", () => {
     return { ws, spec, dir, root, secret, outside: mkdtempSync(path.join(tmpdir(), "bm-outside-")) };
   }
 
-  it("keeps a fenced check to the ticket's clone, its home and temp folder, and it still runs pnpm", async () => {
+  it("keeps a fenced check to its own clone, its home and temp folder, and it still runs pnpm", async () => {
     const { ws, spec, dir, root, secret, outside } = await checkable();
     const script = [
       'echo "home=$HOME"',
       'touch "$TMPDIR/t" && echo tmp-ok',
-      "touch built.txt && echo copy-ok",
+      "touch built.txt && echo clone-ok",
+      `touch ${dir}/x 2>/dev/null && echo ticket-written`,
       `touch ${outside}/x 2>/dev/null && echo outside-written`,
       `cat ${secret} 2>/dev/null && echo token-read`,
       "pnpm --version >/dev/null && echo pnpm-ok",
       "git status --porcelain >/dev/null && echo git-ok",
     ].join("; ");
-    const res = await ws.verify(spec, script, undefined, undefined, true);
+    const res = await ws.verify(spec, script);
     expect(res).toMatchObject({ ok: true, fenced: true });
-    expect(res.output).toMatch(new RegExp(`home=${path.join(root, "agents", "merge-check", "tmp")}/check-[^/]+/home\\n`));
-    for (const ok of ["tmp-ok", "copy-ok", "pnpm-ok", "git-ok"]) expect(res.output).toContain(ok);
-    expect(res.output).not.toContain("outside-written");
-    expect(res.output).not.toContain("runner-token");
-    expect(existsSync(path.join(dir, "built.txt"))).toBe(true);
-    // The check's temp folder goes with it.
-    expect(readdirSync(path.join(root, "agents", "merge-check", "tmp"))).toEqual([]);
+    expect(res.output).toMatch(new RegExp(`home=${path.join(root, "check-jobs-home")}/[0-9a-f-]{36}\\n`));
+    for (const ok of ["tmp-ok", "clone-ok", "pnpm-ok", "git-ok"]) expect(res.output).toContain(ok);
+    for (const no of ["outside-written", "ticket-written", "runner-token"]) expect(res.output).not.toContain(no);
+    // It built in its own clone, not in the ticket's copy (BOS-4700).
+    expect(existsSync(path.join(dir, "built.txt"))).toBe(false);
+    // The check's clone and home go with it.
+    expect(readdirSync(path.join(root, "check-jobs"))).toEqual([]);
+    expect(readdirSync(path.join(root, "check-jobs-home"))).toEqual([]);
   });
 
-  it("takes turns in the same check-all queue as an unfenced check, and can't forge its results", async () => {
-    const { ws, spec } = await checkable();
-    const show = 'echo "lock=$CHECK_ALL_LOCK store=$BOSSMAN_CHECK_STORE"';
-    const plain = await ws.verify(spec, show);
-    const fenced = await ws.verify(spec, `${show}; touch "$(dirname "$CHECK_ALL_LOCK")/q" && echo queue-ok; touch "$BOSSMAN_CHECK_STORE/forged" 2>/dev/null && echo forged`, undefined, undefined, true);
-    expect(fenced.output.split("\n")[0]).toBe(plain.output.trim());
-    expect(fenced.output).toContain("queue-ok");
-    expect(fenced.output).not.toContain("forged");
+  it("takes turns in check-all's queue, and can't forge the gate's results", async () => {
+    const { ws, spec, root } = await checkable();
+    const results = path.join(root, ".bossman-coord", "gate", "check-results");
+    mkdirSync(results, { recursive: true });
+    const res = await ws.verify(spec, `echo "lock=$CHECK_ALL_LOCK store=$BOSSMAN_CHECK_STORE"; touch "$(dirname "$CHECK_ALL_LOCK")/q" && echo queue-ok; touch ${results}/forged && echo was-forged; true`);
+    expect(res.output).toContain(`lock=${path.join(root, ".bossman-coord", "queue", "check-all")} store=off`);
+    expect(res.output).toContain("queue-ok");
+    expect(res.output).not.toContain("was-forged");
+    expect(readdirSync(results)).toEqual([]);
   });
 
-  it("runs as before when the runner can't fence the check, and says so; unasked, nothing changes", async () => {
-    const { ws, spec, outside } = await checkable();
-    ws.checkFence = null;
-    expect(await ws.verify(spec, 'echo "home=$HOME"', undefined, undefined, true)).toMatchObject({ ok: true, fenced: false, output: `home=${process.env.HOME}\n` });
-    // Unfenced, the same write outside the copy goes through: what the fenced test refuses is real.
-    expect((await ws.verify(spec, `touch ${outside}/x && echo outside-written`, undefined, undefined, true)).output).toContain("outside-written");
-    expect(Object.keys(await ws.verify(spec, "true")).sort()).toEqual(["exitCode", "ms", "ok", "output", "timedOut"]);
+  it("runs in its own clone and home without the fence when the runner can't fence, and says so", async () => {
+    const { ws, spec, root, outside } = await checkable("unavailable");
+    const res = await ws.verify(spec, `echo "home=$HOME"; touch ${outside}/x && echo outside-written`);
+    expect(res).toMatchObject({ ok: true, fenced: false });
+    expect(res.output).toContain(`home=${path.join(root, "check-jobs-home")}/`);
+    // Unfenced, the same write outside the clone goes through: what the fenced test refuses is real.
+    expect(res.output).toContain("outside-written");
   });
 });

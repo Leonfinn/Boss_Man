@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, type Company, type FundingSource, type Project } from "../../api";
+import { api, type Company, type FundingSource, type FundingStatus, type Project } from "../../api";
 import { fundingKindLabel, providerLabel } from "@boss-man/shared";
 import { usePoll } from "../../hooks";
 import { ProjectBudget } from "../ProjectBudget";
@@ -69,7 +69,7 @@ export function FundingKeyField({
   );
 }
 
-export function Funding({ company, onChanged }: { company: Company; onChanged: () => void }) {
+export function Funding({ company, onChanged, inSettings }: { company: Company; onChanged: () => void; inSettings?: boolean }) {
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 30_000, "sources");
   const blank = { name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "", secretId: "" };
   const [form, setForm] = useState(blank);
@@ -96,12 +96,26 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
     });
   };
   const remove = (s: FundingSource) => {
-    if (!window.confirm(`Delete the funding source "${s.name}"? Agents using it will have no funding source until you choose one.`)) return;
     void act.run(async () => {
+      const status = await api<FundingStatus>(`/api/funding-sources/${s.id}/status`);
+      const n = status.assignedAgents?.length ?? 0;
+      const question =
+        n === 0
+          ? `Delete ${s.name}? No agents run on it.`
+          : n === 1
+            ? `Delete ${s.name}? 1 agent runs on it. You'll need to choose another account for it on the Agents page.`
+            : `Delete ${s.name}? ${n} agents run on it. You'll need to choose another account for them on the Agents page.`;
+      if (!window.confirm(question)) return;
       const r = await api<{ agentsUnlinked: number; chatgptSignOut?: { message: string | null } }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
       sources.reload();
       onChanged?.();
-      return [`Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`, r.chatgptSignOut?.message].filter(Boolean).join(" ");
+      const deleted =
+        r.agentsUnlinked === 0
+          ? "Deleted. No agents were using it."
+          : r.agentsUnlinked === 1
+            ? "Deleted. 1 agent needs another account: choose one on the Agents page."
+            : `Deleted. ${r.agentsUnlinked} agents need another account: choose one on the Agents page.`;
+      return [deleted, r.chatgptSignOut?.message].filter(Boolean).join(" ");
     });
   };
   const add = (e: FormEvent) => {
@@ -130,7 +144,9 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   return (
     <Section id="funding-h" title="Funding sources">
       <p className="muted" style={{ fontSize: 14 }}>
-        The subscriptions and API accounts agents run on, so their cost and quota are tracked. Choose each agent's model and funding source on the <a href="#/agents">Agents</a> page.
+        {inSettings
+          ? "These are the accounts your agents run on. Add one here, then choose it for an agent on the Agents page."
+          : "Choose which of your accounts the CEO runs on. The CEO's work counts towards that account's bill or allowance. You can choose a different account for any other agent later, on the Agents page."}
       </p>
       {sources.data && sources.data.length > 0 && (
         <ul style={{ margin: 0, paddingLeft: 18 }}>
@@ -163,10 +179,10 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
               setForm({ ...form, kind, provider, secretId: provider === form.provider ? form.secretId : "" });
             }}
           >
-            <option value="subscription">Subscription (setup-token)</option>
-            <option value="api_credit">API credit, monthly grant</option>
-            <option value="api_payg">API, pay as you go</option>
-            <option value="usage_credits">Usage credits</option>
+            <option value="subscription">Monthly plan</option>
+            <option value="api_credit">API key with a monthly credit</option>
+            <option value="api_payg">API key, pay for what you use</option>
+            <option value="usage_credits">Extra usage credits</option>
           </select>
         </div>
         <div className="field">
@@ -194,19 +210,19 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
               The provider decides which service lists models for an API-key source (Anthropic, OpenAI and LLM gateways such as OpenRouter; Bedrock and Foundry use the list Claude Code reports from the runner) and labels the quota readings. It doesn't deliver the credential: agents get that from the Secrets page, as environment variables.
             </p>
             <ul style={{ margin: 0, paddingLeft: 18 }}>
-              <li>Subscription + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
-              <li>Subscription + OpenAI: a ChatGPT plan, used by Codex agents. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets.</li>
-              <li>Subscription + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
-              <li>Subscription + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
-              <li>API kinds: a key from that provider (Anthropic, OpenAI).</li>
+              <li>Monthly plan + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
+              <li>Monthly plan + OpenAI: a ChatGPT plan, used by Codex agents. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets.</li>
+              <li>Monthly plan + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
+              <li>Monthly plan + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
+              <li>API key kinds: a key from that provider (Anthropic, OpenAI).</li>
               <li>
-                Amazon Bedrock (API kinds only): add three credentials with "Other": <code>CLAUDE_CODE_USE_BEDROCK</code> = 1, <code>AWS_REGION</code> and <code>AWS_BEARER_TOKEN_BEDROCK</code> (a Bedrock API key). Name models as Bedrock IDs, e.g. <code>us.anthropic.claude-sonnet-4-6</code>.
+                Amazon Bedrock (API key kinds only): add three credentials with "Other": <code>CLAUDE_CODE_USE_BEDROCK</code> = 1, <code>AWS_REGION</code> and <code>AWS_BEARER_TOKEN_BEDROCK</code> (a Bedrock API key). Name models as Bedrock IDs, e.g. <code>us.anthropic.claude-sonnet-4-6</code>.
               </li>
               <li>
-                Microsoft Foundry (API kinds only): <code>CLAUDE_CODE_USE_FOUNDRY</code> = 1, <code>ANTHROPIC_FOUNDRY_RESOURCE</code> (the resource name) and <code>ANTHROPIC_FOUNDRY_API_KEY</code>. Model names are your deployment names.
+                Microsoft Foundry (API key kinds only): <code>CLAUDE_CODE_USE_FOUNDRY</code> = 1, <code>ANTHROPIC_FOUNDRY_RESOURCE</code> (the resource name) and <code>ANTHROPIC_FOUNDRY_API_KEY</code>. Model names are your deployment names.
               </li>
               <li>
-                LLM gateway (API kinds only): <code>ANTHROPIC_BASE_URL</code> and <code>ANTHROPIC_AUTH_TOKEN</code>, for a gateway that serves Claude models in the Anthropic format. For OpenRouter: <code>https://openrouter.ai/api</code>, and the OpenRouter key on this funding source; the model list then comes from OpenRouter. Claude Code is only supported on Claude models, so others are marked "may not work".
+                LLM gateway (API key kinds only): <code>ANTHROPIC_BASE_URL</code> and <code>ANTHROPIC_AUTH_TOKEN</code>, for a gateway that serves Claude models in the Anthropic format. For OpenRouter: <code>https://openrouter.ai/api</code>, and the OpenRouter key on this funding source; the model list then comes from OpenRouter. Claude Code is only supported on Claude models, so others are marked "may not work".
               </li>
             </ul>
             <p>Claude agents only: Codex runs on OpenAI.</p>

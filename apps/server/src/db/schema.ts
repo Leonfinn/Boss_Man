@@ -638,6 +638,22 @@ export const tickets = pgTable(
     lastPostAt: timestamp("last_post_at", { withTimezone: true }),
     /** When an owner action made the state note possibly out of date (BOS-123). */
     stateNoteStaleAt: timestamp("state_note_stale_at", { withTimezone: true }),
+    /**
+     * BOS-4466: when the ticket was first started (it first reached In progress, or went straight to Review). Set by a database
+     * trigger on every write path, never by the caller, and cleared when the ticket is done (so a reopened one starts again). A
+     * ticket with this set and not merged or done is "work in hand", whatever column it sits in: the one count the start limits read.
+     */
+    firstStartedAt: timestamp("first_started_at", { withTimezone: true }),
+    /**
+     * BOS-4466: who marked this ticket urgent or as fixing a live fault, when that mark may take one of the kept places past the
+     * work-in-hand limit: "owner" or "ceo". Null for an agent's own mark (or none). A trigger clears it when the mark changes
+     * in a write that did not stamp `keptMarkAt`, so a writer that forgets it fails closed. Written only by `services/kept-mark.ts`.
+     */
+    keptMarkBy: text("kept_mark_by"),
+    /** BOS-4466: when the owner or CEO made the mark `keptMarkBy` names; every such write stamps it (the trigger reads it). */
+    keptMarkAt: timestamp("kept_mark_at", { withTimezone: true }),
+    /** BOS-4466: this ticket took a kept place when it started. Written by the start move and cleared by the trigger when the ticket is done. */
+    keptPlace: boolean("kept_place").notNull().default(false),
     /** When the agent's WIP limit first held this ticket in Ready (BOS-1180). A field, not note text, so a state note can't erase it; cleared when the ticket leaves Ready. */
     wipHeldAt: timestamp("wip_held_at", { withTimezone: true }),
     /**
@@ -684,6 +700,8 @@ export const tickets = pgTable(
     // Read on every scheduler pass (watchDue and monitorDue, every 5 s). BOS-407.
     index("tickets_watcher").on(t.watcherAgentId).where(sql`${t.watcherAgentId} is not null`),
     index("tickets_monitor_at").on(t.monitorAt).where(sql`${t.monitorAt} is not null`),
+    // BOS-4466: the work-in-hand count reads this on every start.
+    index("tickets_in_hand").on(t.companyId, t.assigneeAgentId).where(sql`${t.firstStartedAt} is not null and ${t.mergedAt} is null and ${t.systemState} <> 'done'`),
   ],
 );
 
@@ -1252,6 +1270,8 @@ export const providerQuotaReadings = pgTable(
   {
     id: id(),
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The secret it was read with, so another account's reading is never shown (BOS-4715). Null when that key isn't known or was deleted: the row stays, so the next read sees the account changed and ends its hold. */
+    secretId: uuid("secret_id").references(() => secrets.id, { onDelete: "set null" }),
     used: integer("used").notNull(),
     limit: integer("limit_limit").notNull(),
     renewsAt: timestamp("renews_at", { withTimezone: true }),
@@ -2067,6 +2087,11 @@ export const ownerChatMessages = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     /** BOS-2555: the information-request card this system line reports the result of, so each card gets one line. */
     infoAskCardId: uuid("info_ask_card_id"),
+    /**
+     * BOS-3866: when the chat-push sweep has dealt with this message. Null on a new message the owner might
+     * need to hear about; set once it was pushed, or found to be a reply to an owner message so no push was due.
+     */
+    pushHandledAt: timestamp("push_handled_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [
@@ -2916,6 +2941,24 @@ export const ticketImages = pgTable(
     createdAt: createdAt(),
   },
   (t) => [index("ticket_images_ticket").on(t.ticketId)],
+);
+
+/**
+ * BOS-4147: which agent opened which attachment via open_attachment, so an approving review of an apps/site/
+ * change can be refused until that reviewer has actually opened the per-engine screenshots.
+ */
+export const ticketImageOpens = pgTable(
+  "ticket_image_opens",
+  {
+    imageId: uuid("image_id").notNull().references(() => ticketImages.id, { onDelete: "cascade" }),
+    agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.imageId, t.agentId] }),
+    index("ticket_image_opens_company_agent").on(t.companyId, t.agentId),
+  ],
 );
 
 export const agentAvatars = pgTable("agent_avatars", {
