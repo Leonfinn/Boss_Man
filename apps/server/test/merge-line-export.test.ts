@@ -9,6 +9,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, decisions, tickets } from "../src/db/schema.js";
 import { CHECK_REUSED_KIND } from "../src/services/check-request.js";
 import { recordCiTokenFallback } from "../src/services/ci-token-pause.js";
+import { recordHeldPush } from "../src/services/push-coverage.js";
 import { ceoFirstLadder } from "../src/services/decisions.js";
 import { issueRunToken } from "../src/mcp.js";
 import { cardRow, exportRow } from "../src/mcp-merge-line.js";
@@ -214,6 +215,41 @@ describe("merge_line_records", () => {
     const csvText = textOf(await call(c, { since: "2026-11-09T00:00:00Z", what: "token_fallbacks", format: "csv" }));
     expect(csvText.split("\n")[0]).toBe("at,call,status,words");
     expect(csvText).toContain("the end");
+    expect(csvText).not.toContain("Other Co");
+    await c.close();
+  });
+
+  it('what: "held_pushes" exports held ntfy pushes for the caller\'s company only (BOS-4266)', async () => {
+    const cardId = randomUUID();
+    await recordHeldPush(ctx.db, {
+      companyId: ctx.mine.company.id,
+      source: "notify_owner",
+      match: { coveringKind: "open_card", coveringCardId: cardId, coveringCardIds: [cardId], ticketIds: [ctx.mine.ticket.id], reason: `covered by card ${cardId}` },
+      title: "BOS-1 waiting on owner",
+      now: new Date("2026-11-09T03:00:00Z"),
+    });
+    await recordHeldPush(ctx.db, {
+      companyId: ctx.other.company.id,
+      source: "chat_push",
+      match: { coveringKind: "ci_pause", coveringCardId: null, coveringCardIds: [], ticketIds: [], reason: "covered by active GitHub CI pause" },
+      title: "Other Co merges stuck",
+      now: new Date("2026-11-09T03:05:00Z"),
+    });
+    const c = await asCeo(ctx.mine);
+    const out = JSON.parse(textOf(await call(c, { since: "2026-11-09T00:00:00Z", what: "held_pushes" }))) as { note: string; rows: Array<Record<string, unknown>> };
+    expect(out.rows).toEqual([
+      {
+        at: "2026-11-09T03:00:00.000Z",
+        source: "notify_owner",
+        covering_kind: "open_card",
+        covering_card_id: cardId,
+        reason: `covered by card ${cardId}`,
+        ticket_id: ctx.mine.ticket.id,
+        title: "BOS-1 waiting on owner",
+      },
+    ]);
+    const csvText = textOf(await call(c, { since: "2026-11-09T00:00:00Z", what: "held_pushes", format: "csv" }));
+    expect(csvText.split("\n")[0]).toBe("at,source,covering_kind,covering_card_id,reason,ticket_id,title");
     expect(csvText).not.toContain("Other Co");
     await c.close();
   });

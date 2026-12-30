@@ -1177,10 +1177,14 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (answered?.kind === "settled") return fail(`Not sent. Boss Man already knows the answer to what this asks: ${answered.line}. Use that rather than asking the owner. If you believe the record is out of date, send it again with stillNeeded saying why.`);
       }
       const link = input.link ?? (input.ticketId ? `#/tickets/${input.ticketId}` : `#/runs/${scope.runId}`);
-      const n = await notes.notify({ companyId: scope.companyId, agentId: scope.agentId, level: input.level, title: input.title, body: input.body ?? null, link });
+      const n = await notes.notify({ companyId: scope.companyId, agentId: scope.agentId, level: input.level, title: input.title, body: input.body ?? null, link, ticketId: input.ticketId ?? null });
       if (!n) return fail("Couldn't record that notification.");
       const links = await missingPageNote(db, scope.companyId, `${input.title}\n${input.body ?? ""}`);
-      const sent = n.level === input.level ? `Sent as a ${n.level}.` : `Sent as a ${n.level} instead of a ${input.level} (${n.demotedBy}).`;
+      const sent = n.pushHeldReason
+        ? `Saved in the feed as a ${n.level}; phone push held (${n.pushHeldReason}).`
+        : n.level === input.level
+          ? `Sent as a ${n.level}.`
+          : `Sent as a ${n.level} instead of a ${input.level} (${n.demotedBy}).`;
       return text(`${sent}${links ? `\n\n${links}` : ""}`);
     },
   );

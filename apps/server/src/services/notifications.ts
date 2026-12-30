@@ -11,6 +11,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, notifications, settings } from "../db/schema.js";
 import { summarizeWeek } from "./notification-week.js";
 import type { DecisionContext } from "./decisions.js";
+import { checkPushCoverage, recordHeldPush } from "./push-coverage.js";
 import type { AlertKind } from "./webhook-delivery.js";
 
 /** Which alert kind an owner card is, from its type (BOS-2199). Everything else on the owner's tier is a decision waiting. */
@@ -154,7 +155,7 @@ export const ROUTINE_PRIORITY = 3;
  * whatever the owner's push levels say: it is not urgent, and the owner should see it when they next look, not be
  * buzzed for it.
  */
-export type NotifyInput = { companyId: string | null; agentId?: string | null; level: NotifyLevel; /** Which alert kind this is for the owner's Slack, Discord and webhook destinations (BOS-2199). Unset: a card's own type decides, and anything else goes to none. */ kind?: AlertKind; title: string; body?: string | null; link: string; decisionId?: string | null; noPush?: boolean; /** The owner turned on a phone push for exactly this kind of note (BOS-2663): it goes to the phone at normal priority whatever the push setting, with this as the reason shown. */ phoneOptIn?: string; /** Why the card is urgent (BOS-1097): a live-fix deploy or the CEO's urgent mark. Set, it goes to the phone whatever the setting; the text is shown on the Notifications page. */ urgentReason?: string };
+export type NotifyInput = { companyId: string | null; agentId?: string | null; level: NotifyLevel; /** Which alert kind this is for the owner's Slack, Discord and webhook destinations (BOS-2199). Unset: a card's own type decides, and anything else goes to none. */ kind?: AlertKind; title: string; body?: string | null; link: string; decisionId?: string | null; /** Ticket this notice is about, when known (BOS-4266), for open-card push coverage checks. */ ticketId?: string | null; noPush?: boolean; /** The owner turned on a phone push for exactly this kind of note (BOS-2663): it goes to the phone at normal priority whatever the push setting, with this as the reason shown. */ phoneOptIn?: string; /** Why the card is urgent (BOS-1097): a live-fix deploy or the CEO's urgent mark. Set, it goes to the phone whatever the setting; the text is shown on the Notifications page. */ urgentReason?: string };
 
 /** What the CEO sets to mark an owner card urgent (BOS-1097): decisions escalate with urgent true; stored on the card's context. */
 export type UrgentPush = { by: string; at: string; why: string };
@@ -323,7 +324,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     return { title: input.title, requested: input.level, level, demotedBy, link: input.link };
   }
 
-  async function notify(input: NotifyInput) {
+  async function notify(input: NotifyInput): Promise<(typeof notifications.$inferSelect & { pushHeldReason?: string }) | null> {
     const s = await getSettings();
     const t = now();
     let overCap = false;
@@ -348,13 +349,44 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     const flagsToPhone = s.pushLevels?.includes("flag") ?? false;
     const routineToPhone = wantsEveryPush(s) && (level === "page" || level === "ask");
     const toPhone = s.ntfy && !input.noPush && (input.phoneOptIn ? !urgent : urgent ? level === "page" || level === "ask" : routineToPhone || (level === "flag" && flagsToPhone));
+    let pushHeldReason: string | null = null;
     if (toPhone) {
-      const pushReason = input.phoneOptIn ? input.phoneOptIn : input.level === "page" ? (input.urgentReason ?? "A page: Boss Man marked it urgent") : urgent ? input.urgentReason! : routineToPhone ? "You chose to send all decisions to your phone" : "You chose to send flags to your phone";
-      if (!(await deliverPush(s, row, { urgent, level, pushReason }))) return row;
+      // BOS-4266: before sending an agent notify_owner push, check whether an open owner card on the same ticket
+      // or an active known-cause hold (GitHub CI pause, shared gate-fault card) already covers its subject.
+      // Decision-card pushes (decisionId set, e.g. new owner-only cards) and system/server-unusable pages are never held.
+      const held =
+        !input.decisionId && input.agentId && input.companyId
+          ? await checkPushCoverage(db, {
+              companyId: input.companyId,
+              text: `${input.title}\n${input.body ?? ""}`,
+              ticketId: input.ticketId,
+              link: input.link,
+              now: t,
+            }).catch((err) => {
+              deps.log?.(`push coverage check failed: ${(err as Error).message}`);
+              return null;
+            })
+          : null;
+      if (held) {
+        pushHeldReason = held.reason;
+        deps.log?.(`phone push held (${held.reason}): ${input.title}`);
+        await recordHeldPush(db, {
+          companyId: input.companyId!,
+          source: "notify_owner",
+          match: held,
+          title: input.title,
+          agentId: input.agentId,
+          notificationId: row.id,
+          now: t,
+        });
+      } else {
+        const pushReason = input.phoneOptIn ? input.phoneOptIn : input.level === "page" ? (input.urgentReason ?? "A page: Boss Man marked it urgent") : urgent ? input.urgentReason! : routineToPhone ? "You chose to send all decisions to your phone" : "You chose to send flags to your phone";
+        if (!(await deliverPush(s, row, { urgent, level, pushReason }))) return row;
+      }
     }
     // BOS-2199: the owner's other destinations (Slack, Discord, webhook), after the card is saved and the phone push is done.
     await toDestinations(s, input, row, level);
-    return row;
+    return pushHeldReason ? { ...row, pushHeldReason } : (row as typeof row & { pushHeldReason?: string });
   }
 
   /**
