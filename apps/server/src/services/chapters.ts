@@ -5,7 +5,7 @@
 // it one last time to write a handoff, and the run after that starts the next chapter with it.
 // The CEO also keeps notes and a journal in files in its own folder, which outlive chapters.
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentIdentity, CHAPTER_CONTEXT_LIMIT, CHAPTER_MAX_DAYS, chapterDue } from "@boss-man/shared";
+import { agentIdentity, CHAPTER_CONTEXT_LIMIT, CHAPTER_MAX_DAYS, chapterDue, stateWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, ceoChapters, companies, decisions, keyResults, milestones, objectives, runs, tickets } from "../db/schema.js";
 
@@ -76,7 +76,7 @@ export function chaptersService(db: Db, deps: { now?: () => Date } = {}) {
       .limit(20);
     const why = REASON[reason as keyof typeof REASON] ?? reason;
     const lines = [`The previous chapter ended (${why}) without a handoff, so Boss Man put this together. Read ${NOTES_FILE} and ${JOURNAL_FILE} for more.`];
-    if (open.length) lines.push("", "Tickets in play:", ...open.map((t) => `- [${t.state.replace(/_/g, " ")}] ${t.title}`));
+    if (open.length) lines.push("", "Tickets in play:", ...open.map((t) => `- [${stateWords(t.state)}] ${t.title}`));
     if (waiting.length) lines.push("", "Open decisions:", ...waiting.map((d) => `- (${d.tier === "ceo" ? "yours" : "the owner's"}) ${d.q.slice(0, 200)}`));
     return lines.join("\n");
   }

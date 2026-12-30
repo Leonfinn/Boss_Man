@@ -21,12 +21,18 @@ const report = (o: ReportOptions = {}): SandboxReport => ({
 });
 
 /** A company with every safety feature at its default: Watch, nothing chosen, no platform pin. */
-const company = (o: Partial<HoldCompany> = {}): HoldCompany => ({
+type Company = Parameters<typeof featureStates>[0];
+const company = (o: Partial<Company> = {}): Company => ({
   fenceMode: "watch",
   fenceModeChosenAt: null,
+  fenceOffWhileWorking: false,
+  fenceOffHostId: null,
   fenceOffFingerprint: null,
+  fenceKeptStoppedAt: null,
   guardOffChosenAt: null,
+  guardOffHostId: null,
   guardOffFingerprint: null,
+  guardKeptStoppedAt: null,
   ...o,
 });
 
@@ -34,10 +40,10 @@ describe("featureStates (what Settings shows)", () => {
   it("a Watch company on a runner that can fence, with the guard on, is all proven", () => {
     expect(featureStates(company(), report())).toEqual({
       fingerprint: FINGERPRINT,
-      fence: { proven: true, runWithout: false },
-      guard: { proven: true, runWithout: false, reason: "refused at once" },
+      fence: { proven: true, runWithout: false, keptStopped: false },
+      guard: { proven: true, runWithout: false, keptStopped: false, reason: "refused at once" },
     });
-    expect(featureStates(company(), report({ level: "partial" })).fence).toEqual({ proven: true, runWithout: false });
+    expect(featureStates(company(), report({ level: "partial" })).fence).toEqual({ proven: true, runWithout: false, keptStopped: false });
   });
 
   it("a fence that can't work is not proven, and nobody chose to run without it", () => {
@@ -50,18 +56,28 @@ describe("featureStates (what Settings shows)", () => {
     });
   });
 
-  it("an Off chosen in Settings covers every platform, because it carries no fingerprint", () => {
-    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW });
-    expect(featureStates(chosen, report({ level: "unavailable" })).fence).toEqual({ proven: false, runWithout: true });
-    expect(featureStates(chosen, report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } })).fence).toEqual({ proven: false, runWithout: true });
+  it("an Off chosen while working stays unpinned, while an empty pin never matches", () => {
+    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: true });
+    expect(featureStates(chosen, report({ level: "unavailable" })).fence).toMatchObject({ proven: false, runWithout: true });
+    expect(featureStates(chosen, report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } })).fence).toMatchObject({ proven: false, runWithout: true });
+    const emptyPin = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: false });
+    expect(featureStates(emptyPin, report({ level: "unavailable" })).fence).toMatchObject({ proven: false, runWithout: false });
   });
 
   it("an Off chosen on one platform is kept for that platform only", () => {
     const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffFingerprint: FINGERPRINT });
-    expect(featureStates(chosen, report({ level: "unavailable" })).fence).toEqual({ proven: false, runWithout: true });
-    expect(featureStates(chosen, report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } })).fence).toEqual({ proven: false, runWithout: false });
+    expect(featureStates(chosen, report({ level: "unavailable" })).fence).toMatchObject({ proven: false, runWithout: true });
+    expect(featureStates(chosen, report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } })).fence).toMatchObject({ proven: false, runWithout: false });
     // A runner that hasn't reported a platform can't match the pin.
-    expect(featureStates(chosen, report({ level: "unavailable", platform: null })).fence).toEqual({ proven: false, runWithout: false });
+    expect(featureStates(chosen, report({ level: "unavailable", platform: null })).fence).toMatchObject({ proven: false, runWithout: false });
+  });
+
+  it("keeping agents stopped is shown only while the protection isn't working", () => {
+    const stopped = company({ fenceKeptStoppedAt: NOW, guardKeptStoppedAt: NOW });
+    const broken = featureStates(stopped, report({ level: "unavailable", guard: "absent" }));
+    expect([broken.fence.keptStopped, broken.guard.keptStopped]).toEqual([true, true]);
+    const works = featureStates(stopped, report());
+    expect([works.fence.keptStopped, works.guard.keptStopped]).toEqual([false, false]);
   });
 
   it("the guard shows its own reason and is not proven when it is absent", () => {
@@ -81,8 +97,8 @@ describe("featureStates (what Settings shows)", () => {
   it("a runner that has reported nothing proves nothing, and has no fingerprint or guard reason", () => {
     expect(featureStates(company(), null)).toEqual({
       fingerprint: null,
-      fence: { proven: false, runWithout: false },
-      guard: { proven: false, runWithout: false, reason: null },
+      fence: { proven: false, runWithout: false, keptStopped: false },
+      guard: { proven: false, runWithout: false, keptStopped: false, reason: null },
     });
   });
 });
@@ -105,10 +121,13 @@ describe("fenceHold (whether agent work waits for the fence)", () => {
     expect(fenceHold(company({ fenceMode: "off" }), "unavailable")).toBe(FENCE_HELD);
   });
 
-  it("an Off chosen in Settings lets the work run on any platform", () => {
-    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW });
+  it("an Off chosen while working lets work run on any platform, while an empty pin holds", () => {
+    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: true });
     expect(fenceHold(chosen, "unavailable")).toBeNull();
     expect(fenceHold(chosen, "unavailable", "anything|docker 1|linux")).toBeNull();
+    const emptyPin = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: false });
+    expect(fenceHold(emptyPin, "unavailable")).toBe(FENCE_HELD);
+    expect(fenceHold(emptyPin, "unavailable", "anything|docker 1|linux")).toBe(FENCE_HELD);
   });
 
   it("an Off pinned to a platform lets the work run only on that platform", () => {

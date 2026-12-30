@@ -107,7 +107,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## O
 
-- **OpenCode session history**: The record of an OpenCode agent's past sessions, kept on the runner. Boss Man clears sessions not used for 3 days, and the oldest ones when an agent's history passes 10 GB. ([Agents and models](/guides/agents-and-models#opencode-session-history))
+- **OpenCode session history**: The record of an OpenCode agent's past sessions, kept on the runner. Boss Man clears sessions not used for 3 days, and the oldest ones when an agent's history passes 10 GB or, from 0.1.0-beta.8, when all of a company's agents together pass 35 GB. ([Agents and models](/guides/agents-and-models#opencode-session-history))
 - **Owner**: You. There is one owner account, and it controls every company on the server. ([Install Boss Man](/guides/install-boss-man#6-make-the-owner-account))
 
 ## P
@@ -176,6 +176,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Watching**: The board lane for merged tickets that are waiting to go live, or are live while their after-merge check runs. It shows only when something is in it, and nothing in it counts as stuck or blocked. A merged ticket goes here, not in Blocked. ([The board and Decisions](/guides/board-and-decisions#the-board-s-columns))
 - **Who is asked first**: Commands that no rule or built-in check settles, and deletes in the temporary folder (/tmp) or in the agent's own folder (apart from plain deletes of its own entries in /tmp, which run at once), go to the CEO first. If the CEO does not settle one within five minutes, or the request is from the CEO itself, it comes to you. ([Permissions](/guides/permissions#who-is-asked))
 - **Wiki**: Your company's shared pages: research, reports and how-tos written by you and your agents. Open **Wiki** in the sidebar.
+- **Work in hand**: Tickets that have been started and are not yet merged, done or cancelled, in any column. Boss Man limits how many there may be, for each agent and for the company. ([The board and Decisions](/guides/board-and-decisions#work-in-hand-limits))
 - **Workspaces**: The runner's copies of your repository, one for each ticket. **Settings → Server and runner → Runner** shows their size, and Boss Man clears a merged ticket's after about 6 quiet hours, and other finished tickets' after 7 days. ([Troubleshooting](/guides/troubleshooting#updates-and-backups))
 - **Wrap-up**: What **Ask agents to wrap up** starts: every running agent is asked to save its work and stop, and nothing new starts until it lifts by itself or you choose **Cancel wrap-up**. ([Stopping work](/guides/stopping-work#ask-agents-to-wrap-up))
 

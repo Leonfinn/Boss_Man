@@ -623,7 +623,15 @@ describe("the runner launcher (R55)", () => {
       expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 10 * GIB });
     });
 
-    it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
+    it("BOS-5070: reports whether Docker can apply memory limits", async () => {
+    const fake = fakeDocker();
+    const api = launcher(config(), { ...fake.docker, hostInfo: async () => ({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false }) });
+    expect((await api.checks()).memoryLimitSupported).toBe(false);
+    const unknown = launcher(config(), fake.docker);
+    expect((await unknown.checks()).memoryLimitSupported).toBeNull();
+  });
+
+  it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
       const s = await serve();
       const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };
       expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies })).status).toBe(200);

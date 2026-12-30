@@ -8,6 +8,7 @@ import { recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine
 import type { Db } from "./db/client.js";
 import { agents, decisions as decisionsTable, tickets, tickets as ticketsTable } from "./db/schema.js";
 import { record } from "./services/activity.js";
+import { keptMarkColumns } from "./services/kept-mark.js";
 import { AnswerError, OPENING_WHY_MAX, adviceOf, checkAsk, FIXES_LIVE_MAX, fixesLiveProblem, isSystemCard } from "./services/decisions.js";
 import { EDGE_CASE_REVIEW_LINE, TEST_SHAPES_REVIEW_LINE } from "./services/hand-offs.js";
 import { LINT_OVERRIDE_HELP, lintOverrideSchema } from "./services/lint-override.js";
@@ -27,11 +28,16 @@ import { WatchdogError } from "./services/watchdog.js";
 import { RetroError } from "./services/retro.js";
 import { ADDONS } from "./services/addons.js";
 import { seenImageDates } from "./services/ticket-images.js";
+import { serverIsGoLive } from "./services/go-live-wait.js";
+import { siteDiffShotsBlock } from "./services/site-shots-move.js";
 import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { projectNames } from "./services/go-live-wait.js";
 import { openWorkflowReds } from "./services/ci-red-cards.js";
 import { criterionLines, fail, FIXES_LIVE_HELP, REF, text, type Scope } from "./mcp-common.js";
 import type { Services } from "./mcp.js";
+
+/** BOS-5038: the "may be out of date" line the owner sees on an open card (card-facts.ts). It quotes ticket titles, so it is untrusted here. */
+const staleLines = (reason: string | null) => (reason ? [`May be out of date: ${untrusted("decision card facts", reason)}`] : []);
 
 export function registerDecisionTools(
   server: McpServer,
@@ -145,6 +151,7 @@ export function registerDecisionTools(
           [
             `${card.id}: [${card.kind}] ${card.status}${settled}`,
             `Question: ${untrusted("decision card", card.question)}`,
+            ...staleLines(card.staleReason),
             `Options: ${card.options.join(" | ") || "none"} (recommended: ${card.recommended || "none"})`,
             // BOS-3849: the card's one-line reason for the recommended answer, when it saved one.
             ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy })!)] : []),
@@ -223,6 +230,7 @@ export function registerDecisionTools(
                     `${r.id}: ${ctx.tempCleanup ? "TEMP-FILE CLEANUP: " : ctx.workingCopy ? "WORKING-COPY CLEANUP: " : ""}[${r.kind}/${r.tier}]`,
                     ownerLine(r),
                     `Question: ${untrusted("decision card", r.question)}`,
+                    ...staleLines(r.staleReason),
                     // (BOS-3070) The project the page's filter chips sort it under, so "the owner can't see it" can be matched to a chip.
                     `Ticket: ${tickets.join(", ") || "none"} · Project: ${(r.projects ?? []).map((p) => p.name).join(", ") || "Company-wide"} · Raised by: ${r.agentName ?? "Boss Man"} · Age: ${ago(r.createdAt)} · Score: ${Math.round(r.score)}`,
                     ...(merge ? [`Merge state: ${merge}`] : []),
@@ -269,7 +277,7 @@ export function registerDecisionTools(
             .map((d) => {
               const { planText: plan, explain, tempCleanup, workingCopy } = d.context as { planText?: string | null; explain?: { command?: string }; tempCleanup?: boolean; workingCopy?: unknown };
               const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
-              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
+              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...staleLines(d.staleReason), ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
             })
             .join("\n\n"),
         );
@@ -490,6 +498,9 @@ export function registerDecisionTools(
             ? `Fixes live: ${rt.fixesLive.trim()}\nWhen this merges the deploy card is headed "Urgent: contains the fix for" these words and pages the owner. Check it names a real live symptom this change fixes; correct it with submit fixesLive, or request changes.\n\n`
             : "";
           const gate = usabilityGateBlock(rt, d.files.map((f) => f.path), d.diff);
+          const siteShots = (await serverIsGoLive(db, scope.companyId))
+            ? await siteDiffShotsBlock(db, { ticketId: rt.id, companyId: scope.companyId, ticketCreatedAt: rt.createdAt, reviewerAgentId: scope.agentId ?? null, diff: d, staleBase })
+            : "";
           // BOS-3954: a passed quick check's squeeze finding (report only in the log) is a must-fix, so it heads the diff.
           const squeezed = d.head ? await checkQueue(db).squeezeFindings(rt.id, d.head).catch(() => [] as string[]) : [];
           const squeeze =
@@ -499,7 +510,7 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.
@@ -513,7 +524,7 @@ export function registerDecisionTools(
         if (input.fixesLive?.trim()) {
           const bad = fixesLiveProblem(input.fixesLive);
           if (bad) return fail(bad);
-          await db.update(tickets).set({ fixesLive: input.fixesLive.trim() }).where(eq(tickets.id, rt.id));
+          await db.update(tickets).set({ fixesLive: input.fixesLive.trim(), ...(await keptMarkColumns(db, { agentId: scope.agentId }, new Date())) }).where(eq(tickets.id, rt.id));
           if (!rt.mergeCommit && rt.systemState !== "done") {
             await setLiveFixTrusted(db, rt.id, "reviewer");
             if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });

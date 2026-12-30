@@ -2,6 +2,7 @@
 // day split by agent, feature or project, a table of totals with each one's share, and a CSV of the same figures.
 // Subscription use isn't money, so it is not in here (the Dashboard counts it in tokens).
 import { useState } from "react";
+import { stateWords } from "@boss-man/shared";
 import { api, usd, type Company, type PricedCoverage } from "../api";
 import { MoneyFigure, moneyText } from "../components/MoneyFigure";
 import { NoCompany } from "../components/NoCompany";
@@ -415,7 +416,7 @@ export function TopTicketsTable({ data }: { data: SpendData }) {
                     t.title
                   )}
                 </td>
-                <td>{t.state ? t.state.replace(/_/g, " ") : ""}</td>
+                <td>{t.state ? stateWords(t.state) : ""}</td>
                 <td>{t.feature ?? ""}</td>
                 <td className="mono" style={{ textAlign: "right" }}>{t.runs}</td>
                 <td className="mono" style={{ textAlign: "right" }}>{usd(t.micros)}</td>

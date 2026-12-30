@@ -35,46 +35,9 @@ const EVENT_WORDS: Record<string, string> = {
 };
 export type BlockGroupKey = { kind: BlockGroupKind; key: string; /** What the group's tickets wait on: "BOS-2890 (in review)", "1 Dec", "nothing named". */ what: string };
 
-// BOS-3636: the words for the lane a ticket is in, taken from the same function that picks its Board lane, so a
-// blocker's label ("waits on BOS-3246 (approved, waiting to merge)") can never contradict the column its card shows.
-export type BoardLaneKey = "your_review" | "checking" | "merging" | "held" | "in_review" | "watching" | "blocked" | "backlog" | "ready" | "in_progress" | "done";
-export type BoardLane = { key: BoardLaneKey; words: string };
-export type BoardLaneInput = {
-  systemState: string;
-  /** The Board's review sub-lane: "checking", "merging", "held", "held_before_review" or "awaiting_review" (BOS-1906, BOS-667, BOS-808, BOS-3884). */
-  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
-  /** Every ticket whose next step is the owner's sits in "Your review", whatever its column. */
-  waitingOnOwner?: boolean | null;
-};
-
-/** The lane a card is shown in and its words. One rule for the Board's own lanes and every label that names a ticket's lane. */
-export function boardLane(t: BoardLaneInput): BoardLane {
-  if (t.waitingOnOwner) return { key: "your_review", words: "waiting for you" };
-  switch (t.systemState) {
-    case "review":
-      // BOS-3636: approved and only waiting to merge reads the same whether it is merging now or held on purpose behind
-      // another ticket's merge ("Passed, held"): to the owner both are approved and waiting to merge.
-      if (t.reviewStage === "checking") return { key: "checking", words: "being checked" };
-      if (t.reviewStage === "held_before_review") return { key: "in_review", words: "held before review" };
-      if (t.reviewStage === "merging" || t.reviewStage === "held") return { key: t.reviewStage, words: "approved, waiting to merge" };
-      return { key: "in_review", words: "in review" };
-    case "watching":
-      return { key: "watching", words: "merged, watching" };
-    case "blocked":
-      return { key: "blocked", words: "blocked" };
-    case "in_progress":
-      return { key: "in_progress", words: "in progress" };
-    case "ready":
-      return { key: "ready", words: "ready" };
-    case "done":
-      return { key: "done", words: "done" };
-    case "backlog":
-      return { key: "backlog", words: "not started" };
-    default:
-      // An unrecognised stored state has no lane words, so the label leaves it out than guess ("BOS-7", not "BOS-7 (parked)").
-      return { key: "backlog", words: "" };
-  }
-}
+// BOS-3636 / BOS-3711: boardLane() and its types live in stage-words.ts (the one words source). Re-exported through the
+// package index, so a caller that names a ticket's lane reads the same words as its own page.
+import { boardLane } from "./stage-words.js";
 
 // BOS-3161: a Watching blocker is merged (live, check running), so say so instead of leaving the state out.
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

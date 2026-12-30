@@ -7,7 +7,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { failingChecks, parseRepoUrl } from "@boss-man/shared";
 import { checkWorkers, projects, runners, settings } from "../db/schema.js";
-import type { AddonFacts } from "./addons.js";
+import { ADDON_STATE_WORDS, type AddonFacts } from "./addons.js";
 import { isWorkerOnline, onlineWorkerCount, onlineWorkerReadiness } from "./check-workers.js";
 import { clip, day, searchOwnerAnswers } from "./owner-answers.js";
 import { ANSWERED_LOOKBACK_MS } from "./stale-requests.js";
@@ -326,7 +326,7 @@ const ASK_TABLE: AskRow[] = [
         if (!new RegExp(String.raw`\b${name}\b`, "i").test(text)) continue;
         const f = r.addons[name];
         if (!f || f.state === "unknown") continue; // Boss Man can't see it: say nothing
-        out.push({ value: `${ADDON_NAMES[name]} is ${f.state.replace(/_/g, " ")}${f.since ? ` (since ${utc(f.since)})` : ""}: ${f.source}`, source: `server_status addons.${name}`, at: f.since, fresh: true });
+        out.push({ value: `${ADDON_NAMES[name]} is ${ADDON_STATE_WORDS[f.state]}${f.since ? ` (since ${utc(f.since)})` : ""}: ${f.source}`, source: `server_status addons.${name}`, at: f.since, fresh: true });
       }
       return out;
     },

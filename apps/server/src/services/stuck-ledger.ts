@@ -212,7 +212,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       // lasts; once it clears and no run follows, the rule raises on the next pass.
       if (t.systemState === "ready" && t.wipHeldAt) {
         const { hold } = await agentWipHold(db, t);
-        if (hold && (hold.scope === "agent" || hold.scope === "company" || hold.scope === "next_up" || hold.scope === "queue")) {
+        if (hold) {
           return { cause: `the ticket waits in Ready for its agent to have room (${hold.scope}: ${hold.reason})`, until: new Date(ctx.now.getTime() + 5 * 60_000) };
         }
       }

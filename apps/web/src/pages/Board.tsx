@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, stateWords, SYSTEM_STATES, DEFAULT_COLUMNS, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, startHoldButton, startHoldShort, startHoldTone, startPromise, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -42,6 +42,8 @@ import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
+import { StartHoldAction } from "../components/StartHoldAction";
+import { useStartBlock } from "../components/StartBlock";
 
 const DONE_SHOWN = 8;
 const PARKED_SHOWN = 4;
@@ -67,8 +69,10 @@ const PROJECT_TABS = [
 ] as const;
 const projectTab = (s: string | undefined) => PROJECT_TABS.find((t) => t.id === s)?.id ?? "kanban";
 
-/** What a column is called until the owner renames it (the server's DEFAULT_COLUMNS). */
-const DEFAULT_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
+/** What a column is called until the owner renames it (the server's DEFAULT_COLUMNS, whose review column is still "Review"). */
+const DEFAULT_COLUMN_NAME: Record<string, string> = Object.fromEntries(DEFAULT_COLUMNS.map((c) => [c.systemState, c.name]));
+/** The owner's word for each stored state, from the one shared function (BOS-3711): so the untouched Review column reads "In review". */
+const STATE_WORD: Record<string, string> = Object.fromEntries(SYSTEM_STATES.map((s) => [s, stateWords(s)]));
 /** One line shown in a column with no tasks. */
 const EMPTY_HINT: Record<string, string> = {
   backlog: "Nothing waiting. Add a task to start, or ask the CEO in Chat to plan the work.",
@@ -85,7 +89,7 @@ const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", 
 function age(iso: string | undefined, now = Date.now()) {
   return iso ? ageShort(now - new Date(iso).getTime()) : "";
 }
-const STATE_AGE_WORDS: Record<string, string> = { in_progress: "in progress", review: "in review", blocked: "blocked" };
+const STATE_AGE_WORDS: Record<string, string> = Object.fromEntries(["in_progress", "review", "blocked"].map((s) => [s, stateWords(s).toLowerCase()]));
 /** BOS-2400: how long a ticket has sat in its state ("2 d", "5 h"). Only in progress, review and blocked show one. */
 export function stateAge(t: { systemState: string; stateChangedAt?: string }, now = Date.now()): { text: string; label: string; days: number; old: boolean } | null {
   const word = STATE_AGE_WORDS[t.systemState];
@@ -206,8 +210,9 @@ type Adding = { mode: "feature" | "task"; featureId: string };
 type FormDraft = { mode: "feature" | "task"; title: string; body: string; risk: Risk | "none"; assignee: string; feature: string; plan: boolean; goal: GoalLink; criteria: string; after: number[]; attached: string[] };
 
 /** Add form: a new feature (the top-level card) or a new task, optionally part of a feature. */
-function AddForm({ companyId, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
+function AddForm({ companyId, companyName, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; companyName: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
   const hasCode = useHasCode();
+  const startBlock = useStartBlock(companyId);
   const blank = { title: "", body: "", risk: "none" as Risk | "none", assignee: "", feature: initial.featureId, plan: hasCeo, goal: { objectiveId: null, milestoneId: null } as GoalLink, criteria: "", after: new Set<number>() };
   const draftKey = (mode: "feature" | "task") => `new-${mode}/${companyId}/${projectId}`;
   // Restoring is worked out once, before the first save, or the save would write the blank form over it.
@@ -337,6 +342,8 @@ function AddForm({ companyId, projectId, initial, agents, features, goals, tiers
     }
   };
   const agentChosen = !isFeature && !!form.assignee && form.assignee !== "owner";
+  const chosenAgent = agents.find((a) => a.id === form.assignee);
+  const startText = agentChosen && chosenAgent ? startPromise({ block: startBlock, assigneeId: chosenAgent.id, assigneeName: chosenAgent.name, companyName: companyName || startBlock?.companyName || "the company", companyId, mode: "board" }) : null;
   return (
     <form
       className="card"
@@ -485,9 +492,9 @@ function AddForm({ companyId, projectId, initial, agents, features, goals, tiers
           </div>
         </div>
       )}
-      {agentChosen && (
+      {agentChosen && startText && (
         <p role="note" style={{ fontSize: 14, margin: 0 }}>
-          <strong>Starts straight away:</strong> {agents.find((a) => a.id === form.assignee)?.name ?? "The agent"} begins as soon as you add the task.
+          {startText.text} {startText.link && <a href={startText.link.href}>{startText.link.label}</a>}
         </p>
       )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -656,7 +663,7 @@ export function BulkBar({ count, agents, busy, result, onRun, onClear }: { count
         Move to
         {(["backlog", "ready", "blocked"] as const).map((s) => (
           <button key={s} type="button" className="btn" disabled={off} onClick={() => onRun({ type: "move", state: s })}>
-            {s === "backlog" ? "Backlog" : s === "ready" ? "Ready" : "Blocked"}
+            {stateWords(s)}
           </button>
         ))}
       </span>
@@ -704,7 +711,7 @@ function FeatureChip({ title, href, open, onCut }: { title: string; href: string
   return href ? <a className="fchip" href={href}>{inner}</a> : <span className="fchip">{inner}</span>;
 }
 
-export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tickets, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; /** The board's tickets, so a reference in the card's first line can open that ticket (BOS-4167). */ tickets?: LinkContext["tickets"]; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tickets, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select, onStartHoldDone }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; /** The board's tickets, so a reference in the card's first line can open that ticket (BOS-4167). */ tickets?: LinkContext["tickets"]; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void; /** BOS-5074: reload the board at once after Resume succeeds. */ onStartHoldDone?: () => void }) {
   const [open, setOpen] = useState(false);
   const [featureCut, setFeatureCut] = useState(false);
   const bodyId = useId();
@@ -851,6 +858,30 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span>Starts by itself when {first} finishes what they are running. Counts toward no limit until then.</span>
         </span>
       )}
+      {/* BOS-5074: why a task given to an agent has not started yet, in the shared words, with its fix button.
+          Leave the line out when the card already says the same thing (Sooty's layout note). */}
+      {t.startHold &&
+        !t.working?.length &&
+        !(
+          (t.startHold.code === "blocked" && t.startHold.variant !== "question" && blockers.length > 0) ||
+          (["quota", "used_up", "share"].includes(t.startHold.code) && t.startHold.variant !== "firm" && !!t.quotaHeldUntil && !t.working?.length) ||
+          (t.startHold.code === "working_hours" && !!t.workingHoursNote && !t.working?.length) ||
+          (t.startHold.code === "next_up" && !!t.nextUp && t.systemState === "ready")
+        ) && (
+          <span className={`state-line start-hold${startHoldTone(t.startHold) === "act" ? " act" : ""}`} data-testid="board-start-hold">
+            <span className="start-hold-main">
+              <span className="ico" aria-hidden="true">{t.startHold.code === "starting" ? "…" : "○"}</span>
+              <span>{startHoldShort(t.startHold)}</span>
+            </span>
+            <StartHoldAction
+              hold={t.startHold}
+              companyId={companyId ?? ""}
+              className="btn small"
+              ariaLabel={startHoldButton(t.startHold) ? `${startHoldButton(t.startHold)}, ${ticketRefText}` : undefined}
+              onDone={onStartHoldDone}
+            />
+          </span>
+        )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
       {/* BOS-3880: back to BOS-1157's compact card: the feature name is cut to one line (two when it can't fit one),
           in full once the card is expanded, and on hover. The chip still opens its feature (BOS-3600). */}
@@ -1165,7 +1196,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // The review column is three lanes (BOS-667): still with its reviewers, approved by all of them and
   // only merging, and every ticket, from any column, whose next step is the owner's. Approved work used
   // to sit with the work awaiting review, so a long merge line read as a reviewer shortage.
-  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "In review" : c.name);
+  // An untouched column shows the owner's word for its state (the default review column is stored as "Review" but reads
+  // "In review", like the ticket page, BOS-3711); a renamed column keeps its own name.
+  const label = (c: BoardData["columns"][number]) => (c.name === DEFAULT_COLUMN_NAME[c.systemState] ? (STATE_WORD[c.systemState] ?? c.name) : c.name);
   const waiting = (board.data?.columns ?? []).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner));
   // BOS-3106: one clock read per render, so every lane and the strip agree on what is parked.
   const nowMs = Date.now();
@@ -1465,6 +1498,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         <AddForm
           key={adding.n}
           companyId={current.companyId}
+          companyName={company?.name ?? ""}
           projectId={current.id}
           initial={adding}
           agents={company?.agents ?? []}
@@ -1708,6 +1742,10 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}
+                onStartHoldDone={() => {
+                  board.reload();
+                  onCompaniesChanged?.();
+                }}
                 runState={runState[t.id]}
                 mergeLine={t.reviewStage === "merging" || t.reviewStage === "held" ? mergeLineOf(t.id) : undefined}
               />
@@ -1790,7 +1828,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     )}
                     {blockGroups && blockedHeading(blockGroups) && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(blockGroups)}</span>}
                     {oldestAge(shown) && <span className="lane-hint mono lane-oldest" title="The longest any card here has sat in its state">{oldestAge(shown)}</span>}
-                    {col.name !== DEFAULT_LABEL[col.systemState] && (
+                    {col.name !== DEFAULT_COLUMN_NAME[col.systemState] && (
                       <span className="lane-hint">
                         Agents see: <span className="mono">{col.systemState}</span>
                       </span>

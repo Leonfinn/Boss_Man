@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { standingFilesReviewed } from "../src/canary.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const HOOK = pathToFileURL(fileURLToPath(new URL("../src/codex-untrusted-hook.mjs", import.meta.url))).href;
@@ -98,7 +99,7 @@ afterAll(async () => {
     s.close();
   }
   // Codex can still be writing into its home for a moment after it is told to stop.
-  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  await retryRemoveFolder(root);
 });
 
 beforeEach(() => {
@@ -291,8 +292,8 @@ describe("Codex takes no tool settings from the project folder", () => {
 
 describe("the hook in front of the Codex adapter", () => {
   /** Stands for the adapter: prints the session settings it would send. */
-  const adapter = (trust: string, servers = "[]", client = "undefined") =>
-    `const projectPath = process.argv[2];\nconst sessionRoots = [projectPath];\nconst session = {\n  config: {},\n  codexClient: ${client},\n  async make() {\n    const requestedServers = ${servers};\n    let serversToConfigure = requestedServers;\n    return { projects: Object.fromEntries(sessionRoots.map((root) => [root, { ${trust} }])) };\n  }\n};\nconsole.log(JSON.stringify(await session.make()));\n`;
+  const adapter = (trust: string, servers = "[]", client = "undefined", config = "{}") =>
+    `const projectPath = process.argv[2];\nconst sessionRoots = [projectPath];\nconst toToml = (v) => (v && typeof v === "object" && !Array.isArray(v) ? "{ " + Object.entries(v).map(([k, x]) => JSON.stringify(k) + " = " + toToml(x)).join(", ") + " }" : JSON.stringify(v));\nconst prepareCodexHookConfig = (c) => ({ sessionConfig: c, appServerStartupArgs: ["app-server"] });\nconst config2 = ${config};\nconst hookConfig = prepareCodexHookConfig(config2);\nlet titleRan = false;\nconst sessionState = { titleGen: { onTurnCompleted() { titleRan = true; } } };\nconst promptText = "hi";\nconst session = {\n  config: {},\n  codexClient: ${client},\n  async make() {\n    const requestedServers = ${servers};\n    let serversToConfigure = requestedServers;\n    sessionState.titleGen.onTurnCompleted(promptText);\n    return { titleRan, startupArgs: hookConfig.appServerStartupArgs, projects: Object.fromEntries(sessionRoots.map((root) => [root, { ${trust} }])) };\n  }\n};\nconsole.log(JSON.stringify(await session.make()));\n`;
   const start = (source: string, cwd: string) => {
     const file = path.join(mkdtempSync(path.join(root, "hook-")), "adapter.mjs");
     writeFileSync(file, source);
@@ -334,5 +335,24 @@ describe("the hook in front of the Codex adapter", () => {
     rmSync(path.join(at.cwd, "AGENTS.md"));
     execFileSync("mkfifo", [path.join(at.cwd, "AGENTS.md")]);
     expect(JSON.parse(start(adapter('trust_level: "trusted"'), at.cwd)).developer_instructions).toBeUndefined();
+  });
+
+  it("forwards a custom model_provider with requires_openai_auth=false to app-server startup args (BOS-4886)", () => {
+    const at = place();
+    const planCfg = JSON.stringify({
+      model_provider: "openai_chatgpt_plan",
+      model_providers: { openai_chatgpt_plan: { name: "ChatGPT plan", base_url: "https://api.openai.com/v1", env_key: "CHATGPT_PLAN_ACCESS_TOKEN", wire_api: "responses", requires_openai_auth: false } },
+    });
+    const out = JSON.parse(start(adapter('trust_level: "trusted"', "[]", "undefined", planCfg), at.cwd));
+    expect(out.startupArgs).toEqual([
+      "app-server",
+      "-c",
+      'model_provider="openai_chatgpt_plan"',
+      "-c",
+      expect.stringContaining('model_providers.openai_chatgpt_plan={ "name" = "ChatGPT plan"'),
+    ]);
+    // Without requires_openai_auth=false, startup args are left untouched.
+    const defaultOut = JSON.parse(start(adapter('trust_level: "trusted"', "[]", "undefined", JSON.stringify({ model_provider: "canary", model_providers: { canary: { base_url: "http://127.0.0.1:1/v1" } } })), at.cwd));
+    expect(defaultOut.startupArgs).toEqual(["app-server"]);
   });
 });

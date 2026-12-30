@@ -104,6 +104,21 @@ describe("wake classes: the table", () => {
     "released: the runner update waited past its deadline and is waiting for the owner's answer; new runs are not held for it",
     // The setup start-block reason shown to people (services/setup.ts, BOS-4794), not a wake reason.
     "the company has no working account to run on yet",
+    // BOS-5087: the result reasons of the setup token tests (routes/projects.ts, services/git-hosts.ts), not wake reasons.
+    "no_host",
+    "no_token",
+    "rate_limited",
+    "host_fault",
+    "unreachable",
+    "runner_offline",
+    "other",
+    "restarted",
+    "timeout",
+    "runner_old",
+    "unauthorized",
+    "forbidden",
+    "read_only",
+    "actions_refused",
   ]);
 
   it("classifies every reason the server uses to wake an agent", () => {
@@ -406,6 +421,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/owner-result.ts": NEVER_DROPPED + " (a result for the owner is a waiting reason: the CEO posting an unanswered result is never dropped)",
     "services/hold-wording.ts": NEVER_DROPPED + " (stale hold wording is a waiting reason)",
     "services/plan-refs.ts": NEVER_DROPPED + " (the CEO is told a plan names a card that just closed, using the waiting reason \"decision answered\")",
+    "services/fence-default.ts": NEVER_DROPPED + " (deps.notify is the owner's notification about a safety choice kept or recovered, not a wake)",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {

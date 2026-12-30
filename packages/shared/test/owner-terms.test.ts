@@ -27,6 +27,18 @@ describe("the list", () => {
     expect(ownerTermsIn("Codex agents can't load skills on their harness.").map((t) => t.id)).toContain("harness");
     expect(ownerTermsIn("BOS-1 holds the landing turn since 14:50.").map((t) => t.id)).toContain("landing-turn");
   });
+  it("has the five stage words BOS-3711 makes first-class, each with a plain meaning", () => {
+    for (const [id, word] of [["in-review", "In review"], ["being-checked", "Being checked"], ["approved-merging", "Approved, merging"], ["passed-held", "Passed, held"], ["waiting-for-you", "Waiting for you"]] as const) {
+      const t = ownerTerm(id);
+      expect(t, id).toBeTruthy();
+      expect(t!.term).toBe(word);
+      expect(t!.meaning.length).toBeGreaterThanOrEqual(OWNER_TERM_MIN_CHARS);
+      expect(t!.pattern.test(word), id).toBe(true);
+    }
+    expect(ownerTermsIn("This task is Waiting for you.").map((t) => t.id)).toContain("waiting-for-you");
+    expect(ownerTermsIn("It sits in Being checked for a minute.").map((t) => t.id)).toContain("being-checked");
+    expect(ownerTermsIn("The task is In review.").map((t) => t.id)).toContain("in-review");
+  });
   it("is carried word for word by the website glossary", () => {
     const glossary = readFileSync(new URL("../../../apps/site/src/guides/glossary.md", import.meta.url), "utf8");
     for (const t of OWNER_TERMS) {
@@ -47,6 +59,11 @@ describe("New words line", () => {
   it("is refused when missing, or when a word is not in the list", () => {
     expect(newWordsProblem("fine")).toMatch(/New words:/);
     expect(newWordsProblem("New words: none")).toBeNull();
+  });
+  it("accepts the BOS-3711 stage words, including the two spelled with a comma", () => {
+    expect(newWordsProblem("New words: In review, Being checked, Waiting for you")).toBeNull();
+    expect(newWordsProblem("New words: Approved, merging, Passed, held")).toBeNull();
+    expect(newWordsProblem('New words: "In review", "Waiting for you"')).toBeNull();
     expect(newWordsProblem("New words: points, no size")).toBeNull();
     expect(newWordsProblem("New words: velocity")).toMatch(/"velocity".*not in the owner terms list/);
   });
