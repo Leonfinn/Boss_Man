@@ -91,6 +91,7 @@ if [ "$queue_base_from_queue" -eq 1 ] && ! grep -Eq "$root_config_re" <<<"$queue
 fi
 
 failed=0 skipped=0 partial=0
+step_out=""
 
 # Reuse (BOS-666): a pass is written to the slot log as a "quick-pass" line naming the git tree, the base commit and whether
 # every related test ran (coverage=all) or a broad list was skipped (coverage=partial). A later hand run on a clean folder with
@@ -148,6 +149,7 @@ step() { # step <label> <command...>
     wait "$pid" || rc=$?
     out="$(cat "$f")"; rm -f "$f"
   fi
+  step_out="$out"
   # BOS-4296: a vitest step says how many test files it ran, in its own line just before PASS/FAIL (the runner's stage record
   # reads it into check_jobs, so a slower check shows whether it ran more files or slower ones). The count is vitest's own
   # "Test Files  N passed | M failed (T)" total T; a step that ran no vitest prints no line.
@@ -159,6 +161,7 @@ step() { # step <label> <command...>
 # BOS-4792: in a merge check, code that did not compile is not tested: the check fails anyway, and the tests held the slot 30+ min.
 compile_stop=0 step_rc=0
 test_step() { # test_step <label> <command...>: a step left out once a typecheck has failed in a merge check
+  step_out=""
   if [ "$compile_stop" -eq 1 ]; then echo "SKIP  $1: a typecheck failed, so this merge check ends without it"; else step "$@"; fi
 }
 has() { grep -Eq "$1" <<<"$changed"; }
@@ -564,17 +567,37 @@ fi
 # When no script changed, run only the scripts/*.test.mjs files that name a changed file outside apps/ and packages/ by its
 # repo path on a code line (the rule whole-repo package tests and shell tests follow). A ci.yml change picks
 # ci-no-bail.test.mjs (well under a second); all 26 script test files took 38 s on the company runner, so the rest stay out.
+# BOS-5000: also pick the script tests whose repo reads that rule cannot name: check-threads.test.mjs (any vitest.config.*
+# or apps/*/package.json / packages/*/package.json), check-move-guide-port.test.mjs (docs/21-move-to-new-host.md, also
+# written whole in that test) and screenshot.test.mjs (scripts/fixtures/*.json).
 script_tests_for_changes() { # prints the scripts/*.test.mjs files to run, one per line (repo paths)
-  local t code outside
+  local t code outside picked="" extra
   outside="$(grep -vE '^(apps|packages)/' <<<"$changed" || true)"
-  [ -n "$outside" ] || return 0
-  for t in scripts/*.test.mjs; do
+  if [ -n "$outside" ]; then
+    for t in scripts/*.test.mjs; do
+      [ -f "$t" ] || continue
+      # Code lines only: a line whose first non-space characters start a JS comment (//, /* or * in a block comment) does not
+      # count; a trailing comment after code still does, which can only pick a test too many.
+      code="$(grep -vE '^[[:space:]]*(//|/\*|\*)' "$t" 2>/dev/null || true)"
+      if [ -n "$code" ] && grep -qF -f <(printf '%s\n' "$outside") <<<"$code" 2>/dev/null; then picked="$picked$t"$'\n'; fi
+    done
+  fi
+  extra=""
+  if grep -Eq '(^|/)vitest\.config\.[cm]?[jt]s$|^(apps|packages)/[^/]+/package\.json$' <<<"$changed"; then
+    extra="$extra scripts/check-threads.test.mjs"
+  fi
+  if grep -qxF 'docs/21-move-to-new-host.md' <<<"$changed"; then
+    extra="$extra scripts/check-move-guide-port.test.mjs"
+  fi
+  if grep -Eq '^scripts/fixtures/[^/]+\.json$' <<<"$changed"; then
+    extra="$extra scripts/screenshot.test.mjs"
+  fi
+  # shellcheck disable=SC2086  # one argument per file; script test paths have no spaces
+  for t in $extra; do
     [ -f "$t" ] || continue
-    # Code lines only: a line whose first non-space characters start a JS comment (//, /* or * in a block comment) does not
-    # count; a trailing comment after code still does, which can only pick a test too many.
-    code="$(grep -vE '^[[:space:]]*(//|/\*|\*)' "$t" 2>/dev/null || true)"
-    if [ -n "$code" ] && grep -qF -f <(printf '%s\n' "$outside") <<<"$code" 2>/dev/null; then echo "$t"; fi
+    grep -qxF "$t" <<<"$picked" || picked="$picked$t"$'\n'
   done
+  { printf '%s' "$picked" | grep . || true; } | sort -u
 }
 if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs
 else
@@ -812,11 +835,12 @@ route_tests="" route_notes=""
 # BOS-3878: a test file ran once per check, not once per step. At the gate a service change makes the related run reach 400 to
 # 700 of the server's 778 test files, and the same check then ran its whole-repo, changed-route and removed-string files again
 # (26 to 43 of the 68 whole-repo server files were already in the related run, 5 to 8% of a heavy check's CPU, BOS-3878's
-# page). So each vitest run of this phase says which test files it ran ("<package dir>:<file>", one per line, from
-# `scripts/related-tests-count.mjs --list`, the same import graph that judges broad lists: it follows every relative import
-# the way vitest related does, and misses the package-name ones, so it can only under-list), and the later steps leave those out.
-# A browser test is never left out: it skips when the built app is missing, and the whole-repo step builds it first.
-# CHECK_QUICK_DEDUPE=0 runs every step's own list again, as before.
+# page). So a vitest run of this phase says which test files it actually ran ("<package dir>:<file>", one per line), and the
+# later steps leave those out. BOS-5000: for the related step this comes from vitest's own per-file output lines, not from
+# scripts/related-tests-count.mjs --list: that import graph follows type-only imports the compiler erases, so it named tests
+# vitest never ran and the whole-repo step then left them out. An empty or unrecognised output notes nothing, so a later step
+# runs those files again (never leaves one out). A browser test is never left out: it skips when the built app is missing, and
+# the whole-repo step builds it first. CHECK_QUICK_DEDUPE=0 runs every step's own list again, as before.
 related_ran=""
 note_ran() { # note_ran <package dir> <file relative to it>...: those files were run by a vitest step of this check
   local d=$1
@@ -824,6 +848,10 @@ note_ran() { # note_ran <package dir> <file relative to it>...: those files were
   [ "${CHECK_QUICK_DEDUPE:-1}" != 0 ] && [ "$compile_stop" -eq 0 ] || return 0
   [ "$#" -gt 0 ] || return 0
   related_ran="$related_ran$(printf '%s\n' "$@" | { grep . || true; } | sed "s#^#$d:#")"$'\n'
+}
+ran_tests() { # BOS-5000: the test files the last step's vitest output reports it ran, relative to the package
+  printf '%s\n' "$step_out" | sed 's/\x1b\[[0-9;]*m//g' \
+    | sed -nE 's/^ *(✓|×|❯|↓) ([^ ]+\.(test|spec)\.[cm]?[jt]sx?)([[:space:]].*)?$/\2/p' | sort -u
 }
 without_ran() { # without_ran <package dir> <files>: sets kept (the files no earlier step ran) and left_out (how many it dropped)
   local d=$1 ran
@@ -912,8 +940,9 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     fi
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     test_step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
-    # shellcheck disable=SC2086
-    note_ran "$d" $listed
+    # BOS-5000: what vitest reports it ran, not --list (which counts type-only imports). Unknown/empty means run them again.
+    # shellcheck disable=SC2046  # one argument per file; test paths have no spaces
+    note_ran "$d" $(ran_tests)
   done
   # BOS-2386: the tests that name a string the branch removed (listed with their strings before the slot wait).
   for d in $removed_test_pkgs; do

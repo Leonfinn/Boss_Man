@@ -6,7 +6,7 @@
 # shell-tests-for-changes: fixture-paths-only
 set -euo pipefail
 # The merge gate runs this with BOSSMAN_MERGE_CHECK set; the cases below set it themselves where they need it.
-unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS
+unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS VITEST_RAN
 # Test this branch's slot wait, not the runner's shared check-slot.sh (BOS-614).
 unset BOSSMAN_CHECK_SLOT BOSSMAN_CHECK_SLOT_HELD CHECK_ALL_PRE_DONE
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -36,6 +36,11 @@ if [ -n "${SLOW_ON:-}" ] && [[ "$*" == *"$SLOW_ON"* ]]; then
   printf ' ✓ test/a.test.ts (2 tests) 5ms\n ✓ test/b.test.ts (1 test) 3ms\n'
   for _ in $(seq "${SLOW_TRIES:-300}"); do grep -qF "still running (2 test files done)" "$SLOW_OUT" 2>/dev/null && exit 0; sleep 0.1; done
   echo "no progress line while the step ran"; exit 1
+fi
+# BOS-5000: VITEST_RAN=<files> makes a vitest related run print vitest's per-file finished lines for those files. check-quick
+# reads "already ran" from these lines, so a case can say what the real run reported it ran.
+if [[ "$*" == *"vitest related"* ]] && [ -n "${VITEST_RAN:-}" ]; then
+  for f in $VITEST_RAN; do printf ' ✓ %s (1 test) 1ms\n' "$f"; done
 fi
 S
 cat >"$t/bin/node" <<'S'
@@ -398,18 +403,26 @@ logged "@boss-man/server exec vitest run" "whole-repo tests after a failed relat
 g checkout -q main
 wr apps/server/src/services/once-only.ts 'export const hub = 1;'
 wr apps/server/test/zz-twice-reader.test.ts 'import { hub } from "../src/services/once-only.js"; import { readFileSync } from "node:fs"; readFileSync(new URL("..", import.meta.url)); it("x", () => hub);'
+# BOS-5000: linked to once-only only through type-only imports, which vitest does not follow. The import-graph --list still
+# names it, but the related run's own output does not, so the whole-repo step must run it.
+wr apps/server/src/services/type-mid.ts 'import type { hub } from "./once-only.js"; export type Mid = typeof hub;'
+wr apps/server/test/zz-type-only-reader.test.ts 'import type { Mid } from "../src/services/type-mid.js"; import { readFileSync } from "node:fs"; readFileSync(new URL("..", import.meta.url)); type X = Mid; it("x", () => true);'
 wr apps/web/src/lib/once-only-web.ts 'export const w = 1;'
 wr apps/web/test/zz-twice-browser.test.ts 'import { w } from "../src/lib/once-only-web"; import { launch } from "./real-page"; await launch(); it("x", () => w);'
 g add -A; g commit -q -m "hub readers"; g update-ref refs/remotes/origin/main HEAD
 g checkout -q -B dedupe1 origin/main; commit apps/server/src/services/once-only.ts
-run 0 "a server change whose related run reaches a whole-repo test" env BOSSMAN_MERGE_CHECK=1
+run 0 "a server change whose related run reaches a whole-repo test" env BOSSMAN_MERGE_CHECK=1 VITEST_RAN="test/zz-twice-reader.test.ts"
 logged "pnpm --filter @boss-man/server exec vitest related --run src/services/once-only.ts" "dedupe: related run"
-logged "exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "dedupe: the other whole-repo tests still run"
+logged "exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts test/zz-type-only-reader.test.ts" "dedupe: the other whole-repo tests still run"
 notlogged "zz-twice-reader.test.ts" "dedupe: a whole-repo test the related run already ran"
+logged "test/zz-type-only-reader.test.ts" "dedupe: a test linked only through a type-only import still runs (BOS-5000)"
 wrt "INFO  1 test files left out of the whole-repo step (apps/server)" "dedupe: the log says what it left out"
-wrt "PASS  whole-repo tests (apps/server, 4 files)" "dedupe: the step runs the rest"
+wrt "PASS  whole-repo tests (apps/server, 5 files)" "dedupe: the step runs the rest"
 run 0 "the old lists on request" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_DEDUPE=0
 logged "test/writers.test.ts test/zz-twice-reader.test.ts" "CHECK_QUICK_DEDUPE=0 runs it again"
+# BOS-5000: an unknown report (the stub prints no per-file lines by default) means run the file again, never leave it out.
+run 0 "a related run whose output names no file" env BOSSMAN_MERGE_CHECK=1
+logged "test/writers.test.ts test/zz-twice-reader.test.ts" "empty report: the whole-repo step runs it again"
 g checkout -q -B dedupe2 origin/main; commit apps/web/src/lib/once-only-web.ts
 run 0 "a web change whose related run reaches a browser test" env BOSSMAN_MERGE_CHECK=1
 logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "dedupe: web related run"
@@ -683,7 +696,7 @@ grep -q "^FAIL  tests naming a string the branch removed (apps/web, 2 files)" "$
 # A test the branch changes itself is already in the related run: not picked twice.
 wr apps/web/test/shortcuts.test.tsx 'it("x", () => screen.findByRole("combobox", { name: "Search tickets, wiki and chats" })); // still old'
 g add -A; g commit -q -m "touch test"
-run 0 "a changed test is not picked twice" env
+run 0 "a changed test is not picked twice" env VITEST_RAN="test/shortcuts.test.tsx"
 logged "pnpm --filter @boss-man/web exec vitest run test/help.test.tsx" "the other web pick stays"
 ! grep -qF "exec vitest run test/help.test.tsx test/shortcuts.test.tsx" "$LOG" || fail "changed test picked twice: $(cat "$LOG")"
 logged "vitest related --run src/Box.tsx src/common.ts src/routes.ts test/shortcuts.test.tsx" "the changed test runs in the related run"
@@ -927,6 +940,10 @@ cp "$here/../.github/workflows/ci.yml" "$repo/.github/workflows/ci.yml"
 cp "$here/ci-no-bail.test.mjs" "$repo/scripts/"
 printf '%s\n' '// .github/workflows/ci.yml only in a comment' >"$repo/scripts/comment-workflow.test.mjs"
 printf '%s\n' 'import { readFileSync } from "node:fs"; readFileSync(new URL("../apps/server/src/q.ts", import.meta.url), "utf8");' >"$repo/scripts/reads-package.test.mjs"
+# BOS-5000: fixtures for script tests that read repo files the full-path rule cannot name (names built from pieces, or under apps/packages).
+printf '%s\n' 'import { test } from "node:test"; test("x", () => {});' >"$repo/scripts/check-threads.test.mjs"
+printf '%s\n' 'import path from "node:path"; const guide = path.join(path.dirname("x"), "..", "docs", "21-move-to-new-host.md");' >"$repo/scripts/check-move-guide-port.test.mjs"
+printf '%s\n' 'import path from "node:path"; const f = path.join("scripts", "fixtures", "ticket-page-review.json");' >"$repo/scripts/screenshot.test.mjs"
 # The stub belongs to the base, as the real script does: commit it on main and move origin/main with it.
 g checkout -q main; g add -A; g commit -q -m "stub check-compose and script tests"; g update-ref refs/remotes/origin/main HEAD
 g checkout -q -B compose origin/main; commit docker-compose.yml
@@ -947,7 +964,28 @@ run 0 "workflow in a queued check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_
 logged "node --test scripts/ci-no-bail.test.mjs" "a queued check runs the script test naming the changed workflow"
 g checkout -q -B scriptmjs origin/main; commit scripts/helper.mjs
 run 0 "script mjs change" env
-logged "node --test scripts/ci-no-bail.test.mjs scripts/comment-workflow.test.mjs scripts/reads-package.test.mjs" "a scripts/*.mjs change still runs every script test"
+logged "node --test scripts/check-move-guide-port.test.mjs scripts/check-threads.test.mjs scripts/ci-no-bail.test.mjs scripts/comment-workflow.test.mjs scripts/reads-package.test.mjs scripts/screenshot.test.mjs" "a scripts/*.mjs change still runs every script test"
+# BOS-5000 (BOS-4958): the script tests whose repo reads the full-path rule cannot name.
+g checkout -q -B moveguide origin/main; commit docs/21-move-to-new-host.md
+run 0 "a move guide change" env
+logged "node --test scripts/check-move-guide-port.test.mjs" "a move guide change runs the port guard test"
+notlogged "check-threads.test.mjs" "a move guide change runs no other script test"
+g checkout -q -B vconfig origin/main; commit apps/web/vitest.config.ts
+run 0 "a vitest config change under apps" env
+logged "node --test scripts/check-threads.test.mjs" "a vitest config change runs the worker-cap test"
+notlogged "check-move-guide-port.test.mjs" "a vitest config change runs no other script test"
+g checkout -q -B apkg origin/main; commit apps/server/package.json
+run 0 "a package.json change under apps" env
+logged "node --test scripts/check-threads.test.mjs" "an apps package.json change runs the worker-cap test"
+g checkout -q -B ppkg origin/main; commit packages/shared/package.json
+run 0 "a package.json change under packages" env
+logged "node --test scripts/check-threads.test.mjs" "a packages package.json change runs the worker-cap test"
+g checkout -q -B shotfix origin/main; commit scripts/fixtures/ticket-page-review.json
+run 0 "a screenshot fixture change" env
+logged "node --test scripts/screenshot.test.mjs" "a checked-in screenshot fixture change runs its test"
+g checkout -q -B ordinary origin/main; commit apps/server/src/q3.ts
+run 0 "an ordinary source change under apps" env
+notlogged "node --test" "an ordinary source change runs no script tests"
 g checkout -q -B depl origin/main; commit deploy/truenas.yml
 run 0 "deploy yml" env; logged "check-compose" "deploy/*.yml change runs the validator"
 notlogged "node --test" "a change no script test names runs no script tests"
@@ -1335,7 +1373,7 @@ notlogged "shell-layout.test.ts" "broad capped still skips unrelated browser tes
 
 # 6. Pre-review check touching a web source file imported by a browser test builds web BEFORE vitest related, and does not count that test as skipped.
 g checkout -q -B prb-rel origin/main; commit apps/web/src/lib/once-only-web.ts
-run 0 "pre-review builds web before related browser test" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+run 0 "pre-review builds web before related browser test" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 VITEST_RAN="test/zz-twice-browser.test.ts"
 logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "related browser test ran"
 [ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "related browser test: web built not exactly once: $(cat "$LOG")"
 [ "$(grep -nF -m 1 "pnpm --filter @boss-man/web build" "$LOG" | cut -d: -f1)" -lt "$(grep -nF -m 1 "vitest related --run src/lib/once-only-web.ts" "$LOG" | cut -d: -f1)" ] \
