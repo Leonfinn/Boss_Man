@@ -157,7 +157,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
   /** What accepting a counter-offer does to the cost cap, for the owner who pays. */
   function capLine(oldUsd: number | null, newUsd: number | undefined): string {
     if (newUsd != null && newUsd !== oldUsd) return `The most you pay: ${oldUsd == null ? "no limit" : dollars(oldUsd)} now, ${dollars(newUsd)} if you accept.`;
-    return oldUsd == null ? "You set no cost cap, and they don't ask for one." : `The most you pay stays at ${dollars(oldUsd)}.`;
+    return oldUsd == null ? "There is no limit on what you pay, and they don't ask for one." : `The most you pay stays at ${dollars(oldUsd)}.`;
   }
 
   /** Another company's words, marked as untrusted for the agent reading them (R51). */
@@ -344,14 +344,19 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           const changes = termLines(terms);
           e = await setStatus(e, "countered", { counterTerms: terms, quietUntil: null });
           // The thread is where the owner reads the proposed terms in full; the card may cut them.
-          const inFull = [...(changes ? [changes] : []), ...(a.budgetCapUsd != null ? [`Cost cap: ${dollars(a.budgetCapUsd)} (${capNow == null ? "none" : dollars(capNow)} before)`] : [])];
+          const newCap = a.budgetCapUsd != null && a.budgetCapUsd !== capNow;
+          const inFull = [
+            ...(changes ? [changes] : []),
+            ...(a.budgetCapUsd != null ? [`Cost cap: ${dollars(a.budgetCapUsd)} ${newCap ? `instead of ${capNow == null ? "no cap" : dollars(capNow)}` : "(no change)"}`] : []),
+          ];
           await post(e, actor.companyId, "countered", [a.message, ...(inFull.length ? [`Proposed terms:\n${inFull.join("\n")}`] : [])].join("\n\n"));
           await wakeCeo(other, e, `${await companyName(actor.companyId)} proposes changes.\n${await from(actor.companyId, `${a.message}\nProposed terms: ${JSON.stringify(terms)}`)}\nUse the engagement tool to accept_counter, or withdraw.`, actor.runId, {
             said: [
               `${await companyName(actor.companyId)} wants to change the terms of ${titled(e.title)}.`,
               capLine(capNow, a.budgetCapUsd),
               `They wrote:\n${theyWrote(a.message)}`,
-              ...(changes ? [`What they want to change (the rest stays as you asked):\n${theyWrote(changes, 1200)}`] : []),
+              ...(changes ? [`What they want to change in the work (anything not listed stays as you asked):\n${theyWrote(changes, 1200)}`] : []),
+              ...(!changes && !newCap ? ["They didn't name any new terms. If you accept, the request stays as you wrote it."] : []),
             ].join("\n\n"),
             act: true,
           });

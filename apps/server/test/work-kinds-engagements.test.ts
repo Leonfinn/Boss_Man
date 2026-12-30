@@ -182,7 +182,7 @@ describe("later steps", () => {
     expect(card.question).toContain("(the rest is on the Engagements page)");
     const { thread } = await s.engagements.view(e.id, undefined, true);
     const proposed = thread.find((m) => m.kind === "countered")!.body;
-    for (const part of ["It is more work than that", scope, "Three pages", "All three load", "$900.00", "$5.00"]) expect(proposed).toContain(part);
+    for (const part of ["It is more work than that", scope, "Three pages", "All three load", "Cost cap: $900.00 instead of $5.00"]) expect(proposed).toContain(part);
   });
 
   it("new terms: says so when the cap stays, and an empty list of criteria leaves the old one", async () => {
@@ -198,7 +198,25 @@ describe("later steps", () => {
   it("new terms: says there was no limit when the request set no cap", async () => {
     const e = await s.engagements.request(asker, { providerCompanyId: s.co.id, title: "Build a page", scope: "One page", acceptanceCriteria: ["It loads"] });
     await act(e.id, doer, { action: "counter", message: "Only up to this much", budgetCapUsd: 900 });
-    expect((await oneCard(s.other.id)).question).toContain("The most you pay: no limit now, $900.00 if you accept.");
+    const { question } = await oneCard(s.other.id);
+    expect(question).toContain("The most you pay: no limit now, $900.00 if you accept.");
+    expect(question).not.toContain("didn't name any new terms");
+    expect((await s.engagements.view(e.id, undefined, true)).thread.find((m) => m.kind === "countered")!.body).toContain("Cost cap: $900.00 instead of no cap");
+  });
+
+  it("new terms: says so when they name none, with the same cap or with no cap at all", async () => {
+    const none = "They didn't name any new terms. If you accept, the request stays as you wrote it.";
+    const e = await ask();
+    await act(e.id, doer, { action: "counter", message: "Can we talk?", budgetCapUsd: 5 });
+    const card = await oneCard(s.other.id);
+    for (const part of ["The most you pay stays at $5.00.", none]) expect(card.question).toContain(part);
+    expect((await s.engagements.view(e.id, undefined, true)).thread.find((m) => m.kind === "countered")!.body).toContain("Cost cap: $5.00 (no change)");
+    await s.answer(card.id, "Withdraw the request");
+
+    const free = await s.engagements.request(asker, { providerCompanyId: s.co.id, title: "Build a page", scope: "One page", acceptanceCriteria: ["It loads"] });
+    await act(free.id, doer, { action: "counter", message: "Can we talk?" });
+    const { question } = await oneCard(s.other.id);
+    for (const part of ["There is no limit on what you pay, and they don't ask for one.", none]) expect(question).toContain(part);
   });
 
   it("the other company's words can't pass for a line of Boss Man's", async () => {
