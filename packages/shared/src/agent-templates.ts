@@ -17,7 +17,7 @@ const PROVE_THE_CAUSE = "- Prove the cause before a fix: say what shows it (a fa
 export const REVIEWS_FIRST = "- Reviews come first: when a review wakes you, do it before any other work in your queue, so a finished change doesn't wait behind it.";
 
 /** BOS-5127 (N2): the CEO's line added for new Documents and Media companies when a Writer is hired. */
-export const CEO_WRITER_LINE = "- Copy and documents go to the Writer: when a ticket needs writing, editing or a document, assign it to the Writer instead of writing it yourself.";
+export const CEO_WRITER_LINE = "- Copy and documents go to the Writer: when the main work of a ticket is writing or editing, assign it to the Writer instead of doing it yourself.";
 
 /**
  * The instructions a new hire starts with: the template's text, plus its code lines when the company's code rules are
