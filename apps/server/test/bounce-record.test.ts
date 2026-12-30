@@ -55,7 +55,7 @@ async function setup(verify: unknown, opts: { pr?: boolean } = {}) {
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
     if (c.type === "workspace.push") reply(pushed(c.ticketId, DIFF.head));
     return true;
-  }, ["carried-check"]);
+  }, ["carried-check", "verify-commit"]);
   const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${t.id}` }).where(eq(tickets.id, t.id));
   const records = async () => (await db.select({ text: ticketMessages.text, author: ticketMessages.author }).from(ticketMessages).where(eq(ticketMessages.ticketId, t.id))).filter((m) => m.author === "system").map((m) => m.text);

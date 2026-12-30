@@ -1,8 +1,27 @@
 {
   "/api/funding-sources": [
     { "id": "fs-google", "name": "Google AI Pro", "kind": "subscription", "provider": "google", "monthlyGrantMicros": null, "signinState": "signed_in", "signinCheckedAt": "2026-12-10T18:40:00Z" },
-    { "id": "fs-claude", "name": "Claude Max 1", "kind": "subscription", "provider": "anthropic", "monthlyGrantMicros": null, "quotaHoldAt": 0.95, "quotaOverage": "pause", "fallbackRank": 1 }
+    { "id": "fs-claude", "name": "Claude Max 1", "kind": "subscription", "provider": "anthropic", "monthlyGrantMicros": null, "quotaHoldAt": 0.95, "quotaOverage": "pause", "fallbackRank": 1 },
+    { "id": "fs-ollama", "name": "Ollama pay as you go", "kind": "api_payg", "provider": "ollama", "monthlyGrantMicros": null }
   ],
+  "/api/funding-sources/fs-ollama/status": {
+    "source": { "id": "fs-ollama", "name": "Ollama pay as you go", "kind": "api_payg", "provider": "ollama", "monthlyGrantMicros": null },
+    "credit": null,
+    "quota": [],
+    "windowsSeen": [],
+    "forecasts": {},
+    "daily": [],
+    "timeZone": "UTC",
+    "assignedAgents": [
+      { "id": "a1", "name": "Zippy - Developer", "companyId": "c1", "companyName": "Boss Man Co" },
+      { "id": "a2", "name": "Rex - Code Reviewer", "companyId": "c1", "companyName": "Boss Man Co" }
+    ],
+    "byCompany": [],
+    "whoUsedIt": { "days": 7, "totalTokens": { "total": 0, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }, "totalMicros": 0, "agents": [], "projects": [] },
+    "weeks": [],
+    "totalSpentMicros": 0,
+    "coverage": "boss_man_runs_only"
+  },
   "/api/funding-sources/fs-google/status": {
     "source": { "id": "fs-google", "name": "Google AI Pro", "kind": "subscription", "provider": "google", "monthlyGrantMicros": null, "signinState": "signed_in", "signinCheckedAt": "2026-12-10T18:40:00Z" },
     "credit": null,
@@ -18,6 +37,9 @@
       { "day": "2026-12-11", "runs": 36, "tokens": { "total": 185000, "input": 6000, "output": 4000, "cacheRead": 172000, "cacheWrite": 3000 }, "inputTokens": 6000, "outputTokens": 4000, "costMicros": 0 }
     ],
     "timeZone": "UTC",
+    "assignedAgents": [
+      { "id": "a1", "name": "Zippy - Developer", "companyId": "c1", "companyName": "Boss Man Co" }
+    ],
     "notRecorded": { "runs": 2, "tokens": { "total": 3000, "input": 1000, "output": 500, "cacheRead": 1500, "cacheWrite": 0 } },
     "byCompany": [
       { "companyId": "c1", "name": "Boss Man Co", "runs": 160, "tokens": { "total": 850000, "input": 26000, "output": 18000, "cacheRead": 790000, "cacheWrite": 16000 }, "costMicros": 0 },
@@ -38,7 +60,13 @@
     },
     "weeks": [],
     "totalSpentMicros": 0,
-    "coverage": "boss_man_runs_only"
+    "coverage": "boss_man_runs_only",
+    "incompleteSince": "2026-12-07T08:00:00.000Z",
+    "incompleteUntil": "2026-12-08T08:00:00.000Z",
+    "fallbackLowSince": "2026-12-09T08:00:00.000Z",
+    "fallbackLowUntil": "2026-12-10T08:00:00.000Z",
+    "titleCallLowSince": "2026-12-10T08:00:00.000Z",
+    "titleCallLowUntil": "2026-12-11T08:00:00.000Z"
   },
   "/api/funding-sources/fs-claude/status": {
     "source": { "id": "fs-claude", "name": "Claude Max 1", "kind": "subscription", "provider": "anthropic", "monthlyGrantMicros": null, "quotaHoldAt": 0.95, "quotaOverage": "pause", "fallbackRank": 1 },
@@ -61,6 +89,10 @@
       { "day": "2026-12-11", "runs": 28, "tokens": { "total": 140000, "input": 5000, "output": 3000, "cacheRead": 129000, "cacheWrite": 3000 }, "inputTokens": 5000, "outputTokens": 3000, "costMicros": 0 }
     ],
     "timeZone": "UTC",
+    "assignedAgents": [
+      { "id": "a1", "name": "Zippy - Developer", "companyId": "c1", "companyName": "Boss Man Co" },
+      { "id": "a2", "name": "Rex - Code Reviewer", "companyId": "c1", "companyName": "Boss Man Co" }
+    ],
     "byCompany": [
       { "companyId": "c1", "name": "Boss Man Co", "runs": 130, "tokens": { "total": 645000, "input": 22000, "output": 13000, "cacheRead": 596000, "cacheWrite": 14000 }, "costMicros": 0 }
     ],

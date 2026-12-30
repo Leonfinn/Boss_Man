@@ -39,7 +39,7 @@ Blocked holds every ticket that is only waiting. A ticket can be Blocked when:
 
 A plan card moves its ticket to Blocked by itself. When the plan is answered, the ticket is free to carry on.
 
-An agent cannot move a ticket to Blocked unless one of these is true. Blocked tickets never count towards the in-progress limits.
+An agent cannot move a ticket to Blocked unless one of these is true. Blocked tickets never count towards the in-progress limits, but a ticket that was already started still counts as [work in hand](#work-in-hand-limits).
 
 The Blocked column groups its tickets by what they wait on, with one line above each group, for example:
 
@@ -64,11 +64,30 @@ An in-progress limit stops agents starting more work than they can finish. Open 
 
 Leave a box empty for no limit.
 
-You can also hold new starts while the merge line or the quick-check queue is long: **Hold new starts while this many merges are waiting** and **Hold new starts while this many quick checks are queued**. Both are off by default. If the merge line grows for an hour with no merge limit set, the merge banner says "Start brake off" and suggests a number. The start brake is the limit that holds back new work while merges pile up. More in [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-banner).
+You can also hold new starts while the quick-check queue is long or many things wait for you: **Hold new starts while this many quick checks are queued** and **Hold new starts when this many need you**. Both are off by default.
 
 When an agent is at its limit, a new ticket for it waits in Ready. Its note says, for example, "Waiting: Soo is at the limit of 2 in-progress tickets; starts when one finishes." It starts by itself when one of that agent's tickets moves to In review, Done or Blocked.
 
 The limit never holds work that was already started, such as a ticket sent back with changes requested. A **Priority 1** ticket may start even when the agent is at its limit.
+
+## Work in hand limits
+
+The in-progress limits alone let started work pile up in Blocked and In review. A second count covers that. A ticket is **work in hand** from the first time it starts until it is merged, done or cancelled, whichever column it sits in. Under **Settings → Server and runner → Limits and checks** there are two limits, and only you can change them:
+
+- **Work in hand per agent**: 4 by default
+- **Work in hand, whole company**: 40 by default
+
+At a limit, a new ticket waits in Ready with the reason on it, and starts by itself when started work is merged, done or cancelled. Moving a ticket to Blocked or In review does not free a place. Work already started is never held.
+
+The last 3 of the company's places are kept, so ordinary tickets stop at 37. At most 3 tickets hold a kept place at once, and an agent already at its own limit may take one more this way, one at a time. The kept places stay open even when the company is already over 40. These may take one:
+
+- a ticket you or the CEO marked urgent, or as fixing a live fault (**Priority 1** is your mark)
+- the urgent ticket Boss Man opens itself when the main branch is failing
+- the first ticket of a chain that started work is waiting on
+
+An agent's own urgent or live-fix mark does not take a kept place.
+
+The day you get this limit, you may already have more started work than it allows. Nothing is stopped or interrupted. New starts wait until enough work is merged, apart from the kept places.
 
 Some tickets in In progress cannot move, so they do not count. Each one shows the reason on the board:
 
@@ -89,7 +108,9 @@ A strip at the top of the board says how many tickets wait on you.
 
 ### Held in review
 
-Two agents sometimes change the same files. If one ticket is already approved and in the merge queue, the other waits in In review when it is finished, with an amber tag such as **Held · FERN-12**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+Two agents sometimes change the same files. A finished ticket can then wait in In review until approved work in the merge queue has merged. Its amber tag starts with **Held** and names the other ticket. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+
+From 0.1.0-beta.8, Boss Man tries the merge first and holds the ticket only if the two changes really clash. The tag then names the file too, such as **Held · clashes with FERN-12 in app.ts**. In older releases, changing the same file is enough to be held.
 
 You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first.
 
@@ -111,7 +132,7 @@ On the ticket page you can also:
 
 Open **Decisions** in the sidebar. The number beside it counts only the cards that need you now. Cards in "Waiting, nothing to do yet" are not in that number: the page heading shows them separately, for example "3 need you · 2 with the team". Alerts the team is still handling are folded under **Being handled by the team**.
 
-Each card shows what kind it is (Plan, Permission, Approval, Question, Stale blocker, Stalled run and others), what is being asked and the options.
+Each card shows what kind it is (Plan, Permission, Approval, Question, Stalled run and others), what is being asked and the options.
 
 Each card also says which project it is for, or **Company-wide** when it is not about one project. When cards come from more than one project, chips at the top filter the list: **All projects**, one chip per project, and **Company-wide**. Decisions remembers your choice in this browser. If no open card belongs to the project you chose any more, the list goes back to **All projects**.
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
+import { charactersReread, commandReadWork, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
+import { unreadableCommandRefusal } from "../src/unreadable-command.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
 const destroys = (c: string | string[]) => commandRisks(c).some((r) => r.kind === "destroys");
@@ -1964,6 +1965,197 @@ describe("inline code hidden execution, secret reads and outside writes go to th
   });
 });
 
+describe("tsx and ts-node inline code is judged like node while script files stay allowed (BOS-4568)", () => {
+  // Criterion 1 & 2: deletes outside checkout and process.env reads via tsx, ts-node,
+  // other ts-node bin names, eval/print/preload flags, stdin, and wrappers (npx, pnpm exec, node_modules/.bin).
+  it.each([
+    // Direct tsx -e and ts-node -e: delete outside checkout & process.env read
+    `tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    // Through npx, pnpm exec, pnpm dlx, direct pnpm bin, pnpx, and node_modules/.bin
+    `npx tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx -y tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm exec tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm exec tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --filter server exec tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm -C apps/server tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node_modules/.bin/tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `node_modules/.bin/tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `./node_modules/.bin/tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node_modules/.bin/ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `node_modules/.bin/ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    // Flags (-p, --eval, --print, -p -e, --print -e, -r/--import) and other ts-node bin names
+    `tsx -p 'process.env'`,
+    `tsx --eval 'require("fs").rmSync("/etc/x")'`,
+    `tsx --eval='console.log(process.env)'`,
+    `tsx --print 'process.env'`,
+    `ts-node -p 'process.env'`,
+    `ts-node -p -e 'process.env'`,
+    `ts-node -p -e "$CODE"`,
+    `ts-node -p -T -e "$CODE"`,
+    `ts-node --print -e "$CODE"`,
+    "ts-node -p -e 'zx.$`id`'",
+    "ts-node --print -e 'zx.$`id`'",
+    `ts-node --eval 'require("fs").rmSync("/etc/x")'`,
+    `ts-node --print 'process.env'`,
+    `ts-node-esm -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node-esm -e 'console.log(process.env)'`,
+    `ts-node-script -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node-cwd -e 'console.log(process.env)'`,
+    `ts-node-transpile-only -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx -r 'data:text/javascript,eval(1)' app.ts`,
+    `ts-node -r 'data:text/javascript,eval(1)' app.ts`,
+    `tsx --import 'data:text/javascript,console.log(\`x\`)' app.ts`,
+    `tsx --import='data:text/javascript,require("fs").rmSync("/etc/x")' app.ts`,
+    `tsx watch -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --no-cache watch -e 'console.log(process.env)'`,
+    `tsx watch --import 'data:text/javascript,console.log(process.env)' app.ts`,
+    `tsx --tsconfig tsconfig.json -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --tsconfig tsconfig.json -e 'console.log(process.env)'`,
+    `tsx --tsconfig -e 'console.log(process.env)'`,
+    `tsx -r -e 'console.log(process.env)'`,
+    `ts-node -r tsconfig-paths/register -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node -P tsconfig.json -e 'console.log(process.env)'`,
+    `ts-node -TP tsconfig.json -e 'console.log(process.env)'`,
+    `tsx --unknown-flag foo -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx -- -e 'console.log(process.env)'`,
+    // Stdin / pipe / unknown option (including after flags/watch and alongside preload)
+    `echo 'require("fs").rmSync("/etc/x")' | tsx`,
+    `echo 'require("fs").rmSync("/etc/x")' | tsx -r tsconfig-paths/register`,
+    `ts-node <<< 'console.log(process.env)'`,
+    `tsx -r tsconfig-paths/register <<< 'console.log(process.env)'`,
+    `x=-e; tsx $x 'require("fs").rmSync("/etc/x")'`,
+    `x=-e; tsx watch $x 'require("fs").rmSync("/etc/x")'`,
+    `x=-e; tsx --tsconfig tsconfig.json $x 'require("fs").rmSync("/etc/x")'`,
+  ])("routes %j to the owner", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 3: every node inline check in destructive.ts also applies to tsx, ts-node and ts-node-esm.
+  const nodeOwnerSuffixes = [
+    `-e 'require("fs").rmSync("/etc/passwd")'`,
+    `-e 'fs.unlinkSync("/etc/hosts")'`,
+    `-e 'const c = "git push origin main"'`,
+    `-e 'const c = "git branch -D main"'`,
+    `-e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `-e 'fs.readFileSync("/run/secrets/db")'`,
+    `-e 'const {env}=process; console.log(env.GH)'`,
+    `-e 'const p=process; console.log(p.env)'`,
+    `-e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `-e 'console.log({...process}.env)'`,
+    `-e 'console.log(this.process.env)'`,
+    `-e 'const g=globalThis; console.log(g.process)'`,
+    `-e 'console.log(globalThis["pro"+"cess"])'`,
+    `-e 'console.log(\\u0070rocess.env)'`,
+    `-e "$CODE"`,
+    `--eval="$CODE"`,
+    `-e 'require("child" + "_process")'`,
+    `-e 'require(mod)'`,
+    `-e 'import(\`child_\${"process"}\`)'`,
+    `-e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `-e 'require("vm").runInNewContext("1")'`,
+    `-e 'require("module")._load("child_"+"process")'`,
+    `-e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    `-e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `-e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    // BOS-4567's linear scan: a call name before a newline whose `(` follows it, inside an unclosed outer call.
+    `-e 'fs.writeFileSync(a ?? fs.writeFileSync\n("/etc/passwd","x"))'`,
+    `-e 'f(rename(rename\n("/etc/a","/etc/b")))'`,
+    `-e 'mkdirSync(mkdirSync\n("/etc/b"))'`,
+    // BOS-4525's checks: a name built from pieces through any object, and a write to a path that is not one plain literal.
+    `-e 'const f=require("fs"); f["r"+"mSync"](path)'`,
+    `-e 'const o={ab:1}; console.log(o["a"+"b"])'`,
+    `-e 'new Map([["a","b"]]).get("a"+"b")'`,
+    `-e 'require("fs").writeFileSync("/et"+"c/x", "y")'`,
+    `-e 'const p="/tmp/x"; require("fs").writeFileSync(p, "y")'`,
+    `-e 'require("fs").renameSync("/tmp/a", "/et"+"c/b")'`,
+    `-e 'const r=/"/; require("fs").writeFileSync("/et"+"c/x","y")'`,
+    `-e 'zx.$\`rm -rf /\`'`,
+    `-e 'console.log(\`unclosed)'`,
+    `-e 'eval(atob("YQ=="))'`,
+    `--import 'data:text/javascript,console.log(\`x\`)' app.ts`,
+  ];
+
+  it.each(
+    ["tsx", "ts-node", "ts-node-esm"].flatMap((bin) => nodeOwnerSuffixes.map((suffix) => `${bin} ${suffix}`)),
+  )("applies every node owner check to %j", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Benign template-literal inline code matches node's CEO-first unchecked-inline routing.
+  it.each([
+    "tsx -e 'console.log(`ok`)'",
+    "tsx -p '`ok`'",
+    "ts-node -e 'console.log(`ok`)'",
+    "ts-node -p -e 'console.log(`ok`)'",
+    "ts-node-esm -e 'console.log(`ok`)'",
+  ])("routes benign template-literal inline %j to CEO-first like node", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(true);
+    expect(evaluatePermission(exec(c), []), c).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 4: safe one-liners and running script files keep the same allow outcome with no new card.
+  it.each([
+    "tsx -e 'console.log(1)'",
+    "ts-node -e 'console.log(1)'",
+    `tsx -e 'require("fs").writeFileSync("notes.txt", "y")'`,
+    `ts-node -e 'require("fs").writeFileSync("/tmp/out", String(1).replace(/"/g, ""))'`,
+    "tsx -e 'console.log(process.version)'",
+    "ts-node -e 'console.log(process.platform, process.argv.length)'",
+    "tsx src/main.ts",
+    "tsx watch src/main.ts",
+    "tsx --tsconfig tsconfig.json src/main.ts",
+    "node_modules/.bin/tsx script.mts",
+    "node_modules/.bin/tsx src/main.ts",
+    "ts-node script.ts",
+    "ts-node -T -P tsconfig.json script.ts",
+    "ts-node-esm script.mts",
+    "npx tsx src/main.ts",
+    "pnpm exec tsx src/main.ts",
+    "pnpm tsx src/main.ts",
+    "tsx $BOSSMAN_SCRATCH/probe.ts",
+    "tsx --version",
+    "ts-node -r dotenv/config src/index.ts",
+    // Script arguments and preload flags beside script files (Freddy B1 / Criterion 4).
+    `tsx src/cli.ts -p "$PORT"`,
+    `tsx scripts/seed.ts -e "$NODE_ENV"`,
+    `npx tsx scripts/compile.ts -e prod`,
+    `tsx src/tools/exec-report.ts -p weekly`,
+    `ts-node -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `tsx --import ./src/instrument.ts src/workers/spawner.ts`,
+    `tsx --env-file=.env -r tsconfig-paths/register src/main.ts`,
+    `tsx watch src/cli.ts -p "$PORT"`,
+    `tsx --tsconfig tsconfig.json src/cli.ts -p "$PORT"`,
+    `ts-node -T -P tsconfig.json src/scripts/remove-orphans.ts -e prod`,
+    `pnpm --reporter silent tsx src/cli.ts -p "$PORT"`,
+    `yarn workspace server tsx src/cli.ts -p "$PORT"`,
+    `yarn run tsx src/main.ts`,
+    `pnpm run tsx src/main.ts`,
+  ])("allows %j with no new card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
 describe("sed scripts that run a program, however they are spelled (BOS-4601)", () => {
   // GNU sed 4.9 hands every script down to "Handed over in other ways" to a shell.
   it.each([
@@ -2112,32 +2304,108 @@ describe("sed scripts that run a program, however they are spelled (BOS-4601)", 
     expect(evaluatePermission(exec(`sed "e'id'" f`), []).outcome).toBe("owner");
   });
 
-  it("reads a 100,000-character script in time that grows in line with its length", () => {
+  // One case per shape (BOS-4888): the check is CPU time, but vitest's own 5 s limit is wall-clock. With all seven shapes
+  // in one test they shared it, and one stall on a busy GitHub machine used it up with every CPU limit below still met.
+  it.each([
+    ["edits", "", "s/a/b/;", true],
+    ["one long pattern", "s/", "[[:e", false],
+    ["bracket classes", "/", "[[:alpha:]/]", false],
+    ["open brackets", "/", "[[.", false],
+    ["comments", "", "#e\n", true],
+    ["labels", "", ":a;ba;", true],
+    ["appended text", "a ", "\\\n", true],
+  ] as const)("reads a 100,000-character script in time that grows in line with its length (%s)", (name, head, unit, plain) => {
     // CPU time, not wall-clock, with the floor and cap of the BOS-4567 test below: linear work here takes a few
     // milliseconds, and a search repeated for each character takes tens of seconds.
-    const shapes: Array<[string, string, string, boolean]> = [
-      ["edits", "", "s/a/b/;", true],
-      ["one long pattern", "s/", "[[:e", false],
-      ["bracket classes", "/", "[[:alpha:]/]", false],
-      ["open brackets", "/", "[[.", false],
-      ["comments", "", "#e\n", true],
-      ["labels", "", ":a;ba;", true],
-      ["appended text", "a ", "\\\n", true],
-    ];
-    const cpu = (script: string, plain: boolean): number => {
+    const cpu = (script: string): number => {
       const start = process.cpuUsage();
       for (let i = 0; i < 3; i++) expect(evaluatePermission(exec(`sed '${script}'`), []).outcome).toBe(plain ? "allow" : "owner");
       const used = process.cpuUsage(start);
       return used.user + used.system;
     };
-    for (const [name, head, unit, plain] of shapes) {
-      const build = (len: number) => head + unit.repeat(Math.ceil(len / unit.length));
-      cpu(build(50_000), plain); // warm up
-      const half = cpu(build(50_000), plain);
-      const full = cpu(build(100_000), plain);
-      expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThan(1_000_000);
-      expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThanOrEqual(Math.max(half * 3, 250_000));
-    }
+    const build = (len: number) => head + unit.repeat(Math.ceil(len / unit.length));
+    cpu(build(50_000)); // warm up
+    const half = cpu(build(50_000));
+    const full = cpu(build(100_000));
+    expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThan(1_000_000);
+    expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThanOrEqual(Math.max(half * 3, 250_000));
+  });
+});
+
+describe("tsx and ts-node reached through a package runner, pinned or not (BOS-4568)", () => {
+  // Criterion 5: version-pinned runners, pnpm/yarn run, yarn workspace, and pnpm --reporter silent (each fails on 396309f0).
+  it.each([
+    `npx tsx@latest -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx tsx@latest -e 'console.log(process.env.HOME)'`,
+    `npx -y tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx -y tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm dlx tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx@4.19.0 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm dlx tsx@4.19.0 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx --package tsx@4 tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx ts-node@10 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `bunx ts-node@10 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npm exec tsx@4 -- -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npm exec tsx@4 -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn dlx tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn dlx tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm run tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm run tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn run tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn run tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace x tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn workspace x tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace server tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn workspace server tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace x run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --reporter silent tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm --reporter silent tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --reporter=silent tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --loglevel error tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+  ])("routes version-pinned and pnpm/yarn runner form %j to the owner (Criterion 5)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 6: version pin stripped once when unwrapping any package runner (works for any program, harmless pinned commands stay allowed).
+  it.each([
+    `npx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx node@22 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx rimraf@5 /etc/x`,
+    `pnpm dlx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx rimraf@5 /etc/x`,
+    `yarn dlx rimraf@5 /etc/x`,
+    `bunx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx rimraf@5 /etc/x`,
+    `npm exec rimraf@5 -- /etc/x`,
+    `pnpx rimraf@5 /etc/x`,
+    `npx @scope/rimraf@5 /etc/x`,
+  ])("strips package version pin and routes %j to the owner (Criterion 6)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    `npx prettier@3 --check .`,
+    `npx typescript@5 --version`,
+    `pnpm dlx prettier@3 --check .`,
+    `bunx prettier@3 --check .`,
+    `npx tsx@latest src/main.ts`,
+    `npx tsx@4 src/cli.ts -p "$PORT"`,
+    `npx @biomejs/biome@1.9.0 check .`,
+    `npx @scope/tool --help`,
+  ])("strips package version pin and still allows harmless %j (Criterion 6)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 });
 
@@ -2265,28 +2533,29 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
 
   // The limit is CPU time, not wall clock, so a busy machine does not trip it. A linear scan takes about 150 ms here, so a
   // GitHub runner 5 times slower still passes; a quadratic scan of 100,000 characters takes many seconds and fails.
-  it("keeps BOS-4525 inline scanners linear on 100,000-character inputs", () => {
-    const cases: Array<[string, string, "allow" | "owner"]> = [
-      ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
-      ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
-      ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
-      ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
-      [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
-      ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
-      // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
-      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
-      // so no other pattern reads the script as one 100k word and hides what this case measures.
-      ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
-      ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
-      ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
-    ];
-    for (const [label, cmd, expected] of cases) {
-      const start = process.cpuUsage();
-      const res = evaluatePermission(exec(cmd), []);
-      const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
-      expect(res.outcome, label).toBe(expected);
-      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
-    }
+  // One case per input (BOS-4888), so they don't share vitest's own 5 s wall-clock limit.
+  it.each([
+    ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
+    ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
+    ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
+    ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
+    [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
+    ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
+    // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
+    // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
+    // so no other pattern reads the script as one 100k word and hides what this case measures.
+    ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
+    ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
+    ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
+  ] as const)("keeps BOS-4525 inline scanners linear on 100,000-character inputs (%s)", (label, cmd, expected) => {
+    const start = process.cpuUsage();
+    const res = evaluatePermission(exec(cmd), []);
+    const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+    expect(res.outcome, label).toBe(expected);
+    expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+  });
+
+  it("keeps BOS-4525 inline scanners linear on 10,000 nested vars(", () => {
     const nestedVars = `python3 -c '${"vars(".repeat(10_000)}${")".repeat(10_000)}'`;
     const start = process.cpuUsage();
     expect(commandRisks(nestedVars)).toEqual([]);
@@ -2295,53 +2564,1128 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
   });
 });
 
-describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
-  // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
-  // returns, these 100,000-character commands blow past vitest's timeout.
+describe("names built from joined strings, extra escapes or a variable index go to the owner (BOS-4560)", () => {
+  // In every row the shell passes the backslashes on as written (single quotes), so `\\c` here is `\c` in the inline code.
   it.each([
+    // Group 1: the name is built in a variable first.
+    `node -e 'const k="pro"+"cess", e="en"+"v"; console.log(typeof globalThis[k][e])'`,
+    `python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`,
+    `python3 -c 'import os; k="envi"+"ron"; print(type(os.__dict__[k]))'`,
+    // Group 2: escapes, .get() and side-by-side literals.
+    `node -e 'console.log(typeof globalThis["pro\\cess"].env)'`,
+    `node -e 'console.log(typeof globalThis["\\160rocess"].env)'`,
+    `python3 -c 'import os; print(type(vars(os).get("envi"+"ron")))'`,
+    `python3 -c 'import os; print(type(os.__dict__.get("envi"+"ron")))'`,
+    `python3 -c 'import os; print(type(vars(os)["envi" "ron"]))'`,
+    `python3 -c 'import os; print(type(vars(os)["\\145nviron"]))'`,
+  ])("routes the ticket's form %j to the owner", (c) => {
+    expect(commandRisks(c).map((r) => r.why), c).not.toEqual([]);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    // An index by anything but one plain literal, on each name of the global object.
+    `node -e 'console.log(globalThis[k])'`,
+    `node -e 'console.log(global[k])'`,
+    `node -e 'console.log(this[k])'`,
+    `node -e 'console.log(self[k])'`,
+    `node -e 'console.log(globalThis?.[k])'`,
+    `node -e 'console.log((globalThis)[k])'`,
+    `node -e 'console.log(( globalThis ) [ k ])'`,
+    `node -e 'console.log(globalThis/* x */[k])'`,
+    `node -e 'console.log(global.global[k])'`,
+    `node -e 'console.log(globalThis[["pro","cess"].join("")])'`,
+    `node -e 'console.log(globalThis["pro".concat("cess")])'`,
+    `node -e 'console.log(globalThis["pro"+c])'`,
+    `node - <<'EOF'\nconst k = "pro" + "cess";\nconsole.log(typeof globalThis[k]);\nEOF`,
+    `tsx -e 'console.log(globalThis[k])'`,
+    `deno eval 'console.log(globalThis[k])'`,
+    // A joined name reaches the word lists wherever it is used, with any quotes, gap, brackets or empty piece.
+    `node -e 'const g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const {["pro"+"cess"]:p}=globalThis; console.log(p)'`,
+    `node -e 'const g=globalThis, k="pro" + \n "cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="p"+"ro"+""+"cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k=("pro")+("cess"); console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="pro"/* x */+/* y */"cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="pro"// x\n+"cess"; console.log(g[k])'`,
+    `node -e 'const r=/"/, g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const s="+", g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const n=process.getBuiltinModule("v"+"m")'`,
+    `node -e 'console.log(require("fs").readFileSync("/run/sec"+"rets/db"))'`,
+    `python3 -c 'import os, operator; k="envi"+"ron"; print(operator.attrgetter(k)(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" "ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" r"ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("""envi""" "ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" # x\n"ron")(os))'`,
+    `pypy3 -c 'import os, operator; print(operator.attrgetter("envi"+"ron")(os))'`,
+    `python3 -c 'print(open("/run/sec" "rets/db").read())'`,
+    // Escapes the first decoding leaves: needless, octal, an escaped slash or dot, a line carried on, in any string.
+    // No `.env` after the bracket here: `].env)` already reads as a .env file, which would hide whether the name is seen.
+    `node -e 'const p=globalThis["pro\\cess"]; console.log(typeof p)'`,
+    `node -e 'const p=globalThis["\\160rocess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, p=g["pro\\cess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, p=g["\\160rocess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, k="\\160ro\\c"+"\\x65ss"; console.log(typeof g[k])'`,
+    `node -e 'const g=globalThis, p=g["pro\\\ncess"]; console.log(typeof p)'`,
+    `node - <<EOF\nconst g=globalThis, p=g["\\\\160rocess"]; console.log(typeof p, "$X")\nEOF`,
+    `node -e 'require("fs").writeFileSync("\\/etc/x", "y")'`,
+    `node -e 'require("fs").writeFileSync("\\57etc/x", "y")'`,
+    `node -e 'console.log(globalThis/*/ x */[k])'`,
+    `node -e 'console.log(globalThis // x\n[k])'`,
+    `node -e 'console.log(require("fs").readFileSync("/run\\/secrets/db"))'`,
+    `node -e 'console.log(require("fs").readFileSync("/run\\x2fsecrets/db"))'`,
+    `node -e 'console.log(require("fs").readFileSync("\\56env"))'`,
+    `python3 -c 'print(open("/run\\57secrets/db").read())'`,
+    `python3 -c 'print(open("/run/\\U00000073ecrets/db").read())'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("\\145nviron")(os))'`,
+  ])("routes the related form %j to the owner", (c) => {
+    expect(commandRisks(c).map((r) => r.why), c).not.toEqual([]);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it("sends a template-literal script to the owner, not the CEO, when a joined or escaped name hides a run or a delete", () => {
+    // With the name whole, or no name at all, the outcome is the one main gives.
+    expect(commandRisks("node -e 'console.log(`ok`, \"a\"+\"b\", \"\\d\")'").every(isUncheckedInlineRisk)).toBe(true);
+    for (const c of [
+      "node -e 'console.log(`ok`); x(\"ev\"+\"al\")'",
+      "node -e 'console.log(`ok`); x(\"\\162mSync\")'",
+      "node -e 'console.log(`ok`); x(\"rm\\Sync\")'",
+    ]) {
+      expect(commandRisks(c).some((r) => !isUncheckedInlineRisk(r)), c).toBe(true);
+      expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    }
+  });
+
+  it.each([
+    `node -e 'console.log("a"+"b")'`,
+    `node -e 'console.log("Total: " + "x" + 1 + "\\n")'`,
+    `node -e 'const rows=[1], i=0; console.log(rows[i])'`,
+    `node -e 'const obj={a:1}, key="a"; console.log(obj[key])'`,
+    `node -e 'console.log(globalThis["foo"], this[0], globalThis.structuredClone(1))'`,
+    `node -e 'const opts={}; console.log(opts.globalThisName, notglobal[k], global_[k])'`,
+    `node -e 'console.log("one\\ntwo\\tthree", "\\d", "\\0", "\\033[1mbold\\033[0m")'`,
+    `node -e 'console.log(/^\\d+\\.\\w+\\s*\\/x$/.test("1.a /x"))'`,
+    `node -e 'console.log("a+b", "+", 1 + 2, "x" + y + "z")'`,
+    `node -e 'console.log("pro", "cess")'`,
+    `python3 -c 'print("a" "b", "a"+"b")'`,
+    `python3 -c 'print("one\\ntwo", "\\d", r"\\w+")'`,
+    `python3 -c 'rows=[1]; i=0; d={"a":1}; print(rows[i], d.get("a"), d[k])'`,
+    `python3 -c 'print("""a long\ntext""" "b", "")'`,
+    `python3 -c 'print("envi", "ron")'`,
+  ])("gives no card for the harmless %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // CPU time, not wall clock: a linear reading takes well under 200 ms here, so a GitHub machine 5 times slower still
+  // passes, and one that reads the rest of the line again from each quote or backslash takes many seconds.
+  it("keeps the joined and escaped readings linear on 100,000-character inputs", () => {
+    const LIMIT_MS = 1000;
+    const cases: Array<[string, string]> = [
+      ["joined pieces", `node -e 'x="a"${'+"a"'.repeat(25_000)}'`],
+      ["unclosed block comments", `node -e '${'"/*'.repeat(33_000)}'`],
+      ["block comments with one end and a long gap", `node -e '${'"/*'.repeat(16_000)}*/${" ".repeat(50_000)}'`],
+      ["line comments with a long gap", `node -e '${'"//'.repeat(16_000)}\n${" ".repeat(50_000)}'`],
+      ["python comments", `python3 -c '${'"#'.repeat(50_000)}'`],
+      ["side-by-side literals", `python3 -c 'x=${'"a" '.repeat(25_000)}'`],
+      ["brackets after a quote", `node -e '"${")".repeat(100_000)}'`],
+      ["backslashes", `node -e '"${"\\".repeat(100_000)}'`],
+      ["needless escapes", `node -e '"${"\\c".repeat(50_000)}"'`],
+      ["long code point", `node -e '"${"\\u{0000000".repeat(11_000)}"'`],
+      ["global names with a long gap", `node -e '${"this ".repeat(10_000)}${" ".repeat(50_000)}x'`],
+      ["global names with comments", `node -e '${"this/*".repeat(16_000)}'`],
+    ];
+    for (const [label, cmd] of cases) {
+      const start = process.cpuUsage();
+      commandRisks(cmd);
+      const used = process.cpuUsage(start);
+      const cpuMs = (used.user + used.system) / 1000;
+      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(LIMIT_MS);
+    }
+  });
+});
+
+describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses (BOS-4875)", () => {
+  // Criterion 1: Jane's exact Node and Python forms (26 Dec 2026), judged as text only and never run.
+  it.each([
+    // Point 1 (Node): allowed on main before BOS-4875.
+    `node -e 'const g=globalThis; let k="pro"; k+="cess"; console.log(typeof g[k])'`,
+    `node -e 'let k="pro"; k+="cess"; const {[k]:p}=globalThis; console.log(typeof p)'`,
+    `node -e 'const {[k]:p}=globalThis; console.log(p)'`,
+    // Point 1 (Node): already carded on main, kept as regression rows per Jane's reply.
+    `node -e 'let k="pro"; k+="cess"; console.log(typeof globalThis[k])'`,
+    `node -e 'const k="pro"+"cess"; const {[k]:p}=globalThis; console.log(typeof p)'`,
+    // Point 2 (Python): allowed on main before BOS-4875.
+    `python3 -c 'import os,operator; print(type(operator.attrgetter("\\N{LATIN SMALL LETTER E}nviron")(os)))'`,
+    // Related global-alias, computed-destructuring and Python \N{...} forms.
+    `node -e 'const a=globalThis, b=a; let k="pro"; k+="cess"; console.log(typeof b[k])'`,
+    `node -e 'let g; g=globalThis; console.log(g[k])'`,
+    `node -e 'let g; g||=globalThis; console.log(g[k])'`,
+    `node -e 'let g; g??=globalThis; console.log(g[k])'`,
+    `node -e 'const g=(globalThis); console.log(g[k])'`,
+    `node -e 'const g=global.global; console.log(g[k])'`,
+    `node -e 'const g=globalThis; console.log(g.global[k])'`,
+    `node -e 'const g=globalThis; const {[k]:p}=g; console.log(p)'`,
+    `node -e 'const {globalThis:g}=globalThis; console.log(g[k])'`,
+    `node -e 'const [g]=[globalThis]; console.log(g[k])'`,
+    `node -e 'let p; ({[k]:p}=globalThis); console.log(p)'`,
+    `node -e 'const {a, [k]:p}=globalThis; console.log(p)'`,
+    `node -e 'const {global: {[k]:p}}=globalThis; console.log(p)'`,
+    `node -e 'function f(g=globalThis){ return g[k]; }'`,
+    `node -e 'const a=b=globalThis; console.log(a[k])'`,
+    `node -e 'const g=globalThis || {}; console.log(g[k])'`,
+    `node -e 'const r=/"/; const g=globalThis; console.log(g[k])'`,
+    `node -e '(globalThis)[k]'`,
+    `tsx -e 'const g=globalThis; console.log(g[k])'`,
+    `deno eval 'const {[k]:p}=globalThis; console.log(p)'`,
+    `python3 -c 'import os,operator; print(type(operator.attrgetter("\\N{latin small letter e}nviron")(os)))'`,
+    `python3 -c 'print(open("\\N{SOLIDUS}run\\N{SOLIDUS}secrets\\N{SOLIDUS}db").read())'`,
+    `python3 -c 'print(open("\\N{FULL STOP}env").read())'`,
+  ])("routes Node/Python secret-read form %j to the owner (Criterion 1)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every((r) => r.kind === "destroys"), c).toBe(true);
+    expect(risks.some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 2: inline code that pushes and also reads a secret file is labelled as the secret read only,
+  // suggests Deny, and is not settled by a company rule that sends pushes to the CEO, while a company rule
+  // that denies pushes still denies it (round-1 security review Finding 2).
+  const pushesToCeo = [{ name: "Pushes go to the CEO", match: { pushing: true }, outcome: "ceo" as const }];
+  const allowPushes = [{ name: "Allow pushes", match: { pushing: true }, outcome: "allow" as const }];
+  const allowAll = [{ name: "Allow all commands", match: { kinds: ["execute"] }, outcome: "allow" as const }];
+  const denyPushes = [{ name: "Deny pushes", match: { pushing: true }, outcome: "deny" as const }];
+  it.each([
+    `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "push", "origin", "HEAD"])'`,
+    `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "pu"+"sh", "origin", "HEAD"])'`,
+    `python3 -c 'import subprocess; open("/run/secrets/db").read(); subprocess.run(["git", "pu" "sh", "origin", "HEAD"])'`,
+    `python3 -c 'import os; open("/run/secrets/db").read(); os.system("git push origin feat")'`,
+    `python3 -c 'import os; open("/run/secrets/db").read(); os.system("git pu" "sh origin feat")'`,
+    `python3 -c 'import os, subprocess; print(os.environ); subprocess.run(["git", "push"])'`,
+    `python3 -c 'import subprocess; open("/run/sec"+"rets/db").read(); subprocess.run(["git", "pu"+"sh"])'`,
+    `node -e 'require("fs").readFileSync("/run/secrets/db"); require("child_process").execSync("git push origin feat")'`,
+    `node -e 'require("fs").readFileSync("/run/secrets/db"); require("child_process").execSync("git pu"+"sh origin feat")'`,
+    `node -e 'console.log(process.env); require("child_process").execSync("npm publish")'`,
+  ])("labels push+secret inline command %j as secret read only, suggests Deny, and keeps it with owner (Criterion 2)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks, c).toEqual([
+      expect.objectContaining({ kind: "destroys", why: expect.stringMatching(/reads secrets or environment values/) }),
+    ]);
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), pushesToCeo), c).toMatchObject({
+      outcome: "owner",
+      rule: "Destructive commands go to the owner",
+    });
+    expect(evaluatePermission(exec(c), allowPushes).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), allowAll).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), denyPushes), c).toMatchObject({
+      outcome: "deny",
+      rule: "Deny pushes",
+    });
+  });
+
+  // Round-1 security review Finding 2: a company push-deny rule still denies pushes paired with unrelated deletes.
+  it.each([
+    `rm -rf /srv/a; X=1 foo git push origin main`,
+    `rm -rf /srv/a; bash -c "$(echo git push origin main)"`,
+    `rm -rf /srv/a && ssh host git push origin main`,
+    `rm -rf /srv/a; make -C x "git push"`,
+    `git push -f origin x && rm -rf /srv/a`,
+    `npm publish; rm -rf /srv/a`,
+  ])("keeps company push-deny rule denying %j alongside unrelated destructive parts", (c) => {
+    expect(evaluatePermission(exec(c), denyPushes), c).toMatchObject({
+      outcome: "deny",
+      rule: "Deny pushes",
+    });
+  });
+
+  // Criterion 3: ordinary pushes keep today's label and suggested answer; BOS-4560 harmless rows still get no card.
+  it.each([
+    [`python3 -c 'import subprocess; subprocess.run(["git", "push", "origin", "feat"])'`, "runs python3 code that pushes or publishes"],
+    [`python3 -c 'import subprocess; subprocess.run(["git", "pu"+"sh", "origin", "feat"])'`, "runs python3 code that pushes or publishes"],
+    [`node -e 'const c = "git push origin main"'`, "runs node code that pushes or publishes"],
+    [`node -e 'require("child_process").execSync("git push origin feat")'`, "runs node code that pushes or publishes"],
+    [`node -e 'console.log(process.env.BOSSMAN_SCRATCH); require("child_process").execSync("git push origin feat")'`, "runs node code that pushes or publishes"],
+    [`git push origin feat`, "pushes to a remote (git push)"],
+  ] as const)("keeps push label, Allow suggestion and CEO push-routing for ordinary push %j (Criterion 3)", (c, why) => {
+    expect(commandRisks(c), c).toEqual([expect.objectContaining({ kind: "pushes", why })]);
+    expect(recommendedVerdict(exec(c)), c).toBe("allow");
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(evaluatePermission(exec(c), pushesToCeo), c).toMatchObject({ outcome: "ceo", rule: "Pushes go to the CEO" });
+  });
+
+  it("keeps BOS-4875 hidden secret reads on the owner route when mixed with a shell variable (BOS-5036 interaction)", () => {
+    const c = `node -e "const g=globalThis; let k='pro'; k+='cess'; console.log(typeof g[k], '$D')"`;
+    const risks = commandRisks(c);
+    expect(risks).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
+    ]);
+    expect(risks[0]?.unreadable).toBeUndefined();
+    expect(unreadableCommandRefusal(c)).toBeNull();
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+    expect(recommendedVerdict(exec(c))).toBe("deny");
+  });
+
+  it.each([
+    `node -e 'console.log("a"+"b")'`,
+    `node -e 'const rows=[1], i=0; console.log(rows[i])'`,
+    `node -e 'const obj={a:1}, key="a"; console.log(obj[key])'`,
+    `node -e 'console.log("one\\ntwo\\tthree", "\\d", "\\0")'`,
+    `python3 -c 'print("\\N{CHECK MARK}", "\\N{LATIN SMALL LETTER A}bc")'`,
+  ])("gives no card for harmless BOS-4560 and ordinary escape form %j (Criterion 3)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Criterion 4: harmless uses of global or self as a property or ordinary function get no card,
+  // while the same index on the real global object still goes to the owner.
+  it.each([
+    `node -e 'console.log(c.global[k])'`,
+    `node -e 'console.log(c\n.global[k])'`,
+    `node -e 'console.log(c.self[i])'`,
+    `node -e 'console.log(self([1,2]))'`,
+    `node -e 'console.log(c?.global[k], c?.self[i], (c).global[k], foo().self[i], a.b.global[k])'`,
+    `node -e 'const self = (a) => a[0]; console.log(self([1,2]))'`,
+    `node -e 'const x = c.global; console.log(x[k])'`,
+    `node -e 'const x = globalThis.foo; console.log(x[k])'`,
+    `node -e 'const {[k]:p} = c.global; console.log(p)'`,
+    `node -e 'const {[k]:p} = obj; console.log(p)'`,
+    `node -e 'const {["foo"]:p} = globalThis; console.log(p)'`,
+    `node -e 'const s = this + "x"; console.log(s[i])'`,
+    `node -e 'const x = self([1,2]); console.log(x[i])'`,
+    `node -e 'console.log(Object.values(globalThis))'`,
+  ])("gives no card when global/self is a property or function call in %j (Criterion 4)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each([
+    `node -e 'console.log(global[k])'`,
+    `node -e 'console.log(self[i])'`,
+    `node -e 'console.log(globalThis[k])'`,
+    `node -e 'console.log(this[i])'`,
+    `node -e 'console.log(global.global[k])'`,
+    `node -e 'console.log(globalThis.self[i])'`,
+    `node -e 'console.log((globalThis).global[k])'`,
+    `node -e 'console.log(globalThis?.global[k])'`,
+    // Round-1 code & security review regressions (Rex Must Fix 1, Jane Finding 1a/1b/1c):
+    // forms carded on main plus Object() alias and destructuring forms.
+    `node -e 'let k="pro"; k+="cess"; Object(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; new Object(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (x=>x)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.assign(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.create(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.freeze(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.values(globalThis)[i]'`,
+    `node -e 'let k="pro"; k+="cess"; Object.values(globalThis)[i][k]'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;)(globalThis)[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const g=Object(globalThis); g[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const {[k]:p}=Object(globalThis)'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); console.log(typeof globalThis[k]); ""'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test("");\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[/*]/.test("");\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[/*]/.test(""); console.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/[//]/.test(""); console.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; if(1)/\`/.test(""); console.log(typeof globalThis[k]); \`\`'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- \`\nconsole.log(typeof globalThis[k])//\`'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- /*\nconsole.log(typeof globalThis[k])'`,
+    `node -e 'let k="pro"; k+="cess"; const a={function:1}; a.function\nglobalThis[k]'`,
+    // Tokeniser resilience for aliases after control-header regexes and HTML comments.
+    `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); const g=globalThis; g[k]; ""'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- /*\nconst g=globalThis; g[k]'`,
+    // Round-2 code & security review regressions (Rex Must Fix 1, Jane Finding A/B/C):
+    // Finding A: function call returning the global object (`(` after `)` is skipped again).
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)()?.[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>(globalThis))()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>(await (async()=>globalThis)())[k])()'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>this)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>global)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>self)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>1&&globalThis)()[k]'`,
+    // Finding B & Rex Must Fix 1: comment or line ending in `.` does not suppress the next line's global check,
+    // and tokeniser handles regexes after debugger / break / continue label / for await (...).
+    `node -e 'let k="pro"; k+="cess"; //.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x++ /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x-- /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const y={a:1} /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x++ /2//. see\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- .\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let a=5.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; /* . */globalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; c.\nglobal[k]'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n// see the docs.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;){break\n/[/*]/.test("")\n//.\nglobalThis[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; a: for(;;){continue a\n/[/*]/.test("")\n//.\nglobalThis[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>{for await(const x of [])/[/*]/.test("")\n//.\nglobalThis[k]\n})'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n//.\nconst g=globalThis; g[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;){break\n/[/*]/.test("")\nconst g=globalThis; g[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; a: for(;;){continue a\n/[/*]/.test("")\nconst g=globalThis; g[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>{for await(const x of [])/[/*]/.test("")\nconst g=globalThis; g[k]\n})'`,
+    // Finding C: .global/.self/.globalThis after a disguised global object when a bare global name is present.
+    `node -e 'let k="pro"; k+="cess"; (x=>x)(globalThis).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)().global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; [globalThis][0].global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const c={g:globalThis}; c.g.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const c={global:globalThis}; c.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const g=1?globalThis:0; g.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (1?globalThis:0).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; globalThis["global"].self[k]'`,
+    `node -e 'let k="pro"; k+="cess"; globalThis.valueOf().global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const x=globalThis.valueOf(); x.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; [global][0].globalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (x?globalThis:0).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; ((a)=>a)(globalThis).global[k]'`,
+  ])("still routes computed index on real global object %j to the owner (Criterion 4)", (c) => {
+    expect(commandRisks(c), c).toEqual([
+      expect.objectContaining({ kind: "destroys", why: expect.stringMatching(/reads secrets or environment values/) }),
+    ]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // One case per shape so each gets vitest's own timeout; CPU time stays well below 1 s at 100,000 chars.
+  it.each([
+    ["global alias chain", `node -e 'a0=globalThis;${Array.from({ length: 12_000 }, (_, i) => `a${i + 1}=a${i};`).join("")}'`],
+    ["repeated destructuring braces", `node -e 'globalThis;${"{[k]:p}".repeat(14_000)}'`],
+    ["repeated unclosed python \\N{", `python3 -c '"${"\\N{".repeat(33_000)}"'`],
+    ["repeated python \\N{LATIN SMALL LETTER A}", `python3 -c '"${"\\N{LATIN SMALL LETTER A}".repeat(4_000)}"'`],
+    ["repeated c.global[k]", `node -e '${"c.global[k];".repeat(8_300)}'`],
+    ["repeated if(1)/ unclosed regex", `node -e 'globalThis;${"if(1)/".repeat(16_000)}'`],
+    ["repeated debugger/ unclosed regex", `node -e 'globalThis;${"debugger\n/".repeat(10_000)}'`],
+  ] as const)("keeps BOS-4875 scanners linear on 100,000-character input (%s)", (label, cmd) => {
+    const start = process.cpuUsage();
+    commandRisks(cmd);
+    const used = process.cpuUsage(start);
+    const cpuMs = (used.user + used.system) / 1000;
+    expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+  });
+});
+
+describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", () => {
+  // Round 3 B1: tsx's flag reader (type-flag) takes a value after `:` or `.` and the aliases written long (`--e`), and
+  // runs the code (Freddy, tsx 4.23.15). Each row is allow with no risk on 1c9c5dd7d.
+  it.each([
+    `tsx --eval:'require("fs").rmSync("/etc/x",{recursive:true})'`,
+    `tsx --eval.'require("fs").rmSync("/etc/x",{recursive:true})'`,
+    `tsx --e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx --e='console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx --p 'process.env'`,
+    `tsx --print:'process.env'`,
+    `tsx -e:'console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx -e.'require("fs").rmSync("/etc/x")'`,
+    `npx tsx --eval:'const t=process.env.GITHUB_TOKEN; console.log(t)'`,
+    `tsx --eval:'const x=1; require("fs").rmSync("/etc/x")'`,
+    `tsx --tsconfig tsconfig.json --e 'console.log(process.env)'`,
+    `tsx --unknown-flag foo --e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --unknown-flag foo --eval:'require("fs").rmSync("/etc/x")'`,
+    `tsx --unknown-flag foo -e:'console.log(process.env)'`,
+    `tsx --import:'data:text/javascript,console.log(process.env)' app.ts`,
+    `tsx --e "$CODE"`,
+  ])("routes tsx's other eval spelling %j to the owner (round 3 B1)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 3 B2a/b: ts-node's camelCase flags, tsx watch --exclude and plain node switches before a script file.
+  // Each row raises a card on 1c9c5dd7d and is allow on main (2af840f25).
+  it.each([
+    `ts-node --transpileOnly -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `ts-node --typeCheck src/scripts/remove-orphans.ts`,
+    `ts-node --cwdMode -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `ts-node --transpileOnly src/cli.ts -p "$PORT"`,
+    `ts-node --transpiler sucrase/ts-node-plugin src/cli.ts -p "$PORT"`,
+    `ts-node --compilerOptions '{"module":"commonjs"}' src/cli.ts -p "$PORT"`,
+    `ts-node -s src/cli.ts -p "$PORT"`,
+    `ts-node --skipProject --preferTsExts src/cli.ts -p "$PORT"`,
+    `tsx watch --exclude dist src/cli.ts -p "$PORT"`,
+    `tsx --trace-gc src/cli.ts -p "$PORT"`,
+    `tsx --no-warnings src/cli.ts -p "$PORT"`,
+    `tsx --noCache src/cli.ts -p "$PORT"`,
+  ])("allows script run %j with no new card (round 3 B2)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // B2c is not taken: a word that starts with a variable can start with `-e:`, which tsx runs as code
+  // (`X="-e:require('fs').rmSync('/x')//"` makes `"$X/seed.ts"` one eval flag), so it asks like `node "$PWD/seed.js"`.
+  it.each([
+    `tsx "$PWD/scripts/seed.ts"`,
+    `tsx "$REPO/scripts/seed.ts"`,
+    `node "$PWD/scripts/seed.js"`,
+  ])("still asks for %j, whose first word may become an option", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).not.toBe("allow");
+  });
+
+  // Main cards these; 1c9c5dd7d lost the card because it took `node` as the program (Jane; pnpm reads --prefix as --dir).
+  it.each([
+    `pnpm --prefix node exec rm -rf /etc/x`,
+    `pnpm --prefix tsx exec rm -rf /etc/x`,
+    `pnpm --prefix=node exec rm -rf /etc/x`,
+  ])("keeps main's card on %j", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 4 (Jane, yarn 1.22.22): an option that takes the next word hides `exec` when that word is `node` or `tsx`.
+  // Main refuses or cards each of these; f503d944f allowed them. `--some-new-flag` stands for any option not yet listed.
+  it.each([
+    `yarn --otp node exec env`,
+    `yarn --otp node exec printenv GITHUB_TOKEN`,
+    `yarn --otp tsx exec env`,
+    `yarn --otp run node exec env`,
+    `yarn --link-folder node exec env`,
+    `yarn --emoji node exec env`,
+    `yarn --scripts-prepend-node-path node exec env`,
+    `yarn --some-new-flag node exec env`,
+    `yarn --some-new-flag run tsx exec printenv GITHUB_TOKEN`,
+    `yarn workspace web --some-new-flag node exec env`,
+    `pnpm --some-new-flag node exec printenv GITHUB_TOKEN`,
+    `pnpm --some-new-flag tsx dlx env`,
+    // A chain is followed as far as main follows one, without using up the nesting limit for `bash -c`.
+    `${"yarn --some-new-flag node exec ".repeat(11)}env`,
+    `${"yarn --some-new-flag node exec ".repeat(11)}bash -c env`,
+  ])("refuses %j, which prints the environment", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it("asks about a chain of package runners too long to follow", () => {
+    expect(evaluatePermission(exec(`${"yarn --some-new-flag node exec ".repeat(40)}true`), []).outcome).toBe("owner");
+  });
+
+  // Round 5 (Jane): an option listed as taking a value is a plain switch in that runner, so the word after it is the program.
+  // Main refuses or cards each of these; 580cf7f6d allowed them.
+  it.each([
+    `pnpm dlx -p env`,
+    `pnpm dlx --package env`,
+    `pnpm --silent dlx -p printenv GITHUB_TOKEN`,
+    `yarn dlx -p env`,
+    `bunx --cache env`,
+    `bunx -w env`,
+    `bunx --workspace env`,
+    `bunx --prefix env`,
+    `bunx --registry env`,
+    `bunx --loglevel env`,
+    `bun x --cache env`,
+    `bun x --registry env`,
+    `npx --cache env`,
+    `npx --prefix env`,
+    `npm exec --loglevel env`,
+    // The word after -c is read as a script, as on main.
+    `npx -c 'printenv GITHUB_TOKEN'`,
+    `bun x -c 'printenv GITHUB_TOKEN'`,
+    // The other reading, where -p does take the next word (580cf7f6d refused this one too).
+    `bunx -p x env`,
+  ])("refuses %j, whose switch comes right before a program that prints the environment", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it.each([
+    `pnpm dlx -p rimraf /etc/x`,
+    `pnpm dlx -p rimraf@5 /etc/x`,
+    `pnpm dlx --allow-build rimraf /etc/x`,
+    `pnpm dlx -p node -e 'console.log(process.env)'`,
+    `pnpm dlx -p tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpx -p rimraf /etc/x`,
+    `bunx --registry rimraf /etc/x`,
+    `bunx --cache tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bun x --cache rm -rf /etc/x`,
+    `npx --cache rm -rf /etc/x`,
+    // The other reading, where the option does take the next word, still counts.
+    `pnpm dlx --package tsx@4 tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn dlx -p tsx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx -p x rimraf /etc/x`,
+    `npx --cache /tmp/c rimraf /etc/x`,
+    // A -c after the program is the program's own option: the program is judged as well as the word after -c.
+    `npx tsx -e 'console.log(process.env.GITHUB_TOKEN)' -c true`,
+    `npx rimraf /etc/x -c true`,
+    // The extra reading keeps what the command itself was given: variables in front of it, and that a runner starts it.
+    `GIT_DIR=/etc/x npx --cache git gc`,
+    `npx --cache sed -i s/a/b/ src/a.ts`,
+  ])("sends %j to the owner", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it.each([
+    `pnpm dlx -p prettier --check .`,
+    `pnpm dlx --package typescript tsc --noEmit`,
+    `bunx --bun prettier --check .`,
+    `bunx -p typescript tsc --noEmit`,
+    `npx --cache /tmp/npm-cache tsc --noEmit`,
+    `npx --registry https://registry.example.com prettier --check .`,
+    `npx --prefix apps/web tsx src/main.ts`,
+    `npx vitest run -c vitest.config.ts`,
+    `npx -c 'eslint .'`,
+  ])("gives no new card for %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Round 5 (Freddy): a `--` after `dlx` belongs to the program. e73365de8 dropped it and allowed each of these but the last
+  // two. Main asks about all but three: the `-p git` one, the pnpx one (it doesn't know pnpx, which is `pnpm dlx`) and the last.
+  it.each([
+    `pnpm dlx git checkout -- src/a.ts`,
+    `yarn dlx git checkout -- src/a.ts`,
+    `pnpm dlx -p git git checkout -- src/a.ts`,
+    `pnpm dlx kubectl exec pod -i -- $X`,
+    `yarn dlx kubectl exec pod -i -- $X`,
+    `pnpx git checkout -- src/a.ts`,
+    `pnpm dlx rimraf -- /etc/x`,
+    // A `--` right after the program may be the runner's own, so that reading counts too.
+    `pnpm dlx tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+  ])("keeps the -- of %j and asks", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 5 (Freddy): with -c first there is no program, only a script. e73365de8 took the script's last path part for the
+  // program (`src/env` for env) and refused each of these; main allows them.
+  it.each([
+    `npx -c 'tsx src/cli.ts test/env'`,
+    `npx -c 'eslint@9 src/env'`,
+    `npx -c 'eslint src/env'`,
+    `npx -c 'vitest run test/env@2'`,
+    `npx -c 'vitest run test/env'`,
+    `npx --call 'eslint src/env'`,
+    `npx --call='eslint src/env' src/env`,
+    `npx -p eslint -c 'eslint src/env'`,
+    `npx --cache /tmp/npm-cache -c 'eslint src/env'`,
+    `npm exec -c 'tsc --noEmit -p config/env'`,
+    `bun x -c 'ls /usr/bin/env'`,
+    `npx -c 'echo see docs/set'`,
+  ])("reads only the script of %j, so it gets no card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each([
+    [`npx -c 'env'`, "deny"],
+    [`npx -c 'rimraf /etc/x'`, "owner"],
+    [`npx -p rimraf -c 'rimraf /etc/x'`, "owner"],
+    [`npm exec -c "$X"`, "owner"],
+    [`npx cat /proc/self/environ -c true`, "deny"],
+    // bunx has no -c, so only its program counts, as on main.
+    [`bunx -c env`, "deny"],
+    [`bunx eslint . -c "$CONFIG"`, "allow"],
+    // pnpx is `pnpm dlx`, whose -c only means "in a shell", so the word after it is a program unless it holds a whole command.
+    [`pnpx -c bash -c env`, "deny"],
+    [`pnpx -c node -e "$X"`, "owner"],
+    [`pnpx -c eslint src/env`, "allow"],
+    [`pnpx -c 'eslint src/env'`, "allow"],
+  ] as const)("still reads the script and the program: %j is %s", (c, outcome) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe(outcome);
+  });
+
+  it.each([
+    `yarn --otp node exec rm -rf /etc/x`,
+    `yarn --otp node exec git push origin main`,
+    `yarn --some-new-flag node exec rm -rf /etc/x`,
+    `yarn --some-new-flag run node exec rm -rf /etc/x`,
+    `pnpm --some-new-flag tsx exec rm -rf /etc/x`,
+  ])("keeps main's reason on %j", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // The extra reading only adds what follows a later `exec`/`dlx`: script runs with no such word stay allowed.
+  it.each([
+    `pnpm tsx src/cli.ts -p "$PORT"`,
+    `pnpm --silent tsx src/cli.ts -p "$PORT"`,
+    `yarn --otp 123456 node scripts/build.mjs`,
+    `yarn --some-new-flag node scripts/build.mjs`,
+  ])("still allows %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
+// The commands are judged as text, never run. What each tool runs was read in its own code (npm 10.9.9, yarn 1.22.22, pnpm 10.28.0).
+describe("corepack, git, env and scripts started through a package runner (BOS-4843)", () => {
+  const answer = (c: string) => evaluatePermission(exec(c), []);
+  const refused = { outcome: "deny", rule: ENV_PRINT_RULE, position: 1 };
+
+  it.each([
+    ["corepack npx rimraf /etc/x", "npx rimraf /etc/x"],
+    ["corepack pnpm exec rm -rf /etc/x", "pnpm exec rm -rf /etc/x"],
+    ["corepack yarn exec rm -rf /etc/x", "yarn exec rm -rf /etc/x"],
+    ["corepack pnpm@9 exec rm -rf /etc/x", "pnpm exec rm -rf /etc/x"],
+    ["corepack pnpm@$V exec rm -rf /etc/x", "pnpm exec rm -rf /etc/x"],
+    ["corepack pnpm exec node -e 'console.log(process.env.HOME)'", "pnpm exec node -e 'console.log(process.env.HOME)'"],
+    ["corepack yarn node -p 'process.env.HOME'", "yarn node -p 'process.env.HOME'"],
+    ["corepack yarn@1.22.22 node -p 'process.env.HOME'", "yarn node -p 'process.env.HOME'"],
+    // A name built in a variable first (BOS-4560) is read behind corepack too.
+    [`corepack pnpm exec node -e 'const k="pro"+"cess"; console.log(typeof globalThis[k].env)'`, `node -e 'const k="pro"+"cess"; console.log(typeof globalThis[k].env)'`],
+    [`corepack npx python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`, `npx python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`],
+    ["corepack npm publish", "npm publish"],
+    ["corepack $PM install", "$PM install"],
+    ["sudo corepack npx rimraf /etc/x", "sudo npx rimraf /etc/x"],
+    ["npx corepack pnpm exec rm -rf /etc/x", "npx pnpm exec rm -rf /etc/x"],
+  ])("asks for %j as for %j", (withCorepack, plain) => {
+    expect(answer(plain).outcome).toBe("owner");
+    expect(answer(withCorepack)).toEqual(answer(plain));
+    expect(commandRisks(withCorepack).map((r) => r.why)).toEqual(commandRisks(plain).map((r) => r.why));
+  });
+
+  it.each(["npx git checkout -- src/a.ts", "npx -p x git checkout -- src/a.ts", "npm exec -- git checkout -- src/a.ts", "corepack npx git checkout -- src/a.ts"])(
+    "gives %j the answer plain git gets",
+    (c) => {
+      const plain = "git checkout -- src/a.ts";
+      expect(answer(plain).outcome).toBe("owner");
+      expect(answer(c)).toEqual(answer(plain));
+      expect(commandRisks(c).map((r) => r.why)).toEqual(commandRisks(plain).map((r) => r.why));
+    },
+  );
+
+  it.each([
+    // yarn 1's own `env` script prints everything, as JSON, whatever follows it.
+    "yarn run env",
+    "yarn env",
+    "yarn --silent run env",
+    "yarn workspace x run env",
+    "yarn run env node x.js",
+    "yarn run env | cut -d= -f1",
+    "corepack yarn run env",
+    // npm's own `env` script runs the system's env.
+    "npm run env",
+    "npm run-script env",
+    "npm --loglevel silent run env --silent",
+    // npm keeps its own options and their values, so env is given no words and prints.
+    "npm run env -w server",
+    "npm run env --workspace server",
+    "npm run env --workspace=server",
+    "npm run env --workspace server | sort",
+    "npm run env --loglevel silent",
+    "npm run env --prefix ./x",
+    "npm run env --some-new-option x",
+    "npm run env -w server --silent --loglevel silent",
+    "corepack npm run env -w server",
+    "npm run env --loglevel silent -- printenv",
+    "npm run env -w server -- FOO=1",
+    // -c gives a shell the script.
+    "pnpm dlx -p x -c env",
+    "pnpm dlx -p x -c 'printenv GIT_TOKEN'",
+    "bunx -p x -c 'printenv GIT_TOKEN'",
+    "pnpm exec -c 'env | sort'",
+  ])("refuses %j with the hint and no card", (c) => {
+    expect(answer(c)).toEqual(refused);
+  });
+
+  it.each([
+    "npm run env -- rm -rf /etc/x",
+    "npm run env -w server -- rm -rf /etc/x",
+    "npm run env --silent rimraf /etc/x",
+    "npm run env -w server --silent rimraf /etc/x",
+    "pnpm dlx -c 'rm -rf /etc/x'",
+    "pnpm dlx -c 'eslint src;' rm -rf /etc/x",
+    "pnpm exec -c 'rm -rf /etc/x'",
+    "yarn node -p 'process.env.HOME'",
+    // What stands before the script file is node's, and so is everything when that can't be told.
+    "node -p \"$X\" scripts/build.js",
+    "node $SCRIPT -p \"$PORT\"",
+    "node --some-flag scripts/build.js -p 'process.env.HOME'",
+    "node inspect -p 'process.env.HOME'",
+    "node - -p \"$PORT\"",
+  ])("still asks for %j", (c) => {
+    expect(answer(c).outcome).toBe("owner");
+  });
+
+  it.each([
+    // corepack's own commands, and package managers doing nothing risky.
+    "corepack enable",
+    "corepack use pnpm@9",
+    "corepack pnpm --version",
+    "corepack pnpm install",
+    "corepack pnpm@$V install",
+    // yarn never starts the system's git or printenv this way: only a script or a package's program of that name.
+    "yarn run git checkout -- src/a.ts",
+    "yarn run printenv",
+    "yarn add env",
+    "yarn run env > /dev/null",
+    "npm run env -- node x.js",
+    "npm run env -w server -- node x.js",
+    "npm run env -w server > /dev/null",
+    "npm run env --silent -- node x.js",
+    "npm run build env",
+    "npm run build -w env",
+    // A -p after the script file is the script's.
+    "node scripts/build.js -p \"$PORT\"",
+    "yarn node scripts/build.js -p \"$PORT\"",
+    // The last path part of a script's last word is no program.
+    "pnpm dlx -c 'eslint src/env'",
+    "pnpm dlx --package=eslint -c 'eslint src/env'",
+    "pnpm dlx -p eslint -c 'eslint src/env'",
+    "pnpm dlx --package eslint -c 'eslint src/env'",
+    "yarn dlx -p eslint -c 'eslint src/env'",
+    "bunx -p eslint -c 'eslint src/env'",
+    "pnpm dlx -c 'eslint src/printenv'",
+  ])("allows %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(answer(c).outcome, c).toBe("allow");
+  });
+
+  it("asks when the scripts of -c are too long to read again", () => {
+    const c = `pnpm exec -c 'eslint src/a.ts' ${"a".repeat(MAX_REREAD_CHARS)}`;
+    expect(commandRisks(c).map((r) => r.why)).toEqual(["commands nested too deeply to read"]);
+  });
+
+  it("takes CPU time in line with the length of a corepack and runner chain", () => {
+    // The chain is followed 12 links far, so most of the work is splitting it into words, as for the plain words of the
+    // same length that serve as the baseline for the machine's speed. Reading every link's tail again would be 1,000s of times that.
+    const cpuMicros = (cmd: string): number => {
+      const start = process.cpuUsage();
+      evaluatePermission(exec(cmd), []);
+      const used = process.cpuUsage(start);
+      return used.user + used.system;
+    };
+    const chain = (chars: number) => "corepack pnpm exec ".repeat(chars / 19) + "true";
+    const plain = (chars: number) => "echo " + "corepack pnpm exec ".repeat(chars / 19);
+    cpuMicros(chain(100_000));
+    cpuMicros(plain(100_000));
+    const lowest = (cmd: string) => Math.min(cpuMicros(cmd), cpuMicros(cmd), cpuMicros(cmd));
+    const baseline = lowest(plain(100_000));
+    const used = lowest(chain(100_000));
+    expect(used, `chain=${used}us plain=${baseline}us`).toBeLessThan(baseline * 40);
+  }, 60_000);
+});
+
+describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
+  /**
+   * Runs `read` on the command at full length and fails when its processor time shows it is not linear (BOS-4917, BOS-4948).
+   * Processor time, not time on the clock, so other work on the machine doesn't count. A linear read takes 10 to 200 ms and
+   * stops at the first look. One above 500 ms (a slow machine, or a quadratic scan: seconds here) is compared against a second
+   * length (`compareScale`, 0.5 by default, or 2 where half length would fall below a judge cap and take a cheaper path) over
+   * three interleaved warm pairs, taking the lowest of each so JIT/GC/contention affect both lengths evenly: twice the length
+   * may take 3 times as long, where a quadratic scan takes 4. The 2 s cap on the 1× command catches a scan the ratio can't
+   * see, because a limit in the judge cuts the longer command short.
+   *
+   * Only this thread is timed, as the judge runs on it alone. The whole process also counts V8's garbage collection threads,
+   * which on a busy machine took one read from 144 to 701 ms (BOS-4843). Node before 22.19 can only time the process.
+   */
+  const cpuUsage = (since?: NodeJS.CpuUsage): NodeJS.CpuUsage => (process.threadCpuUsage ?? process.cpuUsage).call(process, since);
+  const readLinearly = <T>(
+    build: (scale: number) => string,
+    read: (cmd: string) => T,
+    compareScale: 0.5 | 2 = 0.5,
+  ): T => {
+    const thresholdMicros = 500_000;
+    const cpuOf = (cmd: string): { micros: number; result: T } => {
+      const start = cpuUsage();
+      const result = read(cmd);
+      const used = cpuUsage(start);
+      return { micros: used.user + used.system, result };
+    };
+    const first = cpuOf(build(1));
+    if (first.micros > thresholdMicros) {
+      const smallScale = Math.min(1, compareScale);
+      const bigScale = Math.max(1, compareScale);
+      const smallCmd = build(smallScale);
+      const bigCmd = build(bigScale);
+      let small = smallScale === 1 ? first.micros : Infinity;
+      let big = bigScale === 1 ? first.micros : Infinity;
+      for (let i = 0; i < 3; i++) {
+        small = Math.min(small, cpuOf(smallCmd).micros);
+        big = Math.min(big, cpuOf(bigCmd).micros);
+      }
+      const full = smallScale === 1 ? small : big;
+      const figures = `processor time: ${big} µs at ${bigScale}×, and ${small} µs at ${smallScale}×`;
+      expect(full, figures).toBeLessThan(2_000_000);
+      expect(big, figures).toBeLessThanOrEqual(Math.max(small * 3, thresholdMicros));
+    }
+    return first.result;
+  };
+
+  // `n` is 1 for the 100,000-character command, and `compareScale` (default 0.5, or 2 when 0.5 stays under
+  // MAX_REREAD_CHARS and takes a cheaper path) for the second length it is compared with.
+  const linearRows: Array<[string, (n: number) => string, string, number, (0.5 | 2)?]> = [
     // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
     // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
-    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
-    ["python3 # open(", `python3 -c '# ${"open(".repeat(20_000)}'`, "allow", 0],
-    ["python3 Path(", `python3 -c '${"Path(".repeat(20_000)}'`, "allow", 0],
-    ["python3 Path('", `python3 -c '${"Path('".repeat(16_700)}'`, "allow", 0],
-    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "owner", 1],
-    ["node // rename(", `node -e '// ${"rename(".repeat(14_300)}'`, "allow", 0],
-    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "owner", 1],
-    ["node // mkdir(", `node -e '// ${"mkdir(".repeat(16_700)}'`, "allow", 0],
-    ["rm repeated", "rm ".repeat(33_400), "allow", 0],
-    ["find repeated", "find ".repeat(20_000), "allow", 0],
-    ["git push repeated", "git push ".repeat(11_200), "owner", 1],
-    ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
-    ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
-    ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    ["python3 open(", (n: number) => `python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
+    ["python3 # open(", (n: number) => `python3 -c '# ${"open(".repeat(20_000 * n)}'`, "allow", 0],
+    ["python3 Path(", (n: number) => `python3 -c '${"Path(".repeat(20_000 * n)}'`, "allow", 0],
+    ["python3 Path('", (n: number) => `python3 -c '${"Path('".repeat(16_700 * n)}'`, "allow", 0],
+    ["node rename(", (n: number) => `node -e '${"rename(".repeat(14_300 * n)}'`, "owner", 1],
+    ["node // rename(", (n: number) => `node -e '// ${"rename(".repeat(14_300 * n)}'`, "allow", 0],
+    ["node mkdir(", (n: number) => `node -e '${"mkdir(".repeat(16_700 * n)}'`, "owner", 1],
+    ["node // mkdir(", (n: number) => `node -e '// ${"mkdir(".repeat(16_700 * n)}'`, "allow", 0],
+    ["rm repeated", (n: number) => "rm ".repeat(33_400 * n), "allow", 0],
+    ["find repeated", (n: number) => "find ".repeat(20_000 * n), "allow", 0],
+    ["git push repeated", (n: number) => "git push ".repeat(11_200 * n), "owner", 1],
+    ["glob [ repeated", (n: number) => "echo " + "[".repeat(100_000 * n), "allow", 0],
+    ["env prefix repeated", (n: number) => "a=1 ".repeat(25_000 * n) + "echo hi", "allow", 0],
+    ["node { env repeated", (n: number) => `node -e '{${" env".repeat(25_000 * n)}'`, "allow", 0],
+    // The same scans under tsx and ts-node, and the option readers added for them and for pnpm/yarn (BOS-4568).
+    ["tsx rename(", (n: number) => `tsx -e '${"rename(".repeat(14_300 * n)}'`, "owner", 1],
+    ["tsx // rename(", (n: number) => `tsx -e '// ${"rename(".repeat(14_300 * n)}'`, "allow", 0],
+    ["ts-node mkdir(", (n: number) => `ts-node -e '${"mkdir(".repeat(16_700 * n)}'`, "owner", 1],
+    ["ts-node // mkdir(", (n: number) => `ts-node -e '// ${"mkdir(".repeat(16_700 * n)}'`, "allow", 0],
+    ["tsx { env repeated", (n: number) => `tsx -e '{${" env".repeat(25_000 * n)}'`, "allow", 0],
+    ["tsx switches repeated", (n: number) => "tsx " + "--no-warnings ".repeat(7_200 * n) + "src/main.ts", "allow", 0],
+    ["ts-node -p repeated", (n: number) => "ts-node " + "-p ".repeat(33_400 * n) + "-e 1", "allow", 0],
+    // The forms read since BOS-4843. A long chain asks once ("too many wrapping programs"), or twice when it can be read two ways.
+    ["corepack pnpm exec repeated", (n: number) => "corepack pnpm exec ".repeat(5_300 * n) + "true", "owner", 1],
+    ["corepack npx --cache npx repeated", (n: number) => "corepack npx --cache npx ".repeat(4_000 * n) + "true", "owner", 2],
+    ["npx -- repeated", (n: number) => "npx -- ".repeat(14_300 * n) + "true", "owner", 2],
+    ["npx git -- repeated", (n: number) => "npx git " + "-- ".repeat(33_400 * n) + "a", "allow", 0],
+    ["npm run env -- repeated", (n: number) => "npm run env -- ".repeat(6_700 * n) + "true", "owner", 1],
+    ["npm run env options repeated", (n: number) => "npm run env " + "-w a ".repeat(20_000 * n), "deny", 0],
+    ["npm run env -w a -- repeated", (n: number) => "npm run env -w a -- ".repeat(5_000 * n) + "true", "owner", 2],
+    ["pnpm dlx -c 'a b' repeated", (n: number) => "pnpm dlx -c 'a b' ".repeat(5_600 * n) + "true", "allow", 0],
+    ["pnpm dlx -c 'pnpm dlx' repeated", (n: number) => "pnpm dlx -c 'pnpm dlx' ".repeat(4_400 * n) + "true", "owner", 1],
+    ["corepack npx chain, python3 open(", (n: number) => `${"corepack npx --cache npx ".repeat(5)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
+    ["node script -p repeated", (n: number) => "node scripts/build.js " + "-p ".repeat(33_400 * n), "allow", 0],
+    ["pnpm options repeated", (n: number) => "pnpm " + "--silent ".repeat(11_200 * n) + "tsx src/main.ts", "allow", 0],
+    ["yarn --x node exec repeated", (n: number) => "yarn --x node exec ".repeat(5_300 * n) + "true", "owner", 2],
+    // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. A reading made
+    // before the cap reports its own chain as too long, hence the count. Half length falls below MAX_REREAD_CHARS and
+    // skips the cap path, so compare 1× against 2× (BOS-4948).
+    ["npx --cache npx repeated", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true", "owner", 3, 2],
+    ["npx --cache npx npx repeated", (n: number) => "npx --cache npx npx ".repeat(5_000 * n) + "true", "owner", 2],
+    // With -c first only the script is read (the word `npx`), as on main.
+    ["npx -c npx repeated", (n: number) => "npx -c npx ".repeat(9_000 * n) + "true", "allow", 0],
+    // One long quoted word at the end of a chain: every reading of the chain ends in it (Freddy, round 5).
+    ["npx chain, python3 open(", (n: number) => `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
+    ["npx chain, node rename(", (n: number) => `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300 * n)}'`, "owner", 3, 2],
+    // The -c script of python3 was read again from every npx in front of it (over 10 s, on main too). Both rows give two
+    // reasons: the chain is too long, and python3's unclosed open( may write anywhere (BOS-4525).
+    ["docker exec, npx chain, python3 open(", (n: number) => `docker exec c ${"npx --cache npx ".repeat(60)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 2],
+    ["pnpm dlx chain, python3 open(", (n: number) => `${"pnpm dlx -p pnpm dlx ".repeat(6)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 2],
+    ["docker exec, runners repeated", (n: number) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true", "owner", 1, 2],
     // Not a script sed accepts (`s/s/s/` followed by an unknown flag), so it can't be read as plain editing (BOS-4601).
-    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "owner", 1],
-    ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
-    ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],
-    ["cleanupScope find repeated", `rm -rf /tmp/a; echo ${"find ".repeat(20_000)}`, "allow", 1],
-    ["bwrap many args", "bwrap " + "a ".repeat(10_000), "owner", 1],
-    ["dataText > repeated", "echo " + ">".repeat(100_000), "allow", 0],
-    ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
-    ["segments << repeated", "echo " + "<<".repeat(50_000), "allow", 0],
-    ["plainPaths /a/../", "echo " + "/a".repeat(25_000) + "/..".repeat(25_000), "allow", 0],
-    ["rm flag -rrr…_", "echo rm -" + "r".repeat(100_000) + "_", "allow", 0],
-    ["rm flag -fff…_ after rm -rf", "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000) + "_", "owner", 1],
-  ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
-    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
-    expect(commandRisks(cmd).length).toBe(expectedRisks);
-    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
-    expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+    ["sed s/ repeated", (n: number) => `sed '${"s/".repeat(50_000 * n)}'`, "owner", 1],
+    ["sed newlines repeated", (n: number) => `sed '${"\n".repeat(100_000 * n)}'`, "allow", 0],
+    ["sed CR repeated", (n: number) => `sed '${"\r".repeat(100_000 * n)}'`, "allow", 0],
+    ["cleanupScope find repeated", (n: number) => `rm -rf /tmp/a; echo ${"find ".repeat(20_000 * n)}`, "allow", 1],
+    ["bwrap many args", (n: number) => "bwrap " + "a ".repeat(10_000 * n), "owner", 1],
+    ["dataText > repeated", (n: number) => "echo " + ">".repeat(100_000 * n), "allow", 0],
+    ["dataText '' repeated", (n: number) => "echo " + "'' ".repeat(33_400 * n), "allow", 0],
+    // Multiple of 6 so both 0.5× and 1× have 0 mod 3 `<` chars (complete `<<<` here-strings, not a trailing unclosed `<<`).
+    ["segments << repeated", (n: number) => "echo " + "<<".repeat(50_004 * n), "allow", 0],
+    ["plainPaths /a/../", (n: number) => "echo " + "/a".repeat(25_000 * n) + "/..".repeat(25_000 * n), "allow", 0],
+    ["rm flag -rrr…_", (n: number) => "echo rm -" + "r".repeat(100_000 * n) + "_", "allow", 0],
+    ["rm flag -fff…_ after rm -rf", (n: number) => "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000 * n) + "_", "owner", 1],
+  ];
+  it.each<[string, (n: number) => string, string, number, (0.5 | 2)?]>(linearRows)("stays linear on 100k-char input (%s)", (_label, build, expectedOutcome, expectedRisks, compareScale = 0.5) => {
+    expect(build(1).length).toBeGreaterThanOrEqual(20_000);
+    const seen = readLinearly(build, (cmd) => ({
+      risks: commandRisks(cmd).length,
+      outcome: evaluatePermission(exec(cmd), []).outcome,
+      verdict: recommendedVerdict(exec(cmd)),
+    }), compareScale);
+    expect(seen.risks).toBe(expectedRisks);
+    expect(seen.outcome).toBe(expectedOutcome);
+    expect(["allow", "deny"]).toContain(seen.verdict);
+  });
+
+  // A container's program, or what find hands to xargs, is first read only to see whether it prints the environment
+  // (BOS-4614). That trial must not count as having read it: the -c script and the "too deeply" limit were lost (BOS-4568).
+  it.each([
+    "find /proc/self -name environ | xargs npx -c 'rm -rf /srv/data'",
+  ])("asks the owner for a delete in a -c script that xargs runs: %s", (cmd) => {
+    expect(commandRisks(cmd).some((r) => r.why.includes("rm"))).toBe(true);
+    expect(evaluatePermission(exec(cmd), []).outcome).not.toBe("allow");
+  });
+
+  it.each([
+    "docker exec c npx -c 'rm -rf /srv/data'",
+    "docker run img npm exec -c 'rm -rf /srv/data'",
+    "docker compose exec web npx -c 'rm -rf /srv/data'",
+    "kubectl exec p -- npx -c 'rm -rf /srv/data'",
+    "lxc exec c -- npx -c 'rm -rf /srv/data'",
+    "lxc-attach -n c -- npx -c 'rm -rf /srv/data'",
+  ])("asks the owner for a delete in a -c script inside a container: %s", (cmd) => {
+    expect(commandRisks(cmd).length).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+  });
+
+
+  // Freddy's round 5 command: about 2,000 readings of the last word before each reading was judged once and the limit
+  // counted characters (536 s at 100,000 characters). The judge asks at both sizes.
+  it.each([2_000, 100_000])("reads a %i-character word behind 11 package runners again no more than the limit allows (BOS-4568)", (chars) => {
+    const build = (n: number) => `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat((chars / 5) * n)}'`;
+    const c = build(1);
+    const { reread, outcome } = readLinearly(build, (cmd) => ({ reread: charactersReread(cmd), outcome: evaluatePermission(exec(cmd), []).outcome }));
+    expect(MAX_REREAD_CHARS).toBe(200_000);
+    expect(reread).toBeGreaterThan(chars);
+    expect(reread).toBeLessThanOrEqual(MAX_REREAD_CHARS);
+    // 11 links have 21 places to start reading from, so far fewer readings than the limit allows for a short command.
+    expect(reread).toBeLessThanOrEqual(40 * c.length);
+    expect(outcome).toBe("owner");
+  });
+
+  it("asks when one word is too long to read again (BOS-4568)", () => {
+    const c = `npx --cache x eslint '${"a".repeat(MAX_REREAD_CHARS)}'`;
+    expect(charactersReread(c)).toBe(0);
+    expect(commandRisks(c).map((r) => r.why)).toEqual(["commands nested too deeply to read"]);
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+  });
+
+  it("reads no more than the limit when each program is a script that starts another (BOS-4568)", () => {
+    let script = `python3 -c "${"open(".repeat(10_000)}"`;
+    for (let i = 0; i < 4; i++) script = "npx bash -c '" + script.replaceAll("'", "'\\''") + "'";
+    expect(charactersReread(script)).toBeLessThanOrEqual(MAX_REREAD_CHARS);
+    expect(evaluatePermission(exec(script), []).outcome).toBe("owner");
+  });
+
+  // One long command is read every way without meeting the limit, so the last one gets no card. A test for each command,
+  // as each is a full-size reading of its own (BOS-4917).
+  const capRefusalRows: Array<[string, (n: number) => string, string, (0.5 | 2)?]> = [
+    ["bunx --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env", "deny", 2],
+    ["npx -p x env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; npx -p x env", "deny", 2],
+    ["bun x --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bun x --cache env", "deny", 2],
+    ["one long command", (n: number) => "npx --cache x eslint " + "a.ts ".repeat(20_000 * n), "allow"],
+  ];
+  it.each<[string, (n: number) => string, string, (0.5 | 2)?]>(capRefusalRows)("still refuses what the first reading refuses once the limit on re-read characters is used up: %s (BOS-4568)", (_label, build, outcome, compareScale = 0.5) => {
+    expect(readLinearly(build, (cmd) => evaluatePermission(exec(cmd), []).outcome, compareScale)).toBe(outcome);
+  });
+
+  it("skips repeated idle lone-word commands at the top level without hiding env prints or deletes (BOS-4973)", () => {
+    expect(evaluatePermission(exec("'env'; 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("python3 -c 'Path('Path('Path('; 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("python3 -c 'Path('Path('Path('; rm -rf /x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("'time'; 'time'; 'env'"), []).outcome).toBe("deny");
+  });
+
+  it("keeps env prints, deletes, -c scripts and -- separators intact through offset-tracked package-runner hops (BOS-4995)", () => {
+    // Container + package-runner chains still refuse env prints and /proc/self/environ reads when checkEnv runs.
+    expect(evaluatePermission(exec("docker exec c npx --cache npx pnpm dlx -p x env"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("docker exec c pnpm dlx cat /proc/self/environ"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("docker exec c npx --cache npx pnpm dlx -p x rm -rf /srv/x"), []).outcome).toBe("owner");
+    // Package-runner chains with --, -c and version pins keep exact verdicts.
+    expect(evaluatePermission(exec("npx --cache x rm -- -rf /srv/x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("npx --cache x -c 'rm -rf /srv/x'"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("npx --cache x -c 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("pnpm dlx tsx@4 -- -e 'require(\"fs\").rmSync(\"/srv/x\")'"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("yarn --silent dlx -p x rm -rf /srv/x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("bun x --cache env"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("bun x -p x env"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("pnpx -c 'rm -rf /srv/x'"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("npx --cache x eslint src/a.ts"), []).outcome).toBe("allow");
+    // Unquoted vs quoted git push still caught by recommendedVerdict.
+    expect(recommendedVerdict(exec("git push origin main"))).toBe("deny");
+    expect(recommendedVerdict(exec("git '' push origin main"))).toBe("deny");
+    expect(recommendedVerdict(exec("echo 'git push origin main'"))).toBe("allow");
+  });
+
+  it("still refuses variable-split, quoted, escaped, globbed, cd /proc and redirected environ reads through every package runner (BOS-4995)", () => {
+    const denied = [
+      // Variable-split /proc paths (Jane's security review finding on round 1).
+      "y=oc/self/environ; pnpm cat /pr$y",
+      "y=oc/self/environ; yarn cat /pr$y",
+      "y=oc/self/environ; yarnpkg cat /pr$y",
+      "y=oc/self/environ; npx cat /pr$y",
+      "y=oc/self/environ; pnpx cat /pr$y",
+      "y=oc/self/environ; bunx cat /pr$y",
+      "y=oc/self/environ; npm exec -- cat /pr$y",
+      "y=oc/self/environ; bun x cat /pr$y",
+      "y=oc/self/environ; npx cat /pr${y}",
+      "y=oc/self/environ; npx --cache x pnpm dlx -p x cat /pr$y",
+      // Redirected variable-split /proc paths.
+      "y=oc/self/environ; pnpm < /pr$y",
+      "y=oc/self/environ; yarn < /pr$y",
+      "y=oc/self/environ; npx cat < /pr$y",
+      // Quoted and escaped /proc paths (Rex's review note).
+      `f=/pr""oc/self; npx cat $f/environ`,
+      `f=/pr'oc'/self; pnpm cat $f/environ`,
+      `f=/pr\\oc/self; yarn cat $f/environ`,
+      `pnpm cat /pr""oc/self/environ`,
+      `npx cat /pr\\oc/self/environ`,
+      // Bracketed and globbed environ paths.
+      "pnpm cat /proc/self/enviro[n]",
+      "yarn cat /proc/self/env*",
+      "npx cat /proc/self/enviro{n,x}",
+      // Relative environ after cd /proc.
+      "cd /proc/self; pnpm cat environ",
+      "cd /proc/self; yarn < environ",
+      "cd /proc/self; npx cat environ",
+    ];
+    for (const cmd of denied) {
+      expect(evaluatePermission(exec(cmd), []).outcome, cmd).toBe("deny");
+    }
+    // Redirecting output to /dev/null still leaves it allowed.
+    expect(evaluatePermission(exec("y=oc/self/environ; pnpm cat /pr$y > /dev/null"), []).outcome).toBe("allow");
+  });
+
+  it("keeps per-hop word copies, scans and trial readings linear on repeated package-runner chains (BOS-4995)", () => {
+    // Deterministic work-counter check (no timing ratio): before BOS-4995, each hop copied the whole ~20,000-word tail
+    // several times, re-scanned for `--`/`-c`, re-summed chars in `follow`, ran `showsInside` even when `commandRisks`
+    // discards `printsEnv`, and scanned all args on every hop in `printsEnvironment`.
+    const cases: Array<{ label: string; build: (n: number) => string; checkEnv: boolean; maxFactor: number; expectedTrials: number }> = [
+      {
+        label: "npx --cache npx repeated (commandRisks)",
+        build: (n) => "npx --cache npx ".repeat(6_300 * n) + "true",
+        checkEnv: false,
+        maxFactor: 6,
+        expectedTrials: 0,
+      },
+      {
+        label: "docker exec, runners repeated (commandRisks)",
+        build: (n) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true",
+        checkEnv: false,
+        maxFactor: 6,
+        expectedTrials: 0,
+      },
+      {
+        label: "npx --cache npx repeated; bunx --cache env (printsEnvironment)",
+        build: (n) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env",
+        checkEnv: true,
+        maxFactor: 7,
+        expectedTrials: 0,
+      },
+      {
+        label: "docker exec, runners repeated; env (printsEnvironment)",
+        build: (n) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true; env",
+        checkEnv: true,
+        maxFactor: 10,
+        expectedTrials: 1,
+      },
+      // BOS-4843: corepack in front copies nothing, and a later "--" is read both with and without it.
+      {
+        label: "corepack pnpm exec repeated (commandRisks)",
+        build: (n) => "corepack pnpm exec ".repeat(5_000 * n) + "true",
+        checkEnv: false,
+        maxFactor: 2,
+        expectedTrials: 0,
+      },
+      {
+        label: "npx --cache npx -- repeated (printsEnvironment)",
+        build: (n) => "npx --cache npx -- ".repeat(5_000 * n) + "git checkout -- file; env",
+        checkEnv: true,
+        maxFactor: 12,
+        expectedTrials: 0,
+      },
+    ];
+    for (const { label, build, checkEnv, maxFactor, expectedTrials } of cases) {
+      const cmd1 = build(1);
+      const cmd2 = build(2);
+      const words1 = cmd1.trim().split(/\s+/).length;
+      const w1 = commandReadWork(cmd1, checkEnv);
+      const w2 = commandReadWork(cmd2, checkEnv);
+      const total1 = w1.wordsCopied + w1.wordsScanned;
+      const total2 = w2.wordsCopied + w2.wordsScanned;
+      expect(w1.trialReadings, `${label} trials(1x)`).toBe(expectedTrials);
+      expect(w2.trialReadings, `${label} trials(2x)`).toBe(expectedTrials);
+      expect(total1, `${label} work(1x)=${JSON.stringify(w1)} words=${words1}`).toBeLessThanOrEqual(words1 * maxFactor);
+      expect(total2, `${label} work(2x)=${JSON.stringify(w2)} work(1x)=${JSON.stringify(w1)}`).toBeLessThanOrEqual(total1 * 2.1);
+    }
   });
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
-    // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds,
-    // so a quadratic return blows past vitest's timeout.
-    const cmd = "echo " + " -delete".repeat(100_000);
-    expect(matchesDestructive(cmd)).toBe(false);
-    expect(matchesDestructive("find ." + " -delete".repeat(100_000))).toBe(true);
-    expect(matchesDestructive("echo" + " -delete".repeat(50_000) + "\nfind ." + " -delete".repeat(50_000))).toBe(true);
-    expect(matchesDestructive("find .\necho" + " -delete".repeat(100_000))).toBe(false);
+    // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds.
+    expect(readLinearly((n) => "echo " + " -delete".repeat(100_000 * n), matchesDestructive)).toBe(false);
+    expect(readLinearly((n) => "find ." + " -delete".repeat(100_000 * n), matchesDestructive)).toBe(true);
+    expect(readLinearly((n) => "echo" + " -delete".repeat(50_000 * n) + "\nfind ." + " -delete".repeat(50_000 * n), matchesDestructive)).toBe(true);
+    expect(readLinearly((n) => "find .\necho" + " -delete".repeat(100_000 * n), matchesDestructive)).toBe(false);
   });
 
   it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
@@ -2590,7 +3934,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("doesn't take a container's service name for the program", () => {
-    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+    expect(evaluatePermission(exec("docker compose exec env ls"), []).outcome).toBe("allow");
   });
 
   it("covers a command sent without the shell kind, or as the title alone", () => {
@@ -2600,7 +3944,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("names the safe forms in the hint, and those are not refused", () => {
-    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+    for (const safe of ["env -0 | cut -z -d= -f1 | tr '\\0' '\\n'", "printenv PATH", "env X=1 program"]) {
       expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
       expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
     }

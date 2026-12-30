@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, fitsFundingSources, harnessForProvider, harnessProviderProblem, harnessProviders, harnessReadsAccount, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -30,6 +30,84 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     }
     // Every option is either savable here, set up in its own tool, or (only "other") set in Settings → Secrets.
     for (const o of CONNECT_OPTIONS) expect(connectSaves(o) || connectSetsUpElsewhere(o) || o.id === "other", o.id).toBe(true);
+  });
+
+  it("names a model the account serves for every row, and marks the sign-ins that can't reach an agent yet", () => {
+    // BOS-4794: each row's program, account and model is a valid set; null means the program's own default (Claude
+    // on Anthropic, Codex on OpenAI, Antigravity on Google), so the starter team is never pinned to an older model.
+    for (const o of CONNECT_OPTIONS) {
+      expect(harnessProviders(o.harness), o.id).toContain(o.provider);
+      if (o.model !== null) {
+        expect(modelFitProblem(o.harness, o.provider, o.model), o.id).toBeNull();
+        const owner = modelProvider(o.model);
+        expect(owner === null || owner === o.provider, o.id).toBe(true);
+      }
+      if (["claude-plan", "anthropic-key", "openai-key", "chatgpt-plan", "google-plan"].includes(o.id)) expect(o.model, o.id).toBeNull();
+    }
+    // BOS-4886: ChatGPT plan is now switched on; only Ollama Cloud stays marked unavailable until its build lands.
+    expect(connectAvailable(CONNECT_OPTIONS.find((o) => o.id === "chatgpt-plan")!)).toBe(true);
+    expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o)).map((o) => o.id)).toEqual(["ollama-plan"]);
+    expect(CONNECT_OPTIONS.find((o) => o.id === "ollama-plan")!.notAvailable).toMatch(/doesn't reach an agent/);
+  });
+
+  it("picks a fitting program and model outside the connect rows, keeping the current program only when it reads the account's login", () => {
+    // BOS-4794: the "What pays for the CEO" picker sends this set with the account. An OpenRouter key moves a Claude
+    // CEO to OpenCode, and a Claude plan (no kind, or subscription) moves an OpenCode CEO to Claude Code.
+    expect(harnessForProvider("openrouter", "claude")).toBe("opencode");
+    expect(harnessForProvider("openrouter", "claude", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("openrouter", "opencode", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("openai", "claude")).toBe("codex");
+    expect(harnessForProvider("openai", "opencode", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("openai", "opencode", "subscription")).toBe("codex");
+    expect(harnessForProvider("ollama", "claude")).toBe("opencode");
+    expect(harnessForProvider("synthetic", "claude")).toBe("opencode");
+    expect(harnessForProvider("google", "claude")).toBe("antigravity");
+    expect(harnessForProvider("anthropic", "opencode")).toBe("claude");
+    expect(harnessForProvider("anthropic", "opencode", "subscription")).toBe("claude");
+    expect(harnessForProvider("anthropic", "opencode", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("anthropic", "claude", "subscription")).toBe("claude");
+    expect(harnessForProvider("anthropic", "antigravity")).toBe("claude");
+    expect(harnessForProvider("gateway", "opencode")).toBe("claude");
+    expect(harnessForProvider("bedrock", "codex")).toBe("claude");
+    expect(modelForProvider("ollama", "opencode", "claude-sonnet-4-5", "claude")).toBe("ollama-cloud/kimi-k3.1-pro");
+    expect(modelForProvider("synthetic", "opencode", null, "claude")).toBe("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    expect(modelForProvider("openrouter", "opencode", "claude-sonnet-4-5", "claude")).toBe("openrouter/anthropic/claude-sonnet-4");
+    expect(modelForProvider("google", "antigravity", "claude-sonnet-4-5", "claude")).toBeNull();
+    expect(modelForProvider("anthropic", "claude", "gpt-5", "claude")).toBeNull();
+    // The same rule the picker uses: which program reads the login this account gives.
+    expect(harnessReadsAccount("openrouter", "api_payg", "opencode")).toBe(true);
+    expect(harnessReadsAccount("openrouter", "api_payg", "claude")).toBe(false);
+    expect(harnessReadsAccount("anthropic", "subscription", "claude")).toBe(true);
+    expect(harnessReadsAccount("anthropic", "subscription", "opencode")).toBe(false);
+    expect(harnessReadsAccount("anthropic", "api_payg", "opencode")).toBe(true);
+    expect(harnessReadsAccount("anthropic", "api_payg", "claude")).toBe(true);
+    expect(harnessReadsAccount("anthropic", "api_payg", "codex")).toBe(false);
+    expect(harnessReadsAccount("openai", "api_payg", "opencode")).toBe(true);
+    expect(harnessReadsAccount("openai", "subscription", "opencode")).toBe(false);
+    expect(harnessReadsAccount("gateway", "api_payg", "claude")).toBe(true);
+    expect(harnessReadsAccount("gateway", "api_payg", "opencode")).toBe(false);
+    expect(harnessReadsAccount("google", "subscription", "antigravity")).toBe(true);
+    expect(harnessReadsAccount("google", "subscription", "claude")).toBe(false);
+    // BOS-4794 review: a Claude or ChatGPT plan can't be suggested on OpenCode, and the message doesn't point there.
+    for (const [harness, provider, plan, owner] of [
+      ["opencode", "anthropic", "Claude", "Claude Code"],
+      ["opencode", "openai", "ChatGPT", "Codex"],
+      ["claude", "openai", "ChatGPT", "Codex"],
+      ["codex", "anthropic", "Claude", "Claude Code"],
+    ] as const) {
+      const problem = harnessProviderProblem(harness, provider, "subscription");
+      expect(problem, `${harness} on ${provider} plan`).toContain(`${plan} plan`);
+      expect(problem, `${harness} on ${provider} plan`).toContain(owner);
+      expect(problem, `${harness} on ${provider} plan`).not.toContain("choose OpenCode");
+    }
+    expect(harnessProviderProblem("opencode", "anthropic", "api_payg")).toBeNull();
+    expect(harnessProviderProblem("opencode", "openai", "api_payg")).toBeNull();
+    expect(harnessProviderProblem("opencode", "synthetic", "subscription")).toBeNull();
+    expect(harnessProviderProblem("opencode", "ollama", "subscription")).toBeNull();
+    // The auto-pick skips a plan the program can't read instead of saving it.
+    const planSource = [{ id: "p1", name: "Claude Max", kind: "subscription", provider: "anthropic" }];
+    expect(fitsFundingSources("opencode", "", planSource)).toEqual([]);
+    expect(fitsFundingSources("claude", "", planSource).map((s) => s.id)).toEqual(["p1"]);
   });
 
   it("tells an owner what to do with a key that doesn't look like the provider's", () => {

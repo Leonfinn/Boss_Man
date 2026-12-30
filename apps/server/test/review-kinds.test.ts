@@ -456,6 +456,7 @@ describe("review kinds", () => {
       p.high.ownerSignoff = true;
     });
     const t = await c.ticket({ state: "review", risk: "high" });
+    await c.db.update(tickets).set({ planApprovedAt: new Date() }).where(eq(tickets.id, t.id));
     await c.scheduler.onTicketReview(t.id, c.worker.id);
     const call = async (agentId: string, args: Record<string, unknown>) => textOf(await (await c.mcp(agentId)).callTool({ name: "review", arguments: { ticketId: t.id, ...args } }));
     await call(c.senior.id, { action: "submit", verdict: "approved" });

@@ -37,6 +37,15 @@ FAKE
 chmod +x "$T/bin/docker"
 # The host has no node (TrueNAS): a node on the PATH would hide a script that parses on the host.
 printf '#!/bin/sh\necho "node: command not found" >&2\nexit 127\n' >"$T/bin/node"; chmod +x "$T/bin/node"
+# Backups are named by the minute, and the retention checks below count files over several rebuilds: on the real clock a
+# minute that turned between two of them made one file more (BOS-4887). Every rebuild here gets the same minute; any other
+# use of date is the real one.
+real_date="$(command -v date)"; stamp="$(date +%F-%H%M)"
+cat >"$T/bin/date" <<FAKE
+#!/usr/bin/env bash
+if [[ "\$*" == "+%F-%H%M" ]]; then echo "$stamp"; else exec "$real_date" "\$@"; fi
+FAKE
+chmod +x "$T/bin/date"
 cp "$here/rebuild-live.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" "$here/prune-backups.sh" "$T/repo/scripts/"
 (cd "$T/repo" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m x)
 git -C "$T/repo" rev-parse HEAD >"$T/commit"
@@ -52,20 +61,21 @@ logged "compose run --rm --no-deps migrate" || fail "didn't migrate without --no
 logged "compose up -d --no-deps --force-recreate server-green" || fail "didn't recreate the live colour"
 # BOS-2924: the build cache is pruned once, after the build finished and before the migration starts.
 [[ $(grep -c "builder prune --force --filter until=168h" "$FAKE_LOG") == 1 ]] || fail "didn't prune the build cache once"
-b=$(grep -n "compose build server-green" "$FAKE_LOG" | head -1 | cut -d: -f1); p=$(grep -n "builder prune" "$FAKE_LOG" | head -1 | cut -d: -f1); m=$(grep -n "compose run --rm --no-deps migrate" "$FAKE_LOG" | head -1 | cut -d: -f1)
+b=$(grep -n -m 1 "compose build server-green" "$FAKE_LOG" | cut -d: -f1); p=$(grep -n -m 1 "builder prune" "$FAKE_LOG" | cut -d: -f1); m=$(grep -n -m 1 "compose run --rm --no-deps migrate" "$FAKE_LOG" | cut -d: -f1)
 ((b < p && p < m)) || fail "the prune was not between the build and the migration ($b, $p, $m)"
 # BOS-2925: old untagged images are pruned once, only after the new colour leads (the signal comes first), never with --all.
 [[ $(grep -c "image prune --force --filter until=72h" "$FAKE_LOG") == 1 ]] || fail "didn't prune images once"
 ! grep -Eq "image prune.* (-a|--all)( |$)" "$FAKE_LOG" || fail "the image prune removes tagged images"
-s=$(grep -n "kill -s SIGUSR2" "$FAKE_LOG" | head -1 | cut -d: -f1); i=$(grep -n "image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
+s=$(grep -n -m 1 "kill -s SIGUSR2" "$FAKE_LOG" | cut -d: -f1); i=$(grep -n -m 1 "image prune" "$FAKE_LOG" | cut -d: -f1)
 ((s < i)) || fail "the image prune ran before the hand-over ($s, $i)"
 # Every logged compose up/run must carry --no-deps, so a rebuild can never recreate the database.
-! grep -E "compose (up|run) " "$FAKE_LOG" | grep -v -- "--no-deps" | grep -q . || fail "a compose up/run without --no-deps"
+! grep -E "compose (up|run) " "$FAKE_LOG" | grep -v -- "--no-deps" | grep . >/dev/null || fail "a compose up/run without --no-deps"
 logged "compose kill -s SIGUSR2 server-green" || fail "didn't tell it to take charge"
 plain_out "good rebuild"
 grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new server is in charge"
 grep -q "Rebuilding the live copy of the server, green," "$T/out" || fail "didn't say which copy it rebuilds"
 [[ $(find "$T/backups" -name 'rebuild-*.sql.gz' | wc -l) == 1 ]] || fail "no backup kept"
+[[ -e $T/backups/rebuild-$stamp.sql.gz ]] || fail "the backup is not named by the test's fixed minute, so the counts below depend on the clock"
 [[ $(stat -c %a "$(find "$T/backups" -name 'rebuild-*.sql.gz')") == 600 ]] || fail "the backup is not owner-only"
 # Retention (BOS-4053): without a fresh daily backup (<24h), nothing is deleted; with one, rebuild-* older than 7d
 # are removed when a newer dump exists, recent rebuild-* are capped at 14, and bossman-keep stays.
@@ -111,7 +121,7 @@ plain_out "a server needing two signals"
 grep -q "server-green is waiting; telling it to take charge." "$T/out" || fail "didn't say it was telling the waiting server to take charge"
 grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new server is in charge after resending"
 [[ $(cat "$T/signals") == 2 ]] || fail "expected exactly two signals, got $(cat "$T/signals")"
-first_kill=$(grep -n 'kill -s' "$FAKE_LOG" | head -1 | cut -d: -f1)
+first_kill=$(grep -n -m 1 'kill -s' "$FAKE_LOG" | cut -d: -f1)
 fourth_poll=$(grep -n 'api/ready' "$FAKE_LOG" | sed -n 4p | cut -d: -f1)
 ((first_kill > fourth_poll)) || fail "signalled before the server answered"
 

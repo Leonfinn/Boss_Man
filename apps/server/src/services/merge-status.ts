@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, gatesMerges, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, runsBeforeReview, ticketRef, type GitHostKind, type LaterCommits, type MainLogResult, type MergeLineConflictsResult, type WorkspaceBranchState } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, decisions, projects, runners, settings, ticketDependencies, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
@@ -18,7 +18,8 @@ import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { inMergeLine, mergeLineApproved, remergePending } from "./merge-line-conflicts.js";
 import { clearPauseDates, pendingPreflight } from "./review-holds.js";
-import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
+import { serverIsGoLive } from "./go-live-wait.js";
+import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView, type MainClash } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { justPassedLandings, LANDING_END_MS, landingsThatCount, PASS_TO_PUSH_MS } from "./update-waits.js";
@@ -27,6 +28,7 @@ import { checkPriority, isBackgroundLaneTitle } from "./check-gate.js";
 import { agedTier, trainView } from "./merge-train.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS } from "./runners.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 
 /** BOS-2479: when the landing's push call began (merge-rounds.ts whilePushing); undefined when it isn't pushing. */
@@ -182,10 +184,9 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   const { deps, ticketWithRepo } = ctx;
   const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
   if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts) return null;
-  // BOS-4625: with no pull request open, no bossman-ci branch is pushed and the ticket branch is never pushed either, so
-  // there is nothing to read. A project that delivers by pull request does push the ticket branch when it opens one, so
-  // keep reading the checks while the pull request waits.
-  if (gitHost === "github" && !usesGithubCi(githubCi) && !t.pullRequestNumber) return null;
+  // BOS-4625: on a project that never sends a copy to GitHub (no merge run, no run before review) and with no pull request
+  // open, neither a bossman-ci branch nor the ticket branch is there to read. A pull request does push the ticket branch.
+  if (gitHost === "github" && !runsBeforeReview(githubCi) && !t.pullRequestNumber) return null;
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
@@ -214,11 +215,16 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  * that refuses the token is said plainly, never shown as "no checks".
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  let gates = true;
+  let preReview = false;
   try {
-    // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
-    // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
+    // BOS-4243: a project set to "before a release only" or "off" never sends a copy to GitHub, so the "no CI copy yet" line
+    // below would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
     const own = await ctx.ticketWithRepo(ticketId, companyId);
-    if (own.gitHost === "github" && !usesGithubCi(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+    gates = own.gitHost !== "github" || gatesMerges(own.githubCi);
+    // BOS-4370: the run before review happens only in the company serverIsGoLive() names, so only promise it there.
+    preReview = !gates && runsBeforeReview(own.githubCi) && (await serverIsGoLive(ctx.db, own.t.companyId));
+    if (!gates && !preReview && !own.t.mergeCommit && own.t.systemState !== "done") {
       return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
     }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
@@ -235,6 +241,7 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     return `${what}: passed${c.total ? ` (${c.total} check${c.total === 1 ? "" : "s"})` : ""}.`;
   } catch (err) {
     if (err instanceof NoCiCopy) {
+      if (!gates) return `CI on the merge copy ${err.copy}: none. This project's merges send no copy to GitHub${preReview ? "; one is pushed only before review of a change to CI or image files" : ""}. The ticket's own branch is never pushed, so there is no CI on it.`;
       const l = await this.landing(ticketId);
       const merging = l?.state === "running" && !l.stale;
       // BOS-4239: stacked ahead in the merge queue, it pushes no copy of its own while the one behind runs for it.
@@ -252,6 +259,62 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
 }
 
 /**
+ * BOS-3681: does the ticket's branch have commits past its recorded merge that aren't merged yet? Ask the runner's
+ * shared repo, not the git host: Boss Man's server-check merge path pushes only main, so the ticket branch is usually
+ * not on the host at all (a 404 there means nothing). The runner's branchState against the fetched default branch says
+ * whether the branch head is already inside that branch (`inDefaultBranch`, including a squash or rebase merge whose
+ * merge would change nothing) and otherwise which commits it has that the default branch doesn't; a reopened ticket with
+ * new unmerged commits (BOS-3415's shape) has commits and is not inside it, so it reads true. Null whenever it can't be
+ * told (no merge, no branch, no repo or runner, a runner without the "branch-state" feature, a failed fetch, a timeout,
+ * an error), never false. Read-only: it never reopens, syncs or diffs a ticket copy, so a finished ticket's released copy
+ * stays released and its saved patch file is left alone.
+ */
+export type BranchLaterCheck =
+  | { kind: "answer"; later: LaterCommits }
+  | { kind: "cant-tell" }
+  | { kind: "nothing-to-ask" };
+
+/**
+ * BOS-3681: the same question as branchHasLaterCommits, with the reason it couldn't be answered kept apart. "cant-tell"
+ * is a passing reason (runner not connected, timeout, error, failed fetch or an unreadable answer): a go-live wait must
+ * be kept and tried again. "nothing-to-ask" is when there is nothing to ask about (no recorded merge, branch or repo,
+ * or a runner without "branch-state"): the caller releases as it did before this check existed.
+ */
+export async function branchLaterCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<BranchLaterCheck> {
+  const { db, deps, ticketWithRepo } = ctx;
+  let row: Awaited<ReturnType<typeof ticketWithRepo>>;
+  try {
+    row = await ticketWithRepo(ticketId, companyId);
+  } catch {
+    return { kind: "cant-tell" };
+  }
+  const { t, repoUrl, defaultBranch } = row;
+  if (!t.mergeCommit || !t.branch || !repoUrl) return { kind: "nothing-to-ask" };
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  if (!runner || !deps.runners.isConnected(runner.id)) return { kind: "cant-tell" };
+  if (!deps.runners.can(runner.id, "branch-state")) return { kind: "nothing-to-ask" };
+  try {
+    const d = await deps.runners.request<WorkspaceBranchState>(runner.id, (requestId) => ({ type: "workspace.branchState", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), 60_000);
+    if (!d || typeof d.head !== "string" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(d.head)) return { kind: "cant-tell" };
+    const head = d.head.toLowerCase();
+    // The base branch couldn't be fetched/measured, so whether the head is inside it can't be told.
+    if (d.staleBase) return { kind: "cant-tell" };
+    // Head is already inside the default branch (the merge or a later commit brought it in): no later unmerged work.
+    if (d.inDefaultBranch) return { kind: "answer", later: { later: false, head } };
+    // Head is not inside the default branch: commits the default branch doesn't have mean later unmerged work.
+    if (Array.isArray(d.commits) && d.commits.length > 0) return { kind: "answer", later: { later: true, head } };
+    return { kind: "cant-tell" };
+  } catch {
+    return { kind: "cant-tell" };
+  }
+}
+
+export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<LaterCommits | null> {
+  const check = await branchLaterCheck.call(this, ctx, ticketId, companyId);
+  return check.kind === "answer" ? check.later : null;
+}
+
+/**
  * BOS-2907: lines for `tickets read` on GitHub's images job for the ticket (images-job.ts): each architecture's result and
  * how far install-images.test.sh's real install got. Null when there is nothing to show or anything fails unexpectedly;
  * the same conditions as the CI line (a branch, not merged, not done, a GitHub project with a token).
@@ -262,7 +325,7 @@ export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId:
     const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
     if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts || gitHost !== "github" || !gitApiBase) return null;
     // BOS-4625: no bossman-ci/<ticket> run exists when the project does not use GitHub CI.
-    if (!usesGithubCi(githubCi)) return null;
+    if (!runsBeforeReview(githubCi)) return null;
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     const token = await deps.gitToken?.(t.companyId);
     if (!a || !token) return null;
@@ -436,7 +499,7 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, p.companyId));
         if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "main-log")) continue;
         const ask = (filesFor?: string[]) =>
-          deps.runners.request<MainLogResult>(runner.id, (requestId) => ({ type: "workspace.mainLog", requestId, projectId: p.id, target: p.target, max: MAIN_LOG_MAX, ...(filesFor?.length ? { filesFor } : {}) }), 60_000);
+          deps.runners.request<MainLogResult>(runner.id, (requestId) => ({ type: "workspace.mainLog", requestId, projectId: p.id, target: p.target, max: MAIN_LOG_MAX, ...(filesFor?.length ? { filesFor } : {}) }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
         const log = (await ask())?.commits ?? [];
         read.set(p.companyId, [...(read.get(p.companyId) ?? []), ...log]);
         // Every gate merge of each ticket, newest first (BOS-2653: a ticket merged twice keeps both, not just its newest).
@@ -543,14 +606,14 @@ export function landingActive(this: ReviewSelf, ctx: ReviewCtx, ticketId: string
 }
 
 /**
- * The files this ticket's branch would clash with on the default branch. Null when it merges cleanly
+ * The files this ticket's branch would clash with on the default branch, with the renumber reason if any. Null when it merges cleanly
  * or when that can't be told (no repo, no connected runner, an older runner, or a failed check): null
  * means "carry on as if it merges", so a check that can't answer never holds a reviewer back (BOS-426).
- * A real clash whose file list is unknown is an empty array, which callers must read as a clash.
- * A clean merge must never come back as [] (BOS-1074: [] is truthy, so every idle review woke its
- * author with "no longer merges").
+ * A real clash whose file list is unknown has empty `files`, which callers must read as a clash.
+ * A clean merge must never come back as an object (BOS-1074: it is truthy, so every idle review woke
+ * its author with "no longer merges").
  */
-export async function branchClash(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<string[] | null> {
+export async function branchClash(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<MainClash | null> {
   const { ticketWithRepo, clashOnMain } = ctx;
   try {
     const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId);
@@ -580,7 +643,7 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     const r = await deps.runners.request<MergeLineConflictsResult>(
       runner.id,
       (requestId) => ({ type: "workspace.mergeLine", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch, branches: others.map((o) => ({ ticketId: o.id, branch: o.branch })) }),
-      60_000,
+      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
     );
     const byId = new Map(others.map((o) => [o.id, o]));
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
@@ -756,6 +819,7 @@ export async function followUpFailedChecks(this: ReviewSelf, ctx: ReviewCtx, tic
     "Opened by Boss Man when the merged ticket closed with this check at fail.",
   ].join("\n");
   const made = await deps.work.createTicket(t.projectId, {
+    createdBySystem: true,
     title,
     body,
     risk: t.risk ?? "medium",
@@ -1148,18 +1212,6 @@ export function ciBranchBatcher(o: { everyMs?: number; now?: () => number } = {}
     /** The idle BOS-1749 sweep: run if the window is open, never queue. */
     idle: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => start(sweep),
   };
-}
-
-export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
-  const { db } = ctx;
-  await db.insert(settings).values({ key: WAIT_FOR_CI_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
-  // BOS-4238: the "GitHub CI is paused" card offers this as a way out. A merge it already holds keeps the pause's date, so the date
-  // goes now and those merges start again on Boss Man's own check (the gate skips GitHub's run while this is off).
-  if (!on) {
-    await clearPauseDates(db).catch(() => 0);
-    void this.releaseHolds().catch(() => undefined);
-  }
-  return on;
 }
 
 export async function setMergeCarry(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {

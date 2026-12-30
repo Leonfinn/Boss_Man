@@ -9,10 +9,10 @@ import { actsNext, holdsLine, type ActsNext } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, runs } from "../db/schema.js";
 import type { Ladder } from "./alert-ladder.js";
-import { faultHasAnyKind, matchingFaultKind } from "./fault-match.js";
+import { faultHasAnyKind, matchingFaultKey, matchingFaultKind } from "./fault-match.js";
 
 /** The fault kinds that mean merges are not moving (the rest are the CEO's to look at and do not turn the banner red). */
-export const BANNER_FAULT_KINDS = ["seat-no-check", "passed-not-landed", "check-over-limit", "no-landing", "merge-line-stalled", "queue-growing", "shared-check-failure"] as const;
+export const BANNER_FAULT_KINDS = ["seat-no-check", "passed-not-landed", "check-over-limit", "no-landing", "merge-slot-stalled", "merge-line-stalled", "queue-growing", "shared-check-failure"] as const;
 
 export type LineFault = {
   id: string;
@@ -20,6 +20,8 @@ export type LineFault = {
   /** The fault's own words (its evidence line). */
   words: string;
   since: string;
+  /** BOS-4671: a no-landing fault about one ticket's GitHub CI wait, which other checks running does not answer. */
+  ciWait?: boolean;
   /** Whether the card may reach the owner (a fault_owner card). */
   ownerLevel: boolean;
   /** Who acts next on the card now (actsNext), and the time of that agent's newest run since the card was raised (null: none yet). Null: nobody to name. */
@@ -48,7 +50,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
     .limit(10);
   const out: LineFault[] = [];
   for (const d of rows) {
-    const ctx = d.context as { fault?: { kind?: string }; ladder?: Ladder };
+    const ctx = d.context as { fault?: { kind?: string; key?: string }; ladder?: Ladder };
     const ladder = ctx.ladder;
     let holder: LineFault["holder"] = null;
     if (ladder) {
@@ -68,7 +70,9 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
         holder = { acts, ranAt: r?.at ? r.at.toISOString() : null };
       }
     }
-    out.push({ id: d.id, kind: matchingFaultKind(d.context, BANNER_FAULT_KINDS) ?? ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
+    const kind = matchingFaultKind(d.context, BANNER_FAULT_KINDS) ?? ctx.fault?.kind ?? "";
+    const ciWait = kind === "no-landing" && matchingFaultKey(d.context, "no-landing", (k) => k.includes(":ci:")) !== null;
+    out.push({ id: d.id, kind, words: d.question, since: d.createdAt.toISOString(), ciWait, ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
   }
   return out;
 }

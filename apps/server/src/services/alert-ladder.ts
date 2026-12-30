@@ -28,6 +28,7 @@ import type { HostFacts } from "./steps.js";
 import type { Addon, AddonFacts } from "./addons.js";
 import { mergeContext } from "./decision-context.js";
 import { type AlertCause, type AlertKind, type AlertRung, faultWakeReason, HOST_WARNING_REASON, isAlertKind, isFaultLadder, kindCeiling, kindRow, kindStart, NOT_A_FAULT } from "./alert-kinds.js";
+import type { CeoStartCause } from "./ceo-start-cause.js";
 import { ALERT_REASON, SCRUM_MASTER_DUTY, WATCHDOG_REWAKE_REASON, WatchdogError, watchdogPausedUntil, type watchdogService } from "./watchdog.js";
 
 /** The most a card waits with the CEO, counted from when it was raised, whether or not a CEO run has started (BOS-180). */
@@ -70,6 +71,10 @@ export type Ladder = {
   parked?: string | null;
   /** DR-085: the agent the fault's rule names to fix it; holds the "fixer" rung. */
   fixerAgentId?: string | null;
+  /** BOS-3677: what closes the fault, in the rule's own words ("the verdict is given"); the fixer's wake quotes it. */
+  closesWhen?: string;
+  /** BOS-3677: the fault can only close some time after the fixer's part is done, so the end of their run does not move it on. */
+  settlesLater?: true;
   /** DR-085: the wake that delivered the card to its current rung, which the ledger checks for a receipt. */
   delivery?: { wakeId: string; rung: Rung; at: string; /** Set when the receipt failed on a rung it can't climb from. */ failed?: string } | null;
   /** DR-085: the time the holder said its plan is done by (the `fault` tool); it is the rung's new deadline. */
@@ -116,10 +121,20 @@ export type AlertInput = {
   /** DR-085: a fault card's fixer (the "fixer" rung) and its act-by minutes (the rung's time limit instead of the company's). */
   fixerAgentId?: string | null;
   minutes?: number;
+  /** BOS-3677: what closes the fault, in words that follow "It closes by itself when". */
+  closesWhen?: string;
+  /** BOS-3677: ExpectRule.settlesLater, which changes what the fixer's wake says about the end of the run. */
+  settlesLater?: true;
 };
 
 /** The first part of a raise's cause key, e.g. "start-fail" from "start-fail:<agent>:<wake>". */
 const keyPrefix = (key: string | undefined) => (key ?? "").split(":")[0] ?? "";
+
+/**
+ * BOS-5088: the failure cards that stop at the CEO. When one would park with a CEO that can't run for a
+ * cause only the owner can fix, the owner gets one card saying what is wrong and the next step.
+ */
+const CEO_FAILURE_KINDS: ReadonlySet<AlertKind> = new Set(["could_not_start", "no_serving_source", "repeated_failure"]);
 
 type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<{ id: string; status: string; statusReason?: string | null }>;
 
@@ -169,6 +184,12 @@ export function alertLadder(
      * Left out, the CEO is taken to be able to run.
      */
     ceoCanRun?: (companyId: string) => Promise<boolean>;
+    /**
+     * BOS-5088: what stops the CEO starting that only the owner can fix (the shared "can this start"
+     * answer's owner-action causes), or null when nothing qualifies. A cause still being retried is
+     * not the owner's. Absent: the failure card parks with the CEO as before.
+     */
+    ceoStartCause?: (companyId: string) => Promise<CeoStartCause | null>;
     /** The one closer for Boss Man's own cards (DR-016, BOS-469 point 2): closes a card whose cause is gone, on any tier. */
     clearExpired?: () => Promise<number>;
     /** The host facts Boss Man recorded (BOS-427), for R6 on a CEO escalation with owner steps. Absent: only the host/account check runs. */
@@ -288,23 +309,33 @@ export function alertLadder(
     return { agent: ceo };
   }
 
-  function note(rung: Exclude<Rung, "owner">, d: { id: string; question: string }, ladder: Ladder, minutes: number) {
+  function note(rung: Exclude<Rung, "owner">, d: { id: string; question: string; context: unknown }, ladder: Ladder, minutes: number) {
     const last = ladder.hops.at(-1);
     if (rung === "fixer") {
-      // DR-085: the fixer is a worker; it acts on the ticket. Starting work on it is what closes the card.
+      // DR-085: the fixer is a worker; it acts on the cause. BOS-3677: a run of its own closes only some kinds, so the note says
+      // what closes this one (the rule's closesWhen) and what happens when the run ends without it.
+      const found = [`Boss Man's stuck-work check found something for you to fix (fault ${d.id}).`, untrusted("Boss Man alert", d.question)];
+      if (ladder.settlesLater) {
+        const limit = ladder.minutes ?? minutes;
+        return [
+          ...found,
+          `It closes by itself when ${ladder.closesWhen ?? "its cause is gone"}. That can come some time after your part is done, so do your part now; the fault may still be open when your run ends.`,
+          `If it is still open in ${limit} minutes, it goes to ${LABEL.ceo}. If it needs longer than that, file a plan with the fault tool (action plan: what you will do and by when, at most 24 hours ahead).`,
+        ].join("\n");
+      }
       return [
-        `Boss Man's stuck-work check found something for you to fix (fault ${d.id}).`,
-        untrusted("Boss Man alert", d.question),
-        ladder.ticketId
-          ? "This run on the ticket already closes the fault: carry on with the ticket's work. If it really has to wait, put it in Blocked with a waits-on link or a blocked-until date and say why on the ticket."
-          : "Look into it now: the fault closes by itself as soon as its cause is gone.",
-        `If nothing changes within ${minutes} minutes it goes to ${LABEL.ceo}.`,
+        ...found,
+        `It closes by itself when ${ladder.closesWhen ?? "its cause is gone"}. Get that done in this run${ladder.ticketId ? " and carry on with the ticket's work" : ""}.`,
+        "If it can't be done now, file a plan with the fault tool (action plan: what you will do and by when, at most 24 hours ahead).",
+        `If your run ends with the fault still open and no plan filed, it goes to ${LABEL.ceo} at once with your last reply. It also goes there if nothing changes within ${ladder.minutes ?? minutes} minutes.`,
       ].join("\n");
     }
     if (rung === "ceo" && isFaultLadder(ladder)) {
+      const tried = (d.context as { triedFirst?: unknown } | null)?.triedFirst;
       return [
         `A stuck-work fault Boss Man found is with you (decision ${d.id})${last?.why ? `: ${last.why}` : ""}.`,
         untrusted("Boss Man alert", d.question),
+        ...(typeof tried === "string" ? ["What was tried first:", untrusted("agent reply", tried)] : []),
         `Get it moving (reassign, start or park the work), then answer it with the decisions tool (action answer): "${GOT_IT}", or "${NOT_A_FAULT}" if nothing was stuck. It also closes by itself once its cause is gone.`,
       ].join("\n");
     }
@@ -345,6 +376,13 @@ export function alertLadder(
     const minutes = readWatchdogSettings(c?.watchdog).alertMinutes;
     let reason = why;
     const fault = isFaultLadder(ladder);
+    const failure = !!ladder.kind && CEO_FAILURE_KINDS.has(ladder.kind);
+    // BOS-5088: asked once per placement, only for the failure cards.
+    let cause: CeoStartCause | null | undefined;
+    const causeFor = async () => {
+      if (cause === undefined) cause = failure && deps.ceoStartCause ? await deps.ceoStartCause(d.companyId) : null;
+      return cause;
+    };
     for (const rung of RUNGS.slice(RUNGS.indexOf(start))) {
       // DR-085: only a fault card has a fixer, and a fault card goes from its fixer straight to the CEO.
       if (rung === "fixer" && !fault) continue;
@@ -363,6 +401,7 @@ export function alertLadder(
           .returning({ id: decisions.id });
         if (!held.length) return null;
         await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo?.id ?? null, decisionId: d.id, reason, summary: `Held with the CEO: ${reason}` });
+        await openOwnerCardForCeoBlock(d, ladder, await causeFor());
         return "ceo";
       }
       if (rung === "owner") {
@@ -379,6 +418,14 @@ export function alertLadder(
         if (!moved.length) return null;
         await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, decisionId: d.id, reason, summary: `Alert sent to the owner: ${reason}` });
         return "owner";
+      }
+      // BOS-5088: for a failure card, a CEO stopped by a cause only the owner can fix cannot take it either.
+      if (rung === "ceo" && failure) {
+        const blocked = await causeFor();
+        if (blocked) {
+          reason = `${LABEL[rung]} was skipped: the CEO can't start right now (${blocked.code})`;
+          continue;
+        }
       }
       const h = await holder(d.companyId, rung, ladder.about, ladder.duty, ladder.fixerAgentId);
       if ("skip" in h) {
@@ -420,6 +467,7 @@ export function alertLadder(
             .returning({ id: decisions.id });
           if (!kept.length) return null;
           await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: h.agent.id, decisionId: d.id, reason, summary: `Held with the CEO: ${reason}` });
+          await openOwnerCardForCeoBlock(d, ladder, await causeFor());
           return "ceo";
         }
         continue;
@@ -464,19 +512,23 @@ export function alertLadder(
     const [c] = await db.select({ watchdog: companies.watchdog }).from(companies).where(eq(companies.id, d.companyId));
     const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     if (!ceo) return false;
-    const back = await ceoTakesAgain(d.companyId);
+    const failure = !!ladder.kind && CEO_FAILURE_KINDS.has(ladder.kind);
+    const cause = failure && deps.ceoStartCause ? await deps.ceoStartCause(d.companyId) : null;
+    // BOS-5088: a CEO stopped by a cause only the owner can fix cannot take its failure card back either.
+    const back = cause ? false : await ceoTakesAgain(d.companyId);
     const why = ladder.parked ?? "it waited for the CEO";
     if (!back) {
       // Still blocked. The reason can change (the cap frees and the account becomes the next one), so name
       // the current one on the card without waking anyone. The clock is stopped either way.
       const h = await holder(d.companyId, "ceo", []);
-      const blocked = "skip" in h ? `${LABEL.ceo} was skipped: ${h.skip}` : why;
+      const blocked = "skip" in h ? `${LABEL.ceo} was skipped: ${h.skip}` : cause ? `${LABEL.ceo} was skipped: the CEO can't start right now (${cause.code})` : why;
       if (blocked !== why) {
         const kept: Ladder = { ...ladder, parked: blocked, hops: [...ladder.hops, { to: "ceo", at: now().toISOString(), why: blocked }] };
         const [row] = await db.update(decisions).set({ context: mergeContext({ ladder: kept }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open"))).returning({ id: decisions.id });
         if (!row) return false;
         await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo.id, decisionId: d.id, reason: blocked, summary: `Held with the CEO: ${blocked}` });
       }
+      await openOwnerCardForCeoBlock(d, ladder, cause);
       return false;
     }
     const minutes = readWatchdogSettings(c?.watchdog).alertMinutes;
@@ -496,100 +548,160 @@ export function alertLadder(
     return w.status !== "dropped";
   }
 
-  return {
-    /**
-     * Adds a raise to the open card with the same cause (DR-017 B, BOS-469 point 6): its text and count are
-     * rewritten, no second card and no new wake. The kinds table supplies a heading for the folded card;
-     * without one the original question stays and only the list of items is added.
-     */
-    async append(open: typeof decisions.$inferSelect, input: AlertInput, heading?: (cause: AlertCause, count: number) => string): Promise<void> {
-      const ctx = open.context as { items?: Array<{ question: string; at: string; agents?: string[] }>; pageUrl?: string } & Record<string, unknown>;
-      const items = [...(ctx.items ?? []), { question: input.question, at: now().toISOString(), ...(input.cause?.agents?.length ? { agents: input.cause.agents.filter((x): x is string => !!x) } : {}) }];
-      // The cause carries every agent named so far, so the heading says how many, not just the last one.
-      const agents = [...new Set(items.flatMap((i) => i.agents ?? []))];
-      // A resetsAt is a fact as of the raise that reported it (BOS-1425): the folded card names the latest, not
-      // the one on its first raise. Other cause facts (the account, the window) stay as the card was raised.
-      const cause = input.cause
-        ? { ...input.cause, ...(input.cause.account && "resetsAt" in input.cause.account ? { account: { ...input.cause.account, resetsAt: input.cause.account.resetsAt ?? null } } : {}) }
-        : undefined;
-      const question = heading && cause ? heading({ ...cause, agents }, items.length) : open.question;
-      await db
-        .update(decisions)
-        .set({ question, context: mergeContext({ items, lastAppendedAt: now().toISOString(), ...(cause ? { cause } : {}) }) })
-        .where(and(eq(decisions.id, open.id), eq(decisions.status, "open")));
-    },
-
-    /** Raises one of Boss Man's own alerts on the ladder. Null when the dedupe key says it's already open. */
-    async raise(input: AlertInput): Promise<{ id: string; rung: Rung } | null> {
-      const kindId: AlertKind | undefined = isAlertKind(input.kind) ? input.kind : undefined;
-      const cause: AlertCause = { ...input.cause, companyId: input.companyId, agents: input.cause?.agents?.length ? input.cause.agents : input.about };
-      const row = kindRow(kindId, input.from);
-      const start = kindStart(input.from);
-      const ceiling = kindCeiling(kindId, input.from);
-      // `foldKey` is the cause key (only kinds with a groupBy fold, DR-017 B); `groupKey` is that or the
-      // caller's own dedupe key, so a repeat of one alert never raises a second card.
-      const foldKey = row.groupBy?.(cause) ?? null;
-      const groupKey = foldKey ?? input.dedupeKey ?? null;
-      /** The card's own kind, kept in its context as `decisionsKind` so a fold finds only its own kind. */
-      const decisionsKind = foldKey ? `alert:${kindId ?? "alert"}` : (input.context?.decisionsKind as string | undefined);
-      const ladder: Ladder = {
-        rung: start,
-        since: now().toISOString(),
-        ticketId: input.ticketId ?? null,
-        about: [...new Set(input.about?.filter((x): x is string => !!x) ?? [])],
-        duty: input.duty ?? false,
-        rewake: input.rewake ?? null,
-        ...(kindId ? { kind: kindId } : {}),
-        topRung: ceiling,
-        groupBy: groupKey,
-        parked: null,
-        ...(input.fixerAgentId !== undefined ? { fixerAgentId: input.fixerAgentId } : {}),
-        ...(input.minutes !== undefined ? { minutes: input.minutes } : {}),
-        hops: [],
-      };
-      const clearWhen = input.clearWhen ?? (row.clearWhen && kindId ? row.clearWhen(cause) : await inferClearWhen(input));
-      // One cause, one card (DR-017 B, BOS-469 points 3 and 6): a raise whose cause key matches an open card
-      // adds its item to that card and no wake is sent. Only cards of the same kind fold together.
-      if (foldKey) {
-        const [open] = await db
-          .select()
-          .from(decisions)
-          .where(and(eq(decisions.companyId, input.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = ${decisionsKind}`, sql`${decisions.context}->'ladder'->>'groupBy' = ${foldKey}`))
-          .limit(1);
-        if (open) {
-          await this.append(open, input, row.title);
-          return { id: open.id, rung: ((open.context as { ladder: Ladder }).ladder.rung) };
+  /**
+   * Adds a raise to the open card with the same cause (DR-017 B, BOS-469 point 6): its text and count are
+   * rewritten, no second card and no new wake. The kinds table supplies a heading for the folded card;
+   * without one the original question stays and only the list of items is added.
+   */
+  async function appendAlert(open: typeof decisions.$inferSelect, input: AlertInput, heading?: (cause: AlertCause, count: number) => string | undefined, clearWhen?: ClearWhen[]): Promise<void> {
+    const ctx = open.context as { items?: Array<{ question: string; at: string; agents?: string[] }>; pageUrl?: string; cause?: AlertCause } & Record<string, unknown>;
+    const items = [...(ctx.items ?? []), { question: input.question, at: now().toISOString(), ...(input.cause?.agents?.length ? { agents: input.cause.agents.filter((x): x is string => !!x) } : {}) }];
+    // The cause carries every agent named so far, so the heading says how many, not just the last one.
+    const agents = [...new Set(items.flatMap((i) => i.agents ?? []))];
+    // A resetsAt is a fact as of the raise that reported it (BOS-1425): the folded card names the latest, not
+    // the one on its first raise. Other cause facts (the account, the window) stay as the card was raised.
+    // BOS-5088: an auth or credit refusal already on the card also stays when a usage limit comes back, and a
+    // refusal joining a usage-limit card replaces that card's question and closing rule so it cannot hide.
+    const priorAuth = !!ctx.cause?.account?.auth;
+    const broughtAuth = !!input.cause?.account?.auth;
+    const cause = input.cause
+      ? {
+          ...input.cause,
+          ...(input.cause.account
+            ? {
+                account: {
+                  ...input.cause.account,
+                  ...(priorAuth ? { auth: true } : {}),
+                  ...("resetsAt" in input.cause.account ? { resetsAt: input.cause.account.resetsAt ?? null } : {}),
+                },
+              }
+            : {}),
         }
+      : undefined;
+    const question = broughtAuth && !priorAuth ? input.question : ((heading && cause ? heading({ ...cause, agents }, items.length) : undefined) ?? open.question);
+    await db
+      .update(decisions)
+      .set({
+        question,
+        context: mergeContext({
+          items,
+          lastAppendedAt: now().toISOString(),
+          ...(cause ? { cause } : {}),
+          ...(broughtAuth && !priorAuth && clearWhen?.length ? { clearWhen } : {}),
+        }),
+      })
+      .where(and(eq(decisions.id, open.id), eq(decisions.status, "open")));
+  }
+
+  /** Raises one of Boss Man's own alerts on the ladder. Null when the dedupe key says it's already open. */
+  async function raiseAlert(input: AlertInput): Promise<{ id: string; rung: Rung } | null> {
+    const kindId: AlertKind | undefined = isAlertKind(input.kind) ? input.kind : undefined;
+    const cause: AlertCause = { ...input.cause, companyId: input.companyId, agents: input.cause?.agents?.length ? input.cause.agents : input.about };
+    const row = kindRow(kindId, input.from);
+    const start = kindStart(input.from);
+    const ceiling = kindCeiling(kindId, input.from);
+    // `foldKey` is the cause key (only kinds with a groupBy fold, DR-017 B); `groupKey` is that or the
+    // caller's own dedupe key, so a repeat of one alert never raises a second card.
+    const foldKey = row.groupBy?.(cause) ?? null;
+    const groupKey = foldKey ?? input.dedupeKey ?? null;
+    /** The card's own kind, kept in its context as `decisionsKind` so a fold finds only its own kind. */
+    const decisionsKind = foldKey ? `alert:${kindId ?? "alert"}` : (input.context?.decisionsKind as string | undefined);
+    const ladder: Ladder = {
+      rung: start,
+      since: now().toISOString(),
+      ticketId: input.ticketId ?? null,
+      about: [...new Set(input.about?.filter((x): x is string => !!x) ?? [])],
+      duty: input.duty ?? false,
+      rewake: input.rewake ?? null,
+      ...(kindId ? { kind: kindId } : {}),
+      topRung: ceiling,
+      groupBy: groupKey,
+      parked: null,
+      ...(input.fixerAgentId !== undefined ? { fixerAgentId: input.fixerAgentId } : {}),
+      ...(input.minutes !== undefined ? { minutes: input.minutes } : {}),
+      ...(input.closesWhen !== undefined ? { closesWhen: input.closesWhen } : {}),
+      ...(input.settlesLater ? { settlesLater: true as const } : {}),
+      hops: [],
+    };
+    const clearWhen = input.clearWhen ?? (row.clearWhen && kindId ? row.clearWhen(cause) : await inferClearWhen(input));
+    // One cause, one card (DR-017 B, BOS-469 points 3 and 6): a raise whose cause key matches an open card
+    // adds its item to that card and no wake is sent. Only cards of the same kind fold together.
+    if (foldKey) {
+      const [open] = await db
+        .select()
+        .from(decisions)
+        .where(and(eq(decisions.companyId, input.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'decisionsKind' = ${decisionsKind}`, sql`${decisions.context}->'ladder'->>'groupBy' = ${foldKey}`))
+        .limit(1);
+      if (open) {
+        await appendAlert(open, input, row.title, clearWhen);
+        return { id: open.id, rung: ((open.context as { ladder: Ladder }).ladder.rung) };
       }
-      if (groupKey) await releaseAnsweredKey(db, groupKey, input.repeat ?? row.repeat, now());
-      const [d] = await db
-        .insert(decisions)
-        .values({
-          companyId: input.companyId,
-          kind: input.cardKind ?? "question",
-          question: input.question,
-          options: input.options ?? [GOT_IT],
-          recommendedOption: input.recommended ?? GOT_IT,
-          raisedByAgentId: input.raisedByAgentId ?? null,
-          // Not on any rung's queue until place() puts it there; the owner is not notified before.
-          tier: "ceo",
-          dedupeKey: groupKey,
-          context: {
-            type: "question",
-            ...(decisionsKind ? { decisionsKind } : {}),
-            ...(groupKey ? { items: [{ question: input.question, at: now().toISOString(), ...(cause.agents?.length ? { agents: cause.agents.filter((x): x is string => !!x) } : {}) }] } : {}),
-            ...input.context,
-            ladder,
-            ...(clearWhen.length ? { clearWhen } : {}),
-          },
-          createdAt: now(),
-        })
-        .onConflictDoNothing()
-        .returning();
-      if (!d) return null;
-      const rung = await place(d, ladder, ladder.rung, input.why ?? (start === "ceo" ? "only the CEO or the owner can act on it" : start === "owner" ? "only the owner can act on it" : "raised by Boss Man"));
-      return rung ? { id: d.id, rung } : null;
-    },
+    }
+    if (groupKey) await releaseAnsweredKey(db, groupKey, input.repeat ?? row.repeat, now());
+    const [d] = await db
+      .insert(decisions)
+      .values({
+        companyId: input.companyId,
+        kind: input.cardKind ?? "question",
+        question: input.question,
+        options: input.options ?? [GOT_IT],
+        recommendedOption: input.recommended ?? GOT_IT,
+        raisedByAgentId: input.raisedByAgentId ?? null,
+        // Not on any rung's queue until place() puts it there; the owner is not notified before.
+        tier: "ceo",
+        dedupeKey: groupKey,
+        context: {
+          type: "question",
+          ...(decisionsKind ? { decisionsKind } : {}),
+          ...(groupKey ? { items: [{ question: input.question, at: now().toISOString(), ...(cause.agents?.length ? { agents: cause.agents.filter((x): x is string => !!x) } : {}) }] } : {}),
+          ...input.context,
+          // BOS-5088: a newly raised folded card must keep its cause too, so a later raise (for example a
+          // usage limit joining a refused-login card) can see the auth flag and cannot replace its words.
+          ...(cause ? { cause } : {}),
+          ladder,
+          ...(clearWhen.length ? { clearWhen } : {}),
+        },
+        createdAt: now(),
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!d) return null;
+    const rung = await place(d, ladder, ladder.rung, input.why ?? (start === "ceo" ? "only the CEO or the owner can act on it" : start === "owner" ? "only the owner can act on it" : "raised by Boss Man"));
+    return rung ? { id: d.id, rung } : null;
+  }
+
+  /**
+   * BOS-5088: when a failure card would park with a CEO that can't run for a cause that will not clear by
+   * itself, open one owner card named for the cause. Repeats and several failure kinds with the same cause
+   * fold into the one card, and it closes by itself when that cause is gone.
+   */
+  async function openOwnerCardForCeoBlock(d: typeof decisions.$inferSelect, ladder: Ladder, cause: CeoStartCause | null): Promise<void> {
+    if (!ladder.kind || !CEO_FAILURE_KINDS.has(ladder.kind) || !cause || cause.retrying) return;
+    const key = `ceo-blocked:${d.companyId}:${cause.code}`;
+    // Already told: a sweep that offers the parked failure card again must not add another item to the owner card.
+    const [open] = await db
+      .select({ id: decisions.id })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, d.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'groupBy' = ${key}`))
+      .limit(1);
+    if (open) return;
+    await raiseAlert({
+      companyId: d.companyId,
+      kind: "ceo_blocked_owner",
+      from: "owner",
+      why: `the CEO can't start: ${cause.code}`,
+      question: cause.question,
+      ticketId: ladder.ticketId,
+      about: ladder.about,
+      cause: { ceoBlockedCause: cause.code, agents: ladder.about },
+      dedupeKey: key,
+      context: { type: "question", ceoBlockedCause: cause.code },
+    });
+  }
+
+  return {
+    append: appendAlert,
+    raise: raiseAlert,
 
     /** Moves alerts that sat on a rung past the time limit up one rung. Run on the leader's timer. */
     async sweep() {
@@ -736,8 +848,11 @@ export function alertLadder(
       const { d, ladder } = await openAlert(companyId, input.alertId);
       if ((d.context as { type?: string }).type === "stale_blocker") throw new WatchdogError(409, "Stale-blocker alerts are the CEO's alone and never go to the owner. Answer Chase, Reassign, Drop dependency or Leave it, or withdraw the card.");
       if (ladder.rung === "owner") throw new WatchdogError(409, "It's already with the owner.");
+      // BOS-4483: a card naming a host nobody has confirmed reaches the owner only by the reissue that confirms it.
+      const newHost = (d.context as { hostConfirm?: { host?: string } } | null)?.hostConfirm?.host;
+      if (newHost) throw new WatchdogError(409, `The new host "${newHost}" on this card hasn't been confirmed, so it can't be passed on as it is. Check it is the owner's machine, then reissue it (action advise, outcome reissue, newHost: "${newHost}") or withdraw it.`);
       // The card's own options are buttons the owner sees, so R7 accepts "press <option>" (BOS-421).
-      const ask = checkAsk({ ...input, options: d.options as string[], byCeo: true, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
+      const ask = checkAsk({ ...input, cardQuestion: d.question, options: d.options as string[], byCeo: true, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Every permission card that reaches the owner carries the CEO's advice (BOS-233 item 2): what it's
       // needed for and what wouldn't get done if the owner denies it. Start from any advice the CEO already

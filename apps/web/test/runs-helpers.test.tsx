@@ -17,6 +17,7 @@ const REASONS: Array<[reason: string, words: string]> = [
   ["decision", "Answering a decision"],
   ["decision answered", "Your answer to its question"],
   ["feedback", "New feedback to triage"],
+  ["feedback note", "New feedback to triage"],
   ["chased", "Chased: something is waiting on it"],
   ["unblocked", "Its task was unblocked"],
   ["resume", "Picking up after a restart"],
@@ -89,6 +90,14 @@ describe("usage", () => {
     const u = usage(run({ fundingKind: "subscription" as never, inputTokens: 1500, outputTokens: 20, cachedReadTokens: 1000, cachedWriteTokens: undefined }));
     expect(u.text).toBe("1.5k in · 20 out");
     expect(u.title).toBe(`${(1500).toLocaleString()} input and 20 output tokens; ${(1000).toLocaleString()} read from the cache and 0 written to it.`);
+  });
+  it("appends peak memory and its agent/child breakdown when recorded (BOS-4036)", () => {
+    const GIB = 1024 ** 3;
+    const u = usage(run({ fundingKind: "api" as never, costMicros: 1_500_000, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 0.3 * GIB }));
+    expect(u.text).toBe("$1.50 · 0.7 GB agent, 0.3 GB child");
+    expect(u.title).toBe("Peak memory: 0.7 GB agent program, 0.3 GB child programs.");
+    const agentOnly = usage(run({ fundingKind: "api" as never, costMicros: 1_500_000, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 0 }));
+    expect(agentOnly.text).toBe("$1.50 · 0.7 GB agent");
   });
 });
 

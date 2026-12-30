@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { api, type Company, type FundingSource, type Project } from "../../api";
+import { api, type Company, type FundingSource, type FundingStatus, type Project } from "../../api";
+import { fundingKindLabel, providerLabel } from "@boss-man/shared";
 import { usePoll } from "../../hooks";
 import { ProjectBudget } from "../ProjectBudget";
 import { Section, useAction } from "./shared";
@@ -24,23 +25,97 @@ const PROVIDERS: Array<[string, string]> = [
 const providerFits = (kind: string, provider: string) =>
   provider === "google" ? kind === "subscription" : kind !== "subscription" || provider === "anthropic" || provider === "openai" || provider === "ollama" || provider === "synthetic";
 
-export function Funding({ company, onChanged }: { company: Company; onChanged: () => void }) {
+type KeyProvider = "ollama" | "openrouter" | "synthetic";
+const isKeyProvider = (p: string): p is KeyProvider => p === "ollama" || p === "openrouter" || p === "synthetic";
+const KEY_ENV: Record<KeyProvider, string> = { ollama: "OLLAMA_API_KEY", openrouter: "OPENROUTER_API_KEY", synthetic: "SYNTHETIC_API_KEY" };
+
+/**
+ * The key picker for a source whose provider figure the card reads with a key attached to it (BOS-4260): Ollama's
+ * balance, OpenRouter's usage and Synthetic's quota can each be read with an account key, so each can name its own.
+ */
+export function FundingKeyField({
+  provider,
+  value,
+  secrets,
+  onChange,
+}: {
+  provider: KeyProvider;
+  value: string;
+  secrets: Array<{ id: string; name: string; kind: string }>;
+  onChange: (secretId: string) => void;
+}) {
+  const envName = KEY_ENV[provider];
+  const what =
+    provider === "ollama" ? "Ollama's own balance and usage" : provider === "openrouter" ? "OpenRouter's own usage" : "Synthetic's own quota";
+  return (
+    <div className="field funding-key-field">
+      <label htmlFor="fs-provider-key">
+        {provider === "ollama" ? "Ollama account key" : provider === "openrouter" ? "OpenRouter account key" : "Synthetic account key"}
+      </label>
+      <select id="fs-provider-key" value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">None (company key)</option>
+        {secrets
+          .filter((t) => t.kind === "generic")
+          .map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+            </option>
+          ))}
+      </select>
+      <small className="muted">
+        The card reads {what} with this key, or with {envName} from Settings → Secrets when none is picked. Add the key under Settings → Secrets first.
+      </small>
+    </div>
+  );
+}
+
+export function Funding({ company, onChanged, inSettings }: { company: Company; onChanged: () => void; inSettings?: boolean }) {
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 30_000, "sources");
-  const [form, setForm] = useState({ name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "" });
+  const blank = { name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "", secretId: "" };
+  const [form, setForm] = useState(blank);
   const [editing, setEditing] = useState<FundingSource | null>(null);
   const act = useAction();
-  const blank = { name: "", kind: "subscription", provider: "anthropic", grant: "", anchor: "" };
+  // Ollama's balance and OpenRouter's usage are read with a key attached to the source (BOS-4260): list the
+  // owner's secrets so one can be picked here.
+  const keyProvider = isKeyProvider(form.provider) ? form.provider : null;
+  const wantsKey = keyProvider !== null;
+  const secrets = usePoll(
+    (signal) => (wantsKey ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])),
+    60_000,
+    wantsKey ? "secrets-for-provider-source" : "secrets-for-provider-source-off",
+  );
   const edit = (s: FundingSource) => {
     setEditing(s);
-    setForm({ name: s.name, kind: s.kind, provider: s.provider, grant: s.monthlyGrantMicros != null ? String(s.monthlyGrantMicros / 1e6) : "", anchor: s.cycleAnchor?.slice(0, 10) ?? "" });
+    setForm({
+      name: s.name,
+      kind: s.kind,
+      provider: s.provider,
+      grant: s.monthlyGrantMicros != null ? String(s.monthlyGrantMicros / 1e6) : "",
+      anchor: s.cycleAnchor?.slice(0, 10) ?? "",
+      secretId: isKeyProvider(s.provider) ? (s.secretId ?? "") : "",
+    });
   };
   const remove = (s: FundingSource) => {
-    if (!window.confirm(`Delete the funding source "${s.name}"? Agents using it will have no funding source until you choose one.`)) return;
     void act.run(async () => {
-      const r = await api<{ agentsUnlinked: number }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
+      const status = await api<FundingStatus>(`/api/funding-sources/${s.id}/status`);
+      const n = status.assignedAgents?.length ?? 0;
+      const question =
+        n === 0
+          ? `Delete ${s.name}? No agents run on it.`
+          : n === 1
+            ? `Delete ${s.name}? 1 agent runs on it. You'll need to choose another account for it on the Agents page.`
+            : `Delete ${s.name}? ${n} agents run on it. You'll need to choose another account for them on the Agents page.`;
+      if (!window.confirm(question)) return;
+      const r = await api<{ agentsUnlinked: number; chatgptSignOut?: { message: string | null } }>(`/api/funding-sources/${s.id}`, { method: "DELETE" });
       sources.reload();
       onChanged?.();
-      return `Deleted. ${r.agentsUnlinked} agent${r.agentsUnlinked === 1 ? " was" : "s were"} using it.`;
+      const deleted =
+        r.agentsUnlinked === 0
+          ? "Deleted. No agents were using it."
+          : r.agentsUnlinked === 1
+            ? "Deleted. 1 agent needs another account: choose one on the Agents page."
+            : `Deleted. ${r.agentsUnlinked} agents need another account: choose one on the Agents page.`;
+      return [deleted, r.chatgptSignOut?.message].filter(Boolean).join(" ");
     });
   };
   const add = (e: FormEvent) => {
@@ -54,9 +129,12 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
           provider: form.provider,
           ...(form.kind === "api_credit" && form.grant ? { monthlyGrantUsd: Number(form.grant) } : {}),
           ...(form.kind === "api_credit" && form.anchor ? { cycleAnchor: form.anchor } : {}),
+          // An Ollama or OpenRouter source can name its own key; clearing it on an edit sends null so the company's
+          // key from Settings → Secrets is used again.
+          ...(keyProvider ? { secretId: form.secretId || (editing ? null : undefined) } : {}),
         },
       });
-      setForm(editing ? blank : { ...form, name: "", grant: "", anchor: "" });
+      setForm(editing ? blank : { ...form, name: "", grant: "", anchor: "", secretId: "" });
       setEditing(null);
       sources.reload();
       onChanged?.();
@@ -66,13 +144,15 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   return (
     <Section id="funding-h" title="Funding sources">
       <p className="muted" style={{ fontSize: 14 }}>
-        The subscriptions and API accounts agents run on, so their cost and quota are tracked. Choose each agent's model and funding source on the <a href="#/agents">Agents</a> page.
+        {inSettings
+          ? "These are the accounts your agents run on. Add one here, then choose it for an agent on the Agents page."
+          : "Choose which of your accounts the CEO runs on. The CEO's work counts towards that account's bill or allowance. You can choose a different account for any other agent later, on the Agents page."}
       </p>
       {sources.data && sources.data.length > 0 && (
         <ul style={{ margin: 0, paddingLeft: 18 }}>
           {sources.data.map((s) => (
             <li key={s.id}>
-              {s.name} <span className="muted">· {s.kind.replace(/_/g, " ")} · {s.provider}</span>{" "}
+              {s.name} <span className="muted">· {fundingKindLabel(s.kind)} · {providerLabel(s.provider)}</span>{" "}
               <button type="button" className="btn small" aria-label={`Edit ${s.name}`} onClick={() => edit(s)}>
                 Edit
               </button>{" "}
@@ -90,16 +170,24 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
         </div>
         <div className="field">
           <label htmlFor="fs-kind">Kind</label>
-          <select id="fs-kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value, provider: providerFits(e.target.value, form.provider) ? form.provider : "anthropic" })}>
-            <option value="subscription">Subscription (setup-token)</option>
-            <option value="api_credit">API credit, monthly grant</option>
-            <option value="api_payg">API, pay as you go</option>
-            <option value="usage_credits">Usage credits</option>
+          <select
+            id="fs-kind"
+            value={form.kind}
+            onChange={(e) => {
+              const kind = e.target.value;
+              const provider = providerFits(kind, form.provider) ? form.provider : "anthropic";
+              setForm({ ...form, kind, provider, secretId: provider === form.provider ? form.secretId : "" });
+            }}
+          >
+            <option value="subscription">Monthly plan</option>
+            <option value="api_credit">API key with a monthly credit</option>
+            <option value="api_payg">API key, pay for what you use</option>
+            <option value="usage_credits">Extra usage credits</option>
           </select>
         </div>
         <div className="field">
           <label htmlFor="fs-provider">Provider</label>
-          <select id="fs-provider" value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value })}>
+          <select id="fs-provider" value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value, secretId: "" })}>
             {PROVIDERS.filter(([id]) => providerFits(form.kind, id)).map(([id, label]) => (
               <option key={id} value={id}>
                 {label}
@@ -107,6 +195,14 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
             ))}
           </select>
         </div>
+        {keyProvider && (
+          <FundingKeyField
+            provider={keyProvider}
+            value={form.secretId}
+            secrets={secrets.data ?? []}
+            onChange={(secretId) => setForm({ ...form, secretId })}
+          />
+        )}
         <details style={{ gridColumn: "1 / -1" }}>
           <summary>What the provider controls</summary>
           <div className="muted" style={{ fontSize: 14, display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
@@ -114,25 +210,28 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
               The provider decides which service lists models for an API-key source (Anthropic, OpenAI and LLM gateways such as OpenRouter; Bedrock and Foundry use the list Claude Code reports from the runner) and labels the quota readings. It doesn't deliver the credential: agents get that from the Secrets page, as environment variables.
             </p>
             <ul style={{ margin: 0, paddingLeft: 18 }}>
-              <li>Subscription + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
-              <li>Subscription + OpenAI: a ChatGPT plan, used by Codex agents.</li>
-              <li>Subscription + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
-              <li>Subscription + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
-              <li>API kinds: a key from that provider (Anthropic, OpenAI).</li>
+              <li>Monthly plan + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
+              <li>Monthly plan + OpenAI: a ChatGPT plan, used by Codex agents. Add it, then press Continue with ChatGPT on its card below; nothing goes in Secrets.</li>
+              <li>Monthly plan + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
+              <li>Monthly plan + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
+              <li>API key kinds: a key from that provider (Anthropic, OpenAI).</li>
               <li>
-                Amazon Bedrock (API kinds only): add three credentials with "Other": <code>CLAUDE_CODE_USE_BEDROCK</code> = 1, <code>AWS_REGION</code> and <code>AWS_BEARER_TOKEN_BEDROCK</code> (a Bedrock API key). Name models as Bedrock IDs, e.g. <code>us.anthropic.claude-sonnet-4-6</code>.
+                Amazon Bedrock (API key kinds only): add three credentials with "Other": <code>CLAUDE_CODE_USE_BEDROCK</code> = 1, <code>AWS_REGION</code> and <code>AWS_BEARER_TOKEN_BEDROCK</code> (a Bedrock API key). Name models as Bedrock IDs, e.g. <code>us.anthropic.claude-sonnet-4-6</code>.
               </li>
               <li>
-                Microsoft Foundry (API kinds only): <code>CLAUDE_CODE_USE_FOUNDRY</code> = 1, <code>ANTHROPIC_FOUNDRY_RESOURCE</code> (the resource name) and <code>ANTHROPIC_FOUNDRY_API_KEY</code>. Model names are your deployment names.
+                Microsoft Foundry (API key kinds only): <code>CLAUDE_CODE_USE_FOUNDRY</code> = 1, <code>ANTHROPIC_FOUNDRY_RESOURCE</code> (the resource name) and <code>ANTHROPIC_FOUNDRY_API_KEY</code>. Model names are your deployment names.
               </li>
               <li>
-                LLM gateway (API kinds only): <code>ANTHROPIC_BASE_URL</code> and <code>ANTHROPIC_AUTH_TOKEN</code>, for a gateway that serves Claude models in the Anthropic format. For OpenRouter: <code>https://openrouter.ai/api</code>, and the OpenRouter key on this funding source; the model list then comes from OpenRouter. Claude Code is only supported on Claude models, so others are marked "may not work".
+                LLM gateway (API key kinds only): <code>ANTHROPIC_BASE_URL</code> and <code>ANTHROPIC_AUTH_TOKEN</code>, for a gateway that serves Claude models in the Anthropic format. For OpenRouter: <code>https://openrouter.ai/api</code>, and the OpenRouter key on this funding source; the model list then comes from OpenRouter. Claude Code is only supported on Claude models, so others are marked "may not work".
               </li>
             </ul>
             <p>Claude agents only: Codex runs on OpenAI.</p>
             <p>
               OpenCode agents (pick "OpenCode" when hiring) read <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_API_KEY</code> (Ollama Cloud), <code>SYNTHETIC_API_KEY</code> (Synthetic), <code>OPENAI_API_KEY</code> and <code>ANTHROPIC_API_KEY</code> by themselves; models are named <code>provider/model</code>. A local Ollama has no key: add a credential with "Other" named <code>OPENCODE_CONFIG_CONTENT</code>, whose value is JSON such as{" "}
-              <code>{`{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"http://host.docker.internal:11434/v1"},"models":{"qwen3:8b":{"name":"Qwen3 8B"}}}}}`}</code>.
+              <code>{`{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"http://192.168.1.50:11434/v1"},"models":{"qwen3:8b":{"name":"Qwen3 8B"}}}}}`}</code>.
+            </p>
+            <p>
+              That example uses the address of the computer running Ollama on your network, not <code>host.docker.internal</code>: a runner container can't reach that name (Linux doesn't set it up, and on Docker Desktop the network guard blocks it). Make Ollama listen on all network interfaces (its <code>OLLAMA_HOST=0.0.0.0:11434</code> setting) and replace <code>192.168.1.50</code> with that computer's address. Then open the address and port for the company under Settings → Server and runner → This server → Network guard → Extra addresses for a company (here <code>192.168.1.50:11434</code>).
             </p>
           </div>
         </details>

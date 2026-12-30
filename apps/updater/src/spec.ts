@@ -17,6 +17,13 @@ export const LAYOUT = 1;
  */
 export const LOG_CONFIG = { Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } };
 
+/**
+ * BOS-4805: the updater's one temporary folder: in memory, 16 MB at most, gone with the container. The signature library writes each
+ * file it downloads there (one at a time) before it checks it, and without it no release can be verified on the read-only disk. The
+ * same line is in docker-compose.images.yml; `assertSafeServerCreate` refuses any other.
+ */
+export const UPDATER_TMPFS = { "/tmp": "size=16m,mode=1777" } as const;
+
 export type Colour = "blue" | "green";
 export const otherColour = (c: Colour): Colour => (c === "blue" ? "green" : "blue");
 
@@ -124,20 +131,40 @@ export function migrateSpec(cfg: SwapReady, image: string, version: string) {
   };
 }
 
+/**
+ * BOS-4820: what `docker compose` needs to see the updater as its own service's container. Without them `up -d` tries to make a second
+ * one and stops on the name. Compose only lists containers that carry `config-hash`; a value it did not write makes `up -d` re-create
+ * the updater from the install file, which is wanted.
+ */
+export const updaterComposeLabels = (project: string): Record<string, string> => ({
+  "com.docker.compose.project": project,
+  "com.docker.compose.service": "updater",
+  "com.docker.compose.oneoff": "False",
+  "com.docker.compose.container-number": "1",
+  "com.docker.compose.config-hash": "made-by-the-updater",
+});
+
+/** Set on an updater made only to get the labels above: the container it replaced. */
+export const RELABEL_FROM = "UPDATER_RELABEL_FROM";
+
 /** The next updater (section 8): the same settings, the new image and version, root only to learn the socket's group (startup.ts). */
-export function updaterSpec(cfg: SwapReady, image: string, version: string, digest: string) {
+export function updaterSpec(cfg: SwapReady, image: string, version: string, digest: string, relabelFrom?: string) {
   const [lk, lv] = splitLabel(cfg);
-  const env = { ...cfg.rawEnv, UPDATER_CURRENT_VERSION: version, UPDATER_IS_NEXT: "1" };
+  const env: Record<string, string> = { ...cfg.rawEnv, UPDATER_CURRENT_VERSION: version, UPDATER_IS_NEXT: "1" };
+  delete env[RELABEL_FROM];
+  if (relabelFrom) env[RELABEL_FROM] = relabelFrom;
+  const compose = cfg.swap.composeProject ? updaterComposeLabels(cfg.swap.composeProject) : {};
   return {
     Image: image,
     User: "0:0",
     Env: Object.entries(env).map(([k, v]) => `${k}=${v}`),
-    Labels: { [lk]: lv, [LABEL_ROLE_UPDATER]: version, [LABEL_DIGEST]: digest },
+    Labels: { ...compose, [lk]: lv, [LABEL_ROLE_UPDATER]: version, [LABEL_DIGEST]: digest },
     HostConfig: {
       Binds: [`${cfg.swap.socketHostPath}:/var/run/docker.sock`],
       Mounts: cfg.swap.selfMounts.map((m) => ({ Type: "volume", Source: m.source, Target: m.target, ReadOnly: m.readOnly })),
       NetworkMode: cfg.swap.selfNetwork,
       ReadonlyRootfs: true,
+      Tmpfs: { ...UPDATER_TMPFS },
       CapDrop: ["ALL"],
       CapAdd: ["SETUID", "SETGID"],
       SecurityOpt: ["no-new-privileges:true"],

@@ -45,21 +45,30 @@ export type ClearWhen =
   | { kind: "sweepStepOk"; step: string }
   /** A host warning's alert (BOS-2674): the host no longer reports that failing check or stopped add-on. */
   | { kind: "hostWarningGone"; key: string }
+  /** A release-result watch alert (BOS-4769): the GitHub releases list was read successfully again. */
+  | { kind: "releaseResultWatchOk"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
   /**
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
-   * was saved. The date closing it would miss a token replaced early but saved without a new date.
+   * was saved; or its end date no longer matches the one the card named (changed or cleared, BOS-4012). The
+   * version alone would miss a token replaced early but saved without a new date, and a date changed on its own.
    */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The ChatGPT sign-in card (BOS-4885): the company's runner is signed in again, or the owner no longer wants it to be. */
+  | { kind: "chatgptSignedIn"; companyId: string }
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again. */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
-  | { kind: "ceoCanAct"; companyId: string };
+  | { kind: "ceoCanAct"; companyId: string }
+  /** BOS-5088: the CEO-cannot-work owner card's cause (a shared start-hold code) is gone. */
+  | { kind: "ceoStartCauseGone"; companyId: string; cause: string }
+  /** The watchdog's card for one rule (BOS-5038): none of the flags it lists is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -77,10 +86,13 @@ export type AlertCause = {
   /**
    * The funding source the alert is about, for account outages (one card per account, DR-017 B).
    * `auth` is set for a credential/credit failure, which closes only on a clean run (not on "room again").
+   * BOS-5088: `notAccountAuth` is set for an auth-type failure that is not a refused AI account (a git or
+   * workspace failure, or a failed check whose output says 401), so it gets its own card key and can never
+   * hide or replace the account's refusal card.
    * `resetsAt` is when the account's quota window resets, as the raises that fold into the card report it
    * last (BOS-1425), so the folded card always names the current reset time.
    */
-  account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; resetsAt?: string | null };
+  account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; notAccountAuth?: boolean; resetsAt?: string | null };
   /** BOS-3701: when the account's used-up period began; one card per account and period. */
   usedUpSince?: string;
   /** The agent ids the card names, for a grouped card's text and its clean-run closer. */
@@ -93,6 +105,8 @@ export type AlertCause = {
   /** DR-085 (BOS-3245): a stuck-work fault's key (one card per key) and the words its folded heading starts with. */
   faultKey?: string;
   faultWords?: string;
+  /** BOS-5088: the shared start-hold code that stops the CEO working (one owner card per company and code). */
+  ceoBlockedCause?: string;
 };
 
 /** DR-085: both fault kinds fold on the fault key and say how many times the ledger found it. */
@@ -107,7 +121,7 @@ export type AlertKindRow = {
   /** The conditions that close the card when its cause is gone (DR-016). */
   clearWhen?: (cause: AlertCause) => ClearWhen[];
   /** The heading of a folded card, e.g. "Claude Max: 3 runs failed on the weekly limit (Brains, Zippy)". */
-  title?: (cause: AlertCause, count: number) => string;
+  title?: (cause: AlertCause, count: number) => string | undefined;
   /**
    * BOS-3397: a kind ending in `_owner` says how it reaches the owner. `followsCeoCard` names the CEO-tier kind whose card
    * it follows ("the CEO has not answered"): it is raised only while that card is open and no ticket names the cause, and it
@@ -160,6 +174,12 @@ export const ALERT_KINDS = {
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
   github_watch: {
+    topRung: "owner",
+  },
+  // release-result-watch.ts (BOS-4769): the GitHub releases list couldn't be read for a day, so releases' install results
+  // are not being woken for. The CEO can find out what is wrong and ask the owner for a token if needed; one card per
+  // repository, closes by itself (releaseResultWatchOk) on the next good read.
+  release_result_watch_unreadable: {
     topRung: "owner",
   },
   // github-calls.ts (BOS-4245): more than 5 GitHub calls refused in one UTC hour. CEO checks token access/suspension.
@@ -243,11 +263,16 @@ export const ALERT_KINDS = {
     topRung: "owner",
     // The key names the company too (BOS-498): the dedupe key is unique across companies, so without it one
     // company's open card on a shared funding source would swallow another company's raise.
-    groupBy: (c) => (c.companyId && c.account ? `account:${c.companyId}:${c.account.fundingSourceId}:account_limit` : null),
+    groupBy: (c) =>
+      c.companyId && c.account
+        ? `account:${c.companyId}:${c.account.fundingSourceId}:${c.account.notAccountAuth ? "other-auth" : "account_limit"}`
+        : null,
     title: (c, n) => {
-      // A refused token (BOS-2825) is not a limit: say what needs replacing, so the owner doesn't wait for room.
-      const why = c.account?.auth ? "Claude refused its token (make a new one)" : `failed on ${c.account?.window ?? "a usage limit or auth error"}`;
-      return `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} ${why}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`;
+      // BOS-5088: an auth or credit card keeps its first full question, with the steps to fix it, when the same
+      // failure comes back; only a usage-limit card rewrites its heading with the count. alert-ladder's append
+      // replaces a usage-limit card's question and closing rule if a refusal joins it.
+      if (c.account?.auth) return undefined;
+      return `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} failed on ${c.account?.window ?? "a usage limit"}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`;
     },
     // A usage limit lifts when the account has room again; an auth or credit failure does not, because
     // a revoked key leaves the quota windows empty. That one waits for a clean run on the account.
@@ -330,6 +355,15 @@ export const ALERT_KINDS = {
   opencode_vacuum_cut: {
     topRung: "ceo",
   },
+  // runner-oom.ts (BOS-4036): the runner container's cgroup oom_kill counter rose (a process in the runner was killed for memory).
+  // Stops at the CEO; folds repeated kills into the open card for the same runner so the CEO is told once.
+  runner_oom_kill: {
+    topRung: "ceo",
+    // Raised only when a new kill happens, never for one already told: a kill after the answer is always news.
+    repeat: 0,
+    groupBy: (c) => (c.runnerId ? `runner-oom:${c.runnerId}` : null),
+    title: (_c, n) => `Runner killed processes for memory (${n} incidents)`,
+  },
   // watchdog.ts spareCapacity (BOS-659): the company is under-used while work waits, and picking the
   // next ticket is a judgement call. Stops at the CEO; one card per company folds the stretches together.
   spare_capacity: {
@@ -338,6 +372,14 @@ export const ALERT_KINDS = {
     repeat: 60 * 60_000,
     groupBy: (c) => (c.companyId ? `spare-capacity:${c.companyId}` : null),
     title: (_c, n) => `Spare capacity: ${n} checks found the company under-used while work waits`,
+  },
+  // watchdog.ts ruleCards (BOS-5038): nobody is picked as Scrum Master, so the stuck tickets that need a choice go on one
+  // card per rule. The watchdog keeps the list up to date itself, so nothing folds here. Stops at the CEO.
+  watchdog_rule: {
+    topRung: "ceo",
+    // The flags' own back-off already spaces the repeats; this only stops a second card minutes after an answer.
+    repeat: 60 * 60_000,
+    clearWhen: () => [{ kind: "watchdogFlagsClosed" }],
   },
   // server-health.ts (BOS-640): the server's rss passed 60% of the memory it may use, or rose more than
   // 1 GiB an hour for two hours. The CEO can ask for the update or the restart; it never reaches the owner
@@ -397,6 +439,11 @@ export const ALERT_KINDS = {
   google_signin: {
     topRung: "owner",
   },
+  // chatgpt-signin.ts (BOS-4885): the owner's ChatGPT sign-in on a runner stopped working by itself. Only the owner can sign in
+  // to their own account, so it goes to the owner; one card per company, closed by itself (chatgptSignedIn).
+  chatgpt_signin: {
+    topRung: "owner",
+  },
   // app.ts (BOS-4616): the runner isn't starting Google's agy (it no longer keeps other programs from its sign-in, or that
   // couldn't be confirmed twice running), so Google agents wait. The owner can't fix it and no sign-in helps; the CEO can move
   // the agents to another model. Stops at the CEO; one card per company, closed by itself (googleAgyStarts). The `_owner` row is
@@ -444,8 +491,9 @@ export const ALERT_KINDS = {
     clearWhen: () => [],
     followsCeoCard: "host_warning",
   },
-  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. Only the owner can fix or
-  // restart the server; one card per step, closes by itself (sweepStepOk) after the step's next success.
+  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. One card per step, closes by
+  // itself (sweepStepOk) after the step's next success. It can reach the owner, who alone can restart the server; where
+  // it starts is the guard's call (BOS-4786).
   sweep_step_failing: {
     topRung: "owner",
   },
@@ -472,6 +520,16 @@ export const ALERT_KINDS = {
   review_hold_unreleased_owner: {
     topRung: "owner",
     startsWithOwner: "the CEO holds it (or nobody does), so there is no CEO card to follow; only the owner is above the CEO",
+  },
+  // alert-ladder.ts openOwnerCardForCeoBlock (BOS-5088): a failure card (could_not_start, no_serving_source,
+  // repeated_failure) would park with a CEO that can't run for a cause that will not clear by itself. One card per
+  // company and cause, with Soo's words and next step; closes once that cause is gone. The agent fence and network
+  // guard have their own cards, so they never open this one.
+  ceo_blocked_owner: {
+    topRung: "owner",
+    startsWithOwner: "the CEO can't run for a cause that only the owner can fix, so the failure card would otherwise wait unread with the CEO (BOS-5088)",
+    groupBy: (c) => (c.companyId && c.ceoBlockedCause ? `ceo-blocked:${c.companyId}:${c.ceoBlockedCause}` : null),
+    clearWhen: (c) => (c.companyId && c.ceoBlockedCause ? [{ kind: "ceoStartCauseGone", companyId: c.companyId, cause: c.ceoBlockedCause }] : []),
   },
   // stuck-ledger.ts raiseFault (DR-085, BOS-3245): a deadline in the stuck-work ledger passed with its wait not over. It
   // starts with the rule's fixer, skips the Scrum Master, and climbs once to the CEO, where it stops. One card per fault

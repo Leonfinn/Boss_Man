@@ -272,4 +272,154 @@ describe("Server health", () => {
     expect(text("health-github-writes-GIT_TOKEN")).toContain("GIT_TOKEN");
     expect(text("health-github-writes-GIT_TOKEN")).toContain("Pushes: 0 · Deletes: 3 · Re-runs: 1 · Cancels: 0");
   });
+
+  it("shows memory by part with the total, and names a container whose log has no size limit (BOS-4108)", async () => {
+    const MB = 1024 ** 2;
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: {
+          totalBytes: 5 * 1024 ** 3,
+          parts: [
+            { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
+            { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1024 ** 3 },
+            { key: "runner:bm-runner-main", label: "Runner bm-runner-main", kind: "runner", memoryBytes: 3 * 1024 ** 3, memoryLimitBytes: 6 * 1024 ** 3 },
+            { key: "runner:bm-runner-app", label: "Runner bm-runner-app", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
+            { key: "other", label: "Other containers", kind: "other", memoryBytes: 300 * MB, memoryLimitBytes: null },
+          ],
+          noLogLimit: ["bm-runner-main"],
+        },
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(line.textContent).toContain("Runner bm-runner-main 3.00 GB of 6.00 GB allowed");
+    expect(line.textContent).toContain("Runner bm-runner-app 500 MB of 2.00 GB allowed");
+    expect(line.textContent).toContain("Other containers 300 MB");
+    expect(line.textContent).toContain("Server 900 MB of 2.00 GB allowed");
+    expect(line.textContent).toContain("5.00 GB in all");
+    expect(text("health-log-no-limit")).toContain("bm-runner-main");
+  });
+
+  it("says when memory was not read for a container and the total is partial (BOS-4108)", async () => {
+    const MB = 1024 ** 2;
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: {
+          totalBytes: 900 * MB,
+          parts: [{ key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 }],
+          noLogLimit: [],
+          missingMemory: ["bm-db-1"],
+        },
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(line.textContent).toContain("900 MB in all, partial");
+    expect(line.textContent).not.toContain("Database 0");
+    expect(text("health-memory-partial")).toContain("Memory was not read for bm-db-1, so the total leaves them out");
+  });
+
+  it("shows no total when no container's memory could be read (BOS-4108)", async () => {
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: { totalBytes: null, parts: [], noLogLimit: [], missingMemory: ["bm-db-1"] },
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(line.textContent).toContain("not read for bm-db-1");
+    expect(line.textContent).not.toContain("0 GB");
+  });
+
+  it("says memory is not measured when the updater or host report has no readings yet (BOS-4108, BOS-4655)", async () => {
+    for (const [missing, reason] of [["image-install", "updater has not reported container memory yet"], ["host-report", "host report has not included it yet"]] as const) {
+      stubFetchByUrl({
+        "/api/data-health": { disk: null, database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], memory: null, memoryMissing: missing },
+      });
+      render(<ServerHealth />);
+      const line = await screen.findByTestId("health-memory-not-measured");
+      expect(line.textContent).toContain("not measured on this install");
+      expect(line.textContent).toContain(reason);
+      if (missing === "image-install") expect(line.textContent).toContain("Log size is not measured on this install.");
+      expect(screen.queryByTestId("health-memory")).toBeNull();
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows memory by part, reading time, uncapped logs and that log size is not measured on an image install (BOS-4655)", async () => {
+    const MB = 1024 ** 2;
+    const readAt = new Date(Date.now() - 60_000).toISOString();
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: {
+          totalBytes: 3340 * MB,
+          parts: [
+            { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB },
+            { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: null },
+            { key: "runner:boss-man-runner-acme", label: "Runner boss-man-runner-acme", kind: "runner", memoryBytes: 2 * GB, memoryLimitBytes: 6 * GB },
+            { key: "other", label: "Other containers", kind: "other", memoryBytes: 92 * MB, memoryLimitBytes: 512 * MB },
+          ],
+          noLogLimit: ["boss-man-db-1"],
+          missingMemory: [],
+          logSizeNotMeasured: true,
+          readAt,
+        },
+        memoryMissing: null,
+        memoryStaleSince: null,
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(screen.queryByTestId("health-memory-not-measured")).toBeNull();
+    expect(line.textContent).toContain("as last read");
+    expect(line.textContent).toContain("Server 900 MB of 2.00 GB allowed");
+    expect(line.textContent).toContain("Database 300 MB");
+    expect(line.textContent).toContain("Runner boss-man-runner-acme 2.00 GB of 6.00 GB allowed");
+    expect(line.textContent).toContain("Other containers 92 MB of 512 MB allowed");
+    expect(text("health-log-no-limit")).toContain("boss-man-db-1");
+    expect(text("health-log-size-not-measured")).toContain("Log size is not measured on this install.");
+  });
+
+  it("shows not read since instead of old figures when the container reading is stale (BOS-4655)", async () => {
+    const staleAt = new Date(Date.now() - 2 * 24 * 3_600_000).toISOString();
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        warnings: [],
+        memory: null,
+        memoryMissing: "image-install",
+        memoryStaleSince: staleAt,
+      },
+    });
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory-stale");
+    expect(line.textContent).toContain("Memory by part: not read since");
+    expect(line.textContent).toContain("Log size is not measured on this install.");
+    expect(screen.queryByTestId("health-memory")).toBeNull();
+    expect(screen.queryByTestId("health-memory-not-measured")).toBeNull();
+  });
 });

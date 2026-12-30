@@ -69,6 +69,7 @@ const api = urlStub({
   "/api/self-deploy": { enabled: false, pending: false, status: null, available: null },
   "/api/run-limits": { instance: 3, company: 2, background: 1, defaults: { instance: 3, company: 2, background: 1 } },
   "/api/wip-limits": { agent: null, company: null, defaultAgent: 2 },
+  "/api/work-in-hand-limits": { agent: 4, company: 40, kept: 3, defaults: { agent: 4, company: 40, kept: 3 } },
   "/api/settings/check-queue": { mode: "legacy", slots: 1, maxSlots: 3, defaultSlots: 1, runnersTooOld: [] },
   "/api/host-facts": { hostName: null, reportedAt: null, ownerFacts: [], facts: {} },
   "/api/netguard-allow": { report: { mode: null, entries: [], lineCanGo: false, automatic: [], env: null, warnings: [] } },
@@ -82,6 +83,8 @@ const api = urlStub({
   // Team.
   "/api/companies/c1/standing-rules": { text: "", by: null, at: null, max: 4000 },
   "/api/companies/c1/agent-approvals": { approvals: "hires" },
+  // Settings → Team and CEO → "A cheaper model for look-only wakes" (BOS-3726): every kind on the agent's own model.
+  "/api/companies/c1/wake-models": { harnessesInUse: ["claude"], kinds: [], fundingSources: [], models: { runner: { claude: [] }, byFundingSource: [] } },
   "/api/companies/c1/retro-settings": { agentId: null, runner: null, last: null, doneSince: 0, history: [] },
   // Notifications.
   "/api/notification-settings": { quietHours: null, agentHourlyCap: 10, ntfy: null, publicUrl: null },

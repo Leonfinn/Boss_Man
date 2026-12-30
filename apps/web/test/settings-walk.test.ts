@@ -85,6 +85,8 @@ const api = urlStub({
   "/api/companies/c1/chapters": [],
   "/api/companies/c1/agent-approvals": { approvals: "hires" },
   "/api/companies/c1/retro-settings": { agentId: null, runner: null, last: null, doneSince: 0, history: [] },
+  // BOS-3726: the "A cheaper model for look-only wakes" panel under Team and CEO.
+  "/api/companies/c1/wake-models": { harnessesInUse: [], kinds: [], fundingSources: [], models: { runner: {}, byFundingSource: [] } },
   // Permissions.
   "/api/policy-rules/usage": { rules: {} },
   "/api/policy-rules/most-asked": { cards: [] },
@@ -103,9 +105,9 @@ const api = urlStub({
   "/api/self-deploy/wait": { on: false },
   "/api/self-deploy/history": [],
   "/api/wip-limits": { agent: null, company: null, defaultAgent: 2 },
+  "/api/work-in-hand-limits": { agent: 4, company: 40, kept: 3, defaults: { agent: 4, company: 40, kept: 3 } },
   "/api/settings/check-workers/stats": [],
   "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
-  "/api/settings/wait-for-ci": { on: false },
   "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
   "/api/settings/main-ci": { on: false, projects: [] },
   "/api/settings/email": { settings: null, configured: false },
@@ -216,7 +218,7 @@ const MAP: Record<string, string[]> = {
   permissions: ["Advice on permission cards", "Second opinion from a model (optional)", "Agent fence"],
   // "Server and runner" is six pages (BOS-1492); each of its old panels is on the page the BOS-1491 table gives it.
   updates: ["Updates", "Stop all work"],
-  limits: ["Agents at once", "Tickets in progress", "Checks"],
+  limits: ["Agents at once", "Work in hand and in progress", "Checks"],
   runner: ["Runner", "Workspace disk"],
   email: ["Outgoing email"],
   server: ["Server", "This host", "Network guard"],

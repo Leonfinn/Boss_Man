@@ -230,7 +230,7 @@ STAGING_MANUAL_IDLE_SECONDS=$((10#$STAGING_MANUAL_IDLE_SECONDS))
 if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
 # Same rule as needs_runner in scripts/deploy.sh (scripts/host-deployer.test.sh keeps them equal) and RUNNER_CODE_PATHS in
 # packages/shared/src/go-live.ts: what the runner, launcher and netguard images COPY in, read from their Dockerfiles (BOS-1648).
-RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/src/|apps/runner/claude-pack/|apps/launcher/Dockerfile$|apps/launcher/package\.json$|apps/launcher/tsconfig\.json$|apps/launcher/tsconfig\.build\.json$|apps/launcher/src/|apps/netguard/Dockerfile$|apps/netguard/netguard\.sh$|packages/shared/package\.json$|packages/shared/src/|packages/shared/src/secret-rules\.mjs$|scripts/check-slot\.sh$|scripts/scan-added-lines\.mjs$|scripts/scan-allow\.txt$|package\.json$|pnpm-workspace\.yaml$|pnpm-lock\.yaml$|tsconfig\.base\.json$|NOTICE$)'
+RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/src/|apps/runner/claude-pack/|apps/runner/managed-policy/claude-managed-settings\.json$|apps/runner/managed-policy/codex-requirements\.toml$|apps/launcher/Dockerfile$|apps/launcher/package\.json$|apps/launcher/tsconfig\.json$|apps/launcher/tsconfig\.build\.json$|apps/launcher/src/|apps/netguard/Dockerfile$|apps/netguard/netguard\.sh$|packages/shared/package\.json$|packages/shared/src/|packages/shared/src/secret-rules\.mjs$|scripts/check-slot\.sh$|scripts/scan-added-lines\.mjs$|scripts/scan-allow\.txt$|package\.json$|pnpm-workspace\.yaml$|pnpm-lock\.yaml$|tsconfig\.base\.json$|NOTICE$)'
 
 # Git as root must not run hooks from a checkout that agents' commits land in; deploy.sh inherits this.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_TERMINAL_PROMPT=0
@@ -433,6 +433,7 @@ tighten_backup_modes() {
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
+REPLAYED=0 # 1 while a replay refusal is recorded (BOS-5101): write_status writes replayed.json, leaving status.json and refused.json alone
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
 HEALTH_KV=() # the latest whole-stack checklist as key=value pairs (stack, check_*), merged into the status file
 REQ_KV=()    # what the request asked for when it differs from what runs (BOS-753): requested_commit, runner_changed
@@ -445,8 +446,10 @@ write_status() { # result message [backup]
   local soak=0 # the standby window this host really uses (BOS-401): the server holds the runner update for it
   if bluegreen_enabled; then soak="$SOAK_SECONDS"; fi
   # BOS-1469: a rate-limit refusal goes to refused.json, never over status.json, so it can't replace the result of the run that really happened.
+  # BOS-5101: a replay refusal has its own file too, so it can't replace a rate-limit refusal's countdown or the last real run.
   local out=status.json
   ((REFUSAL)) && out=refused.json
+  ((REPLAYED)) && out=replayed.json
   json id="$REQ_ID" target="$TARGET" result="$1" message="$2" from_commit="$FROM" to_commit="$COMMIT" started="$STARTED" ended="$ended" at="${ended:-$STARTED}" backup="${3:-}" soak_seconds="$soak" ${REQ_KV[@]+"${REQ_KV[@]}"} ${HEALTH_KV[@]+"${HEALTH_KV[@]}"} >"$OUTBOX/$out.tmp"
   chmod 644 "$OUTBOX/$out.tmp"
   mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
@@ -465,7 +468,8 @@ finish() { # result message [backup]: record the outcome, tell the owner, stop
   local msg="$2${PICK_NOTE:+ $PICK_NOTE}"
   log "$1: $msg"
   write_status "$1" "$msg" "${3:-}"
-  post_webhook "$1" "$msg"
+  # BOS-5101: a replay refusal is not a failed update, so it must not tell the owner's webhook that one failed.
+  if ((!REPLAYED)); then post_webhook "$1" "$msg"; fi
   exit 0
 }
 
@@ -1221,6 +1225,41 @@ report_docker_facts() { # dir
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
+  # BOS-4108: memory in use per container (one `docker stats --no-stream`), then each container's memory limit, log
+  # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh),
+  # over every container on the host (one unfiltered listing, with state and labels, so network guards, helpers and
+  # containers outside Compose are included and a failed inspect still leaves the labels known).
+  # Root also stats the log file itself, which the reporter (the checkout's owner) may not open, and hands its size
+  # over as BOSSMAN_REPORT_LOG_SIZES: one "<id> <bytes>" line per container whose log has a file.
+  local fmt_c='{{.ID}}\t{{.Names}}\t{{.State}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.launcher") "-"}}\t{{or (.Label "com.bossman.install") "-"}}'
+  dkr ps -a --format "$fmt_c"
+  local c_lst
+  dk_read ps -a --format "$fmt_c"; c_lst=$DK_OUT
+  local -a cids=()
+  local seen_c="" ccid ccname
+  while IFS=$'\t' read -r ccid ccname _; do
+    [[ $ccid =~ ^[0-9a-f]+$ && ${#ccid} -ge 6 && ${#ccid} -le 64 ]] || continue
+    [[ $ccname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    [[ " $seen_c " == *" $ccname "* ]] && continue
+    seen_c+=" $ccname"; cids+=("$ccid")
+  done < <(printf '%s\n' "$c_lst")
+  local state_dir="${STATE:-$dir}"
+  # Reset every tick, so log sizes from containers that are gone are never handed over as today's.
+  : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  if ((${#cids[@]})); then
+    dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}"
+    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
+    local loginfo logpath logsize
+    for ccid in "${cids[@]}"; do
+      dkr inspect -f "$inspect_fmt" "$ccid"
+      dk_read inspect -f "$inspect_fmt" "$ccid"; loginfo=$DK_OUT
+      logpath="${loginfo%%|*}"
+      if [[ -n $logpath && $logpath != "<no value>" ]]; then
+        logsize="$(stat -c %s "$logpath" 2>/dev/null)" || logsize=""
+        [[ $logsize =~ ^[0-9]+$ ]] && printf '%s %s\n' "$ccid" "$logsize"
+      fi
+    done >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
   dk_read ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'; ncont=${DK_OUT%%$'\n'*} # the first line
@@ -1305,7 +1344,7 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_PENPOT_CONFIGURED BOSSMAN_REPORT_BACKUPS; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_LOG_SIZES BOSSMAN_REPORT_PROJECT BOSSMAN_REPORT_STACK BOSSMAN_REPORT_PENPOT_CONFIGURED BOSSMAN_REPORT_BACKUPS; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -1620,6 +1659,20 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
   BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  # BOS-4108: the containers' log files' sizes root read from report_docker_facts (the reporter may not open them).
+  if [[ -r "$STATE/report-log-sizes.txt" ]]; then
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES="$(cat "$STATE/report-log-sizes.txt" 2>/dev/null)" || BOSSMAN_REPORT_LOG_SIZES=""
+  else
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES=""
+  fi
+  # BOS-4108: this install's live Compose project and stack, so the report labels only its own server/database/runners.
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_PROJECT="$(compose_project 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_STACK="${BOSSMAN_STACK:-$(env_file_value BOSSMAN_STACK)}"
+  BOSSMAN_REPORT_STACK="${BOSSMAN_REPORT_STACK//[\'\"]/}"
   # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
   # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
   # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.
@@ -3109,7 +3162,10 @@ main() {
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
+  # BOS-5101: a refused replay is a refusal, not a real run: it goes to its own replayed.json and never overwrites the last result or a rate-limit refusal.
   if [[ -s $OUTBOX/history.jsonl ]] && grep -qE "\"id\":[[:space:]]*\"$REQ_ID\"" "$OUTBOX/history.jsonl"; then
+    REPLAYED=1
+    REQ_KV=(replayed="true")
     finish rejected "Rejected: this request was already handled."
   fi
 
@@ -3279,10 +3335,26 @@ watch_ready_url() {
   printf 'http://%s:%s/api/ready' "$bind" "$port"
 }
 
-watch_check_ready_body() { # body: sets WATCH_PROBE_WHY; 0 if healthy leader
+WATCH_HELD=0
+WATCH_HELD_WORDS="This copy was moved away and is held on purpose: the watch does not restart it, send alerts or ping the heartbeat until the mark is cleared."
+
+# A moved-away copy (BOS-4041): standby with a reason. Standby with a null, missing or empty one is still a failure.
+watch_body_held() { # body
+  local flat
+  flat="$(LC_ALL=C tr -d '\n\r' <<<"$1")"
+  [[ $flat == \{*\} && $(jfield ok <<<"$flat") == True && $(jfield role <<<"$flat") == standby ]] || return 1
+  # The reason may hold escaped quotes, which jfield does not read.
+  LC_ALL=C grep -qE '"standbyReason"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)+"' <<<"$flat"
+}
+
+watch_check_ready_body() { # body: sets WATCH_PROBE_WHY and WATCH_HELD; 0 if healthy leader
   local body=$1 ok role
   ok="$(jfield ok <<<"$body")"
   role="$(jfield role <<<"$body")"
+  if watch_body_held "$body"; then
+    WATCH_HELD=1 WATCH_PROBE_WHY="this copy was moved away and is held on purpose"
+    return 1
+  fi
   if bluegreen_enabled; then
     if [[ $ok == True && $role == leader ]]; then return 0; fi
     if [[ $ok == True && $role == standby ]]; then WATCH_PROBE_WHY="server answered in standby mode instead of leader"; return 1; fi
@@ -3297,7 +3369,7 @@ watch_check_ready_body() { # body: sets WATCH_PROBE_WHY; 0 if healthy leader
 }
 
 watch_probe() { # Docker-free host probe first; Docker exec fallback only if host port unreachable and Docker responds
-  WATCH_PROBE_WHY=""
+  WATCH_PROBE_WHY="" WATCH_HELD=0
   local url out code body
   url="$(watch_ready_url)"
   out="$(curl -sS --max-time 5 -w '\n%{http_code}' "$url" 2>/dev/null)" || true
@@ -3344,11 +3416,24 @@ watch_cstate() { # service: timeout-bounded cstate
   timeout 10 docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.RestartCount}} {{.State.OOMKilled}} {{.State.Running}} {{.State.ExitCode}}' "$id" 2>/dev/null || echo none
 }
 
-watch_colour_role() { # colour: timeout-bounded probe of a colour container
+watch_service_role() { # service: timeout-bounded probe of a server container; "held" for a moved-away copy
   local body
-  body="$(watch_compose exec -T "server-$1" node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text());process.exit(r.ok?0:1)}).catch(()=>process.exit(1))" 2>/dev/null || true)"
+  body="$(watch_compose exec -T "$1" node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text());process.exit(r.ok?0:1)}).catch(()=>process.exit(1))" 2>/dev/null || true)"
   [[ -n $body ]] || return 0
+  if watch_body_held "$body"; then echo held; return 0; fi
   jfield role <<<"$body"
+}
+
+watch_colour_role() { watch_service_role "server-$1"; } # colour
+
+watch_live_server_held() {
+  local live
+  if ! bluegreen_enabled; then
+    [[ $(watch_service_role server) == held ]]
+    return
+  fi
+  live="$(live_colour 2>/dev/null || true)"
+  [[ -n $live && $(watch_colour_role "$live") == held ]]
 }
 
 watch_db_healthy() {
@@ -3580,10 +3665,11 @@ watch_record_restart() { # epoch
   (umask 077; printf '%s\n' "$1" >>"$WATCH_RESTARTS_FILE"; chmod 600 "$WATCH_RESTARTS_FILE" 2>/dev/null || true) 2>/dev/null || true
 }
 
-watch_wait_leader() { # seconds
+watch_wait_leader() { # seconds: 0 leader, 1 not yet, 3 held on purpose
   local end=$((SECONDS + $1))
   while :; do
     if watch_probe; then return 0; fi
+    ((WATCH_HELD == 0)) || return 3
     ((SECONDS < end)) || return 1
     sleep "$BG_POLL_SECONDS"
   done
@@ -3626,6 +3712,7 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
   while :; do
     role="$(watch_colour_role "$c")"
     if [[ $role == leader ]]; then return 0; fi
+    if [[ $role == held ]]; then return 3; fi
     if [[ $role == standby ]]; then
       if [[ $(watch_colour_role "$other") != leader ]]; then
         log "Watch: server-$c started in standby; sending SIGUSR2 to promote it."
@@ -3643,7 +3730,7 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
   done
 }
 
-watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT
+watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT; 3 if held on purpose
   local cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}"
   local restart_to="${WATCH_CMD_TIMEOUT_SECONDS:-$((BG_STOP_SECONDS + 60))}"
   local cmd_rc=0 now_s
@@ -3680,6 +3767,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
       fi
       sleep "$BG_POLL_SECONDS"
       if watch_probe; then W_RECOVERED=1; return 0; fi
+      ((WATCH_HELD == 0)) || return 3
     fi
     lst="$(watch_cstate "server-$live")"
     lrun="$(running_of "$lst")"
@@ -3697,9 +3785,11 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
         cmd_rc=0
         watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
         if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+        ((cmd_rc != 3)) || return 3
       fi
     else
       lrole="$(watch_colour_role "$live")"
+      [[ $lrole != held ]] || return 3
       if [[ $lrole == standby ]]; then
         orole="$(watch_colour_role "$other")"
         if [[ $orole == leader ]]; then
@@ -3730,6 +3820,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
           cmd_rc=0
           watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
           if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+          ((cmd_rc != 3)) || return 3
         fi
       fi
     fi
@@ -3748,6 +3839,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
         return 1
       fi
     else
+      [[ $(watch_service_role server) != held ]] || return 3
       W_CAUSE="server_unresponsive" W_ACTION="restart_server"
       log "Watch: server is running but unresponsive; restarting server."
       cmd_rc=0
@@ -3759,11 +3851,10 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
       fi
     fi
   fi
-  if watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS"; then
-    W_RECOVERED=1
-    return 0
-  fi
-  return 1
+  cmd_rc=0
+  watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+  if ((cmd_rc == 0)); then W_RECOVERED=1; fi
+  return "$cmd_rc"
 }
 
 watch_write_state() {
@@ -3788,6 +3879,7 @@ watch_write_state() {
       printf 'last_paged=%s\n' "$WS_LAST_PAGED"
       printf 'last_alert_failed=%s\n' "$WS_LAST_ALERT_FAILED"
       printf 'last_evidence_file=%s\n' "$WS_LAST_EVIDENCE"
+      printf 'held=%s\n' "$WS_HELD"
     } >"$WATCH_STATE_FILE.tmp"
     chmod 600 "$WATCH_STATE_FILE.tmp"
     mv -f "$WATCH_STATE_FILE.tmp" "$WATCH_STATE_FILE"
@@ -3810,8 +3902,10 @@ watch_write_outbox() { # state(healthy|degraded|down|paused)
       "$(jstr "$WS_LAST_ID")" "$(jstr "$WS_LAST_STARTED")" "$rec_json" "$(jstr "$WS_LAST_CAUSE")" \
       "$(jstr "$WS_LAST_ACTION")" "$(jstr "$WS_LAST_OUTCOME")" "$p_bool" "$af_bool" "$ev_json")"
   fi
-  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "pausedUntil": %s, "lastIncident": %s}\n' \
-    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$pu_json" "$inc_json" >"$OUTBOX/watch.json.tmp"
+  local held_json=""
+  [[ $WS_HELD != 1 || $st == paused ]] || held_json=", \"heldOnPurpose\": $(jstr "$WATCH_HELD_WORDS")"
+  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "pausedUntil": %s, "lastIncident": %s%s}\n' \
+    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$pu_json" "$inc_json" "$held_json" >"$OUTBOX/watch.json.tmp"
   chmod 644 "$OUTBOX/watch.json.tmp"
   mv -f "$OUTBOX/watch.json.tmp" "$OUTBOX/watch.json"
 }
@@ -3838,8 +3932,23 @@ watch_deliver_down_alert() { # title body: sets WS_PAGED/WS_LAST_PAGED only when
   fi
 }
 
+# Held on purpose: no alert, no "back up" notice and no heartbeat; an open outage is dropped unreported.
+watch_close_held() { # uses watch_tick_inner's WS_* locals
+  ((WS_HELD == 1)) || log "Watch: $WATCH_HELD_WORDS"
+  [[ -z $WS_ACTIVE_ID ]] || WS_LAST_ID=""
+  WS_HELD=1 WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
+  watch_write_state
+  watch_write_outbox "healthy"
+}
+
+watch_end_hold() {
+  ((WS_HELD == 1)) || return 0
+  WS_HELD=0
+  log "Watch: this copy is no longer held on purpose; watching normally again."
+}
+
 watch_tick_inner() {
-  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0 WS_STUCK_ALERTED=""
+  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0 WS_STUCK_ALERTED="" WS_HELD=0
   local WS_LAST_ID="" WS_LAST_STARTED="" WS_LAST_RECOVERED="" WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0 WS_LAST_EVIDENCE=""
   local WATCH_PAUSED_UNTIL="" WATCH_PAUSED_REASON=""
   if [[ -f $WATCH_STATE_FILE && ! -L $WATCH_STATE_FILE ]]; then
@@ -3863,6 +3972,7 @@ watch_tick_inner() {
         last_paged) [[ $v == 1 ]] && WS_LAST_PAGED=1 ;;
         last_alert_failed) [[ $v == 1 ]] && WS_LAST_ALERT_FAILED=1 ;;
         last_evidence_file) WS_LAST_EVIDENCE=$v ;;
+        held) [[ $v == 1 ]] && WS_HELD=1 ;;
       esac
     done <"$WATCH_STATE_FILE"
   fi
@@ -3930,6 +4040,7 @@ watch_tick_inner() {
 
   # 1. Probe /api/ready (Docker-free first).
   if watch_probe; then
+    watch_end_hold
     watch_ntfy_refresh 0 || true
     if ((WS_PAGED == 1)); then
       log "Watch: Boss Man is answering again (was down since ${WS_DOWN_SINCE:-unknown}); sending recovery notice."
@@ -3949,6 +4060,13 @@ watch_tick_inner() {
     fi
     return 0
   fi
+
+  # Once held, a proxy that stops answering is no outage while the server itself still says it is held.
+  if ((WATCH_HELD == 1)) || { ((WS_HELD == 1)) && watch_live_server_held; }; then
+    watch_close_held
+    return 0
+  fi
+  watch_end_hold
 
   # Probe failed. Stand aside during deploys or active blue/green soak window.
   if ((deploy_active == 1)); then
@@ -4049,6 +4167,10 @@ watch_tick_inner() {
     if [[ -f $STATE/watch-rec.$$ ]]; then
       IFS=$'\t' read -r W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT <"$STATE/watch-rec.$$" || true
       rm -f "$STATE/watch-rec.$$"
+    fi
+    if ((rec_rc == 3)); then
+      watch_close_held
+      return 0
     fi
     if ((rec_rc == 75 || rec_rc == 2)); then
       # Deploy lock, maintenance pause, or soak became active just before recovery; stand aside.

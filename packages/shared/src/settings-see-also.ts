@@ -15,7 +15,7 @@
 
 /** The Settings page ids this module knows, so it (in shared) does not import web code. */
 export type SettingsPageId =
-  | "company" | "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions"
+  | "company" | "delete" | "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions"
   | "updates" | "limits" | "runner" | "email" | "server" | "devices" | "transfer" | "account" | "notifications";
 
 /** One place that holds a subject: a Settings page (optionally one section of it), or another screen by route. */
@@ -59,7 +59,7 @@ export const SETTINGS_SUBJECTS = [
     subject: "Capacity",
     places: [
       { page: "limits", section: "run-limits-h", sectionLabel: "Agents at once" },
-      { page: "limits", section: "wip-limits-h", sectionLabel: "Tickets in progress" },
+      { page: "limits", section: "wip-limits-h", sectionLabel: "Work in hand and in progress" },
       { route: "agents", label: "Agents" },
       { route: "board", label: "Board" },
     ],

@@ -17,6 +17,10 @@
 // Limits: a process that clears its environment (env -i) and whose parent is gone before the next listing is found only while
 // it stays in the started program's group; a program that replaces its environment on exec keeps the mark it was started
 // with only if it passes it on. The method is the one that worked in BOS-4046's trial on OpenCode 1.19.3 and 2.5.0 (p1-p4, p6).
+// Since BOS-4449 an agent program (and the private Node) starts from an execute-only file, and the kernel then refuses its
+// /proc/<pid>/environ to the runner too, so rule 2 can't see the mark on it. A protected program started in a session of its
+// own whose parent is gone (`setsid opencode serve &` from a shell that then exits) is found by none of the three rules, the
+// same way `env -i setsid` already escapes: no new way out, and DR-098 section 10 lists it (Rod, BOS-4449 round 1).
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 
@@ -25,8 +29,21 @@ export const RUN_MARK_ENV = "BOSSMAN_RUN_MARK";
 /** A new mark for one run (or one model-list probe). */
 export const newRunMark = (): string => randomUUID();
 
-/** One run to find processes for: its started program's pid (which leads its process group) and its mark, if it has one. */
-export type RunRoot = { pid: number; mark: string | null };
+/**
+ * One run to find processes for: its started program's pid (which leads its process group) and its mark, if it has one.
+ * `harnessDepth` (BOS-4036) is how many levels below the started program the agent's own harness runs; unset means 0.
+ */
+export type RunRoot = { pid: number; mark: string | null; harnessDepth?: number };
+
+/**
+ * BOS-4036: where each kind of agent's harness runs, seen from the program the runner starts. OpenCode and Google's agy are
+ * started directly (0). Claude Code is the child of its ACP adapter (1). Codex is the grandchild of its own: the adapter starts
+ * the npm package's small Node launcher, and that starts the Codex program (2). All of them stay in the started program's
+ * process group; the commands an agent runs get a session of their own.
+ * `hardened` (BOS-4449): Codex's adapter starts the Codex program itself, with no launcher between them, so it is the child (1).
+ */
+const HARNESS_DEPTH: Record<string, number> = { claude: 1, codex: 2 };
+export const harnessDepthOf = (agentKind: string, hardened: boolean): number => (agentKind === "codex" && hardened ? 1 : (HARNESS_DEPTH[agentKind] ?? 0));
 
 export type ProcRow = { pid: number; ppid: number; pgrp: number; start: string };
 

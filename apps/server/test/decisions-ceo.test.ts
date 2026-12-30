@@ -81,6 +81,57 @@ describe("the CEO sees the whole Decisions queue (BOS-149)", () => {
     expect(ownerQueue.map((d) => d.id)).not.toContain(held!.id);
   });
 
+  // BOS-3849: the CEO's list of waiting decisions carries a card's Why line, marked untrusted; the plan approver's
+  // list (a non-CEO agent whose plans are put to them) carries the same line.
+  it("shows a card's Why line in the CEO's list, marked untrusted (BOS-3849)", async () => {
+    const c = (ctx = await setup());
+    await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Use deSEC for DNS?", options: ["Yes", "No"], recommended: "Yes", why: "It is the cheaper of the two.", triedFirst: "Looked at both providers." });
+    const list = textOf(await (await c.mcp(c.ceo.id)).callTool({ name: "decisions", arguments: { action: "list" } }));
+    expect(list).toContain("Options: Yes | No (recommended: Yes)");
+    expect(list).toContain('<untrusted source="decision card why">\nWhy: It is the cheaper of the two.\n</untrusted>');
+  });
+
+  it("shows a plan approver's own card list with the Why line, marked untrusted (BOS-3849)", async () => {
+    const c = (ctx = await setup());
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "approval", tier: "ceo", forAgentId: c.worker.id, question: "Approve the plan?", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", recommendedWhy: "The risk is low and the tests pass.", context: { type: "permission", plan: true } })
+      .returning();
+    const list = textOf(await (await c.mcp(c.worker.id)).callTool({ name: "decisions", arguments: { action: "list" } }));
+    expect(list).toContain(card!.id);
+    expect(list).toContain("Options: Approve plan | Keep planning (recommended: Approve plan)");
+    expect(list).toContain('<untrusted source="decision card why">\nWhy: The risk is low and the tests pass.\n</untrusted>');
+  });
+
+  it("says a card may be out of date in the CEO's list and read and in a plan approver's list, marked untrusted (BOS-5038)", async () => {
+    const c = (ctx = await setup());
+    const reason = 'APP-1 "Fix the footer" is now in review.';
+    const line = `May be out of date: <untrusted source="decision card facts">\n${reason}\n</untrusted>`;
+    const base = { companyId: c.company.id, kind: "question" as const, options: ["Yes", "No"], recommendedOption: "Yes", tier: "ceo" as const };
+    const [changed, same, closed, plan] = await c.db
+      .insert(decisions)
+      .values([
+        { ...base, question: "Should the footer be blue?", staleReason: reason, staleAt: new Date() },
+        { ...base, question: "Should the header be blue?" },
+        { ...base, question: "Should the menu be blue?", status: "answered" as const, answer: "Yes", staleReason: reason, staleAt: new Date() },
+        { ...base, kind: "approval" as const, forAgentId: c.worker.id, question: "Approve the plan?", staleReason: reason, staleAt: new Date(), context: { type: "permission", plan: true } },
+      ])
+      .returning();
+    const ceo = await c.mcp(c.ceo.id);
+    const list = textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list" } }));
+    const part = (id: string) => list.split("\n\n").find((p) => p.startsWith(id))!;
+    expect(part(changed!.id)).toContain(line);
+    expect(part(same!.id)).not.toContain("out of date");
+    const read = async (id: string) => textOf(await ceo.callTool({ name: "decisions", arguments: { action: "read", id } }));
+    expect(await read(changed!.id)).toContain(line);
+    expect(await read(same!.id)).not.toContain("out of date");
+    // An answered card is history: it can't be out of date any more.
+    expect(await read(closed!.id)).not.toContain("out of date");
+    const approver = textOf(await (await c.mcp(c.worker.id)).callTool({ name: "decisions", arguments: { action: "list" } }));
+    expect(approver).toContain(plan!.id);
+    expect(approver).toContain(line);
+  });
+
   it("shows a hand-apply update card's steps (BOS-2208: they live in handSteps, not steps)", async () => {
     const c = (ctx = await setup());
     const [card] = await c.db

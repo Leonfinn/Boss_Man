@@ -12,10 +12,10 @@ import type { NotifyHook } from "./review-common.js";
 import { reviewContext, type ReviewDeps, type Rest } from "./review-ctx.js";
 import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWaiters, releaseHold } from "./review-hold-actions.js";
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
-import { approve, diff, diffPin, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
+import { approve, diff, diffPin, head, keptRound, landApproved, migrations, needsChanges, uncommittedRefusal, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, sweepStuckChangesRequested, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
-import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
+import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, sweepCiBranches, syncPullRequests, branchHasLaterCommits, branchLaterCheck } from "./merge-status.js";
 
 /**
  * The assembled review service: the `this` a moved part (review-hold-actions.ts, merge-attempt.ts and later moves) calls other methods on.
@@ -32,7 +32,7 @@ export function reviewService(
 ) {
   const ctx = reviewContext(db, deps);
   // `reviewState`, not `state`: settle and others have a local `state` (the review verdict) that would hide it.
-  const { state: reviewState, gate, waitForCi, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
+  const { state: reviewState, gate, mergeCarry, mergeRetarget, mergeTurnMinutes, templates, ownerSignoffOpen } = ctx;
   // BOS-4242/BOS-4308: the one throttled delete pass for the gate's CI branches (at most 5 deletes per 30-min pass, ≤10/hour);
   // the merge gate asks for it, the minute sweep runs a queued pass, and the 5/30-minute idle timer runs the leftover sweep without queueing one.
   const ciBranches = ciBranchBatcher({ now: deps.now ? () => deps.now!().getTime() : undefined });
@@ -77,9 +77,11 @@ export function reviewService(
     migrations(...a: Rest<typeof migrations>) { return migrations.call(this, ctx, ...a); },
     needsChanges(...a: Rest<typeof needsChanges>) { return needsChanges.call(this, ctx, ...a); },
     unsyncedReason(...a: Rest<typeof unsyncedReason>) { return unsyncedReason.call(this, ctx, ...a); },
+    uncommittedRefusal(...a: Rest<typeof uncommittedRefusal>) { return uncommittedRefusal.call(this, ctx, ...a); },
     readFile(...a: Rest<typeof readFile>) { return readFile.call(this, ctx, ...a); },
     submit(...a: Rest<typeof submit>) { return submit.call(this, ctx, ...a); },
     settle(...a: Rest<typeof settle>) { return settle.call(this, ctx, ...a); },
+    sweepStuckChangesRequested(...a: Rest<typeof sweepStuckChangesRequested>) { return sweepStuckChangesRequested.call(this, ctx, ...a); },
     approve(...a: Rest<typeof approve>) { return approve.call(this, ctx, ...a); },
     landApproved(...a: Rest<typeof landApproved>) { return landApproved.call(this, ctx, ...a); },
     sendBackRound(...a: Rest<typeof sendBackRound>) { return sendBackRound.call(this, ctx, ...a); },
@@ -102,6 +104,9 @@ export function reviewService(
     branchChecks(...a: Rest<typeof branchChecks>) { return branchChecks.call(this, ctx, ...a); },
     branchChecksOrThrow(...a: Rest<typeof branchChecksOrThrow>) { return branchChecksOrThrow.call(this, ctx, ...a); },
     branchChecksLine(...a: Rest<typeof branchChecksLine>) { return branchChecksLine.call(this, ctx, ...a); },
+    // BOS-3681: whether a merged ticket's branch has commits past its merge that aren't merged yet.
+    branchHasLaterCommits(...a: Rest<typeof branchHasLaterCommits>) { return branchHasLaterCommits.call(this, ctx, ...a); },
+    branchLaterCheck(...a: Rest<typeof branchLaterCheck>) { return branchLaterCheck.call(this, ctx, ...a); },
     imagesJobLines(...a: Rest<typeof imagesJobLines>) { return imagesJobLines.call(this, ctx, ...a); },
 
     /** The in-memory merge gate's checks: running and waiting (BOS-420 counts them before a server update). */
@@ -180,8 +185,6 @@ export function reviewService(
       return startCiBranchPass((sweep) => ciBranches.idle(sweep));
     },
 
-    waitForCi,
-    setWaitForCi(...a: Rest<typeof setWaitForCi>) { return setWaitForCi.call(this, ctx, ...a); },
 
     mergeCarry,
     setMergeCarry(...a: Rest<typeof setMergeCarry>) { return setMergeCarry.call(this, ctx, ...a); },

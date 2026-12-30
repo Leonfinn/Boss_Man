@@ -19,7 +19,9 @@ It starts by itself once a day (05:23 UTC), straight after every Install test ru
 
 ## Where the CEO reads the last result
 
-`server_status` (the summary, no section needed) has a `dailyInstall` entry: when the newest run started, `pass` or `fail`, a link to the run (its job logs and its kept output are linked from the run page), and the failing steps. Boss Man reads it with main's CI every 10 minutes. A run that tested nothing (cancelled, an hourly check that found nothing new, or a red run whose install step never ran) does not replace the last result and does not clear an open failure. A failure also opens a CEO ticket, described below. Alerting when no run has been seen for 36 hours is BOS-4225.
+`server_status` (the summary, no section needed) has a `dailyInstall` entry: when the newest run started, `pass` or `fail`, a link to the run (its job logs and its kept output are linked from the run page), and the failing steps. Boss Man reads it with main's CI every 10 minutes. A run that tested nothing (cancelled, an hourly check that found nothing new, or a red run whose install step never ran) does not replace the last result and does not clear an open failure. A failure also opens a CEO ticket, described below.
+
+**The 36-hour alert (BOS-4225):** the same stored result drives a CEO stuck-work fault. It is raised once per stretch when the newest run that tested the website is over 36 hours old or failed, and when a project where the workflow has been seen still has no run that reached the install step 36 hours after the watcher first saw it (a project without the workflow stays quiet). A red run raises it at once; if a red run is then followed by no runs at all, the open card is reworded to say the test has stopped, and an answered red card is followed by a new stopped-test card. It closes by itself once a fresh green run is stored. The card names the last run to open and says what else to look at: the workflow's Actions tab and file, any open "The daily install test could not run cleanly" ticket, and main's CI status in `server_status` (which shows if Boss Man cannot read the project's GitHub).
 
 ## The usability walk-through (what the owner sees)
 
@@ -37,7 +39,7 @@ The run goes red and the output is kept. Boss Man's main CI watcher (`apps/serve
 
 The output of each machine is the run's artifact `live-install-amd64` or `live-install-arm64`: `result.json` (time, pass or fail, why, each command's seconds), `commands.json`, one `output-N.log` per command with the full output, and copies of the pages read.
 
-The anonymous GitHub release lookup in the page's command is limited to 60 an hour per address, and GitHub's machines share addresses. When a command's output shows that limit, the test tries again (3 tries, 90 seconds apart); any other failure is reported at once.
+The page's command finds the newest release from GitHub's releases feed and hands it to `install-images.sh` with `--version`, so an install does not ask GitHub's API, which answers only 60 times an hour per address (GitHub's machines share addresses) (BOS-4825). When a command's output shows a limit, the test tries again (3 tries, 90 seconds apart); any other failure is reported at once.
 
 ## Settings (optional)
 

@@ -10,6 +10,7 @@
 //   what it does with ANTIGRAVITY_SERVER_CSRF_TOKEN (test/agy-modes.ts makes a program per mode, since the runner passes agy no test env):
 //   enforces (default: 401 without it; open to all when it isn't set), ignores, run-ignores (only outside the runner's own check),
 //   forbids (403), silent (takes the call, never answers), one-port, no-port, refuses-all, leaks (prints the token and dies), tls (one port speaks HTTPS).
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -58,18 +59,55 @@ async function openPorts() {
   await listen(mode === "tls" ? https.createServer({ key: readFileSync(path.join(dir, "key.pem")), cert: readFileSync(path.join(dir, "cert.pem")) }, answer) : http.createServer(answer));
 }
 
+/** The `bash` agy would start a command with: the first one on its PATH (BOS-4549). */
+function readOwnBash() {
+  try {
+    return readFileSync(path.join(process.env.PATH.split(":")[0], "bash"), "utf8");
+  } catch {
+    return null;
+  }
+}
+
 if (args[0] === "usage") {
   report({ usage: true, tokenHash });
   if (!existsSync(marker)) {
     process.stderr.write("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n");
     process.exit(1);
   }
+  const fiveHourLeft = Number(process.env.FAKE_AGY_FIVE_HOUR_LEFT ?? 0.988);
+  // Real agy 1.5.23 JSON shape (BOS-3387, BOS-4098): root `response` carries the full text table (including
+  // "Gemini Models"), and `command.data.groups` carries each group's buckets.
   process.stdout.write(
     JSON.stringify({
-      groups: [
-        { name: "Gemini Models", limits: [{ name: "Weekly Limit Remaining", remaining_fraction: 0.989, reset_time: "2026-12-10T10:33:50Z" }, { name: "Five Hour Limit Remaining", remaining_fraction: Number(process.env.FAKE_AGY_FIVE_HOUR_LEFT ?? 0.988), reset_time: "2026-12-03T15:33:50Z" }] },
-        { name: "Claude/GPT Models", limits: [{ name: "Weekly Limit Remaining", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }] },
-      ],
+      conversation_id: "",
+      status: "SUCCESS",
+      response: [
+        "Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-10T10:33:50Z",
+        `Gemini Models\tFive Hour Limit Remaining\t${Math.round(fiveHourLeft * 100)}%\t2026-12-03T15:33:50Z`,
+        "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+      ].join("\n"),
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.989, reset_time: "2026-12-10T10:33:50Z" },
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: fiveHourLeft, reset_time: "2026-12-03T15:33:50Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+                { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
     }),
   );
   process.exit(0);
@@ -106,8 +144,28 @@ if (args[0] === "acp" && args.includes("--login")) {
   } catch {
     // no config file
   }
-  report({ args, autoUpdateOff: process.env.AGY_CLI_DISABLE_AUTO_UPDATE === "true", config, signedIn: existsSync(marker), envNames: Object.keys(process.env), tokenHash });
+  report({ args, autoUpdateOff: process.env.AGY_CLI_DISABLE_AUTO_UPDATE === "true", config, signedIn: existsSync(marker), envNames: Object.keys(process.env), firstOnPath: process.env.PATH?.split(":")[0], ownBash: readOwnBash(), tokenHash });
   const send = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
+  const answers = new Map();
+  const askPermission = (toolCall) =>
+    new Promise((r) => {
+      const id = `ask-${answers.size + 1}`;
+      answers.set(id, r);
+      send({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId: "agy-1", toolCall: { toolCallId: id, status: "pending", ...toolCall }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }] } });
+    });
+  /** BOS-4549: does what the prompt's own lines say: "ASK <tool call as JSON, @GEMINI for the run's gemini folder>", "START <program>". */
+  const follow = async (text) => {
+    for (const l of text.split("\n")) {
+      if (l.startsWith("ASK ")) {
+        const toolCall = JSON.parse(l.slice(4).replaceAll("@GEMINI", gemini));
+        report({ asked: toolCall.name, outcome: await askPermission(toolCall) });
+      }
+      if (l.startsWith("START ")) {
+        const r = spawnSync(l.slice(6), [], { encoding: "utf8" });
+        report({ start: l.slice(6), error: r.error?.code ?? null, out: r.stdout ?? "" });
+      }
+    }
+  };
   const rl = createInterface({ input: process.stdin });
   rl.on("line", async (line) => {
     let m;
@@ -117,6 +175,7 @@ if (args[0] === "acp" && args.includes("--login")) {
       return;
     }
     if (m.id === undefined) return;
+    if (!m.method) return answers.get(m.id)?.(m.result?.outcome);
     if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, auth: { logout: {} } }, authMethods: [{ id: "oauth-personal", name: "Log in with Google" }] } });
     else if (m.method === "logout") {
       rmSync(marker, { force: true });
@@ -134,6 +193,7 @@ if (args[0] === "acp" && args.includes("--login")) {
       send({ jsonrpc: "2.0", id: m.id, result: {} });
     } else if (m.method === "session/prompt") {
       report({ prompted: true });
+      await follow((m.params.prompt ?? []).map((p) => p.text ?? "").join("\n"));
       // As real agy does: keep the conversation beside the sign-in, and rewrite the sign-in file (a refreshed token).
       mkdirSync(path.join(gemini, "antigravity-cli", "conversations"), { recursive: true });
       writeFileSync(path.join(gemini, "antigravity-cli", "conversations", "agy-1.pb"), "this run's history");

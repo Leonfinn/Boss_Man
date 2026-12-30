@@ -228,6 +228,9 @@ services:
     # Starts as root with two capabilities only, to join the Docker socket's group and become uid 1000 (apps/updater/src/startup.ts).
     user: "0:0"
     read_only: true
+    # BOS-4805: the only writable place besides its volumes: in memory, 16 MB at most. Checking a release's signature needs it. The
+    # updater gives the next updater the same line (UPDATER_TMPFS in apps/updater/src/spec.ts).
+    tmpfs: ["/tmp:size=16m,mode=1777"]
     cap_drop: [ALL]
     cap_add: [SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]
@@ -275,6 +278,7 @@ services:
         DATABASE_URL=postgres://bossman@db:5432/bossman
         BOSSMAN_DATABASE_PASSWORD_FILE=/run/db/db_password
         BOSSMAN_MASTER_KEY_FILE=/run/config/master.key
+        BOSSMAN_SETUP_CODE_FILE=/run/config/setup.code
         BOSSMAN_LAUNCHER=1
         BOSSMAN_DRAIN_MINUTES=${BOSSMAN_DRAIN_MINUTES:-30}
         BOSSMAN_LAUNCHER_URL=http://launcher:3105
@@ -317,6 +321,7 @@ services:
         BOSSMAN_CHECK_SLOTS=${BOSSMAN_CHECK_SLOTS:-}
         BOSSMAN_OPENCODE_SESSION_DAYS=${BOSSMAN_OPENCODE_SESSION_DAYS:-}
         BOSSMAN_OPENCODE_MAX_DB_GB=${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+        BOSSMAN_OPENCODE_TOTAL_MAX_GB=${BOSSMAN_OPENCODE_TOTAL_MAX_GB:-}
         BOSSMAN_AGENT_HISTORY_DAYS=${BOSSMAN_AGENT_HISTORY_DAYS:-}
         BOSSMAN_CHECK_CPU_LANES=${BOSSMAN_CHECK_CPU_LANES:-}
         PNPM_STORE_DIR=${PNPM_STORE_DIR:-}
@@ -334,7 +339,7 @@ services:
       - updater-key:/run/updater
       # The launcher's key, read-only: the updater asks the launcher whether a run is starting before it replaces it.
       - launcher-key:/run/launcher:ro
-    # The updater's own private network, the front network (to ask a new colour whether it is ready), the launcher's, and a dedicated egress network (for HEARTBEAT_URL and external alert URLs; off default where runners live).
+    # The updater's own private network, the front network (to ask a new colour whether it is ready), the launcher's, and a dedicated egress network: the only way out, needed to download and check a release (BOS-4805) and for HEARTBEAT_URL and external alert URLs. Without it the Update button cannot work.
     networks: [updater, front, launcher, egress]
 
 networks:
@@ -343,7 +348,8 @@ networks:
   # The updater's own network (only the updater and the server's calls to it).
   updater:
     internal: true
-  # BOS-4040: outbound-only network attached only to the updater, for HEARTBEAT_URL and external alert URLs (off default where runners live).
+  # BOS-4040, BOS-4805: outbound-only network attached only to the updater (off default where runners live). The updater's other networks
+  # are all internal, so this is how it reaches GitHub for a release, and HEARTBEAT_URL and external alert URLs.
   egress: {}
   # Proxy, the two server colours and the updater only: no runners, no internet. A fixed proxy address, colours from the range.
   # If the defaults clash with something on the host ("Pool overlaps"), set BOSSMAN_FRONT_SUBNET, BOSSMAN_FRONT_RANGE and BOSSMAN_FRONT_PROXY_IP.

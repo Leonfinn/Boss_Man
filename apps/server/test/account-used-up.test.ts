@@ -12,7 +12,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies, decisions, failureSignatures, fundingSources, quotaSamples, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
 import { agentProcessExitedError, isAgentProcessExitedError } from "@boss-man/shared";
-import { parseLimitReset, PROBE_MS, recordUsedUp, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView, windowCapMs } from "../src/services/account-used-up.js";
+import { heldWords, MAX_PROBE_MS, parseLimitReset, PROBE_MS, probeGapMs, recordUsedUp, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView, windowCapMs } from "../src/services/account-used-up.js";
 
 const START = new Date("2026-11-14T15:00:00Z"); // a Saturday
 const RESET = new Date("2026-11-16T15:00:00Z"); // Monday 15:00 UTC, as the refusal below states it
@@ -29,11 +29,27 @@ describe("parseLimitReset: the reset time a refusal states", () => {
     expect(parseLimitReset("weekly limit · resets Dec 6, 2pm (Europe/London)", new Date("2026-12-05T12:00:00Z"))?.toISOString()).toBe("2026-12-06T14:00:00.000Z");
     expect(parseLimitReset("weekly limit · resets Jul 6 at 2:30pm (Europe/London)", new Date("2026-07-05T12:00:00Z"))?.toISOString()).toBe("2026-07-06T13:30:00.000Z");
   });
-  it("reads a time alone as the next one to come, a 24-hour time, an epoch and a relative time", () => {
+  it("reads a time alone as the next one to come, a 24-hour time, an epoch, a relative time, and Codex's Try again at/on forms", () => {
     expect(parseLimitReset("5-hour limit reached · resets 3pm", new Date("2026-11-14T16:00:00Z"))?.toISOString()).toBe("2026-11-15T15:00:00.000Z");
     expect(parseLimitReset("session limit · resets 17:30 (UTC)", at)?.toISOString()).toBe("2026-11-14T17:30:00.000Z");
     expect(parseLimitReset(`Claude AI usage limit reached|${at.getTime() / 1000 + 7200}`, at)?.toISOString()).toBe("2026-11-14T17:00:00.000Z");
     expect(parseLimitReset("weekly usage limit reached, try again in 2h 30m", at)?.toISOString()).toBe("2026-11-14T17:30:00.000Z");
+    // BOS-4886: real Codex usage_limit_reached emits "You’ve hit your usage limit. Try again at 7:09 PM."
+    // and on a later day includes an ordinal day and year, e.g. "Try again at Dec 29th, 2026 8:19 PM."
+    expect(
+      parseLimitReset(
+        "The ChatGPT plan hit its usage limit, so work on it is paused until the limit resets (Boss Man never switches to a paid key by itself). You’ve hit your usage limit. Try again at 7:09 PM.",
+        at,
+      )?.toISOString(),
+    ).toBe("2026-11-14T19:09:00.000Z");
+    const decAt = new Date("2026-12-28T18:19:00Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Dec 29th, 2026 8:19 PM.", decAt)?.toISOString()).toBe("2026-12-29T20:19:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Jan 1st, 2027 6:19 PM.", decAt)?.toISOString()).toBe("2027-01-01T18:19:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Jan 2nd, 2027 12:05 AM.", decAt)?.toISOString()).toBe("2027-01-02T00:05:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Jan 3rd, 2027 12:00 PM.", decAt)?.toISOString()).toBe("2027-01-03T12:00:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at 8:19 PM on Dec 29th, 2026.", decAt)?.toISOString()).toBe("2026-12-29T20:19:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again on Nov 16, 7:09 PM.", at)?.toISOString()).toBe("2026-11-16T19:09:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at 7:09 PM on Nov 16.", at)?.toISOString()).toBe("2026-11-16T19:09:00.000Z");
   });
   it("gives null rather than a guess", () => {
     expect(parseLimitReset("You've hit your weekly limit · resets later", at)).toBeNull();
@@ -63,12 +79,18 @@ describe("usedUpLimit: which refusals use an account up", () => {
 const STDERR_FORM = (tail: string) => `error: ${agentProcessExitedError(1, tail)}`;
 const WEEK_AHEAD = "You've hit your weekly limit · resets Nov 21, 3pm (UTC)"; // 7 days ahead of START: a believable weekly reset
 
-describe("the dead-process error form (BOS-3741)", () => {
-  it("is the exact words the runner has always sent, found with or without the server's 'error: '", () => {
+describe("the dead-process error form (BOS-3741, BOS-4036)", () => {
+  it("is the exact words the runner has always sent, plus signal and memory-kill forms, found with or without 'error: '", () => {
     expect(agentProcessExitedError(1, "boom\n")).toBe("The agent process exited (code 1). boom");
     expect(agentProcessExitedError(null, "")).toBe("The agent process exited (code null).");
+    expect(agentProcessExitedError(null, "", { signal: "SIGKILL" })).toBe("The agent process exited (killed by SIGKILL).");
+    expect(agentProcessExitedError(null, "boom", { signal: "SIGTERM" })).toBe("The agent process exited (killed by SIGTERM). boom");
+    const oom = agentProcessExitedError(null, "", { signal: "SIGKILL", oomKill: { agentPeakBytes: 18 * 1024 ** 3, childrenPeakBytes: 512 * 1024 ** 2 } });
+    expect(oom).toBe("The agent process was killed for memory (killed by SIGKILL), after using up to 18.0 GB itself and up to 0.5 GB in the programs it started.");
     expect(isAgentProcessExitedError("error: The agent process exited (code 137). x")).toBe(true);
     expect(isAgentProcessExitedError("The agent process exited (code 0). x")).toBe(true);
+    expect(isAgentProcessExitedError("error: The agent process exited (killed by SIGKILL). weekly limit resets tomorrow")).toBe(true);
+    expect(isAgentProcessExitedError(`error: ${oom} weekly limit resets tomorrow`)).toBe(true);
     // A refusal that merely mentions it is the provider's, not the process's.
     expect(isAgentProcessExitedError("Claude Max: weekly limit · the agent process exited (code 1)")).toBe(false);
     expect(isAgentProcessExitedError(`error: ${REFUSAL}`)).toBe(false);
@@ -83,6 +105,35 @@ describe("windowCapMs: the longest reset a refusal's window allows", () => {
     expect(windowCapMs("the limit reached", "Session limit reached ∙ resets 3pm")).toBe(5 * 3_600_000);
     expect(windowCapMs("the weekly limit", "x")).toBe(7 * 24 * 3_600_000);
     expect(windowCapMs("the usage limit", "usage limit reached")).toBeNull();
+  });
+});
+
+describe("probeGapMs: the gap grows when no reset time is given (BOS-4630)", () => {
+  const HOUR = 60 * MIN;
+  it("tries at 30 min, 1 h, 2 h, 4 h, 8 h, then every 12 h when each try comes on time", () => {
+    let t = START.getTime();
+    const gaps: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const gap = probeGapMs(START, new Date(t));
+      gaps.push(gap / HOUR);
+      t += gap;
+    }
+    expect(gaps).toEqual([0.5, 1, 2, 4, 8, 12, 12, 12]);
+  });
+
+  it("a monthly limit with no reset time now costs 6 refused runs on day one and 2 a day after, not 48 a day", () => {
+    // The first refusal, then each try on the schedule; BOS-3702 counted 16 on Ollama in the 10-11 Dec period.
+    let t = START.getTime();
+    const tries = [t];
+    while (t < START.getTime() + 3 * 24 * HOUR) tries.push((t += probeGapMs(START, new Date(t))));
+    const inDay = (d: number) => tries.filter((x) => x >= START.getTime() + d * 24 * HOUR && x < START.getTime() + (d + 1) * 24 * HOUR).length;
+    expect([inDay(0), inDay(1), inDay(2)]).toEqual([6, 2, 2]);
+  });
+
+  it("starts at 30 minutes with no period start, and never goes past 12 hours", () => {
+    expect(probeGapMs(null, START)).toBe(PROBE_MS);
+    expect(probeGapMs(START, new Date(START.getTime() - HOUR))).toBe(PROBE_MS);
+    expect(probeGapMs(START, new Date(START.getTime() + 40 * 24 * HOUR))).toBe(MAX_PROBE_MS);
   });
 });
 
@@ -199,10 +250,19 @@ async function setup(opts: { secondAccount?: boolean; defaultLogin?: boolean } =
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const commands: Extract<RunnerCommand, { type: "run.start" }>[] = [];
-  const release = built.runners.connect(reg.runnerId, (c) => {
-    if (c.type === "run.start") commands.push(c);
-    return true;
-  });
+  // `line.up` false: the runner still counts as connected but nothing sent to it arrives.
+  const line = { up: true };
+  const connect = () =>
+    built.runners.connect(reg.runnerId, (c) => {
+      if (!line.up) return false;
+      if (c.type === "run.start") commands.push(c);
+      return true;
+    });
+  let disconnect = connect();
+  const release = () => disconnect();
+  const reconnect = () => {
+    disconnect = connect();
+  };
   let seq = 0;
   const endRun = (runId: string, error: string | null) => built.runners.ingest(runnerRow!, { seq: ++seq, at: clock.t.toISOString(), event: { type: "run.ended", runId, stopReason: error ? null : "end_turn", error } });
   const source = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
@@ -216,14 +276,17 @@ async function setup(opts: { secondAccount?: boolean; defaultLogin?: boolean } =
   const hire = async (name: string) => (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
   const rex = await hire("Rex");
   const rod = await hire("Rod");
+  // The built-in Wiki Maintainer is paid from the plan too (BOS-3586): the company's POST /api/companies ran before the
+  // source existed, so POST /api/funding-sources linked it when Claude Max was added.
+  const [wiki] = await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.duty, "wiki")));
   // With defaultLogin, no "Paid from" account: the agents run on the company's default login (BOS-3730).
-  for (const a of [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: opts.defaultLogin ? null : source.id }).where(eq(agents.id, a.id));
+  for (const a of opts.defaultLogin ? [ceo, rex, rod, wiki!] : [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: opts.defaultLogin ? null : source.id }).where(eq(agents.id, a.id));
   const tick = async () => {
     await built.scheduler.slow();
     return built.scheduler.tick();
   };
   const accountCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, company.id), like(decisions.question, opts.defaultLogin ? "%default Claude login%" : "%Claude Max%")));
-  return { ...built, db, close, req, company, ceo, rex, rod, source, second, commands, endRun, tick, clock, release, accountCards };
+  return { ...built, db, close, req, company, ceo, rex, rod, wiki: wiki!, source, second, commands, endRun, tick, clock, release, reconnect, line, accountCards };
 }
 
 /** Polls until `check` returns true, with a deadline (no fixed sleep: GitHub's runners are several times slower). */
@@ -249,7 +312,7 @@ async function firstRefusal(c: NonNullable<typeof ctx>, error = REFUSAL) {
 const heldUsedUp = (c: NonNullable<typeof ctx>) => c.db.select().from(wakes).where(and(eq(wakes.status, "deferred"), like(wakes.statusReason, `${USED_UP_PREFIX}%`)));
 
 describe("a used-up account (BOS-3701)", () => {
-  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", async () => {
+  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", { timeout: 120_000 }, async () => {
     const c = (ctx = await setup());
     await firstRefusal(c);
     expect(c.commands).toHaveLength(1);
@@ -281,7 +344,9 @@ describe("a used-up account (BOS-3701)", () => {
     // Exactly one alert names the account, and it says when it resets and how many agents wait.
     const cards = await c.accountCards();
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 3 agents are waiting.");
+    // Four agents are paid from Claude Max: the CEO, Rex, Rod, and the built-in Wiki Maintainer (BOS-3586 links it to the plan).
+    expect(c.wiki.fundingSourceId).toBe(c.source.id);
+    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 4 agents are waiting.");
     // The CEO is paid from the same account with nothing to fall back on, so no source has room for it: the owner gets it.
     expect((cards[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_used_up_owner");
     expect(cards[0]!.tier).toBe("owner");
@@ -347,7 +412,7 @@ describe("a used-up account (BOS-3701)", () => {
     expect(card!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. No agents are waiting");
   });
 
-  it("2c. with no reset time given, one wake per account tries every 30 minutes, and a clean run ends the hold", async () => {
+  it("2c. with no reset time given, one wake per account tries after 30 minutes, and a clean run ends the hold", async () => {
     const c = (ctx = await setup());
     await firstRefusal(c, "Claude Max: You've hit your weekly limit");
     for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
@@ -359,7 +424,8 @@ describe("a used-up account (BOS-3701)", () => {
     await c.tick();
     expect(c.commands).toHaveLength(2); // the probe: one wake, not one per agent
     const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));
-    expect(src!.usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + PROBE_MS);
+    // BOS-4630: the next try waits the time since the period began plus 30 minutes (31 + 30), not a fixed 30.
+    expect(src!.usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + PROBE_MS + MIN + PROBE_MS);
 
     // The probe works: the hold ends and the other wakes start within the spread. BOS-3730: not at the end of BOS-463's
     // made-up "full" hour from the refusal (START + 60 min), which held routine work until then before.
@@ -371,6 +437,77 @@ describe("a used-up account (BOS-3701)", () => {
     // The other two held wakes: the agent the probe didn't take, and the CEO's refused review, put back by BOS-1438.
     expect(c.commands).toHaveLength(4);
     expect(await heldUsedUp(c)).toHaveLength(0);
+  });
+
+  it("2e. with no reset time given, a refused probe doubles the gap to the next one, and the held wakes say when (BOS-4630)", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    const read = async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!;
+
+    // The first probe, 30 minutes in, is refused too: the next try is an hour after it, not 30 minutes.
+    c.clock.t = new Date(START.getTime() + PROBE_MS);
+    await c.tick();
+    expect(c.commands).toHaveLength(2);
+    const probeAt = c.clock.t.getTime();
+    await c.endRun(c.commands.at(-1)!.runId, "Claude Max: You've hit your weekly limit");
+    await waitUntil("the refused probe to be recorded", async () => (await read()).usedUpUntil!.getTime() > probeAt + PROBE_MS);
+    const src = await read();
+    expect(src.usedUpUntil!.getTime()).toBe(probeAt + 60 * MIN);
+    expect(src.usedUpSince!.getTime()).toBe(START.getTime()); // the same period: still one alert
+    expect(await c.accountCards()).toHaveLength(1);
+
+    // Half an hour on, where the old fixed gap would have tried again, nothing starts, and a held wake names the real time.
+    c.clock.t = new Date(probeAt + 30 * MIN + 1);
+    await c.tick();
+    expect(c.commands).toHaveLength(2);
+    expect((await heldUsedUp(c))[0]!.statusReason).toContain("Boss Man tries one run on it at Sat 14 Nov 16:30 UTC");
+
+    // At the hour the second probe goes, and claiming it moves the next one 2 hours on (1.5 h into the period + 30 min).
+    c.clock.t = new Date(probeAt + 60 * MIN);
+    await c.tick();
+    expect(c.commands).toHaveLength(3);
+    expect((await read()).usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + 2 * 60 * MIN);
+  });
+
+  it("2f. 24 hours of limit errors with no reset time start at most 6 runs on the account, and a clean run then ends the hold (BOS-4630)", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    const onAccount = async () => (await c.db.select().from(runs).where(eq(runs.fundingSourceId, c.source.id))).length;
+    const nextTry = async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpUntil!;
+    const ended = new Set<string>(c.commands.map((cmd) => cmd.runId));
+    await c.tick();
+    // For a day, a pass a minute before each next try (nothing may start) and one at it (one try starts); every try is
+    // refused at once, as BOS-3702's monthly limit did.
+    for (let at = await nextTry(); at.getTime() < START.getTime() + 24 * 60 * MIN; at = await nextTry()) {
+      const startedBefore = c.commands.length;
+      c.clock.t = new Date(at.getTime() - MIN);
+      await c.tick();
+      expect(c.commands.length).toBe(startedBefore);
+      c.clock.t = at;
+      await c.tick();
+      const fresh = c.commands.filter((cmd) => !ended.has(cmd.runId));
+      expect(fresh).toHaveLength(1);
+      ended.add(fresh[0]!.runId);
+      await c.endRun(fresh[0]!.runId, "Claude Max: You've hit your weekly limit");
+      await waitUntil("the refusal to be recorded", async () => (await c.db.select().from(runs).where(eq(runs.id, fresh[0]!.runId)))[0]!.endedAt !== null);
+    }
+    // The first refusal plus tries at 30 min, 1.5 h, 3.5 h, 7.5 h and 15.5 h: 6, where the fixed 30-minute gap started 49.
+    expect(await onAccount()).toBeLessThanOrEqual(6);
+    expect(await onAccount()).toBeGreaterThanOrEqual(5);
+    expect(await c.accountCards()).toHaveLength(1); // still one alert for the period
+
+    // The next try (27.5 h in) runs cleanly: the hold ends as before.
+    const src = (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!;
+    c.clock.t = new Date(src.usedUpUntil!.getTime());
+    await c.tick();
+    const probe = c.commands.at(-1)!;
+    expect(ended.has(probe.runId)).toBe(false);
+    await c.endRun(probe.runId, null);
+    await waitUntil("the hold to end", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince === null);
   });
 
   it("2d. with two ranked accounts and no reset time given, probes the first account after 30 minutes even while the fallback is free (BOS-4283)", async () => {
@@ -443,6 +580,134 @@ describe("a used-up account (BOS-3701)", () => {
     await c.sweeps.run();
     const again = ((await c.accountCards())[0]!.context as { items?: Array<{ question: string }> }).items ?? [];
     expect(again.filter((i) => i.question.includes("Needs review"))).toHaveLength(1);
+  });
+});
+
+// BOS-4630, review round 1: with the grown gap a claimed try can cost 12 hours, so only a refusal may make the wait longer.
+describe.each([
+  { on: "a funding source", defaultLogin: false },
+  { on: "the company's default login", defaultLogin: true },
+])("a try that gets no answer, on $on (BOS-4630)", ({ defaultLogin }) => {
+  const HOUR = 60 * MIN;
+  const LIMIT = "Claude Max: You've hit your weekly limit";
+  const hold = async (c: NonNullable<typeof ctx>) =>
+    defaultLogin ? (await c.db.select().from(companies).where(eq(companies.id, c.company.id)))[0]! : (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!;
+  const at = (hours: number) => new Date(START.getTime() + hours * HOUR);
+
+  /** Refused at 0, 0.5, 1.5, 3.5 and 7.5 hours, so the next try is due at 15.5 h and a claim there moves it to 27.5 h. */
+  async function dueAt15h30() {
+    const c = (ctx = await setup({ defaultLogin }));
+    await firstRefusal(c, LIMIT);
+    for (const h of [0.5, 1.5, 3.5, 7.5]) {
+      c.clock.t = at(h);
+      const before = c.commands.length;
+      await wakeBoth(c); // on a default login a refused run's wake is not put back, so each try needs work of its own
+      await c.tick();
+      expect(c.commands).toHaveLength(before + 1);
+      await c.endRun(c.commands.at(-1)!.runId, LIMIT);
+    }
+    expect((await hold(c)).usedUpUntil).toEqual(at(15.5));
+    c.clock.t = at(15.5);
+    await wakeBoth(c);
+    return { c, before: c.commands.length };
+  }
+  const wakeBoth = async (c: NonNullable<typeof ctx>) => {
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+  };
+
+  it("runner offline when the try falls due: the try is not used up, and goes on the first pass once the runner is back", async () => {
+    const { c, before } = await dueAt15h30();
+    c.release();
+    await c.tick();
+    expect(c.commands).toHaveLength(before);
+    expect((await hold(c)).usedUpUntil).toEqual(at(15.5));
+    c.reconnect();
+    c.clock.t = new Date(at(15.5).getTime() + MIN);
+    await c.tick();
+    expect(c.commands).toHaveLength(before + 1);
+  });
+
+  it("the start fails on the way to the runner: the claim is given back", async () => {
+    const { c, before } = await dueAt15h30();
+    c.line.up = false;
+    await c.tick();
+    expect(c.commands).toHaveLength(before);
+    expect((await hold(c)).usedUpUntil).toEqual(at(15.5));
+    c.line.up = true;
+    await c.tick();
+    expect(c.commands).toHaveLength(before + 1);
+  });
+
+  it.each(["cancelled", "lost: never started", "interrupted", "stopped: the run time limit", "error: The agent process exited (code 1). Segmentation fault"])("the try ends '%s': the next comes 30 minutes later, not 12 hours", async (outcome) => {
+    const { c, before } = await dueAt15h30();
+    await c.tick();
+    expect(c.commands).toHaveLength(before + 1);
+    expect((await hold(c)).usedUpUntil).toEqual(at(27.5));
+    c.clock.t = at(15.6);
+    await c.runners.endRun(c.commands.at(-1)!.runId, outcome, c.clock.t);
+    expect(await hold(c)).toMatchObject({ usedUpUntil: at(16.1), usedUpSince: START });
+    c.clock.t = at(16);
+    await c.tick();
+    expect(c.commands).toHaveLength(before + 1); // a floor of 30 minutes, so a restart loop can't start run after run
+    c.clock.t = at(16.1);
+    await c.tick();
+    expect(c.commands).toHaveLength(before + 2);
+    // A refusal still makes the wait longer.
+    await c.endRun(c.commands.at(-1)!.runId, LIMIT);
+    expect((await hold(c)).usedUpUntil).toEqual(at(28.1));
+  });
+
+  it("a cut-off run that was not the try leaves the next try where it is", async () => {
+    const { c } = await dueAt15h30();
+    await c.tick();
+    c.clock.t = at(16);
+    const [other] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.rod.id, fundingSourceId: defaultLogin ? null : c.source.id, startedAt: at(15.7) }).returning();
+    await c.runners.endRun(other!.id, "cancelled", c.clock.t);
+    expect((await hold(c)).usedUpUntil).toEqual(at(27.5));
+  });
+
+  it("the one open card always names the real next try, and a waiting review's line is not added again as it moves", async () => {
+    const c = (ctx = await setup({ defaultLogin }));
+    await firstRefusal(c, LIMIT);
+    const card = async () => {
+      const cards = await c.accountCards();
+      expect(cards).toHaveLength(1);
+      return { question: cards[0]!.question, items: ((cards[0]!.context as { items?: Array<{ question: string }> }).items ?? []).map((i) => i.question) };
+    };
+    expect((await card()).question).toContain("Boss Man tries one run on it at Sat 14 Nov 15:30 UTC and waits twice as long after each refused try");
+    expect((await card()).question).toContain("press Run now on a held ticket in Ready or In progress");
+    const noteReview = async () => {
+      const held = (await c.usedUp.holdFor(c.rex.id))!;
+      await c.usedUp.noteHeld(c.company.id, held, `"Needs review": its code review waits because ${heldWords(held)}.`);
+    };
+    await noteReview();
+    for (const [h, next] of [[0.5, "Sat 14 Nov 16:30 UTC"], [1.5, "Sat 14 Nov 18:30 UTC"]] as const) {
+      c.clock.t = at(h);
+      await wakeBoth(c);
+      await c.tick();
+      expect((await card()).question).toContain(`tries one run on it at ${next}`); // moved by the claim, while the try runs
+      await c.endRun(c.commands.at(-1)!.runId, LIMIT);
+      await noteReview();
+      const now = await card();
+      expect(now.question).toContain(`tries one run on it at ${next}`);
+      expect(now.items.filter((i) => i.includes("Needs review"))).toEqual([expect.stringContaining(`next tries it at ${next}`)]);
+    }
+  });
+});
+
+describe("a try shared by two companies (BOS-4630)", () => {
+  it("a company whose runner is offline does not use up the try: the other company's wake takes it in the same pass", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    const other = (await c.req("POST", "/api/companies", { name: "Offline Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    await c.req("POST", `/api/companies/${other.company.id}/runner`); // registered, never connected
+    await c.db.update(agents).set({ fundingSourceId: c.source.id }).where(eq(agents.id, other.ceo.id));
+    c.clock.t = new Date(START.getTime() + PROBE_MS);
+    await c.scheduler.wake({ agentId: other.ceo.id, reason: "nudge", note: "first in line", priority: 5 });
+    await c.scheduler.wake({ agentId: c.rex.id, reason: "nudge", note: "carry on" });
+    await c.tick();
+    expect(c.commands).toHaveLength(2);
+    expect(c.commands.at(-1)!.agentId).not.toBe(other.ceo.id);
   });
 });
 

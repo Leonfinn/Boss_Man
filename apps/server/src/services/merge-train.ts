@@ -121,6 +121,9 @@ export type TrainClash = { with: string[]; files: string[]; at: number };
 /** BOS-1515: a waiting head-only ticket, with its clash and how many tickets have taken a seat past it (it holds the line at `seats`). */
 export type HeldAlone = { ticketId: string; clash: TrainClash | null; passed: number; holdsLine: boolean };
 
+/** BOS-4217: why a waiting ticket has no seat yet (see MergeTrain.waitWhy). */
+export type TrainWaitWhy = "full" | "cap" | "seeding" | "fix" | "failed_ahead" | "held_alone" | "behind_held_alone" | "none";
+
 /** BOS-1515: the train's state for server_status and the stall alarm. Times are ms; null when not so. */
 export type TrainFacts = {
   seats: number;
@@ -437,16 +440,65 @@ export class MergeTrain {
     return j < 0 ? null : this.members[j]!;
   }
 
+  /** The member at `i` is built, directly or through members between, on a skipped member's commit. */
+  private onBypassed(i: number): boolean {
+    let base = this.members[i]!.base;
+    for (let j = i - 1; j >= 0; j--) {
+      const x = this.members[j]!;
+      if (!base || x.commit !== base) continue;
+      if (this.bypassed.has(x.ticketId)) return true;
+      base = x.base;
+    }
+    return false;
+  }
+
   /**
    * BOS-3859: true while the unproven cap keeps the next ticket out of a free seat, so the stall clock doesn't read it as an
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
    */
   private capHolds(): boolean {
+    if (this.capVerdict() === "cap") return true;
     // BOS-4550: while a seated member's check has failed and it waits on the member ahead, nobody new is seated behind it (a
     // priority-0 fix still goes first and skips the failed member's commit, as baseMember does). Otherwise the next ticket
     // would repeat its failure: on 22 Dec three tickets were seated on a member whose check had failed 38 to 46 minutes
     // earlier. Once its re-run starts it is no longer "failed", so new tickets aren't held; they skip its commit too.
     if (this.members.some((m) => this.failedWaiting(m))) return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
+    return false;
+  }
+
+  /**
+   * BOS-4217: why a ticket waiting for a seat is not seated yet: "full" (every seat taken), "cap" (an empty seat the unproven
+   * cap keeps it out of), "seeding" (seats are held for the tickets that were in the line before a restart), "fix" (the fix
+   * for a red main holds the line alone), "failed_ahead" (a seated merge's check failed and it waits on the ticket ahead),
+   * "held_alone" (a head-only ticket, waiting to land on main alone while members are seated), "behind_held_alone" (behind a
+   * head-only ticket that has passed the line and holds it), or "none" (free, about to be seated). Read the same way as admit
+   * and track.
+   */
+  waitWhy(ticketId?: string): TrainWaitWhy {
+    const seats = Math.max(1, this.opts.seats());
+    if (this.fix !== null) return "fix";
+    if (this.seeding()) return "seeding";
+    if (!this.seatFree()) return "full";
+    if (this.members.some((m) => this.failedWaiting(m))) {
+      if ([...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly)) return "none";
+      return "failed_ahead";
+    }
+    if (this.members.length > 0) {
+      const order = this.queue();
+      if (ticketId === undefined) {
+        if (order.some((id) => this.waiting.get(id)?.headOnly)) return "held_alone";
+      } else {
+        if (this.waiting.get(ticketId)?.headOnly) return "held_alone";
+        const idx = order.indexOf(ticketId);
+        const ahead = idx < 0 ? [] : order.slice(0, idx);
+        if (ahead.some((id) => { const w = this.waiting.get(id); return w?.headOnly === true && w.passed >= seats; })) return "behind_held_alone";
+      }
+    }
+    return this.capVerdict() === "cap" ? "cap" : "none";
+  }
+
+  /** The unproven cap's verdict: "cap" while it keeps the next ticket out, "free" otherwise (see capHolds). */
+  private capVerdict(): "cap" | "free" {
     // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
     // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
     // reads it again on every poll.
@@ -455,11 +507,11 @@ export class MergeTrain {
     // slot, 8 times over 5 minutes on 7-8 Dec). Past the cap, a ticket is seated while an idle slot is left unclaimed: a member
     // still preparing has no check job yet, so the spare count doesn't know it, but it will take one of those slots. That also
     // stops one admit pass, which reads spare once, from seating more tickets than there are idle slots.
-    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return false;
+    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return "free";
     const spare = Math.max(0, Math.floor(this.opts.spare?.() ?? 0));
     const claimed = this.members.filter((m) => m.status === "preparing").length;
-    if (spare > claimed) return false;
-    return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
+    if (spare > claimed) return "free";
+    return [...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly) ? "free" : "cap";
   }
 
   private admit() {
@@ -546,7 +598,17 @@ export class MergeTrain {
     if (i === 0) return { wait: false, base: null };
     const ahead = this.baseMember(i);
     if (!ahead) return { wait: false, base: null };
-    return ahead.commit ? { wait: false, base: ahead.commit } : { wait: true };
+    // A copy holding a skipped member's commit is about to be rebuilt: wait for the new one.
+    return ahead.commit && !this.onBypassed(this.index(ahead.ticketId)) ? { wait: false, base: ahead.commit } : { wait: true };
+  }
+
+  /**
+   * BOS-4943: the git tree of the seated member whose prepared commit is `commit`, or null when `commit` is main's tip or
+   * unknown. Used to key narrowed merge-check reuse on the base's content rather than a timestamp-sensitive prepared commit id.
+   */
+  treeOf(commit: string | null | undefined): string | null {
+    if (!commit) return null;
+    return this.members.find((m) => m.commit === commit)?.tree ?? null;
   }
 
   /**
@@ -664,7 +726,11 @@ export class MergeTrain {
     // BOS-4550: only a failure still waiting on a member ahead makes this commit a base to skip. A failure whose turn has come
     // (every member ahead passed) is re-run once (DR-059 3b) or sent back: those behind keep waiting on it and are not restacked.
     const i = this.index(ticketId);
-    if (this.members.slice(0, i).some((x) => x.status !== "passed") && !this.stale(ticketId)) this.bypassed.add(ticketId);
+    if (this.members.slice(0, i).every((x) => x.status === "passed") || this.stale(ticketId) || this.onBypassed(i)) return;
+    this.bypassed.add(ticketId);
+    // A failure behind, built on this commit, was inherited from it, even when it was reported first. Left skipped, those
+    // further back rebuilt without it and then again once it rebuilt, and the second restack backed off 15 s.
+    for (let k = i + 1; k < this.members.length; k++) if (this.onBypassed(k)) this.bypassed.delete(this.members[k]!.ticketId);
   }
 
   /**
@@ -973,9 +1039,9 @@ export function frontWaiting(ticketId: string): boolean {
  * hold back. Null when this server has no train for the project (a standby copy, or no landing since it started): then the
  * queue serves as it did before. Runners connect only to the server in charge, so the queue's pump runs beside the trains.
  */
-export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean } | null {
+export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean; waitingWhy: (ticketId: string) => TrainWaitWhy | null } | null {
   const train = trains.get(projectId);
-  return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id) } : null;
+  return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id), waitingWhy: (id) => (train.isWaiting(id) ? train.waitWhy(id) : null) } : null;
 }
 
 /**

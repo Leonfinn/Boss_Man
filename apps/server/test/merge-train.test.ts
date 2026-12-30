@@ -1151,6 +1151,103 @@ describe("merge train: idle slots are counted once (BOS-4013)", () => {
   });
 });
 
+// BOS-4217: why a ticket waits for a place, told apart (every seat taken, the unproven cap keeping it out of a free one, the
+// seed after a restart, the fix for a red main holding the line), so a reading can tell a cap wait from an update or a restart.
+describe("merge train: why a ticket waits for a seat (BOS-4217)", () => {
+  it("every seat taken reads as full (slots full), not as the unproven cap, at 1, 3 and 5 slots", () => {
+    for (const seats of [1, 3, 5]) {
+      const tr = train(seats);
+      for (let i = 0; i < seats; i++) {
+        tr.join(`s${i}`, { priority: 1, place: i + 1 });
+        expect(tr.seated(`s${i}`)).toBe(true);
+      }
+      tr.join("waiter", { priority: 1, place: seats + 1 });
+      expect(tr.seated("waiter")).toBe(false);
+      expect(tr.waitWhy()).toBe("full");
+    }
+  });
+
+  it("passed members waiting on GitHub with no spare check place read as the cap, not full, at 1, 3 and 5 slots", () => {
+    for (const seats of [1, 3, 5]) {
+      const spare = { v: 99 };
+      const tr = new MergeTrain({ seats: () => seats, now: () => 0, unprovenCap: () => seats, spare: () => spare.v });
+      for (let i = 0; i < seats; i++) {
+        const id = `s${i}`;
+        tr.join(id, { priority: 1, place: i + 1 });
+        expect(tr.seated(id)).toBe(true);
+        prep(tr, id, i === 0 ? "main0" : `s${i - 1}1`, `${id}1`);
+        tr.passed(id);
+        tr.ciState(id, `${id}1`, "pending");
+      }
+      spare.v = 0;
+      tr.join("waiter", { priority: 1, place: seats + 1 });
+      expect(tr.seated("waiter")).toBe(false);
+      expect(tr.waitWhy()).toBe("cap");
+    }
+  });
+
+  it("a free seat kept in by the unproven cap also reads as the cap", () => {
+    const spare = { v: 0 };
+    const tr = new MergeTrain({ seats: () => 3, now: () => 0, unprovenCap: () => 2, spare: () => spare.v });
+    // Two seated members unproven (preparing, no check yet) reach the cap with no idle slot; the third waits for a free one.
+    tr.join("a", { priority: 1, place: 1 });
+    tr.join("b", { priority: 1, place: 2 });
+    expect(tr.seated("a")).toBe(true);
+    expect(tr.seated("b")).toBe(true);
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.seated("c")).toBe(false);
+    expect(tr.waitWhy()).toBe("cap");
+  });
+
+  it("free seats and no cap holding reads as free", () => {
+    const tr = train(3);
+    expect(tr.waitWhy()).toBe("none");
+  });
+
+  it("the seed after a restart reads as seeding", () => {
+    const clock = { t: 0 };
+    const tr = new MergeTrain({ seats: () => 2, now: () => clock.t, unprovenCap: () => 2 });
+    tr.seedOrder(["a", "b"], 60_000);
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.waitWhy()).toBe("seeding");
+  });
+
+  it("the fix for a red main holding the line alone reads as fix", () => {
+    const tr = train(2);
+    tr.join("head", { priority: 1, place: 1 });
+    tr.join("fix", { priority: 0, place: 2 });
+    tr.join("waiter", { priority: 1, place: 3 });
+    expect(tr.fixFirst("fix")).toBe(true);
+    expect(tr.waitWhy()).toBe("fix");
+  });
+
+  it("a head-only (clash) ticket waiting while members are seated reads as held_alone", () => {
+    const tr = train(2);
+    tr.join("a", { priority: 1, place: 1 });
+    expect(tr.seated("a")).toBe(true);
+    tr.join("h", { priority: 1, place: 2, headOnly: true });
+    expect(tr.waitWhy("h")).toBe("held_alone");
+  });
+
+  it("a ticket behind a head-only ticket that has passed the line reads as behind_held_alone", () => {
+    const tr = train(2);
+    tr.join("a", { priority: 1, place: 1 });
+    expect(tr.seated("a")).toBe(true);
+    tr.join("h", { priority: 1, place: 2, headOnly: true });
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.seated("c")).toBe(true); // passes h once
+    tr.landed("a");
+    expect(tr.waitWhy("h")).toBe("held_alone");
+    tr.join("d", { priority: 1, place: 4 });
+    expect(tr.seated("d")).toBe(true); // passes h twice: h now holds the line
+    tr.landed("c");
+    tr.join("e", { priority: 1, place: 5 });
+    expect(tr.seated("e")).toBe(false);
+    expect(tr.waitWhy("h")).toBe("held_alone");
+    expect(tr.waitWhy("e")).toBe("behind_held_alone");
+  });
+});
+
 // BOS-4336: on 16 Dec a cancel_merge then a retry_merge 11 to 16 s later put a second landing of the same ticket in the train
 // while the stopped one was still running; the stopped one's exit (`finally { leave }`) then removed the new one's place.
 // BOS-4303 then waited for a head turn for ever; BOS-4258's flaky re-run threw "is not in the merge train".
@@ -1258,6 +1355,55 @@ describe("merge train: a failed member is not a base to stack on (BOS-4550)", ()
     expect(tr.baseFor("stacked")).toEqual({ wait: false, base: "H1" });
     prep(tr, "stacked", "H1", "S2");
     expect(tr.stale("stacked")).toBeNull();
+  });
+
+  /** bad's code is in c1's and c2's copies, so all three checks fail while `second` is still being checked. */
+  const threeFail = () => {
+    const tr = train(5);
+    join(tr, ["head", "second", "bad", "c1", "c2"]);
+    tr.seated("head");
+    [["head", "main0", "H"], ["second", "H", "S"], ["bad", "S", "X"], ["c1", "X", "Y"], ["c2", "Y", "Z"]].forEach(([id, base, commit]) => prep(tr, id!, base!, commit!));
+    const restacks: Record<string, number> = { c1: 0, c2: 0 };
+    /** The landings' polls, the one further back first. */
+    const poll = () => {
+      for (let pass = 0; pass < 3; pass++)
+        for (const id of ["c2", "c1"]) {
+          if (tr.stale(id)) {
+            tr.restack(id);
+            restacks[id]!++;
+          }
+          const b = tr.baseFor(id);
+          if (!b.wait && !tr.list().find((m) => m.ticketId === id)!.commit) prep(tr, id, b.base!, `${id} on ${b.base}`);
+        }
+    };
+    const built = () => tr.list().slice(3).map((m) => m.commit);
+    return { tr, restacks, poll, built };
+  };
+
+  it.each([
+    ["bad", "c1", "c2"],
+    ["bad", "c2", "c1"],
+    ["c1", "bad", "c2"],
+    ["c1", "c2", "bad"],
+    ["c2", "bad", "c1"],
+    ["c2", "c1", "bad"],
+  ])("replay of 25 Dec: failures reported as %s, %s, %s rebuild each member behind once, with no back-off", (...order) => {
+    const { tr, restacks, poll, built } = threeFail();
+    for (const id of order) tr.failed(id);
+    poll();
+    expect(restacks).toEqual({ c1: 1, c2: 1 });
+    expect(built()).toEqual(["c1 on S", "c2 on c1 on S"]);
+    expect(tr.backoffMs("c2")).toBe(0);
+  });
+
+  it("a member moved off a failure that turns out inherited waits for the rebuild, not the old copy", () => {
+    const { tr, restacks, poll, built } = threeFail();
+    tr.failed("c1");
+    poll(); // c2 leaves c1's copy for bad's, the only news so far
+    tr.failed("bad");
+    poll();
+    expect(restacks).toEqual({ c1: 1, c2: 2 });
+    expect(built()).toEqual(["c1 on S", "c2 on c1 on S"]);
   });
 
   it("drops a passed or running stacked check when the member ahead fails, so it can't be kept or reused", () => {

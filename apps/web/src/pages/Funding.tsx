@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
+import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
+import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -488,7 +489,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const [error, setError] = useState<string | null>(null);
   // The values as last saved (BOS-4144): anything different keeps the Hold settings fold open.
   const [savedValue, setSavedValue] = useState(() => JSON.stringify([String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)), s.source.quotaOverage ?? "pause", s.source.quotaDisabledWindows ?? [], s.source.fallbackRank ? String(s.source.fallbackRank) : "", s.source.secretId ?? ""]));
-  const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const rawWindows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const windows = google ? [...rawWindows].sort(compareAgyWindowKeys) : rawWindows;
   const save = async () => {
     setError(null);
     if (!holdAtOk || !rankOk) return;
@@ -558,13 +560,14 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           </legend>
           {windows.map((w) => {
             const latest = s.quota.find((q) => q.window === w);
+            const reset = latest ? (google ? agyRealResetDate(latest.resetsAt) : latest.resetsAt ? new Date(latest.resetsAt) : null) : null;
             return (
               <label key={w} className="window-hold">
                 <input type="checkbox" checked={!off.includes(w)} onChange={(e) => toggle(w, e.target.checked)} />
                 <span>
                   {windowLabel(w).name} <span className="mono">({w})</span>
                 </span>
-                {latest && <span className="mono muted pct">{pct(windowHasReset(latest.resetsAt ? new Date(latest.resetsAt) : null, new Date()) ? 0 : latest.utilization)}</span>}
+                {latest && <span className="mono muted pct">{pct(windowHasReset(reset, new Date()) ? 0 : latest.utilization)}</span>}
               </label>
             );
           })}
@@ -572,7 +575,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
             {s.source.provider === "synthetic"
               ? "These come from Synthetic's own usage reading, checked every 5 minutes. Infinite-mode agents are never held."
               : google
-                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held only by its own model's limits."
+                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held by its own model's limits. A model Boss Man can't match to a limit in the report is held by all of them."
                 : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
           </span>
         </fieldset>
@@ -622,7 +625,8 @@ function holdSummary(
   disabledWindows: string[],
   fallbackRank: number | null,
 ): string {
-  const held = `Held at ${holdAtPct}%`;
+  // BOS-4715: with no key to read the quota with, the hold can't act, so the closed line must not say it does.
+  const held = !s.providerQuota?.noKey ? `Held at ${holdAtPct}%` : overage === "all" ? "Nothing is held" : `Off until a key is picked, then held at ${holdAtPct}%`;
   // A Google subscription always holds, so it has no extra-usage choice (BOS-3379).
   if (google) return `${held} · everything held at the limit`;
   const extra = overage === "pause" ? "everything held at the limit" : overage === "urgent" ? (s.source.provider === "synthetic" ? "urgent work keeps running on top-up credit" : "urgent work keeps running") : s.source.provider === "synthetic" ? "all work keeps running on top-up credit" : "all work keeps running";
@@ -640,7 +644,24 @@ function holdSummary(
  * BOS-4144 (design BOS-4131 4.3): the figure, bar, renewal and checked warning stay in view; the
  * explanations, trend and top-up note live in the card's one bottom "How these figures are counted" fold.
  */
-function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
+function ProviderQuotaBlock({ q, source }: { q: NonNullable<FundingStatus["providerQuota"]>; source: FundingSource }) {
+  // BOS-4715: with no single key to read it with, nobody asked Synthetic. The missing hold is what the owner needs to know.
+  if (q.noKey) {
+    const holds = source.kind === "subscription" && source.quotaOverage !== "all";
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }} data-testid="quota-no-key">
+        <span className="card-warning" role="status">
+          <span>
+            {holds ? `The ${Math.round((source.quotaHoldAt ?? 0.95) * 100)}% hold and the usage warnings are off until you pick a key.` : "The usage warnings are off until you pick a key."}
+          </span>
+        </span>
+        <span className="muted">Quota unknown: {q.noKey}.</span>
+        <span className="muted">
+          To pick one: Settings → Funding → Funding sources, press Edit beside {source.name}, choose a key under "Synthetic account key" and press Save.
+        </span>
+      </div>
+    );
+  }
   if (q.used === null || q.limit === null)
     return <span className="muted">Quota unknown: Synthetic's quota service couldn't be reached and there's no earlier reading yet.</span>;
   const fraction = q.limit > 0 ? q.used / q.limit : 0;
@@ -805,18 +826,20 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
           {message.text}
         </span>
       )}
-      {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
+      {/* Security round 1 (B2): agy must read its own sign-in. BOS-4549: with the agent fence on, the runner keeps an agent's
+          commands and file tools from it, but for a swapped link at the right moment; with it off, commands can read it. The
+          card says both, since each runner may differ. Scopes read from
           agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. BOS-4144: the
           warning stays one line with the "!" mark; the rest of it and Google's terms fold under "About this sign-in",
           which opens by itself until Google is signed in (design BOS-4131 section 4.1). */}
       <span className="card-warning">
         <span>
-          <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+          <strong>With the agent fence off, agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
         </span>
       </span>
       <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
         <span style={{ fontSize: 12 }}>
-          Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+          Google's tool needs it on the runner. With the agent fence on (Settings → Permissions), Boss Man keeps an agent's commands and file tools away from it, though an agent that tried on purpose might still find a way. With the fence off, an agent can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
         </span>
         <span className="muted" style={{ fontSize: 12 }}>
           Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
@@ -852,9 +875,14 @@ function CardTokens({ s }: { s: FundingStatus }) {
   return (
     <div className="card-tokens" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
       <span style={{ fontSize: 15 }}>
-        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days
+        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days{s.source.provider === "google" ? " across all models" : ""}
         {runs > 0 ? <span className="muted"> · {runs.toLocaleString()} run{runs === 1 ? "" : "s"}</span> : null}
       </span>
+      {s.source.provider === "google" && s.byGroup && s.byGroup.length > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          By model group: {s.byGroup.map((g) => `${g.label}: ${shortTokens(g.tokens.total)} tokens (${g.runs.toLocaleString()} run${g.runs === 1 ? "" : "s"})`).join(" · ")}
+        </span>
+      )}
       {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
     </div>
   );
@@ -1402,8 +1430,161 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/**
+ * The daily readback (BOS-3545): what Boss Man compares this source's use with each day, and the newest result with both
+ * figures; or, for a provider that publishes nothing, that there is no outside figure, so it is never silently unchecked.
+ */
+function ReadbackLine({ s }: { s: FundingStatus }) {
+  const r = s.readback;
+  if (!r) return null;
+  if (r.none) {
+    return (
+      <span className="muted" style={{ fontSize: 12 }} data-testid="readback-line">
+        {r.none}
+      </span>
+    );
+  }
+  return (
+    <span className="muted" style={{ fontSize: 12, ...(r.last?.verdict === "gap" ? { color: "var(--amber-ink)" } : {}) }} data-testid="readback-line">
+      Checked daily against {r.against}. {r.last ? `Last check: ${r.last.words}` : "No check has run yet."}
+    </span>
+  );
+}
+
+/** Boss Man's own credit balance for an API-credit source (one month's grant). */
+function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"]> }) {
+  return (
+    <>
+      <span className="big">
+        {usd(credit.remainingMicros)} <small>of {usd(credit.grantMicros)} left</small>
+      </span>
+      <div className={`bar${credit.fractionUsed >= 0.9 ? " warn" : ""}`} aria-hidden="true">
+        <span style={{ width: pct(Math.min(1, credit.fractionUsed)) }} />
+      </div>
+      <span className="muted" style={{ fontSize: 13 }}>
+        Resets {when(credit.cycleEnd)} · {usd(credit.spentMicros)} spent this cycle
+      </span>
+    </>
+  );
+}
+
+/**
+ * Ollama Cloud's own figure as the headline (BOS-4260): of the plan's included allowance, what is left and what
+ * is spent this period, read from ollama.com with the same key the runs use (BOS-3540 makes clear why Boss Man's
+ * per-run estimate reads low: OpenCode 1.x counts only the last model call). Boss Man's own estimate becomes the
+ * secondary line; with no reading the card shows the estimate alone and says it can't compare. An API-credit
+ * source with no reading and no OpenCode 1.x runs keeps its own credit figure (BOS-4260 review).
+ */
+function OllamaAccount({ s }: { s: FundingStatus }) {
+  const a = s.providerAccount;
+  const lowReads = !!(s.incompleteSince || s.fallbackLowSince);
+  const weekMicros = s.daily.reduce((n, d) => n + d.costMicros, 0);
+  const usageLink = (
+    <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
+      ollama.com
+    </a>
+  );
+  const unreadable = (
+    <span className="muted" style={{ fontSize: 12 }}>
+      Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
+      <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source in Settings → Funding
+      (if companies hold different <code>OLLAMA_API_KEY</code> keys, attach the one this source uses); the "Ollama
+      Cloud plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be
+      unreachable right now.
+      {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
+      usage page at {usageLink}.
+    </span>
+  );
+  if (!a) {
+    if (!lowReads && s.credit) {
+      return (
+        <>
+          <CreditHeadline credit={s.credit} />
+          {unreadable}
+        </>
+      );
+    }
+    return (
+      <>
+        {lowReads ? (
+          <span className="big">
+            at least {usd(s.totalSpentMicros)} <small>spent (Boss Man counts low)</small>
+          </span>
+        ) : (
+          <span className="big">
+            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
+          </span>
+        )}
+        {unreadable}
+      </>
+    );
+  }
+  const left =
+    a.remainingMicros !== null && a.allowanceMicros !== null ? (
+      <span className="big">
+        {usd(a.remainingMicros)} <small>of {usd(a.allowanceMicros)} left</small>
+      </span>
+    ) : a.windowSpentMicros !== null ? (
+      <span className="big">
+        {usd(a.windowSpentMicros)} <small>spent this week at Ollama, per Ollama</small>
+      </span>
+    ) : a.spentMicros !== null ? (
+      <span className="big">
+        {usd(a.spentMicros)} <small>spent this period at Ollama, per Ollama</small>
+      </span>
+    ) : null;
+  const estimate = (
+    <span className="muted" style={{ fontSize: 12 }} data-testid="ollama-estimate">
+      Boss Man counts its own runs at {usd(weekMicros)} in the last 7 days, a list-price estimate
+      {lowReads ? `; it reads low while OpenCode 1.x is in use (see the note below), so the real spend is at least ${usd(weekMicros)}` : ""}.
+      {left ? " The figure above is Ollama's own." : ""}
+    </span>
+  );
+  return (
+    <>
+      {left}
+      <div className="muted" style={{ fontSize: 13 }} data-testid="ollama-account-line">
+        {a.spentMicros !== null && a.allowanceMicros !== null ? `${usd(a.spentMicros)} spent this period` : null}
+        {a.periodEnd ? `${a.spentMicros !== null && a.allowanceMicros !== null ? " · " : ""}resets ${when(a.periodEnd)}` : null}
+        {a.purchasedMicros !== null && a.purchasedMicros > 0 ? ` · ${usd(a.purchasedMicros)} in purchased credit` : null}
+        {` · read from Ollama ${ago(a.ageSeconds) || "now"}`}
+      </div>
+      {a.windowSpentMicros !== null && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Ollama says the account spent {usd(a.windowSpentMicros)} in these 7 days{a.windowRequests !== null ? ` over ${a.windowRequests.toLocaleString()} requests` : ""}, from{" "}
+          {usageLink}.
+        </span>
+      )}
+      {estimate}
+    </>
+  );
+}
+
+/** BOS-3590: the agents set to be paid from this account, named with a link even before any run has been charged. */
+function AssignedAgents({ s }: { s: FundingStatus }) {
+  const list = s.assignedAgents ?? [];
+  const manyCompanies = new Set(list.map((a) => a.companyId)).size > 1;
+  return (
+    <div className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }} data-testid={`funding-agents-${s.source.id}`}>
+      {list.length ? (
+        <>
+          Agents set to this account:{" "}
+          {list.map((a, i) => (
+            <span key={a.id}>
+              {i > 0 ? ", " : ""}
+              <a href={`#/agents/${a.id}`}>{a.name}</a>
+              {manyCompanies ? ` (${a.companyName})` : ""}
+            </span>
+          ))}
+        </>
+      ) : (
+        "No agents are set to be paid from this account yet."
+      )}
+    </div>
+  );
+}
+
 export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
-  const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
       <div className="source-head">
@@ -1413,44 +1594,45 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           {s.claudeActive ? <span className="pill" style={{ marginLeft: 8, fontSize: 12 }}>In use now</span> : null}
         </h2>
         <span className="muted">
-          {kind} · {s.source.provider}
+          {fundingKindLabel(s.source.kind)} · {providerLabel(s.source.provider)}
         </span>
       </div>
+      <AssignedAgents s={s} />
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
+      {s.source.provider === "openai" && s.source.kind === "subscription" && <ChatgptAccount source={s.source} />}
       <CardTokens s={s} />
       {allowanceUnknown(s) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
         <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
+      ) : s.source.provider === "ollama" ? (
+        // BOS-4260: Ollama's own figure is the headline for every Ollama source kind (subscription, API credit,
+        // pay as you go), ahead of Boss Man's own undercounted credit figure.
+        <OllamaAccount s={s} />
       ) : s.credit ? (
-        <>
-          <span className="big">
-            {usd(s.credit.remainingMicros)} <small>of {usd(s.credit.grantMicros)} left</small>
-          </span>
-          <div className={`bar${s.credit.fractionUsed >= 0.9 ? " warn" : ""}`} aria-hidden="true">
-            <span style={{ width: pct(Math.min(1, s.credit.fractionUsed)) }} />
-          </div>
-          <span className="muted" style={{ fontSize: 13 }}>
-            Resets {when(s.credit.cycleEnd)} · {usd(s.credit.spentMicros)} spent this cycle
-          </span>
-        </>
+        <CreditHeadline credit={s.credit} />
       ) : s.providerQuota ? (
-        <ProviderQuotaBlock q={s.providerQuota} />
+        <ProviderQuotaBlock q={s.providerQuota} source={s.source} />
       ) : s.quota.length ? (
-        s.quota.map((q, _i, all) => {
+        (s.source.provider === "google" ? [...s.quota].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : s.quota).map((q, _i, all) => {
+          const isGoogle = s.source.provider === "google";
           const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });
           const newestReport = all.reduce((m, x) => (!isMadeUpReading(asReading(x)) && x.observedAt > m ? x.observedAt : m), "");
           const label = windowLabel(q.window);
           // A reading whose window has already reset says nothing about the window now (BOS-1409):
           // every limit reads as empty, the same rule the hold uses, so Fable and This week never show last week's figure.
-          const beforeReset = windowHasReset(q.resetsAt ? new Date(q.resetsAt) : null, new Date());
+          // BOS-4098: Google reports 1970-01-01 (normalized to null) when a model group has no window started yet;
+          // treat that as "Not used yet", never as a 1970 date or a reset window.
+          const resetDate = isGoogle ? agyRealResetDate(q.resetsAt) : q.resetsAt ? new Date(q.resetsAt) : null;
+          const beforeReset = windowHasReset(resetDate, new Date());
           const utilization = beforeReset ? 0 : q.utilization;
+          const notUsedYet = isGoogle && !resetDate && utilization === 0;
           const held = !beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95);
           const f = s.forecasts[q.window];
           // BOS-4144 (design BOS-4131 4.2): the limit note and a calm forecast join the reset line as one line:
           // "Up to 50% of the weekly limit · resets Thu 11 Dec, 13:00 · won't run out before then". An amber forecast
           // (running out, held, used up, the week first) keeps its own line below.
           const calm = isCalmForecast(f, held);
-          const resetJoined = !beforeReset && q.resetsAt;
+          const resetJoined = !beforeReset && !!resetDate;
           const calmJoined = calm && resetJoined;
           return (
           <div key={q.window} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1463,12 +1645,16 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             <div className={`bar${utilization >= 0.9 ? " warn" : ""}`} aria-hidden="true">
               <span style={{ width: pct(Math.min(1, utilization)) }} />
             </div>
-            {q.resetsAt || label.note ? (
+            {notUsedYet ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Not used yet
+              </span>
+            ) : resetDate || label.note ? (
               <span className="muted" style={{ fontSize: 12 }}>
                 {label.note ? shortLimitNote(label.note) : null}
-                {label.note && q.resetsAt ? " · " : null}
+                {label.note && resetDate ? " · " : null}
                 {/* BOS-4144: when the limit note leads the line, "resets" is lowercase to read as one sentence (4.2). */}
-                {beforeReset ? "No reading since its reset; updates on the next run" : q.resetsAt ? `${label.note ? "resets" : "Resets"} ${when(q.resetsAt)}` : null}
+                {beforeReset ? "No reading since its reset; updates on the next run" : resetDate ? `${label.note ? "resets" : "Resets"} ${when(resetDate.toISOString())}` : null}
                 {q.overageInUse ? " · using usage credits" : ""}
                 {calmJoined ? " · " : null}
                 {calmJoined ? <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} calm /> : null}
@@ -1479,26 +1665,21 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            {!calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
+            {!notUsedYet && !calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
           </div>
           );
         })
       ) : s.source.kind === "subscription" ? (
-        // A subscription isn't paid per run. Ollama Cloud's plan includes a dollar allowance of usage credits, so its
-        // spend through Boss Man is real money; any other plan's figure is its own (tokens below, quota when it reports).
-        s.source.provider === "ollama" ? (
-          <span className="big">
-            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
-          </span>
-        ) : (
-          <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
-        )
+        // A subscription isn't paid per run, so a plan without a reported quota has no dollar figure of its own
+        // (tokens below, quota when it reports). Ollama's plan was handled above.
+        <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
       ) : (
         <span className="big">
           {usd(s.totalSpentMicros)} <small>spent through Boss Man</small>
         </span>
       )}
       <ProviderUsageLine s={s} />
+      <ReadbackLine s={s} />
       <SharesBlock s={s} onSaved={onFundingChanged} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
@@ -1523,11 +1704,18 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             )}
             {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
               <span className="muted" style={{ fontSize: 12 }}>
-                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
-                <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
-                  Console cost page
-                </a>
-                .
+                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included
+                {s.source.provider === "anthropic" ? (
+                  <>
+                    : see the{" "}
+                    <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
+                      Console cost page
+                    </a>
+                    .
+                  </>
+                ) : (
+                  "."
+                )}
               </span>
             )}
             {s.providerUsage && (
@@ -1557,11 +1745,20 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
           Some OpenCode 1.x runs {lowRange(s.incompleteSince, s.incompleteUntil)} recorded only the last model call of
-          each run, not every call in it, so this card's tokens and cost for those runs read low and can't be corrected
-          after the fact. A runner built with OpenCode 2.x counts every call, and a runner counting from OpenCode's own
-          store counts every call except the title call (the small call OpenCode makes to name a new session): runs they
-          serve read in full or miss only that title call. This note stays only while some last-call-only runs remain in
-          the week shown.
+          each run, not every call in it, so this card's tokens and cost for those runs read low by more than the one
+          title call and can't be corrected after the fact. A runner built with OpenCode 2.x counts every call, and a
+          runner counting from OpenCode's own store counts every call except the title call (the small call OpenCode
+          makes to name a new session); runs where that store couldn't be read are noted separately. This note stays
+          only while some last-call-only runs remain in the week shown.
+        </span>
+      )}
+      {s.fallbackLowSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Some OpenCode 1.x runs {lowRange(s.fallbackLowSince, s.fallbackLowUntil)} read low by more than the one title
+          call: OpenCode's session store couldn't be read, or a reopened session had no starting reading, so they fell
+          back to the last model call for some of their work, or the run was cut off before its last turn was counted.
+          Their tokens and cost read low and can't be corrected after the fact. A runner built with OpenCode 2.x counts
+          every call, title call included; this note stays only while such runs remain in the week shown.
         </span>
       )}
       {s.titleCallLowSince && (
@@ -1569,9 +1766,9 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           Some OpenCode 1.x runs {lowRange(s.titleCallLowSince, s.titleCallLowUntil)} were counted from OpenCode's own
           session store, which holds every model call of a run except the one small title call OpenCode makes for each
           new session, so their tokens and cost normally read low only by that one small title call per session (that
-          gap can't be corrected after the fact). A run whose store could not be read fell back to the last model call
-          and reads lower still. A runner built with OpenCode 2.x counts every call, title call included; this note
-          stays only while such runs remain in the week shown.
+          gap can't be corrected after the fact). Runs where the store couldn't be read, or a reopened session had no
+          starting reading, are noted separately. A runner built with OpenCode 2.x counts every call, title call
+          included; this note stays only while such runs remain in the week shown.
         </span>
       )}
     </section>

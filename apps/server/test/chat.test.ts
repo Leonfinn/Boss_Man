@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { BUILT_IN_RULES, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, ceoChapters, checkJobs, checkWorkers, decisions, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { agents, ceoChapters, checkJobs, checkWorkers, decisions, ownerChatMessages, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
@@ -263,6 +263,8 @@ describe("owner chat", () => {
     expect((await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Are you there?" })).statusCode).toBe(201);
     await c.scheduler.tick();
     expect(c.sent.find((x): x is Start => x.type === "run.start")).toMatchObject({ agentId: c.ceo.id, boardToolsOnly: true });
+    // BOS-4818: no plan answer wakes a chat, so an unanswered plan in one is refused as before.
+    expect(c.sent.find((x): x is Start => x.type === "run.start")).not.toHaveProperty("planWakes");
     expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().state).toBe("answering");
   });
 
@@ -325,7 +327,7 @@ describe("owner chat", () => {
 
     // Its MCP server has the board tools, plus looking up tickets, the wiki and skills (R77).
     const client = await c.mcp(start.runId);
-    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "board", "clear_check", "create_feature", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "features", "feedback", "handoff", "link_tickets", "list_my_work", "log_feedback", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "schedule_check", "server_status", "set_agent_picture", "set_milestone", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision"]);
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "board", "clear_check", "create_feature", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "features", "feedback", "figures_reading", "handoff", "link_tickets", "list_my_work", "log_feedback", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "schedule_check", "server_status", "set_agent_picture", "set_milestone", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision"]);
     // The CEO can build the roadmap from chat too.
     expect(textOf(await client.callTool({ name: "roadmap", arguments: { action: "add_objective", title: "Grow search traffic", reason: "Owner asked in chat." } }))).toMatch(/^Added the objective "Grow search traffic"/);
     // It asks a colleague itself, rather than asking the owner to pass a message on.
@@ -466,8 +468,10 @@ describe("owner chat", () => {
     // Its chat doesn't claim the CEO's run tools.
     expect(start.prompt).not.toContain("same tools here as in your ticket runs");
     const client = await c.mcp(start.runId, c.worker.id);
+    // BOS-3722: the tools every call to which a non-CEO is refused (agent_instructions, model_options, notes, propose_*, rename_agent,
+    // roadmap, set_agent_picture, update_instructions) are no longer in this list; they used to be offered and then refused.
+    // figures_reading is out too: this agent holds no ticket with a branch.
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
-      "agent_instructions",
       "agent_setup",
       "board",
       "create_feature",
@@ -476,24 +480,14 @@ describe("owner chat", () => {
       "link_tickets",
       "list_my_work",
       "log_feedback",
-      "model_options",
-      "notes",
       "nudge",
       "open_attachment",
       "owner_answers",
-      "propose_hire",
-      "propose_model_change",
-      "propose_rule",
-      "propose_team",
-      "rename_agent",
       "request_note",
-      "roadmap",
-      "set_agent_picture",
       "set_milestone",
       "set_ticket_state",
       "skills",
       "tickets",
-      "update_instructions",
       "update_ticket",
       "whats_new",
       "wiki",
@@ -645,6 +639,9 @@ describe("owner chat", () => {
     await c.scheduler.tick();
     expect(starts().at(-1)!.runId).toBe(fourth.runId);
     expect((await chat()).at(-1)!.text).toBe('CEO finished without a reply (it was cancelled; stop reason "cancelled"). Your message is kept: CEO\'s next chat run answers it, and sending another message starts one.');
+    // BOS-3866: of those three lines only the second silent end is news for the owner's phone.
+    const lines = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.role, "system")).orderBy(asc(ownerChatMessages.createdAt));
+    expect(lines.map((l) => l.pushHandledAt === null)).toEqual([false, true, false]);
   });
 
   it("BOS-3659: a chat run cancelled at 183 s before it replied (the never-began cut-off) is started again on the next pass, and the line says so and why", async () => {
@@ -687,6 +684,28 @@ describe("owner chat", () => {
     expect(again.runId).not.toBe(second.runId);
     expect(again).toMatchObject({ boardToolsOnly: true, cwd: `/ws/chat/${c.company.id}/${c.ceo.id}` });
     expect(again.resumeSessionId).toBeUndefined();
+  });
+
+  it("sends no push for the answer of a run asked again after a restart, nor for what was said before the cut (BOS-3866)", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Plan the beta." });
+    await c.scheduler.tick();
+    const first = c.sent.find((x): x is Start => x.type === "run.start")!;
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: "Looking now." } });
+    await c.settle();
+    c.sent.length = 0;
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: null, error: null, interrupted: true });
+    await c.settle();
+    await c.settle();
+    const again = c.sent.filter((x): x is Start => x.type === "run.start").at(-1)!;
+    await c.emit({ type: "run.update", runId: again.runId, update: { kind: "agent_message", text: "Planned." } });
+    await c.settle();
+    await c.emit({ type: "run.ended", runId: again.runId, stopReason: "end_turn", error: null });
+    await c.settle();
+    const items = (await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items as Array<{ role: string; runId: string | null }>;
+    expect(items.find((m) => m.role === "owner")!.runId).toBe(again.runId);
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 0 });
   });
 
   it("gives an ordinary agent's chat the ticket tools for its own tickets, and the add-on guard (BOS-1300)", async () => {

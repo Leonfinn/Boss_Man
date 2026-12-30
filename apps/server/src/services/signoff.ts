@@ -11,11 +11,11 @@ import { APPROVE_MERGE, APPROVE_WORK, SIGNOFF_SEND_BACK, signoffWords, supersede
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kinds.js";
 import { effectivePolicy } from "./review-policy.js";
-import { addTicketDependency } from "./ticket-links.js";
+import { addTicketDependency, WorkError } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
 import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
-import { systemMoveTicket } from "./ticket-transition.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds, type PlanMoveWake } from "./ticket-moves.js";
 
 type Ticket = typeof tickets.$inferSelect;
 export type SignedOff = { head: string; risk: string | null; at: string };
@@ -318,9 +318,31 @@ export async function sweepMissingSignoffs(db: Db, tellCeo?: (companyId: string,
     const id = await restoreSignoffCard(db, t, "found by the sign-off sweep");
     if (!id) continue;
     raised++;
-    await tellCeo?.(t.companyId, `"${t.title}" (${t.id}) passed every review and waits on the owner's sign-off, but no sign-off card was open. Boss Man raised it again (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`).catch(() => undefined);
+    await tellCeoOfRaisedCard(db, id, t.companyId, `"${t.title}" (${t.id}) passed every review and waits on the owner's sign-off, but no sign-off card was open. Boss Man raised it again (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`, tellCeo);
   }
   return raised;
+}
+
+/** A review in the ticket's newest round asked for changes and has not been overruled (BOS-4575). */
+async function unoverruledChangesRequested(db: Db, ticketId: string): Promise<boolean> {
+  return (await latestRows(db, ticketId)).some((r) => r.status === "changes_requested");
+}
+
+/**
+ * BOS-4575: tells the CEO about a raised card only while that card is still open. A card can be withdrawn in the
+ * same moment, for example when the ticket leaves review, and then saying it is in the owner's Decisions would be false.
+ */
+export async function tellCeoOfRaisedCard(
+  db: Db,
+  cardId: string,
+  companyId: string,
+  note: string,
+  tellCeo?: (companyId: string, note: string) => Promise<unknown>,
+): Promise<boolean> {
+  const [card] = await db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, cardId)).limit(1);
+  if (card?.status !== "open") return false;
+  await tellCeo?.(companyId, note).catch(() => undefined);
+  return true;
 }
 
 /**
@@ -396,6 +418,9 @@ export function ownerReviewsPhrase(kinds: string[]): string | null {
 export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>, trial?: TrialRunners): Promise<string | null> {
   // BOS-3884: held before review (same files) has no review open on purpose, like "Being checked": not the owner's.
   if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt) return null;
+  // BOS-4575: a review of the current round asked for changes and has not been overruled: the ticket is on its way out
+  // of review, not waiting for the owner to approve it.
+  if (await unoverruledChangesRequested(db, t.id)) return null;
   if (await openSignoffCard(db, t.id)) return null;
   // Any open card the ticket waits on holds it, whatever its tier (a CEO-tier review-loop card too).
   const [other] = await db
@@ -437,6 +462,8 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
   const kinds = await ownerHeldReviewKinds(db, t.id);
   const settles = ownerReviewsPhrase(kinds);
   const which = settles ? ` Your one approval also approves ${ownerReviewsList(kinds)}.` : "";
+  // BOS-4575: check again at the moment the card is written: a reviewer may have asked for changes while this sweep read the ticket.
+  if (await unoverruledChangesRequested(db, t.id)) return null;
   const id = await raiseSignoffCard(db, t, {
     reviewer: "the owner",
     reviewerAgentId: null,
@@ -466,7 +493,7 @@ export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string,
     const id = await restoreNoReviewerCard(db, t, new Date(), headOf, within);
     if (!id) continue;
     raised++;
-    await tellCeo?.(t.companyId, `"${t.title}" (${t.id}) is in review and no agent can review it, so it waited on the owner with no card. Boss Man raised one (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`).catch(() => undefined);
+    await tellCeoOfRaisedCard(db, id, t.companyId, `"${t.title}" (${t.id}) is in review and no agent can review it, so it waited on the owner with no card. Boss Man raised one (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`, tellCeo);
   }
   return raised;
 }
@@ -492,11 +519,21 @@ export async function signedOffHeadOutsideReview(db: Db, t: Ticket, headOf: (tic
  * with a note, so the gate can merge it. Leaves alone a ticket that changed state in the last `graceMs` or has a live
  * run (the gate's own bounce hands the author the work first), and a paused company's.
  */
-export async function sweepSignedOffStuck(db: Db, deps: { headOf: (ticketId: string) => Promise<string | null>; now: Date; graceMs: number }): Promise<number> {
+export async function sweepSignedOffStuck(db: Db, deps: { headOf: (ticketId: string) => Promise<string | null>; now: Date; graceMs: number; wake?: PlanMoveWake }): Promise<number> {
   let moved = 0;
   for (const t of await findSignedOffStuck(db, deps)) {
     const note = "Boss Man: the owner signed off this head and it hasn't changed, but the ticket was not in review, where the gate merges from. Moved to review.";
-    const done = await systemMoveTicket(db, { ticketId: t.id, from: ["in_progress", "blocked"], to: "review", reason: note, now: deps.now, stateNote: note });
+    let done = false;
+    try {
+      done = (await moveTicket(db, t.id, "review", { from: ["in_progress", "blocked"], note, overLimit: true, internal: true, now: deps.now, fields: { stateNote: note, stateNoteAt: deps.now } })).changed;
+    } catch (err) {
+      if (isPlanApprovalError(err)) {
+        await notePlanMoveRefused(db, t, { source: "signoff_stuck", at: deps.now, wake: deps.wake });
+        continue;
+      }
+      if (err instanceof WorkError && (err.status === 409 || err.status === 404)) continue;
+      throw err;
+    }
     if (!done) continue;
     await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_stuck_moved", summary: `Moved ${t.systemState.replace("_", " ")} to review: the owner's sign-off covers the unchanged head, and the gate only merges from review.` });
     moved++;
@@ -512,7 +549,11 @@ export async function findSignedOffStuck(db: Db, deps: { headOf: (ticketId: stri
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     // watching: no (DR-080): only unmerged tickets are read here, and a watching ticket has merged.
     .where(and(inArray(tickets.systemState, ["in_progress", "blocked"]), eq(companies.paused, false), sql`${tickets.mergeCommit} is null`, sql`${tickets.stateChangedAt} < ${new Date(deps.now.getTime() - deps.graceMs)}`, sql`not exists (select 1 from runs r where r.ticket_id = ${tickets.id} and r.ended_at is null)`, sql`exists (select 1 from decisions d where d.status = 'answered' and d.context->>'type' = 'risk_review' and d.context->>'ticketId' = ${tickets.id}::text and d.context->'signedOff' is not null)`));
+  const refused = await planMoveRefusedIds(db, rows.filter(({ t }) => t.planFirst && !t.planApprovedAt).map(({ t }) => t.id));
   const out: Ticket[] = [];
-  for (const { t } of rows) if (await signedOffHeadOutsideReview(db, t, deps.headOf)) out.push(t);
+  for (const { t } of rows) {
+    if (t.planFirst && !t.planApprovedAt && refused.has(t.id)) continue;
+    if (await signedOffHeadOutsideReview(db, t, deps.headOf)) out.push(t);
+  }
   return out;
 }

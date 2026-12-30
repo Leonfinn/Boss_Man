@@ -87,10 +87,14 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669 ticket 3: the Edit shortcuts dialog, opened from the menu on any screen.
   "shortcuts-editor.tsx": "Any screen",
   "components/ImageAttach.tsx": "Any screen",
+  // BOS-4444: the choice of who gets a key, on the Secrets page's Add form and the Penpot form.
+  "components/AgentChoice.tsx": "Secrets",
   // The "Finish moving in" list an import leaves on the Dashboard: its per-step Skip and "Hide this list" (BOS-3269).
   "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
   "components/DashboardPanels.tsx": "Any screen",
+  // BOS-5074: the one button for a start hold (fix link, or Resume for a paused company), shown on any screen.
+  "components/StartHoldAction.tsx": "Any screen",
   // Opened from a picture in any Markdown text.
   "components/Lightbox.tsx": "Any screen",
   "components/LoadError.tsx": "Any screen",
@@ -149,6 +153,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/Notifications.tsx": "Notifications",
   // The "Other places to send alerts" card on the Notifications page (BOS-2199).
   "components/AlertDestinations.tsx": "Notifications",
+  // Signing in with ChatGPT, on an OpenAI subscription's card (BOS-4885).
+  "components/ChatgptAccount.tsx": "Funding",
   "pages/Plan.tsx": "Plan",
   // The Search page (BOS-2378); its first field is the Open tickets only tick box (BOS-2477).
   "pages/Search.tsx": "Search",
@@ -184,6 +190,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/ServerCompany.tsx": "Server and runner",
   "pages/settings/Tools.tsx": "Tools and deploys",
   "pages/settings/Transfer.tsx": "Import and export",
+  "pages/settings/DeleteCompany.tsx": "Delete a company",
   "pages/settings/Account.tsx": "Account",
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
@@ -234,6 +241,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>EmailSetting": "Server and runner",
   "pages/Settings.tsx>ImportCompany": "Import and export",
   "pages/Settings.tsx>ExportCompany": "Import and export",
+  "pages/Settings.tsx>DeleteCompany": "Delete a company",
   "pages/Settings.tsx>Account": "Account",
   "pages/Settings.tsx>NotificationSettings": "Notifications",
   "pages/Settings.tsx>ToolServers": "Tools and deploys",
@@ -250,6 +258,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>CeoApprovals": "Team and CEO",
   "pages/Settings.tsx>NudgeCap": "Team and CEO",
   "pages/Settings.tsx>RunTimeLimit": "Team and CEO",
+  "pages/Settings.tsx>WakeModels": "Team and CEO",
   "pages/Settings.tsx>WorkspaceDisk": "Server and runner",
   "pages/Settings.tsx>AdviceTimeout": "Team and CEO",
   "pages/Settings.tsx>StandingRules": "Team and CEO",
@@ -292,7 +301,8 @@ const NOT_FROM_BUTTONS: Partial<Record<OwnerScreen, string[]>> = {
   Notifications: ["Unread", "Read"],
   // The Updates card's buttons come from updateStatus() in settings/updates.tsx as `label:` values and are drawn by
   // one loop in System.tsx, so no <button> holds their text (BOS-1238). The tests in updates.test.tsx check the labels.
-  "Server and runner": ["Review and deploy", "Check for updates now", "Cancel queued runner update", "Cancel the update", "Stop making room", "Lift the hold now"],
+  // The fence and guard panels draw theirs from safetyPanel() in shared/src/safety-words.ts (BOS-5076); safety-cards.test.tsx checks them.
+  "Server and runner": ["Review and deploy", "Check for updates now", "Cancel queued runner update", "Cancel the update", "Stop making room", "Lift the hold now", "Keep agents stopped", "Run agents without the network guard", "Run agents without the fence", "Stop agents"],
 };
 
 // The label scanner (buttonLabels, fieldLabels, shown) is in src/services/guard-scan.ts (BOS-2522), shared with the

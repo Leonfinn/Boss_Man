@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { CONNECT_OPTIONS } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { ConnectList } from "../src/pages/SetupClaude";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-2815: a rendering check of the setup wizard's connect step (BOS-2511). It draws the real ConnectList — every
 // row of the one equal list, and one row open with its steps — with the real styles.css, in a headless browser at the
@@ -66,8 +67,13 @@ function draw(openId: string | null): string {
 const states = [
   { name: "nothing-chosen", open: null as string | null },
   { name: "plan-open", open: "claude-plan" },
-  { name: "signin-plan-open", open: "chatgpt-plan" },
+  { name: "chatgpt-plan-open", open: "chatgpt-plan" },
+  { name: "signin-plan-open", open: "google-plan" },
   { name: "key-open", open: "anthropic-key" },
+  { name: "openai-key-open", open: "openai-key" },
+  { name: "ollama-key-open", open: "ollama-key" },
+  { name: "synthetic-open", open: "synthetic" },
+  { name: "openrouter-open", open: "openrouter" },
   { name: "other-open", open: "other" },
 ];
 
@@ -76,6 +82,7 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
     const devices = [
       { width: 1550, height: 1000, touch: false, ratio: 1 },
       { width: 1667, height: 724, touch: true, ratio: 1 },
+      { width: 1440, height: 900, touch: false, ratio: 1 },
       { width: 390, height: 844, touch: true, ratio: 2 },
     ];
     for (const state of states) {
@@ -104,6 +111,8 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
               const doc = document.documentElement;
               return {
                 count: rows.length,
+                unavailable: rows.filter((r) => r.querySelector<HTMLButtonElement>(".connect-pick")!.disabled).map((r) => r.dataset.testid),
+                unavailableText: rows.filter((r) => r.querySelector<HTMLButtonElement>(".connect-pick")!.disabled).map((r) => r.querySelector(".connect-meta")?.textContent ?? ""),
                 heights: [...new Set(picks.map((b) => Math.round(b.height)))],
                 widths: [...new Set(picks.map((b) => Math.round(b.width)))],
                 minTap: Math.min(...allPicks.map((b) => Math.round(b.height))),
@@ -118,6 +127,9 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
           );
           // Every option is drawn, and the rows are one size: equal height and width, so none stands out.
           expect(m.count).toBe(m.expectCount);
+          // BOS-4794 / BOS-4886: ChatGPT plan is now enabled; only Ollama Cloud plan remains unavailable until its build lands.
+          expect(m.unavailable).toEqual(["setup-connect-row-ollama-plan"]);
+          expect(m.unavailableText.every((t) => t.startsWith("Not available yet"))).toBe(true);
           expect(m.heights.length, `rows differ in height at ${d.width} (${state.name})`).toBe(1);
           expect(m.widths.length, `rows differ in width at ${d.width} (${state.name})`).toBe(1);
           // A row is a 44 px tap target on a touch screen.
@@ -133,6 +145,8 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
             }
           }
           expect(m.scrolls, `a sideways scroll at ${d.width} (${state.name})`).toBe(false);
+          // The open row's words stay inside its padding at every width (BOS-3552).
+          if (state.open) expect(await p.evaluate(contentEdgeProblems, { boxSelector: ".connect-detail" })).toEqual([]);
           if (scratch) await p.screenshot({ path: (await import("node:path")).join(scratch, `connect-${state.name}-${d.width}.png`) });
         } finally {
           await p.close();
