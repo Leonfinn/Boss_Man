@@ -108,7 +108,7 @@ async function setup(opts: { repo?: boolean; hold?: boolean } = {}) {
         else queueMicrotask(reply);
       }
       return true;
-    });
+    }, ["verify-commit"]);
   }
   const clients: Client[] = [];
   const mcp = async (agentId: string) => {

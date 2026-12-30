@@ -280,6 +280,23 @@ You see "Create the owner account. There's only one, and it controls every compa
 
 You are logged in and the **setup wizard** opens. It has seven steps, or nine if your team works on code (**A git token** and **Checks before merging** are the two extra). Once you have created the company, you can skip any step. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 
+**If you forget the owner password later:** there is no reset email. Open a terminal on the machine Boss Man runs on, type the `B=` line again (for example `B=/opt/boss-man`), then `cd $B/src`, and run:
+
+```sh
+S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies and work stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command works on a single-server and a blue/green install. Not yet confirmed on a real host.
+
+**If it stops with `Cannot find module`,** your copy of Boss Man is older than this command. Update it first, from the same terminal. You don't need to sign in.
+
+- **Single-server install:** run `cd $B/src && scripts/deploy.sh`. Skip any steps in the update guide that use the browser. When it says "The server is healthy", run the reset command again.
+- **Blue/green install** (`COMPOSE_FILE` in `.env` names `deploy/truenas-bluegreen.yml`): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh`. It backs up the database, then Boss Man is away for about 20 to 30 seconds. When it says the server "is in charge", run the reset command again. More about this is in [docs/06, section 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional).
+
 ## 7. Wizard step "Your company"
 
 1. **Company name:** for example "Boss Man Co".
@@ -364,7 +381,7 @@ If GitHub refuses the second account's token as suspended, blocked or revoked (a
 **Checks before merging.** Boss Man looks at the repo through the runner and proposes what runs before work merges. Under **Before merging, Boss Man will**, choose one. If the list is the standard one, choose **Re-detect** now that the runner and git token work.
 
 **What pays for the CEO.** If you saved anything in the connect step (step 9), the wizard skips this step: it already made the funding source. If nothing there was saved, the step says so above the form and sends you back to the connect step; the form below it is for a company that set its funding up by hand:
-1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Subscription (setup-token)** for a Pro or Max plan, or **API credit, monthly grant** for an API key (then give the monthly grant in USD).
+1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Monthly plan** for a Pro or Max plan, or **API key with a monthly credit** for an API key (then give the monthly grant in USD).
 2. Choose **Add**.
 3. Under "The CEO runs on", pick that source.
 

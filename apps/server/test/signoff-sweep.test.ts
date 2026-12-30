@@ -69,7 +69,7 @@ async function setup(o: { covers?: { covers: boolean; reason: string; newCommits
   /** A high-risk ticket in review whose one review passed hours ago: owed the owner's sign-off. */
   const approvedHighRisk = async () => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Fix the deployer", assigneeAgentId: worker.id, risk: "high" })).json() as { id: string };
-    await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review" }).where(eq(tickets.id, t.id));
+    await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review", planApprovedAt: new Date() }).where(eq(tickets.id, t.id));
     await db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: senior!.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 4 * 3_600_000) });
     return t;
   };

@@ -27,7 +27,7 @@ export const OWNER_CONTROLS = {
     // BOS-3365: the update banner's fold button on a phone.
     "More", "Less",
     "Switch company", "Create company", "Creating", "New company", "No purpose for now", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
-    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "OK", "Cancel",
+    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "Trying", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
     "Retry",
     // The owner's message box (Ticket, Board, Chat, Decisions and Run show it).
@@ -56,14 +56,14 @@ export const OWNER_CONTROLS = {
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [
-    "Create the company", "Add the project", "Check the token against …", "Add this task", "Next without adding it", "Go to that step", "Skip for now", "Adding", "Continue", "Dismiss", "Saving",
+    "Create the company", "Add the project", "Add this task", "Next without adding it", "Go to that step", "Skip for now", "Adding", "Continue", "Dismiss", "Saving",
     "Back", "Next", "Skip this step", "Leave setup for now", "Skip setup for now", "Fix this",
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
     // the credentials, funding and project panels Setup shares with Settings and Projects.
-    "Browser only", "One command on a computer", "Not available yet", "Save and connect", "Go back to the connect step",
-    // The git-token step's box and Check button (BOS-2823).
-    "Save the token",
+    "You only need a browser", "You run one command on your computer", "Not available yet", "Save and connect", "Connect an account",
+    // BOS-5087: the wizard tests a saved Claude plan or git token itself, and offers a retry or a test.
+    "Save and test", "Test again", "Test the token",
     "Start the runner",
     // A second account's button: connects it without moving the CEO (BOS-3587).
     "Set up",
@@ -111,7 +111,7 @@ export const OWNER_CONTROLS = {
     // BOS-3864: a new company's first screen (the board) shows the purpose prompt, what pays for the CEO (the same
     // funding step and starter-team card Setup uses) and the way past each, so the same buttons and fields appear here too.
     "Hire the starter team", "Hiring", "Skip for now", "Continue to create your first project", "Do this later",
-    "Go back to the connect step", "Edit", "Delete", "Add funding source",
+    "Connect an account", "Edit", "Delete", "Add funding source",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.
@@ -232,7 +232,7 @@ export const OWNER_CONTROLS = {
     "Working",
   ],
   "Server and runner": [
-    "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner",
+    "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner", "Try again",
     "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
     // The update wait (BOS-420): the same button reads by phase.
     "Stop making room", "Lift the hold now",
@@ -251,7 +251,7 @@ export const OWNER_CONTROLS = {
     // This host (BOS-924): the reported facts fold away behind a one-line header; the arrow opens them.
     "Reported facts",
     // Your devices (BOS-641): measure this browser and keep or drop its screen profile.
-    "Measuring", "Record this device", "Rename", "Forget",
+    "Measuring", "Trying", "Record this device", "Rename", "Forget",
     // Outgoing email (BOS-1387).
     "Turn off", "Send test email",
     // Checks → Check workers (BOS-1435): add one (its token is shown once), change, turn on or off, remove.
@@ -440,12 +440,13 @@ export const OWNER_FIELDS = {
     // Settings → Server and runner → Agents at once (BOS-1029).
     // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
     "Company", "Address and port", "Note (optional)", "This is a real device on my network, not part of Boss Man",
+    "Work in hand per agent",
+    "Work in hand, whole company",
     "Tickets in progress per agent (leave empty for no limit)",
     "Tickets in progress, whole company (leave empty for no limit)",
     // Settings → Server and runner → Main's CI (BOS-1072).
     "Watch main's CI and open tickets for failures",
-    // Settings → Server and runner → Tickets in progress: the start hold (BOS-1489).
-    "Hold new starts while this many merges are waiting (leave empty for off)",
+    // Settings → Server and runner → Work in hand and in progress: the start hold (BOS-1489; the merges-waiting field went with BOS-4466).
     "Hold new starts while this many quick checks are queued (leave empty for off)",
     "Hold new starts when this many need you (leave empty for off)",
     // Settings → Checks: how many checks run at once (BOS-798; the choice of who runs them went with BOS-1503).
@@ -513,6 +514,8 @@ export const OWNER_FIELDS = {
     "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "OpenRouter account key", "Synthetic account key", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly cap (its Budget tab, BOS-1564).
     "Cap per month (USD)", "At the limit",
+    // The picker on "Work outside tickets, last 14 days" (BOS-3536).
+    "Funding source",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
     // Signing in with ChatGPT (BOS-4885): the pasted address, and the tick box asked for before it.
@@ -548,7 +551,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies"],
+  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies", "Checks and chasers on tickets, last 14 days"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
@@ -559,7 +562,7 @@ export const OWNER_SECTIONS = {
   Watchdog: ["Watchdog"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
   Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
-  "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
+  "Limits and checks": ["Agents at once", "Work in hand and in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
   "This server": ["Server", "Company that looks after this server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env", "Extra addresses for a company"],

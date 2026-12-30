@@ -72,7 +72,7 @@ async function setup(opts: { pr?: boolean } = {}) {
       if (c.type === "workspace.merge") void behave.merge().then(() => ok({ status: "merged", commit: "c".repeat(40) }));
       if (c.type === "workspace.push") void behave.merge().then(() => ok(pushed(c.ticketId, DIFF.head)));
       return true;
-    }, ["carried-check"]);
+    }, ["carried-check", "verify-commit"]);
   const ticket = async () => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id })).json() as { id: string };
     await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review" }).where(eq(tickets.id, t.id));

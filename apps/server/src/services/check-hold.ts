@@ -11,7 +11,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, runs, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkQueue, type CheckJob } from "./check-queue.js";
-import { moveTicket } from "./ticket-moves.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { agentLimitHold } from "./agent-wip.js";
 import { holdInReady } from "./ready-hold-send-back.js";
@@ -226,13 +226,17 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     const order = [...new Set(live.map((l) => l.ticketId))];
     const found = await db.select().from(tickets).where(and(inArray(tickets.id, order), inArray(tickets.systemState, ["in_progress", "review"]), isNull(tickets.mergedAt), eq(tickets.noCode, false)));
     const own = await withOwnRun(found);
+    // BOS-4900: skip unapproved plan-first tickets Boss Man already noted and woke the assignee about, so sweeps don't repeat.
+    const refused = await planMoveRefusedIds(db, found.filter((t) => t.planFirst && !t.planApprovedAt).map((t) => t.id));
     // BOS-3150: everything that can be told from the database is told before any branch head is read (a runner request per
     // ticket): only an In progress ticket that could move in (no run of its own, every before-merge criterion reported) or a
     // held one whose agent runs again needs its head, and at most SWEEP_HEADS_MAX of them per pass.
     // A request_check made mid-work queues the same job as one on finished work. Only a ticket whose agent has reported every
     // before-merge criterion is taken to be finished; any other stays In progress, so the reviews never open on unfinished code.
     const finished = (t: (typeof found)[number]) => missingVerdicts(readCriteria(t.acceptanceCriteria), t.stateNote, "before").length === 0;
-    const candidate = (t: (typeof found)[number]) => (t.systemState === "in_progress" && !own.has(t.id) && finished(t)) || (t.systemState === "review" && !!t.checkHoldAt && own.has(t.id));
+    const candidate = (t: (typeof found)[number]) =>
+      (t.systemState === "in_progress" && !own.has(t.id) && finished(t) && !(t.planFirst && !t.planApprovedAt && refused.has(t.id))) ||
+      (t.systemState === "review" && !!t.checkHoldAt && own.has(t.id));
     const byId = new Map(found.map((t) => [t.id, t]));
     const rows = order.map((id) => byId.get(id)).filter((t): t is (typeof found)[number] => !!t && candidate(t)).slice(0, SWEEP_HEADS_MAX);
     for (const t of rows) {
@@ -242,7 +246,12 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       if (t.systemState === "in_progress" && job) {
         // Through moveTicket (BOS-922): no hooks, so no review round opens and no reviewer is woken until the check passes.
         const at = now();
-        const moved = await moveTicket(db, t.id, "review", { from: ["in_progress"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: only its quick check was left", fields: { checkHoldAt: at }, now: at }).then((r) => r.changed, () => false);
+        let moved = false;
+        try {
+          moved = (await moveTicket(db, t.id, "review", { from: ["in_progress"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: only its quick check was left", fields: { checkHoldAt: at }, now: at })).changed;
+        } catch (err) {
+          if (isPlanApprovalError(err)) await notePlanMoveRefused(db, t, { source: "check_hold", at, wake: deps.wake, log: deps.log });
+        }
         if (moved) {
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "check_hold_swept", summary: `Only its quick check of ${head.slice(0, 8)} was left, so it moved to Being checked.` });
           out.held++;

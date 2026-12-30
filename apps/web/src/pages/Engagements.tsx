@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { stateWords } from "@boss-man/shared";
 import { AddToShortcuts } from "../pinned-pages";
 import { api, type EngagementRow, type EngagementSummary, type EngagementView } from "../api";
 import { useOlder, usePoll } from "../hooks";
@@ -328,7 +329,7 @@ export function Engagement({ id }: { id: string }) {
                           {t.title}
                         </a>
                       </td>
-                      <td>{t.state.replace(/_/g, " ")}</td>
+                      <td>{stateWords(t.state)}</td>
                       <td>{t.assignee ?? "Unassigned"}</td>
                       <td className="mono" style={{ textAlign: "right" }}>
                         ${t.spentUsd.toFixed(2)}

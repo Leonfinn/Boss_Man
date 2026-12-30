@@ -3210,6 +3210,155 @@ describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", (
   });
 });
 
+// The commands are judged as text, never run. What each tool runs was read in its own code (npm 10.9.9, yarn 1.22.22, pnpm 10.28.0).
+describe("corepack, git, env and scripts started through a package runner (BOS-4843)", () => {
+  const answer = (c: string) => evaluatePermission(exec(c), []);
+  const refused = { outcome: "deny", rule: ENV_PRINT_RULE, position: 1 };
+
+  it.each([
+    ["corepack npx rimraf /etc/x", "npx rimraf /etc/x"],
+    ["corepack pnpm exec rm -rf /etc/x", "pnpm exec rm -rf /etc/x"],
+    ["corepack yarn exec rm -rf /etc/x", "yarn exec rm -rf /etc/x"],
+    ["corepack pnpm@9 exec rm -rf /etc/x", "pnpm exec rm -rf /etc/x"],
+    ["corepack pnpm@$V exec rm -rf /etc/x", "pnpm exec rm -rf /etc/x"],
+    ["corepack pnpm exec node -e 'console.log(process.env.HOME)'", "pnpm exec node -e 'console.log(process.env.HOME)'"],
+    ["corepack yarn node -p 'process.env.HOME'", "yarn node -p 'process.env.HOME'"],
+    ["corepack yarn@1.22.22 node -p 'process.env.HOME'", "yarn node -p 'process.env.HOME'"],
+    // A name built in a variable first (BOS-4560) is read behind corepack too.
+    [`corepack pnpm exec node -e 'const k="pro"+"cess"; console.log(typeof globalThis[k].env)'`, `node -e 'const k="pro"+"cess"; console.log(typeof globalThis[k].env)'`],
+    [`corepack npx python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`, `npx python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`],
+    ["corepack npm publish", "npm publish"],
+    ["corepack $PM install", "$PM install"],
+    ["sudo corepack npx rimraf /etc/x", "sudo npx rimraf /etc/x"],
+    ["npx corepack pnpm exec rm -rf /etc/x", "npx pnpm exec rm -rf /etc/x"],
+  ])("asks for %j as for %j", (withCorepack, plain) => {
+    expect(answer(plain).outcome).toBe("owner");
+    expect(answer(withCorepack)).toEqual(answer(plain));
+    expect(commandRisks(withCorepack).map((r) => r.why)).toEqual(commandRisks(plain).map((r) => r.why));
+  });
+
+  it.each(["npx git checkout -- src/a.ts", "npx -p x git checkout -- src/a.ts", "npm exec -- git checkout -- src/a.ts", "corepack npx git checkout -- src/a.ts"])(
+    "gives %j the answer plain git gets",
+    (c) => {
+      const plain = "git checkout -- src/a.ts";
+      expect(answer(plain).outcome).toBe("owner");
+      expect(answer(c)).toEqual(answer(plain));
+      expect(commandRisks(c).map((r) => r.why)).toEqual(commandRisks(plain).map((r) => r.why));
+    },
+  );
+
+  it.each([
+    // yarn 1's own `env` script prints everything, as JSON, whatever follows it.
+    "yarn run env",
+    "yarn env",
+    "yarn --silent run env",
+    "yarn workspace x run env",
+    "yarn run env node x.js",
+    "yarn run env | cut -d= -f1",
+    "corepack yarn run env",
+    // npm's own `env` script runs the system's env.
+    "npm run env",
+    "npm run-script env",
+    "npm --loglevel silent run env --silent",
+    // npm keeps its own options and their values, so env is given no words and prints.
+    "npm run env -w server",
+    "npm run env --workspace server",
+    "npm run env --workspace=server",
+    "npm run env --workspace server | sort",
+    "npm run env --loglevel silent",
+    "npm run env --prefix ./x",
+    "npm run env --some-new-option x",
+    "npm run env -w server --silent --loglevel silent",
+    "corepack npm run env -w server",
+    "npm run env --loglevel silent -- printenv",
+    "npm run env -w server -- FOO=1",
+    // -c gives a shell the script.
+    "pnpm dlx -p x -c env",
+    "pnpm dlx -p x -c 'printenv GIT_TOKEN'",
+    "bunx -p x -c 'printenv GIT_TOKEN'",
+    "pnpm exec -c 'env | sort'",
+  ])("refuses %j with the hint and no card", (c) => {
+    expect(answer(c)).toEqual(refused);
+  });
+
+  it.each([
+    "npm run env -- rm -rf /etc/x",
+    "npm run env -w server -- rm -rf /etc/x",
+    "npm run env --silent rimraf /etc/x",
+    "npm run env -w server --silent rimraf /etc/x",
+    "pnpm dlx -c 'rm -rf /etc/x'",
+    "pnpm dlx -c 'eslint src;' rm -rf /etc/x",
+    "pnpm exec -c 'rm -rf /etc/x'",
+    "yarn node -p 'process.env.HOME'",
+    // What stands before the script file is node's, and so is everything when that can't be told.
+    "node -p \"$X\" scripts/build.js",
+    "node $SCRIPT -p \"$PORT\"",
+    "node --some-flag scripts/build.js -p 'process.env.HOME'",
+    "node inspect -p 'process.env.HOME'",
+    "node - -p \"$PORT\"",
+  ])("still asks for %j", (c) => {
+    expect(answer(c).outcome).toBe("owner");
+  });
+
+  it.each([
+    // corepack's own commands, and package managers doing nothing risky.
+    "corepack enable",
+    "corepack use pnpm@9",
+    "corepack pnpm --version",
+    "corepack pnpm install",
+    "corepack pnpm@$V install",
+    // yarn never starts the system's git or printenv this way: only a script or a package's program of that name.
+    "yarn run git checkout -- src/a.ts",
+    "yarn run printenv",
+    "yarn add env",
+    "yarn run env > /dev/null",
+    "npm run env -- node x.js",
+    "npm run env -w server -- node x.js",
+    "npm run env -w server > /dev/null",
+    "npm run env --silent -- node x.js",
+    "npm run build env",
+    "npm run build -w env",
+    // A -p after the script file is the script's.
+    "node scripts/build.js -p \"$PORT\"",
+    "yarn node scripts/build.js -p \"$PORT\"",
+    // The last path part of a script's last word is no program.
+    "pnpm dlx -c 'eslint src/env'",
+    "pnpm dlx --package=eslint -c 'eslint src/env'",
+    "pnpm dlx -p eslint -c 'eslint src/env'",
+    "pnpm dlx --package eslint -c 'eslint src/env'",
+    "yarn dlx -p eslint -c 'eslint src/env'",
+    "bunx -p eslint -c 'eslint src/env'",
+    "pnpm dlx -c 'eslint src/printenv'",
+  ])("allows %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(answer(c).outcome, c).toBe("allow");
+  });
+
+  it("asks when the scripts of -c are too long to read again", () => {
+    const c = `pnpm exec -c 'eslint src/a.ts' ${"a".repeat(MAX_REREAD_CHARS)}`;
+    expect(commandRisks(c).map((r) => r.why)).toEqual(["commands nested too deeply to read"]);
+  });
+
+  it("takes CPU time in line with the length of a corepack and runner chain", () => {
+    // The chain is followed 12 links far, so most of the work is splitting it into words, as for the plain words of the
+    // same length that serve as the baseline for the machine's speed. Reading every link's tail again would be 1,000s of times that.
+    const cpuMicros = (cmd: string): number => {
+      const start = process.cpuUsage();
+      evaluatePermission(exec(cmd), []);
+      const used = process.cpuUsage(start);
+      return used.user + used.system;
+    };
+    const chain = (chars: number) => "corepack pnpm exec ".repeat(chars / 19) + "true";
+    const plain = (chars: number) => "echo " + "corepack pnpm exec ".repeat(chars / 19);
+    cpuMicros(chain(100_000));
+    cpuMicros(plain(100_000));
+    const lowest = (cmd: string) => Math.min(cpuMicros(cmd), cpuMicros(cmd), cpuMicros(cmd));
+    const baseline = lowest(plain(100_000));
+    const used = lowest(chain(100_000));
+    expect(used, `chain=${used}us plain=${baseline}us`).toBeLessThan(baseline * 40);
+  }, 60_000);
+});
+
 describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
   /**
    * Runs `read` on the command at full length and fails when its processor time shows it is not linear (BOS-4917, BOS-4948).
@@ -3219,7 +3368,11 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
    * three interleaved warm pairs, taking the lowest of each so JIT/GC/contention affect both lengths evenly: twice the length
    * may take 3 times as long, where a quadratic scan takes 4. The 2 s cap on the 1× command catches a scan the ratio can't
    * see, because a limit in the judge cuts the longer command short.
+   *
+   * Only this thread is timed, as the judge runs on it alone. The whole process also counts V8's garbage collection threads,
+   * which on a busy machine took one read from 144 to 701 ms (BOS-4843). Node before 22.19 can only time the process.
    */
+  const cpuUsage = (since?: NodeJS.CpuUsage): NodeJS.CpuUsage => (process.threadCpuUsage ?? process.cpuUsage).call(process, since);
   const readLinearly = <T>(
     build: (scale: number) => string,
     read: (cmd: string) => T,
@@ -3227,9 +3380,9 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
   ): T => {
     const thresholdMicros = 500_000;
     const cpuOf = (cmd: string): { micros: number; result: T } => {
-      const start = process.cpuUsage();
+      const start = cpuUsage();
       const result = read(cmd);
-      const used = process.cpuUsage(start);
+      const used = cpuUsage(start);
       return { micros: used.user + used.system, result };
     };
     const first = cpuOf(build(1));
@@ -3279,6 +3432,18 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["tsx { env repeated", (n: number) => `tsx -e '{${" env".repeat(25_000 * n)}'`, "allow", 0],
     ["tsx switches repeated", (n: number) => "tsx " + "--no-warnings ".repeat(7_200 * n) + "src/main.ts", "allow", 0],
     ["ts-node -p repeated", (n: number) => "ts-node " + "-p ".repeat(33_400 * n) + "-e 1", "allow", 0],
+    // The forms read since BOS-4843. A long chain asks once ("too many wrapping programs"), or twice when it can be read two ways.
+    ["corepack pnpm exec repeated", (n: number) => "corepack pnpm exec ".repeat(5_300 * n) + "true", "owner", 1],
+    ["corepack npx --cache npx repeated", (n: number) => "corepack npx --cache npx ".repeat(4_000 * n) + "true", "owner", 2],
+    ["npx -- repeated", (n: number) => "npx -- ".repeat(14_300 * n) + "true", "owner", 2],
+    ["npx git -- repeated", (n: number) => "npx git " + "-- ".repeat(33_400 * n) + "a", "allow", 0],
+    ["npm run env -- repeated", (n: number) => "npm run env -- ".repeat(6_700 * n) + "true", "owner", 1],
+    ["npm run env options repeated", (n: number) => "npm run env " + "-w a ".repeat(20_000 * n), "deny", 0],
+    ["npm run env -w a -- repeated", (n: number) => "npm run env -w a -- ".repeat(5_000 * n) + "true", "owner", 2],
+    ["pnpm dlx -c 'a b' repeated", (n: number) => "pnpm dlx -c 'a b' ".repeat(5_600 * n) + "true", "allow", 0],
+    ["pnpm dlx -c 'pnpm dlx' repeated", (n: number) => "pnpm dlx -c 'pnpm dlx' ".repeat(4_400 * n) + "true", "owner", 1],
+    ["corepack npx chain, python3 open(", (n: number) => `${"corepack npx --cache npx ".repeat(5)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
+    ["node script -p repeated", (n: number) => "node scripts/build.js " + "-p ".repeat(33_400 * n), "allow", 0],
     ["pnpm options repeated", (n: number) => "pnpm " + "--silent ".repeat(11_200 * n) + "tsx src/main.ts", "allow", 0],
     ["yarn --x node exec repeated", (n: number) => "yarn --x node exec ".repeat(5_300 * n) + "true", "owner", 2],
     // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. A reading made
@@ -3483,6 +3648,21 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
         checkEnv: true,
         maxFactor: 10,
         expectedTrials: 1,
+      },
+      // BOS-4843: corepack in front copies nothing, and a later "--" is read both with and without it.
+      {
+        label: "corepack pnpm exec repeated (commandRisks)",
+        build: (n) => "corepack pnpm exec ".repeat(5_000 * n) + "true",
+        checkEnv: false,
+        maxFactor: 2,
+        expectedTrials: 0,
+      },
+      {
+        label: "npx --cache npx -- repeated (printsEnvironment)",
+        build: (n) => "npx --cache npx -- ".repeat(5_000 * n) + "git checkout -- file; env",
+        checkEnv: true,
+        maxFactor: 12,
+        expectedTrials: 0,
       },
     ];
     for (const { label, build, checkEnv, maxFactor, expectedTrials } of cases) {

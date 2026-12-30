@@ -259,7 +259,11 @@ A host with fewer than 6 threads stays off with `auto`. On a VM, give the guest 
 Synthetic (synthetic.new) is an OpenCode provider.
 
 1. Add its key under **Settings > Secrets > Add** as **Synthetic API key**. It reaches agents as `SYNTHETIC_API_KEY`, and OpenCode lists the models as `synthetic/<model>` (for example `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`).
-2. Under **Settings > Funding**, add a source with kind **Subscription (setup-token)** and provider **Synthetic** for a standard plan.
+2. Under **Settings > Funding**, add a source with kind **Monthly plan** and provider **Synthetic** for a standard plan.
+
+Boss Man reads the plan's usage with the key picked on the source (**Synthetic account key**). If none is picked, it looks at the companies that used the source in the last 7 days or have an agent set to pay from it. If they share one key, it uses that. It never uses any other company's key.
+
+If their keys differ, none of them has a key, or a company that used the source has none, Boss Man can't tell whose plan it is. The card says so, and the hold and usage warnings are off until you pick a key: **Settings > Funding > Funding sources**, then **Edit** beside the source. The key you pick counts for every company paying from the source. If they have separate Synthetic accounts, give each company its own source and pick its key there.
 
 The Funding page then shows **Weekly credits**: the percentage of this week's credits used and left, and how use has moved within the current period. Credits come back 2% at a time. If Synthetic reports no weekly credits for the account, the page shows its request window instead (requests used of the limit, and when it renews), labelled as such, because the weekly plan often doesn't spend it. Synthetic doesn't report the top-up credit balance, so the page can't show it; see it at synthetic.new.
 
