@@ -230,7 +230,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       const byDesign = w.statusReason === WORKING_HOURS_REASON || w.statusReason === NO_PLAN_REASON || /quiet hours/i.test(w.statusReason ?? "");
       if (byDesign && !(w.notBefore && w.notBefore.getTime() <= ctx.now.getTime())) {
         return {
-          cause: w.statusReason === WORKING_HOURS_REASON ? "its wake waits for its agent's working hours" : w.statusReason === NO_PLAN_REASON ? "its wake waits for an AI plan to be connected" : "its wake waits out the owner's quiet hours",
+          cause: w.statusReason === WORKING_HOURS_REASON ? "its wake waits for its agent's working hours" : w.statusReason === NO_PLAN_REASON ? "its wake waits for an AI account to be connected" : "its wake waits out the owner's quiet hours",
           until: w.notBefore ?? new Date(ctx.now.getTime() + 15 * 60_000),
         };
       }
