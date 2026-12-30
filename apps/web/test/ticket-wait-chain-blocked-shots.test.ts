@@ -72,6 +72,23 @@ const states = [
 ] as const;
 
 describe.skipIf(!can)("ticket wait chain states (BOS-3715)", () => {
+  it("waits for reviews before showing a held ticket's wait chain (BOS-5241)", async () => {
+    const page = (await browser!.newPage({ viewport: { width: 1550, height: 1611 } })) as any;
+    try {
+      await stubApi(page, approved);
+      await page.route("**/api/tickets/t1/reviews", async (route: any) => {
+        await new Promise((r) => setTimeout(r, 500));
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(approvedReview) });
+      });
+      await page.goto(`${server!.resolvedUrls.local[0]}#tickets/t1`, { waitUntil: "domcontentloaded" });
+      const card = page.locator('[data-ticket-wait-chain="true"]');
+      await card.waitFor({ timeout: 15_000 });
+      expect(await card.innerText()).toContain("This approval did not put the work live");
+    } finally {
+      await page.close();
+    }
+  });
+
   for (const d of devices) {
     it(`${d.name}: held, approved-on-held and Blocked each show their whole chain with no overflow`, async () => {
       for (const s of states) {
