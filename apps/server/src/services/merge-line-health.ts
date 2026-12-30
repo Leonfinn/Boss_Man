@@ -194,7 +194,6 @@ function heldVerdict(hb: HeldBehindFix): StuckLine | HeldLine {
     others: hb.held,
   };
 }
-}
 
 /** Pure. The state of the merge line, from the Merge queue read and (optionally) the train and worker facts. */
 export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineHealth {
@@ -229,7 +228,6 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
     const f = open[0]!;
     const { title, reason } = faultHeadline(f.words.trim());
     return { state: "stuck", cause: "fault", title, reason, fix: faultFixText(f), others: open.length - 1, ownerLevel: f.ownerLevel };
-  }
   }
 
   // A stuck waiting row that is not simply waiting its turn for a slot or seat: no runner, a host fault, a carried-work wait.

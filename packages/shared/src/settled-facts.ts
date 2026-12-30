@@ -50,8 +50,8 @@ export type SettledFact = {
   ticketLint?: boolean;
   /** BOS-3695: single files the ruling names outside the `scan` folders, read as the reader sees them (e.g. README.md). */
   alsoScan?: string[];
-  /** Current text that matches a banned shape without its meaning: repo path, the text run, and why. */
-  allowed: Array<{ file: string; text: string; why: string }>;
+  /** Current text that matches a banned shape without its meaning: repo path (omit to allow the exact quoted literal in any code file), the text run, and why. */
+  allowed: Array<{ file?: string; text: string; why: string; exact?: boolean }>;
   /** An older guard that already scans for this ruling with its own allowed list; the generic scan skips this entry. */
   guardedBy?: string;
 };
