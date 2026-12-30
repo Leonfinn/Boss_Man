@@ -33,7 +33,7 @@ const watched: StateChange[] = [
 
 describe("stateLabel (BOS-2596)", () => {
   it("names a known state, reads the start as New, and passes an unknown state through", () => {
-    expect(stateLabel("review")).toBe("Review");
+    expect(stateLabel("review")).toBe("In review");
     expect(stateLabel(null)).toBe("New");
     expect(stateLabel("sideways")).toBe("sideways");
   });

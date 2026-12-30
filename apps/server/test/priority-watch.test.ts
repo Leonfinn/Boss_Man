@@ -98,7 +98,7 @@ describe("priority watch: what counts as a next step", () => {
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
   });
 
-  // BOS-3879 (Rex's review): the seat alert reads the train's real seated count against its capacity, so a full line alarms
+  // BOS-3879 (Rex's review): the seat alert reads the queue's real seated count against its capacity, so a full queue alarms
   // and says how many places it has, a partly full one still alarms and says how many are taken, and neither says "check slot".
   it("a full line alarms and says every place is taken, from the train's seated count and capacity", () => {
     const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };

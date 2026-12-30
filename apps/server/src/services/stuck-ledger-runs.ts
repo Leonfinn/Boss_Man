@@ -10,7 +10,7 @@
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
-import { actionClaim, isInfiniteModel, isShareHeldReason, WORKING_HOURS_REASON } from "@boss-man/shared";
+import { actionClaim, isInfiniteModel, isShareHeldReason, linkWords, stateWords, stateWordsInSentence, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
 import { softHold } from "./deploy-wait-hold.js";
@@ -20,7 +20,7 @@ import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import { faultHasKind, matchingFaultKey } from "./fault-match.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON, PLAN_APPROVED_NOTE } from "./wake-reasons.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
@@ -36,9 +36,9 @@ const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 /** The owner's chat wake reason (scheduler.ts CHAT_REASON): a held one is short-fused (5 minutes, not 15). */
 const CHAT_WAKE = "owner_chat";
 /** The words scheduler.ts APPROVED_PLAN_LINE puts in the first run's prompt; the test pins the two together. */
-export const PLAN_APPROVED_NOTE = "The owner approved your plan: start building it now.";
-/** Wake holds that are by design (the owner's quiet hours, an agent's working hours): not a stall. */
-const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || /quiet hours/i.test(reason);
+export { PLAN_APPROVED_NOTE } from "./wake-reasons.js";
+/** Wake holds that are by design (the owner's quiet hours, an agent's working hours, a new install with no plan): not a stall. */
+const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || reason === NO_PLAN_REASON || /quiet hours/i.test(reason);
 
 async function ticketOf(db: Db, id: string | null | undefined) {
   if (!id || !UUID.test(id)) return null;
@@ -48,7 +48,7 @@ async function titleOf(db: Db, id: string | null | undefined): Promise<string> {
   const t = await ticketOf(db, id);
   return t ? `"${t.title}"` : "a ticket";
 }
-const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" ? "the ticket is in Done" : t.systemState === "watching" ? "the ticket is in Watching" : null);
+const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" || t.systemState === "watching" ? `the ticket is in ${stateWords(t.systemState)}` : null);
 async function runSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
   const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, ticketId), sql`(${runs.startedAt} >= ${since} or ${runs.endedAt} is null)`)).limit(1);
   return !!r;
@@ -154,11 +154,12 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     actByMin: 30,
     graceMin: 5,
     source: "table",
+    closesWhen: "a run has started on the ticket, or the ticket has left Ready and In progress or waits on another ticket",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
       if (s) return s;
-      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is ${stateWordsInSentence(t!.systemState)}`;
       if (!t!.assigneeAgentId) return "nobody is assigned to the ticket";
       if (!t!.planApprovedAt || t!.planApprovedAt.getTime() !== row.startedAt.getTime()) return "the plan was approved again later (a newer deadline covers it)";
       if ((await openBlockers(db, t!.id)).some((b) => b.kind !== "decision")) return "the ticket waits on another ticket";
@@ -190,6 +191,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     actByMin: 30,
     graceMin: 5,
     source: "table",
+    closesWhen: "something is booked next for the ticket (a new run, a schedule_check or a queued check), or it has left In progress or been handed to someone else",
     async met(db, row) {
       const ref = row.subjectRef as RunRef;
       const [run] = UUID.test(row.subject) ? await db.select().from(runs).where(eq(runs.id, row.subject)) : [];
@@ -197,7 +199,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, run.ticketId);
       const s = standing(t);
       if (s) return s;
-      if (t!.systemState !== "in_progress") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.systemState !== "in_progress") return `the ticket is ${stateWordsInSentence(t!.systemState)}`;
       if (t!.assigneeAgentId !== run.agentId) return "the ticket was handed to someone else";
       if (t!.stateChangedAt.getTime() > row.startedAt.getTime()) return "the ticket moved after the run ended";
       if (t!.monitorAt) return "a schedule_check is booked on the ticket";
@@ -225,6 +227,36 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
         did: "woke the assignee again",
       });
     },
+    // BOS-4702: after Boss Man's own retry wake, that wake waiting behind the assignee's live run on another ticket is
+    // not a stall yet: it starts when that run ends (BOS-4483 was an alert five minutes after such a wake was queued).
+    // Once the wake is lost, or the assignee has no live run (idle), this returns null and the fault goes to the CEO.
+    async knownCause(db, row, { now }) {
+      const ref = row.subjectRef as RunRef;
+      if (!ref.acted || !ref.ticketId || !ref.agentId) return null;
+      const acted = new Date(ref.acted);
+      const [wake] = await db
+        .select({ id: wakes.id })
+        .from(wakes)
+        .where(and(eq(wakes.ticketId, ref.ticketId), eq(wakes.agentId, ref.agentId), eq(wakes.reason, "missed work"), inArray(wakes.status, ["queued", "deferred"]), eq(wakes.statusReason, HELD_AGENT), gte(wakes.createdAt, acted)))
+        .orderBy(desc(wakes.createdAt))
+        .limit(1);
+      if (!wake) return null;
+      const live = await db
+        .select({ startedAt: runs.startedAt, limit: companies.maxRunMinutes })
+        .from(runs)
+        .innerJoin(companies, eq(companies.id, runs.companyId))
+        .where(
+          and(
+            eq(runs.agentId, ref.agentId),
+            isNull(runs.endedAt),
+            sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`,
+            sql`(${runs.ticketId} is null or ${runs.ticketId} <> ${ref.ticketId})`,
+          ),
+        );
+      const ends = live.map((r) => (r.limit ? r.startedAt.getTime() + r.limit * 60_000 : now.getTime() + BUSY_RECHECK_MS)).filter((e) => e > now.getTime());
+      if (!ends.length) return null;
+      return { cause: "its retry wake is queued behind the assignee's live run on another ticket", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) };
+    },
     fixer: async () => null,
     blocksOwner: async () => false,
     faultKey: (row) => `run-ended-nothing-next:${row.subject}`,
@@ -241,11 +273,12 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     actByMin: 30,
     graceMin: 3,
     source: "table",
+    closesWhen: "a run has started on the ticket, or the ticket has left Ready",
     async met(db, row) {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
       if (s) return s;
-      if (t!.systemState !== "ready") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.systemState !== "ready") return `the ticket is ${stateWordsInSentence(t!.systemState)}`;
       if (await runSince(db, t!.id, row.startedAt)) return "a run started on the ticket";
       // After Boss Man's own wake the ticket has a queued wake, which canStartNow reads as "being started": that is the step
       // being judged, so only a run (above) or a move meets it then.
@@ -274,12 +307,13 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     dueAfterMin: 15,
     actByMin: 30,
     source: "table",
+    closesWhen: "the held wake has started or its hold is lifted",
     async met(db, row) {
       const [w] = UUID.test(row.subject) ? await db.select().from(wakes).where(eq(wakes.id, row.subject)) : [];
       if (!w) return "that wake is gone";
       if (w.status !== "queued" && w.status !== "deferred") return `the wake ${w.status === "launched" ? "started" : w.status}`;
       if (!w.statusReason) return "the hold was lifted";
-      if (BY_DESIGN_HOLD(w.statusReason)) return "the hold is by design (quiet or working hours)";
+      if (BY_DESIGN_HOLD(w.statusReason)) return w.statusReason === NO_PLAN_REASON ? `the hold is by design (${NO_PLAN_REASON})` : "the hold is by design (quiet or working hours)";
       // BOS-4001: the agent started a run on the wake's ticket after the wake was held. The scheduler may have served the ticket
       // through another wake (or a newer copy of this one) and left this row queued behind the agent's next run; the work the wake
       // asked for has begun, so a stale "held" row is not a stall. A run that began before the wake was held is the one that
@@ -438,6 +472,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     dueAfterMin: 15,
     actByMin: 30,
     source: "table",
+    closesWhen: "the agent the answer woke has started a run (or, where the alert says no result has reached the owner's chat, once that agent has told the owner the result there), or the ticket is in Watching or Done",
     async met(db, row) {
       const ref = row.subjectRef as Partial<AnswerRef>;
       const [d] = UUID.test(row.subject) ? await db.select().from(decisions).where(eq(decisions.id, row.subject)) : [];
@@ -497,7 +532,8 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
 };
 
 type AnswerRef = { agentId: string | null; ticketId: string | null; question: string; /** BOS-3346: which stage this row checks; "run" (default, 15 min) or "chat" (30 min). */ stage?: "run" | "chat"; /** BOS-3346: the owner's answer time, so the chat stage measures the result from the answer, not from its own start. */ answeredAt?: string };
-const short = (s: string, n = 120) => s.replace(/\s+/g, " ").trim().slice(0, n);
+// BOS-4167: links read as their words before the cut, so a chat line or alert never shows raw or half a page address.
+const short = (s: string, n = 120) => linkWords(s).replace(/\s+/g, " ").trim().slice(0, n);
 /** BOS-3346: the chat stage starts when the run stage would have finished (15 min after the answer), so its row is distinct. */
 const CHAT_STAGE_GAP_MIN = 15;
 

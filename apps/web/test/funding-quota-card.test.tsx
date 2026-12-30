@@ -140,11 +140,11 @@ describe("quota card wording", () => {
 });
 
 describe("Synthetic quota", () => {
-  const synthetic = (q: Record<string, unknown>, extra: { daily?: unknown[]; totalSpentMicros?: number } = {}) => {
+  const synthetic = (q: Record<string, unknown>, extra: { daily?: unknown[]; totalSpentMicros?: number; quotaOverage?: "all" } = {}) => {
     // The server always sends the age, history and warnings (BOS-239); older fixtures may not.
     const providerQuota = { ageSeconds: 0, history: [], warned: [], ...q };
     const status = {
-      source: { id: "s2", name: "Synthetic", kind: "subscription", provider: "synthetic" },
+      source: { id: "s2", name: "Synthetic", kind: "subscription", provider: "synthetic", ...(extra.quotaOverage && { quotaOverage: extra.quotaOverage }) },
       credit: null,
       quota: [],
       forecasts: {},
@@ -167,6 +167,29 @@ describe("Synthetic quota", () => {
     expect(screen.getByText(/52% used · 48% left/)).toBeTruthy();
     expect(screen.getByText(/Credits come back 2% at a time/)).toBeTruthy();
     expect(screen.queryByText(/0 of 500/)).toBeNull();
+  });
+
+  it("says the hold and warnings are off and a key must be picked when no single key can be chosen, not that Synthetic is down (BOS-4715)", async () => {
+    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", noKey: "the companies using this source or set to pay from it have different Synthetic API keys, so Boss Man can't tell which account to read. The key you pick counts for all of them. If they have separate Synthetic accounts, give each company its own funding source and pick its key there" });
+    expect(await screen.findByText("The 95% hold and the usage warnings are off until you pick a key.")).toBeTruthy();
+    expect(screen.getByText(/Quota unknown: the companies using this source or set to pay from it have different Synthetic API keys/)).toBeTruthy();
+    expect(screen.getByText(/press Edit beside Synthetic, choose a key under "Synthetic account key" and press Save\./)).toBeTruthy();
+    expect(screen.queryByText(/couldn't be reached/)).toBeNull();
+    expect(screen.queryByText(/Held at 95%/)).toBeNull();
+    expect(screen.getByText(/Off until a key is picked, then held at 95%/)).toBeTruthy();
+  });
+
+  it("says nothing is held, not 'then held at 95%', when no key can be chosen on a source that keeps all work running (BOS-4715)", async () => {
+    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", noKey: "no company using this source or set to pay from it has a Synthetic API key" }, { quotaOverage: "all" });
+    expect(await screen.findByText("The usage warnings are off until you pick a key.")).toBeTruthy();
+    expect(screen.getByText(/Nothing is held · all work keeps running on top-up credit/)).toBeTruthy();
+    expect(screen.queryByText(/held at 95%/i)).toBeNull();
+  });
+
+  it("still says Synthetic couldn't be reached when a key was used and nothing came back (BOS-4715)", async () => {
+    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", ageSeconds: null });
+    expect(await screen.findByText(/Synthetic's quota service couldn't be reached/)).toBeTruthy();
+    expect(screen.queryByTestId("quota-no-key")).toBeNull();
   });
 
   // BOS-3424 criterion 1: a Synthetic source is shown by weekly allowance % (used/left), with no $ figure,

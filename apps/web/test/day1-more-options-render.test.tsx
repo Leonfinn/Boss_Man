@@ -40,7 +40,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-const html = (open: boolean) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
+const html = (open: boolean) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>
 <p class="board-more muted" role="note" id="hint">More columns to the right: scroll sideways →</p>
 <aside class="card"><details class="more-options" id="fold"${open ? " open" : ""}><summary>More options</summary>
 <dl><dt>Risk</dt><dd>Low</dd><dt>Size</dt><dd>3 points</dd><dt>Watcher</dt><dd>Off</dd></dl></details></aside></body></html>`;

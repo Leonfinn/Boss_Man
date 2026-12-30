@@ -62,7 +62,7 @@
 #   WATCH_MAX_ATTEMPTS          max automatic recovery tries per outage before alerting only (default 2, 0-10)
 #   WATCH_MAX_DAILY             max automatic recovery tries in any rolling 24-hour window (default 3, 0-50)
 #   WATCH_DEPLOY_STUCK_SECONDS  seconds a deploy may stay "running" before one stuck-deploy alert (default BG_BUILD_SECONDS+1800 = 4200s)
-#   WATCH_CMD_TIMEOUT_SECONDS   optional timeout (seconds, 1-600) for recovery compose commands; empty = 60s for up/kill, BG_STOP_SECONDS+60 for restart
+#   WATCH_CMD_TIMEOUT_SECONDS   optional timeout (seconds, 1-600) for recovery compose commands; empty = 60s for up/exec, BG_STOP_SECONDS+60 for restart
 #   WATCH_NOTIFY_ON_RECOVERY    1 = also send a priority-3 phone/webhook notice when auto-recovery succeeds (default 0)
 #   WATCH_NTFY                  auto (default) = cache local bundled ntfy publish route; off = disable local ntfy caching
 #   WATCH_NTFY_PORT             port on the local bundled ntfy container IP (default 80)
@@ -433,6 +433,7 @@ tighten_backup_modes() {
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
+REPLAYED=0 # 1 while a replay refusal is recorded (BOS-5101): write_status writes replayed.json, leaving status.json and refused.json alone
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
 HEALTH_KV=() # the latest whole-stack checklist as key=value pairs (stack, check_*), merged into the status file
 REQ_KV=()    # what the request asked for when it differs from what runs (BOS-753): requested_commit, runner_changed
@@ -445,8 +446,10 @@ write_status() { # result message [backup]
   local soak=0 # the standby window this host really uses (BOS-401): the server holds the runner update for it
   if bluegreen_enabled; then soak="$SOAK_SECONDS"; fi
   # BOS-1469: a rate-limit refusal goes to refused.json, never over status.json, so it can't replace the result of the run that really happened.
+  # BOS-5101: a replay refusal has its own file too, so it can't replace a rate-limit refusal's countdown or the last real run.
   local out=status.json
   ((REFUSAL)) && out=refused.json
+  ((REPLAYED)) && out=replayed.json
   json id="$REQ_ID" target="$TARGET" result="$1" message="$2" from_commit="$FROM" to_commit="$COMMIT" started="$STARTED" ended="$ended" at="${ended:-$STARTED}" backup="${3:-}" soak_seconds="$soak" ${REQ_KV[@]+"${REQ_KV[@]}"} ${HEALTH_KV[@]+"${HEALTH_KV[@]}"} >"$OUTBOX/$out.tmp"
   chmod 644 "$OUTBOX/$out.tmp"
   mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
@@ -465,7 +468,8 @@ finish() { # result message [backup]: record the outcome, tell the owner, stop
   local msg="$2${PICK_NOTE:+ $PICK_NOTE}"
   log "$1: $msg"
   write_status "$1" "$msg" "${3:-}"
-  post_webhook "$1" "$msg"
+  # BOS-5101: a replay refusal is not a failed update, so it must not tell the owner's webhook that one failed.
+  if ((!REPLAYED)); then post_webhook "$1" "$msg"; fi
   exit 0
 }
 
@@ -2187,10 +2191,11 @@ switch_back() {
   local ok=1
   log "Switching back from $BG_IDLE to $BG_LIVE."
   # Never roll back to nothing: with the old colour not running there is nothing to go back to, so the new one is left alone.
+  # A host restart during the trial can leave it stopped (BOS-4810).
+  [[ -n $(compose ps -q "server-$BG_LIVE" 2>/dev/null) ]] || compose start "server-$BG_LIVE" >>"$LOG" 2>&1 || true
   [[ -n $(compose ps -q "server-$BG_LIVE" 2>/dev/null) ]] || { log "server-$BG_LIVE is not running; leaving server-$BG_IDLE as it is."; return 1; }
-  compose kill -s USR1 "server-$BG_IDLE" >>"$LOG" 2>&1 || true
-  compose kill -s USR2 "server-$BG_LIVE" >>"$LOG" 2>&1 || ok=0
-  if ((ok)); then wait_ready "server-$BG_LIVE" leader "" "$BG_HANDOVER_SECONDS" || ok=0; fi
+  tell_server "$BG_IDLE" USR1 || true
+  take_charge "$BG_LIVE" "$BG_IDLE" || ok=0
   if ((ok)); then flip_proxy "$BG_LIVE" || ok=0; fi
   if ((ok)); then wait_ready proxy leader "" "$BG_HANDOVER_SECONDS" || ok=0; fi
   if ((ok)); then
@@ -2200,7 +2205,7 @@ switch_back() {
     # The old colour did not take over: put the new one back in charge and keep it running (the checkout stays on what runs).
     log "The switch-back to $BG_LIVE failed; keeping server-$BG_IDLE running."
     flip_proxy "$BG_IDLE" >>"$LOG" 2>&1 || true
-    compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || true
+    tell_server "$BG_IDLE" USR2 || true
   fi
   ((ok))
 }
@@ -2208,7 +2213,7 @@ switch_back() {
 # What to type on the host when both automatic paths failed (generic: the configured checkout, no fixed paths or names).
 recovery_hint() {
   # BOS-3773: plain sentences, then numbered steps; the container names are only in the steps.
-  printf 'Going back to the old version also failed, so Boss Man is down. Open the host and run these steps in order:\n1. In %s run: docker compose ps\n2. Start the old version: docker compose up -d --no-deps server-%s\n3. Tell it to take over: docker compose kill -s USR2 server-%s\n4. If server-%s is already running, skip steps 2 and 3 and run this instead: docker compose kill -s USR2 server-%s\nThe host log is %s.' \
+  printf 'Going back to the old version also failed, so Boss Man is down. Open the host and run these steps in order:\n1. In %s run: docker compose ps\n2. Start the old version: docker compose up -d --no-deps server-%s\n3. Tell it to take over: docker compose exec -T server-%s sh -c "kill -USR2 1"\n4. If server-%s is already running, skip steps 2 and 3 and run this instead: docker compose exec -T server-%s sh -c "kill -USR2 1"\nThe host log is %s.' \
     "$REPO" "$BG_LIVE" "$BG_LIVE" "$BG_IDLE" "$BG_IDLE" "$LOG"
 }
 
@@ -2246,6 +2251,53 @@ cstate() { # service
 }
 running_of() { awk '{ print ($1 == "none") ? "absent" : $5 }' <<<"$1"; } # a cstate line: true, false or absent
 colour_role() { jfield role <<<"$(probe "server-$1" 3100 /api/ready 2>/dev/null || true)"; } # colour
+
+# A copy is told from inside its container (BOS-4814): Docker counts `compose kill` as a manual stop and then no longer
+# restarts that container, after a crash or a host restart. state/told-inside lists the containers that carry no such mark.
+note_told() { # colour
+  local id f="$STATE/told-inside"
+  id="$(compose ps -q "server-$1" 2>/dev/null | head -n 1 || true)"
+  [[ -n $id ]] && ! grep -qxs "$id" "$f" || return 0
+  { tail -n 19 "$f" 2>/dev/null || true; printf '%s\n' "$id"; } >"$f.tmp"; mv "$f.tmp" "$f"
+}
+tell_server() { # colour USR1|USR2
+  compose exec -T "server-$1" sh -c "kill -$2 1" >>"$LOG" 2>&1 || return 1
+  note_told "$1"
+}
+# A host restart part-way through an update can leave the served copy stopped or waiting (BOS-4810): start it and say again
+# who does what. Only a copy that answers is told: a signal sent before the server listens for it is lost.
+take_charge() { # served other
+  local end=$((SECONDS + BG_READY_SECONDS)) role answered=0
+  [[ -n $(compose ps -q "server-$1" 2>/dev/null) ]] || compose start "server-$1" >>"$LOG" 2>&1 || return 1
+  while :; do
+    role="$(colour_role "$1")"
+    [[ $role != leader ]] || return 0
+    if [[ -n $role ]]; then
+      # It has the boot time to answer, then the ordinary hand-over time to take charge.
+      if ((!answered)); then
+        answered=1
+        end=$((SECONDS + BG_HANDOVER_SECONDS))
+      fi
+    fi
+    # Checked before telling, so every telling is followed by another look.
+    ((SECONDS < end)) || return 1
+    if [[ -n $role ]]; then
+      [[ -z $(colour_role "$2") ]] || tell_server "$2" USR1 || true
+      tell_server "$1" USR2 || true
+    fi
+    sleep "$BG_POLL_SECONDS"
+  done
+}
+# The first update to this script is driven by the one before it, whose `compose kill` left that mark on the new copy: one
+# restart during the trial clears it.
+clear_stop_mark() { # colour
+  local id
+  id="$(compose ps -q "server-$1" 2>/dev/null | head -n 1 || true)"
+  [[ -n $id ]] && ! grep -qxs "$id" "$STATE/told-inside" || return 0
+  note_told "$1"
+  log "Restarting server-$1 once, so that Docker starts it again after a crash or a host restart."
+  compose restart -t "$BG_STOP_SECONDS" "server-$1" >>"$LOG" 2>&1 || log "Could not restart server-$1." # clear-stop-mark
+}
 # A hung database must not hold the deployer's lock: the connect and the whole call are time-limited, and no answer counts as a failed db item.
 pg_start() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" timeout 15 docker compose exec -T db psql -U bossman -d 'dbname=bossman connect_timeout=5' -Atc 'select pg_postmaster_start_time()' 2>/dev/null | head -1 | tr ' ' '_') || true; }
 
@@ -2453,16 +2505,20 @@ do_deploy_bluegreen() {
   mem_sample standby-up
 
   log "The first check passed. Handing over: demote $BG_LIVE, promote $BG_IDLE."
-  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "The hand-over could not be started."; return 1; }
+  tell_server "$BG_LIVE" USR1 || { pre_fail "The hand-over could not be started."; return 1; }
   # From here the old colour may have let go, so any failure is undone with switch_back.
   wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="The running version did not step aside."
-  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="The new version could not be told to take over."
+  [[ -n $why ]] || tell_server "$BG_IDLE" USR2 || why="The new version could not be told to take over."
   [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$COMMIT" "$BG_HANDOVER_SECONDS" || why="The new version did not take over."
   [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the new version."
   [[ -n $why ]] || stack_check "$COMMIT" "$BG_READY_SECONDS" swap standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
   if [[ -n $why ]]; then
-    if switch_back; then bg_fail rolled_back "$why Boss Man switched back to the old version automatically and is running normally on it.$(backup_words)"
-    else bg_fail failed "$why $(recovery_hint)$(backup_words)"; fi
+    # Keep state/soak marked rolling_back=1 across switch_back (BOS-4810): a reboot between take_charge and flip_proxy keeps
+    # the watch standing aside and lets soak_tick finish going back instead of promoting the rejected copy.
+    printf 'old=%s new=%s deadline=0 commit=%s prev=%s rolling_back=1\n' "$BG_LIVE" "$BG_IDLE" "$COMMIT" "$BG_PREV" >"$STATE/soak.tmp"
+    mv "$STATE/soak.tmp" "$STATE/soak"
+    if switch_back; then rm -f "$STATE/soak"; bg_fail rolled_back "$why Boss Man switched back to the old version automatically and is running normally on it.$(backup_words)"
+    else rm -f "$STATE/soak"; bg_fail failed "$why $(recovery_hint)$(backup_words)"; fi
     return 1
   fi
   mem_sample after-handover
@@ -2498,14 +2554,29 @@ soak_end() { # old commit prev soakfile: time is up and the live colour is fine
 # Runs every tick, before any request: while an old colour soaks, re-check the live one and switch back if it fails;
 # stop the old colour once the time is up.
 soak_tick() {
-  local f="$STATE/soak" old="" new="" deadline="" commit="" prev=""
+  local f="$STATE/soak" old="" new="" deadline="" commit="" prev="" rolling_back=""
   [[ -f $f && ! -L $f ]] || return 0
   # The file is ours, but it is parsed strictly anyway: only this exact shape is accepted.
-  eval "$(sed -n 's/^old=\(blue\|green\) new=\(blue\|green\) deadline=\([0-9]\{1,12\}\) commit=\([0-9a-f]\{40\}\) prev=\([0-9a-f]\{40\}\)$/old=\1 new=\2 deadline=\3 commit=\4 prev=\5/p' "$f" | head -1)"
+  eval "$(sed -En 's/^old=(blue|green) new=(blue|green) deadline=([0-9]{1,12}) commit=([0-9a-f]{40}) prev=([0-9a-f]{40})( rolling_back=1)?$/old=\1 new=\2 deadline=\3 commit=\4 prev=\5\6/p' "$f" | head -1)"
   [[ -n $commit && $old != "$new" ]] || { log "Ignoring a malformed $f."; ((DRY)) || rm -f "$f"; return 0; }
   if ((DRY)); then log "[dry-run] a soak is running: $new live, $old standby until $deadline"; return 0; fi
+  if [[ $rolling_back == 1 ]]; then
+    log "Resuming an interrupted switch-back from $new to $old."
+    BG_LIVE="$old" BG_IDLE="$new" BG_PREV="$prev"
+    REQ_ID="auto-rollback-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$prev" COMMIT="$commit"
+    VERIFY_WHY="the earlier switch-back was interrupted before it finished"
+    if [[ $commit == "$prev" ]]; then
+      TARGET=restart
+      if switch_back; then rm -f "$f"; finish rolled_back "The fresh copy started by the restart was switched back: $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
+      else rm -f "$f"; finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
+    fi
+    if switch_back; then rm -f "$f"; finish rolled_back "The update to ${commit:0:8} was switched back: $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
+    else rm -f "$f"; finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
+  fi
   [[ $(live_colour || true) == "$new" ]] || { log "The proxy no longer points at $new; ending the soak."; rm -f "$f"; return 0; }
   mem_sample window
+  clear_stop_mark "$new"
+  take_charge "$new" "$old" || true # what it could not fix, the check below finds
   if stack_check "$commit" "$SOAK_CHECK_SECONDS" soak standby; then
     rm -f "$STATE/last-health-alert"
     if (($(date +%s) >= deadline)); then soak_end "$old" "$commit" "$prev" "$f"; fi
@@ -2524,15 +2595,18 @@ soak_tick() {
   BG_LIVE="$old" BG_IDLE="$new" BG_PREV="$prev"
   # The record names the commit that failed (to_commit), as a swap-time rollback does, and the one we are back on (from_commit).
   REQ_ID="auto-rollback-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$prev" COMMIT="$commit"
-  rm -f "$f"
+  # Mark rolling_back=1 and keep state/soak until switch_back finishes (BOS-4810): a reboot mid-switch-back keeps the watch
+  # standing aside and resumes going back on the next tick instead of promoting the rejected copy.
+  printf 'old=%s new=%s deadline=%s commit=%s prev=%s rolling_back=1\n' "$old" "$new" "$deadline" "$commit" "$prev" >"$f.tmp"
+  mv "$f.tmp" "$f"
   # A restart's window (BOS-647) has the same commit on both sides: the old copy runs the same version.
   if [[ $commit == "$prev" ]]; then
     TARGET=restart
-    if switch_back; then finish rolled_back "The fresh copy started by the restart was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
-    else finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
+    if switch_back; then rm -f "$f"; finish rolled_back "The fresh copy started by the restart was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
+    else rm -f "$f"; finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
   fi
-  if switch_back; then finish rolled_back "The update to ${commit:0:8} was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
-  else finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
+  if switch_back; then rm -f "$f"; finish rolled_back "The update to ${commit:0:8} was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
+  else rm -f "$f"; finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
 }
 
 # By hand, any time (also after the soak window): go back to the other colour, i.e. the previous release.
@@ -2568,9 +2642,9 @@ do_rollback_bluegreen() {
   rm -f "$STATE/soak" # only now: a refusal above keeps the automatic switch-back for the rest of the window
   [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The earlier version started, but its first check failed (the setup page didn't answer)."; return 1; }
   log "The first check passed. Handing over: demote $BG_LIVE, promote $BG_IDLE (code ${ocommit:0:8})."
-  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "The hand-over could not be started."; return 1; }
+  tell_server "$BG_LIVE" USR1 || { pre_fail "The hand-over could not be started."; return 1; }
   wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="The running version did not step aside."
-  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="The earlier version could not be told to take over."
+  [[ -n $why ]] || tell_server "$BG_IDLE" USR2 || why="The earlier version could not be told to take over."
   [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$ocommit" "$BG_HANDOVER_SECONDS" || why="The earlier version did not take over."
   [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the earlier version."
   [[ -n $why ]] || stack_check "$ocommit" "$BG_READY_SECONDS" rollback standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
@@ -2611,7 +2685,7 @@ recover_interrupted() {
     if [[ $live =~ ^[0-9a-f]{40}$ && $live != "$head" ]] && g cat-file -e "$live^{commit}" 2>/dev/null; then
       g reset --quiet --hard "$live" && reset=" The checkout was put back on ${live:0:8}, which is what answers."
     fi
-    if [[ -f $STATE/soak && -n $live ]]; then
+    if [[ -f $STATE/soak && -n $live ]] && ! grep -q ' rolling_back=1$' "$STATE/soak"; then
       sc="$(sed -n 's/.* commit=\([0-9a-f]\{40\}\) .*/\1/p' "$STATE/soak" | head -1)"
       if [[ $sc != "$live" ]]; then rm -f "$STATE/soak"; reset+=" A trial window for ${sc:0:8} was dropped because that version is not the one running."; fi
     fi
@@ -3158,7 +3232,10 @@ main() {
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
+  # BOS-5101: a refused replay is a refusal, not a real run: it goes to its own replayed.json and never overwrites the last result or a rate-limit refusal.
   if [[ -s $OUTBOX/history.jsonl ]] && grep -qE "\"id\":[[:space:]]*\"$REQ_ID\"" "$OUTBOX/history.jsonl"; then
+    REPLAYED=1
+    REQ_KV=(replayed="true")
     finish rejected "Rejected: this request was already handled."
   fi
 
@@ -3699,7 +3776,25 @@ watch_maintenance_active() { # now_s: returns 0 if a valid root-only maintenance
   return 1
 }
 
-watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGUSR2 if other isn't leading
+watch_tell() { # colour USR1|USR2: tell_server, time-bounded
+  watch_compose_timeout "${WATCH_CMD_TIMEOUT_SECONDS:-60}" exec -T "server-$1" sh -c "kill -$2 1" >>"$LOG" 2>&1 || return $?
+  note_told "$1"
+}
+
+watch_commit() { # colour: the commit it answers with, or nothing
+  jfield commit <<<"$(watch_compose exec -T "server-$1" node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text())}).catch(()=>process.exit(1))" 2>/dev/null || true)"
+}
+
+watch_report_charge() { # served-colour stood-down-colour now
+  local from to msg
+  from="$(watch_commit "$1")" to="$(watch_commit "$2")"
+  REQ_ID="watch-charge-$3" TARGET=server STARTED="$(now)" FROM="$from" COMMIT="$to"
+  msg="Boss Man was not answering: the copy that serves (version ${from:0:8}) was waiting while the other copy (version ${to:0:8}) was in charge, which a host restart part-way through an update can cause. The deployer put version ${from:0:8} back in charge. Your data was not changed."
+  write_status rolled_back "$msg"
+  post_webhook rolled_back "$msg"
+}
+
+watch_wait_promote() { # colour seconds: wait for standby ready, then SIGUSR2 if other isn't leading
   local c=$1 secs=$2 other end=$((SECONDS + $2)) role cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}" cmd_rc=0
   other="$(other_colour "$c")"
   while :; do
@@ -3710,7 +3805,7 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
       if [[ $(watch_colour_role "$other") != leader ]]; then
         log "Watch: server-$c started in standby; sending SIGUSR2 to promote it."
         cmd_rc=0
-        watch_compose_timeout "$cmd_to" kill -s USR2 "server-$c" >>"$LOG" 2>&1 || cmd_rc=$?
+        watch_tell "$c" USR2 || cmd_rc=$?
         if ((cmd_rc == 124 || cmd_rc == 137)); then
           log "Watch: SIGUSR2 promotion of server-$c timed out after ${cmd_to}s."
           return 124
@@ -3774,26 +3869,26 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
         log "Watch: starting server-$live timed out after ${cmd_to}s; treating as failed attempt."
         return 1
       fi
-      if [[ $live == green ]]; then
-        cmd_rc=0
-        watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
-        if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
-        ((cmd_rc != 3)) || return 3
-      fi
+      cmd_rc=0
+      watch_wait_promote "$live" "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+      if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+      ((cmd_rc != 3)) || return 3
     else
       lrole="$(watch_colour_role "$live")"
       [[ $lrole != held ]] || return 3
       if [[ $lrole == standby ]]; then
         orole="$(watch_colour_role "$other")"
-        if [[ $orole == leader ]]; then
-          W_CAUSE="wrong_colour_leading" W_ACTION="none"
-          log "Watch: server-$live is standby while server-$other is leader; refusing to promote a second leader."
-          return 1
-        fi
-        W_CAUSE="stuck_in_standby" W_ACTION="promote_standby"
-        log "Watch: server-$live is running in standby; sending SIGUSR2 to promote it."
         cmd_rc=0
-        watch_compose_timeout "$cmd_to" kill -s USR2 "server-$live" >>"$LOG" 2>&1 || cmd_rc=$?
+        if [[ $orole == leader ]]; then
+          # A restart in the middle of a switch leaves the copy that is not served in charge (BOS-4810).
+          W_CAUSE="wrong_colour_leading" W_ACTION="promote_standby"
+          log "Watch: server-$live is standby while server-$other is leader; putting server-$live back in charge."
+          watch_tell "$other" USR1 || cmd_rc=$?
+        else
+          W_CAUSE="stuck_in_standby" W_ACTION="promote_standby"
+          log "Watch: server-$live is running in standby; sending SIGUSR2 to promote it."
+        fi
+        ((cmd_rc != 0)) || watch_tell "$live" USR2 || cmd_rc=$?
         if ((cmd_rc == 124 || cmd_rc == 137)); then
           W_TIMEOUT=1
           log "Watch: promoting server-$live timed out after ${cmd_to}s; treating as failed attempt."
@@ -3809,12 +3904,10 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
           log "Watch: restarting server-$live timed out after ${restart_to}s; treating as failed attempt."
           return 1
         fi
-        if [[ $live == green ]]; then
-          cmd_rc=0
-          watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
-          if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
-          ((cmd_rc != 3)) || return 3
-        fi
+        cmd_rc=0
+        watch_wait_promote "$live" "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+        if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+        ((cmd_rc != 3)) || return 3
       fi
     fi
   else
@@ -3847,6 +3940,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
   cmd_rc=0
   watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
   if ((cmd_rc == 0)); then W_RECOVERED=1; fi
+  if ((W_RECOVERED == 1)) && [[ $W_CAUSE == wrong_colour_leading ]]; then watch_report_charge "$live" "$other" "$now_s"; fi
   return "$cmd_rc"
 }
 
@@ -4201,7 +4295,7 @@ watch_tick_inner() {
     fi
     # Recovery did not succeed yet:
     # - Timeout or exhausted recovery budget: stop recovering for this outage and alert once (if not already paged).
-    # - Precondition refusal (W_ACTION=none, e.g. wrong_colour_leading or proxy_include_missing): alert once, but keep
+    # - Precondition refusal (W_ACTION=none, e.g. proxy_include_missing): alert once, but keep
     #   WS_RECOVERY_DONE=0 so recovery runs automatically if the precondition clears on a later tick.
     if ((W_TIMEOUT == 1)) || ((WS_ATTEMPTS >= WATCH_MAX_ATTEMPTS || daily >= WATCH_MAX_DAILY)); then
       WS_RECOVERY_DONE=1

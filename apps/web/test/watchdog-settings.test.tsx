@@ -52,6 +52,20 @@ describe("watchdog settings (BOS-58)", () => {
     expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ url: "/api/companies/c1/watchdog", body: { enabled: true, scrumMasterAgentId: "sm", inProgressHours: 3, reviewHours: 2, blockedHours: 8 } });
   });
 
+  it("switches on, and back on after a trip, with nobody picked as Scrum Master (BOS-5038)", async () => {
+    for (const [over, name] of [[{}, "Switch on"], [{ trippedAt: "2026-10-26T10:00:00Z", trippedReason: "it reached its hourly limit" }, "Switch back on"]] as const) {
+      const calls = stub(status({ settings: { ...DEFAULT_WATCHDOG, enabled: false }, ...over }));
+      render(<Watchdog company={company} />);
+      const button = (await screen.findByRole("button", { name })) as HTMLButtonElement;
+      expect((screen.getByLabelText("Scrum Master") as HTMLSelectElement).value).toBe("");
+      expect(button.disabled).toBe(false);
+      fireEvent.click(button);
+      await vi.waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeTruthy());
+      expect(calls.find((c) => c.method === "PATCH")!.body).toMatchObject({ enabled: true, scrumMasterAgentId: null });
+      cleanup();
+    }
+  });
+
   it("checks the numbers before saving and names the bad box in plain words (BOS-2163)", async () => {
     const calls = stub(status({ settings: { ...DEFAULT_WATCHDOG, enabled: false } }));
     render(<Watchdog company={company} />);

@@ -280,6 +280,23 @@ You see "Create the owner account. There's only one, and it controls every compa
 
 You are logged in and the **setup wizard** opens. It has seven steps, or nine if your team works on code (**A git token** and **Checks before merging** are the two extra). Once you have created the company, you can skip any step. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 
+**If you forget the owner password later:** there is no reset email. Open a terminal on the machine Boss Man runs on, type the `B=` line again (for example `B=/opt/boss-man`), then `cd $B/src`, and run:
+
+```sh
+S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies and work stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command works on a single-server and a blue/green install. Not yet confirmed on a real host.
+
+**If it stops with `Cannot find module`,** your copy of Boss Man is older than this command. Update it first, from the same terminal. You don't need to sign in.
+
+- **Single-server install:** run `cd $B/src && scripts/deploy.sh`. Skip any steps in the update guide that use the browser. When it says "The server is healthy", run the reset command again.
+- **Blue/green install** (`COMPOSE_FILE` in `.env` names `deploy/truenas-bluegreen.yml`): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh`. It backs up the database, then Boss Man is away for about 20 to 30 seconds. When it says the server "is in charge", run the reset command again. More about this is in [docs/06, section 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional).
+
 ## 7. Wizard step "Your company"
 
 1. **Company name:** for example "Boss Man Co".
@@ -310,11 +327,12 @@ Check it worked: **Connected**. If not, see [docs/29, "The runner stays Offline"
 
 Make each secret in your browser or on your own computer, then paste it into the form. Boss Man encrypts it and never shows it again. Paste a token only into these forms, never into a chat or a ticket.
 
-**The connect step.** A plain list of accounts, each the same: the Claude Pro or Max plan, an Anthropic API key, the ChatGPT plan (planned, not available yet), an OpenAI API key, the Ollama Cloud plan (planned, not available yet), an Ollama Cloud API key, Synthetic, OpenRouter, the Google AI plan (signed in from Settings → Funding), and one row for Amazon Bedrock, Microsoft Foundry and LLM gateways. Pick the one you already have; it opens its own short steps. Each row says whether it costs a fixed monthly price or is pay as you go, and whether it needs only a browser or one command on a computer.
+**The connect step.** A plain list of accounts, each the same: the Claude Pro or Max plan, an Anthropic API key, the ChatGPT plan (planned, not available yet), an OpenAI API key, the Ollama Cloud plan, an Ollama Cloud API key, Synthetic, OpenRouter, the Google AI plan (signed in from Settings → Funding), and one row for Amazon Bedrock, Microsoft Foundry and LLM gateways. Pick the one you already have; it opens its own short steps. Each row says whether it costs a fixed monthly price or is pay as you go, and whether it needs only a browser or one command on a computer.
 
 - **A setup token (Claude plan).** It is shown once and lasts a year. If Claude Code isn't installed yet, install it first (the step links the page for a Mac and a Windows PC), then run `claude setup-token`, sign in, and paste the token; it starts `sk-ant-oat01-`.
 - **An API key.** Everything happens in the browser, on the site the step links (for Anthropic, platform.claude.com). Add credit, set a spending limit where the site offers one, create the key, and paste it.
-- **The ChatGPT and Ollama Cloud plans** can't pay for agents yet, so their rows can't be picked. Use that provider's API key instead. Don't sign in to Codex on the runner's computer: that sign-in doesn't reach an agent.
+- **The Ollama Cloud plan** takes an Ollama API key. Make it on ollama.com (the step links the page), then paste it into **Ollama key**. Your plan's included credit is used first. After that, Ollama uses any credit you have bought, which is real money. Saving the key adds the plan as a funding source. If nothing pays for the CEO yet, it also sets the CEO to run on OpenCode with an Ollama Cloud model.
+- **The ChatGPT plan** can't pay for agents yet, so its row can't be picked. Use OpenAI's API key instead. Don't sign in to Codex on the runner's computer: that sign-in doesn't reach an agent.
 
 Saving an API key or a setup token also makes the funding source and sets the CEO to run on it, so **"What pays for the CEO" is skipped**. The step then shows **Connected** once an API key or setup token is saved; to change it later, use **Settings → Money and access → Secrets**, in the section named after your company (for example "Acme's variables"). A key that starts the wrong way (for example an API key pasted as a setup token) is refused with what to copy and paste again.
 
@@ -364,7 +382,7 @@ If GitHub refuses the second account's token as suspended, blocked or revoked (a
 **Checks before merging.** Boss Man looks at the repo through the runner and proposes what runs before work merges. Under **Before merging, Boss Man will**, choose one. If the list is the standard one, choose **Re-detect** now that the runner and git token work.
 
 **What pays for the CEO.** If you saved anything in the connect step (step 9), the wizard skips this step: it already made the funding source. If nothing there was saved, the step says so above the form and sends you back to the connect step; the form below it is for a company that set its funding up by hand:
-1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Subscription (setup-token)** for a Pro or Max plan, or **API credit, monthly grant** for an API key (then give the monthly grant in USD).
+1. Under **Funding sources**, name it (for example "Claude Max") and choose a **Kind**: **Monthly plan** for a Pro or Max plan, or **API key with a monthly credit** for an API key (then give the monthly grant in USD).
 2. Choose **Add**.
 3. Under "The CEO runs on", pick that source.
 
@@ -388,10 +406,12 @@ Check it worked: the agent appears on the **Agents** page. Each row has a **Paus
 Either use the wizard's **First task** step, or do it from the project.
 
 From the wizard:
-1. Type a **Title**, for example "Read the repo and propose a roadmap".
+1. Type a **Title**, for example "Read the repo and propose a roadmap". The task goes on the Board, in the project named at the top of the step.
 2. Add a **Description** if you like.
-3. Tick **Give it to <CEO name> now (it starts straight away)**.
-4. Choose **Add the task to <project>**, then **Next: Before you go**. That last step lists what is ready and what still stops agents starting. Choose **Leave setup for now** to close the wizard.
+3. Tick **Give it to the CEO now**. If you renamed your CEO, the box shows that name. They start within a minute or so, if they are free. If something is stopping them, the words beside the box say so instead. If you leave the box unticked, the task waits on the Board until you give it to someone.
+4. Choose **Add this task**. The step then says the task was added. Choose **Next: Before you go**. That last step lists what is ready and what still stops agents starting. Choose **Leave setup for now** to close the wizard.
+
+If you don't want a first task yet, leave the form empty and choose **Skip for now**.
 
 From the board: open **Projects**, open your project, choose **Add task**, fill in **Title** and **Description**, pick an agent under **Assign to**, and choose **Add and start**. **Add to backlog** adds it without starting it.
 

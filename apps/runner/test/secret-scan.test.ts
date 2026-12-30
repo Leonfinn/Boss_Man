@@ -2,11 +2,12 @@
 // (so a key pushed elsewhere is seen), runs the installed scanner (BOSSMAN_SCAN_SCRIPT) over git objects, and its answer
 // names kind, file, line and commit but never the value. Without a scanner or a repo it says why instead of failing.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -21,8 +22,8 @@ const tmp = (prefix: string) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 const project = "11111111-1111-4111-8111-111111111111";

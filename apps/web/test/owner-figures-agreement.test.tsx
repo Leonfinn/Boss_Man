@@ -56,7 +56,7 @@ const badgeOf = (name: RegExp) => {
   return el ? { value: el.textContent, label: el.getAttribute("aria-label") } : null;
 };
 
-describe("merges: badge, Merges tab, Dashboard line and banner show one 'in the merge line' figure", () => {
+describe("merges: badge, Merges tab, Dashboard line and banner show one 'in the merge queue' figure", () => {
   // 31 in the line (2 running, 29 waiting), 21 of them Boss Man's to merge: the 17 Nov shape.
   const row = (i: number, actor: "system" | "agent") => ({ ticketId: `w${i}`, ref: `APP-${i}`, title: `T${i}`, minutes: 90, state: actor === "system" ? "waiting_for_check_capacity" : "held", label: "next in line for a check", stuck: false, next: null, actor, decisionId: null, risk: "low", urgent: false, failedCheck: false });
   const running = [1, 2].map((n) => ({ ticketId: `r${n}`, ref: `APP-9${n}`, title: `R${n}`, phase: "checking", startedAt: new Date().toISOString(), startedBy: "Boss Man", minutes: 5, what: "merge_check", slot: n, overLimit: false }));
@@ -65,7 +65,7 @@ describe("merges: badge, Merges tab, Dashboard line and banner show one 'in the 
   const view = { companyId: "c1", mode: "server", slots: 2, running, waiting, recent: [], waitingCount: waiting.length, lineCount: waiting.length + running.length, stuckCount: 0, line };
   const inLine = figureText("mergeQueue.inLine", 31);
 
-  it("all four places read 31 in the merge line, and the smaller figure has its own label", async () => {
+  it("all four places read 31 in the merge queue, and the smaller figure has its own label", async () => {
     expect(inLineOf(view)).toBe(31);
     // Sidebar badge (App passes inLineOf of the same read).
     sidebar({ mergeWaiting: inLineOf(view) });

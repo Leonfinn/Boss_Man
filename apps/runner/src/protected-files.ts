@@ -895,6 +895,49 @@ export function openCopy(dir: string): void {
   if (lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) open(gitDir, 0);
 }
 
+/**
+ * BOS-5025: read-only check for the `Workspaces.mendCopy` fast path: true only when `openCopy` and `clearUnsafeGitConfig`
+ * would change nothing (the folders and `.git` files `openCopy` opens are open, the config is a readable regular file with no
+ * stale lock, and the index is absent or a regular file). Anything unexpected returns false so the fenced child does the work.
+ */
+export function copyNeedsNoMend(dir: string): boolean {
+  try {
+    const dirSt = lstatSync(dir, { throwIfNoEntry: false });
+    if (!dirSt?.isDirectory() || (dirSt.mode & 0o700) !== 0o700) return false;
+    for (const f of CONFIG_FOLDERS) {
+      const st = lstatSync(path.join(dir, f.dir), { throwIfNoEntry: false });
+      if (st?.isDirectory() && (st.mode & 0o700) !== 0o700) return false;
+    }
+    const gitDir = path.join(dir, ".git");
+    const gitSt = lstatSync(gitDir, { throwIfNoEntry: false });
+    if (!gitSt?.isDirectory() || (gitSt.mode & 0o700) !== 0o700) return false;
+    // Mirrors openCopy: entries directly in .git are opened (files get 0600), and folders down to GIT_FOLDER_DEPTH get 0700.
+    // Below depth 0 only folders are opened, and a folder at GIT_FOLDER_DEPTH has nothing opened inside it.
+    const walk = (at: string, depth: number): boolean => {
+      for (const entry of readdirSync(at, { withFileTypes: true })) {
+        if (depth > 0 && !entry.isDirectory()) continue;
+        const child = path.join(at, entry.name);
+        const st = lstatSync(child, { throwIfNoEntry: false });
+        if (!st) continue;
+        if (depth === 0 && st.isFile() && (st.mode & 0o600) !== 0o600) return false;
+        if (!st.isDirectory() || depth + 1 > GIT_FOLDER_DEPTH) continue;
+        if ((st.mode & 0o700) !== 0o700) return false;
+        if (depth + 1 < GIT_FOLDER_DEPTH && !walk(child, depth + 1)) return false;
+      }
+      return true;
+    };
+    if (!walk(gitDir, 0)) return false;
+    const config = path.join(gitDir, "config");
+    const lock = lstatSync(`${config}.lock`, { throwIfNoEntry: false });
+    if (lock && Math.abs(Date.now() - lock.mtimeMs) > STALE_LOCK_MS) return false;
+    if (!readRegularFile(config)) return false;
+    const index = lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false });
+    return !index || index.isFile();
+  } catch {
+    return false;
+  }
+}
+
 export type ResetHomeOptions = {
   home: string;
   cwd: string;

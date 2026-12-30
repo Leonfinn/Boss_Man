@@ -113,7 +113,7 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
       }
       if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: answers.migrations }));
       return true;
-    }, opts.queue ? ["carried-check", CHECK_JOBS] : ["carried-check"]);
+    }, opts.queue ? ["carried-check", CHECK_JOBS] : ["carried-check", "verify-commit"]);
   }
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));

@@ -14,11 +14,12 @@ import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { expectRestart } from "./runner-restarts.js";
 import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
-import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
+import { chatRunsByCompany, checkJobsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
 import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
 import { wakeUpdateWatchers, type WatchNotify } from "./watch-triggers.js";
+import { switchText } from "./update-stages.js";
 import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN, drainEndsAt, runnerHoldWait, STANDALONE_WRAPUP_MS, SWAP_WHEN_DONE_CAP_MINUTES, WAIT_RULES } from "./update-waits.js";
 
 export const MAINTENANCE_KEY = "maintenance";
@@ -55,6 +56,8 @@ const WRAP_UP_TEXTS = [WRAP_UP_ASKED, WRAP_UP_AUTO];
 export const AUTO_WRAP_OFF_KEY = "maintenance:auto_wrap_off";
 /** BOS-2786: how often a drain pass with no hold on reads the update chain for a runner update queued behind a trial. */
 export const AUTO_WRAP_EVERY_MS = 30_000;
+/** BOS-5186: how often a drain pass with no hold on checks the launcher for outdated runners on an image install. */
+export const IMAGE_RUNNER_CHECK_EVERY_MS = 30_000;
 /** What a drain is for. "update": swap each runner not on the current image. "settings": recreate every runner once,
  * whatever its image, so new launcher settings (memory, check slots, CPU) reach it without cutting runs off (BOS-594).
  * "wrapup": the owner asked every agent to stop cleanly (BOS-929); nothing is swapped, so there is no runner to wait
@@ -404,6 +407,10 @@ export type MaintenanceDeps = {
   wake?: WatchNotify;
   /** The deployer folder; update-runner.sh drops inbox/drain.json there to ask for a drain. */
   dir?: string;
+  /** BOS-5186: on an image install, the server's running release version (BOSSMAN_VERSION); null/absent on a source install. */
+  imageInstallVersion?: () => string | null;
+  /** BOS-5186: how often to poll the launcher for outdated runners on an image install (default IMAGE_RUNNER_CHECK_EVERY_MS). */
+  imageCheckEveryMs?: number;
   drainMinutes?: number;
   /** A recreated runner that has not reconnected after this long is reported, and the hold lifts anyway. */
   reconnectMs?: number;
@@ -800,6 +807,74 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
 
   // lost on restart, harmless because it only spaces out autoWrap's chain reads (a restart reads at once).
   let autoCheckedAt = 0;
+  // lost on restart, harmless because it only spaces out image-install outdated-runner checks (a restart checks at once).
+  let imageCheckedAt = 0;
+  // lost on restart, harmless: per-slug backoff when an automatic idle-runner recreate fails (so a broken runner is not hammered every 30 s).
+  const imageRetry = new Map<string, { n: number; next: number }>();
+  const imageCheckEveryMs = deps.imageCheckEveryMs ?? IMAGE_RUNNER_CHECK_EVERY_MS;
+  /**
+   * BOS-5186: on an image install, once the updater finishes its 15-minute watch and moves release-current.json to the new
+   * release, the launcher reports `current: false` for runners still on the previous image. Recreate ONLY idle runners
+   * (no maintenance hold, no WRAP_UP, no new-run blocking, never cutting off a busy run even past 60 minutes). Busy
+   * runners are skipped and picked up on a later pass once they go idle (or if the owner presses Update runners).
+   */
+  async function autoImageRunnerUpdate(): Promise<void> {
+    const version = deps.imageInstallVersion?.()?.trim() || null;
+    if (!version) return;
+    const t = now().getTime();
+    if (t - imageCheckedAt < imageCheckEveryMs) return;
+    imageCheckedAt = t;
+    const fleet = await deps.fleet().catch(() => null);
+    if (!fleet?.length) return;
+    const outdated = fleet.filter((r) => r.current === false);
+    const outdatedSlugs = new Set(outdated.map((r) => r.slug));
+    for (const slug of imageRetry.keys()) if (!outdatedSlugs.has(slug)) imageRetry.delete(slug);
+    if (!outdated.length) return;
+
+    const isCompanyBusy = async (companyId: string): Promise<boolean> => {
+      const [liveRuns, liveChecks, landings] = await Promise.all([
+        runsByCompany(db, false),
+        checkJobsByCompany(db, true, now()),
+        landing(),
+      ]);
+      return (liveRuns.get(companyId) ?? 0) > 0 || (liveChecks.get(companyId) ?? 0) > 0 || (landings.get(companyId) ?? 0) > 0;
+    };
+
+    for (const r of outdated) {
+      if (await getHold(db)) return;
+      const retry = imageRetry.get(r.slug);
+      if (retry && now().getTime() < retry.next) continue;
+      if (r.companyId && (await isCompanyBusy(r.companyId))) continue;
+
+      let timer: NodeJS.Timeout | undefined;
+      const settledInTime = await Promise.race([
+        deps.settled().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), deps.settleWaitMs ?? SETTLE_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!settledInTime) continue;
+
+      // Re-check after settled() so a run, check, chat or merge launching mid-pass is never cut off.
+      if (await getHold(db)) return;
+      if (r.companyId && (await isCompanyBusy(r.companyId))) continue;
+
+      try {
+        if (r.companyId) await expectRestart(db, r.companyId, "update", now());
+        deps.log?.(`image-update: runner ${r.slug} is idle on an older image (server ${version}); recreating on the new image`);
+        await deps.recreate(r.slug); // leader-only
+        imageRetry.delete(r.slug);
+      } catch (err) {
+        const why = (err as Error).message;
+        const n = (imageRetry.get(r.slug)?.n ?? 0) + 1;
+        const delayMs = swapRetryMs * 2 ** Math.min(n - 1, 5);
+        imageRetry.set(r.slug, { n, next: now().getTime() + delayMs });
+        deps.log?.(`image-update: could not recreate idle runner ${r.slug} (try ${n}): ${why}`);
+      }
+    }
+  }
   /**
    * BOS-2786: starts Boss Man's own wrap-up when a runner update is queued behind a trial (update-chain.ts autoWrapDue),
    * unless the owner cancelled it for that press. Only called with no hold on, so an owner's wrap-up, a build or a drain
@@ -846,6 +921,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const minutes = opts.minutes ?? (deps.drainMinutes ?? 30);
           const up: Hold = { ...have, kind, reason: kind === "settings" ? SETTINGS_REASON : "runner update", minutes, deadline: new Date(now().getTime() + minutes * 60_000).toISOString() };
           await save(up);
+          if (kind === "update") await history.drainBegins(up.since);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return (await getHold(db)) ?? up;
         }
@@ -888,6 +964,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           // The wrap-up's own record ends here (its start time is the key); the update opens a new one below.
           await history.close(have.since, { ok: true, title: "Taken over by a runner update (the wrap-up carries on as part of it)", body: "" });
           await save(up);
+          if (kind === "update") await history.drainBegins(up.since);
           await noteWrap(up);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return up;
@@ -914,6 +991,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const auto = kind === "wrapup" ? opts.auto : undefined;
       const h: Hold = { reason: opts.reason ?? (kind === "settings" ? SETTINGS_REASON : kind === "wrapup" ? (auto ? "Boss Man is wrapping up for the runner update" : forUpdate !== "none" ? `asking agents to wrap up for the ${forUpdate} update` : "asking agents to wrap up") : "runner update"), kind, since: t.toISOString(), deadline: new Date(t.getTime() + minutes * 60_000).toISOString(), minutes, ...(kind === "wrapup" ? { forUpdate, tie, wrapSince: t.toISOString(), ...(auto ? { auto } : {}) } : {}) };
       await save(h);
+      if (kind === "update") await history.drainBegins(h.since);
       // BOS-4360: on 17 Dec nobody could say which setting the 04:49 recreate applied. The caller says what is off, and it is
       // kept in the update's record (Settings → Updates) and in the note below.
       if (opts.why) await history.event(h.since, `Why: ${opts.why}`);
@@ -1150,11 +1228,13 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         // The file's existence is the request; its "reason" says whether it is a setting change (BOS-594).
         asked = kindOf(await readFile(trigger, "utf8").catch(() => ""));
         await rm(trigger, { force: true });
+        if (asked === "building") await history.build(true);
       }
       // BOS-1955: update-runner.sh's build failed: lift its early hold. Only a building hold: a real drain, a settings
       // change and a wrap-up are never ended by this file, so a stale one can't cut off a swap that is under way.
       if (cancelTrigger && (await stat(cancelTrigger).then(() => true, () => false))) {
         await rm(cancelTrigger, { force: true });
+        if (asked !== "update") await history.build(false);
         // Both files in one pass (a build that failed fast): the cancel wins, so no hold starts that nothing would end.
         if (asked === "building") asked = null;
         const cur = await getHold(db);
@@ -1179,6 +1259,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         // BOS-2786: a runner update queued behind a trial gets Boss Man's own wrap-up, so the host is quiet when the trial
         // ends without the owner pressing anything. The same wrap-up as the owner's button: same hold, tie and ends.
         await autoWrap();
+        // BOS-5186: on an image install, swap idle runners still on the previous release's image without starting a drain hold.
+        if (!(await getHold(db))) await autoImageRunnerUpdate();
         return;
       }
       // BOS-1955: the early hold ends by itself when the build never reached a drain (the script was killed, a host reboot).
@@ -1400,6 +1482,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         try {
           // Said before the call, so the runner's next hello is recorded as this, not as a crash (BOS-594).
           if (r.companyId) await expectRestart(db, r.companyId, h.kind === "settings" ? "setting change" : "update", now());
+          await history.event(h.since, switchText(r.slug));
           await deps.recreate(r.slug); // leader-only
           swapped[r.slug] = now().toISOString();
           await history.swapTry(h.since, { slug: r.slug, n: (tries[r.slug]?.n ?? 0) + 1, outcome: "recreated" });

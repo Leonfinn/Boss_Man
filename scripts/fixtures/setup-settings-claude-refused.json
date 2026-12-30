@@ -1,0 +1,34 @@
+{
+  "/api/companies": [
+    {
+      "id": "c1",
+      "name": "App Co",
+      "mission": "Ship the shop",
+      "paused": false,
+      "ticketPrefix": "APP",
+      "agents": []
+    }
+  ],
+  "/api/companies/c1/grants": [
+    { "id": "g1", "envName": "CLAUDE_CODE_OAUTH_TOKEN", "secretId": "s1", "secretName": "App Co Claude plan", "hint": null, "deployTargetId": null, "agentIds": [] }
+  ],
+  "/api/companies/c1/deploy-targets": [],
+  "/api/companies/c1/check-claude": {
+    "ok": false,
+    "status": "refused",
+    "message": "Claude didn't accept this token. It may have expired, or part of it may be missing."
+  },
+  "/api/secrets": [
+    { "id": "s1", "name": "App Co Claude plan", "kind": "claude_oauth_token", "hint": null, "version": 1, "createdAt": "2026-12-01T10:00:00.000Z", "updatedAt": "2026-12-01T10:00:00.000Z", "expiresAt": null }
+  ],
+  "/api/secrets/s1/grants": [],
+  "/api/secrets/s1/access-log": { "entries": [], "summary": { "total": 0, "byCompany": [], "byPurpose": { "run": 0, "deploy": 0, "merge": 0, "other": 0 }, "perDay": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] } },
+  "/api/funding-sources": [],
+  "/api/companies/c1/start-block": { "items": [], "noFunding": [], "someCanStart": true },
+  "/api/runs": [],
+  "/api/decisions": [],
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/notifications": { "items": [], "unread": 0 }
+}

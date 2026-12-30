@@ -287,6 +287,8 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "instruction_review",
   // BOS-3690: a report the owner asked for is done; only they read it, and the CEO must not clear it from their queue.
   "report_ready",
+  // BOS-3538: the owner chose to get requests from other companies themselves; the CEO must not clear them.
+  "engagement_step",
 ]);
 
 /** Files for a card, cut at whole names with a count of the rest, so a long list never looks complete. */

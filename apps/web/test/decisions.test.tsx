@@ -137,6 +137,13 @@ describe("decision queue", () => {
     expect(onAnswered).toHaveBeenCalled();
   });
 
+  it("uses the visible cards when a tally figure is missing or not a number (BOS-5074)", async () => {
+    stubFetchByUrl({ "/api/decisions/tally": { open: null, waiting: "x" } });
+    render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(document.body.textContent).not.toContain("NaN"));
+    expect(screen.getByText(`1 needs you in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
+  });
+
   it("the to-do an approved update leaves is tagged Waiting for you, not Question (BOS-3074)", () => {
     expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo", target: "server" } })).toBe("owner_todo");
     expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo" } })).toBe("question");
@@ -716,7 +723,7 @@ describe("model change cards (BOS-128)", () => {
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
-    const warning = "Boss Man has no price for this model: its cost won't be counted.";
+    const warning = "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
     const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "synthetic", model: "synthetic/kimi-k3.1-pro", fundingSourceId: "f2" } } });
     render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());

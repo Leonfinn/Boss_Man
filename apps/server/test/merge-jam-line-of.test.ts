@@ -85,7 +85,7 @@ describe("lineOf (BOS-1849)", () => {
   });
 
   it("classifies a view from an older caller with the shared health function, at the clock it is given", () => {
-    const line = olderView({ waiting: [waiting()], recent: [mergedAgo(10)] });
+    const line = olderView({ waiting: [waiting()], recent: [mergedAgo(5)] });
     expect(lineOf(line, AT)).toEqual(mergeLineHealth(line, { now: AT }));
     expect(lineOf(line, AT)).toMatchObject({ state: "over_capacity", waiting: 1, etaMinutes: null });
   });
@@ -107,12 +107,12 @@ describe("lineOf (BOS-1849)", () => {
   });
 
   it("uses the clock it is given: slow now, and stuck once nothing has landed for long enough", () => {
-    const line = olderView({ waiting: [waiting()], recent: [mergedAgo(10)] });
+    const line = olderView({ waiting: [waiting()], recent: [mergedAgo(5)] });
     expect(lineOf(line, AT)).toMatchObject({ state: "over_capacity" });
     const later = new Date(AT.getTime() + 40 * MIN);
     const stuck = lineOf(line, later);
     expect(stuck).toMatchObject({ state: "stuck", cause: "no_landing" });
-    expect(stuck.state === "stuck" && stuck.title).toBe("Nothing has merged for 50 min");
+    expect(stuck.state === "stuck" && stuck.title).toBe("Nothing has merged for 45 min");
   });
 
   it("never reads an older view as paused: a pause only comes with the view itself", () => {

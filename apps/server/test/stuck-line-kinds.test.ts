@@ -7,12 +7,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { readFileSync } from "node:fs";
 import { EXPECT_RULES, ledgerStatus, recordFaultPlan, stuckLedger } from "../src/services/stuck-ledger.js";
 import { mergeContext } from "../src/services/decision-context.js";
-import { faultFixText } from "../src/services/line-faults.js";
+import { faultFixText, openLineFaults } from "../src/services/line-faults.js";
 import { mergeJamService } from "../src/services/merge-jam.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
@@ -98,6 +98,11 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     const cards = await ctx.faultCards("no-landing");
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+    expect(cards[0]!.question).toContain("1 merge check is waiting or running in its queue");
+    expect(cards[0]!.question).not.toContain("server_status");
+    expect(cards[0]!.question).not.toContain("merge line");
+    expect(cards[0]!.question).not.toContain("merge train");
+    expect(cards[0]!.question).not.toContain("wait or run");
     expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`no-landing:${ctx.projectId}`);
     // The CEO fixes it (ordering is a choice), and it never reaches the owner by itself.
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
@@ -106,6 +111,21 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     ctx.advance(30);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("uses plural grammar for several waiting merge checks, in plain words", async () => {
+    const a = await ctx.ticket("First change");
+    const b = await ctx.ticket("Second change");
+    await ctx.job(a.id);
+    await ctx.job(b.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("no-landing");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("2 merge checks are waiting or running in its queue");
+    expect(cards[0]!.question).not.toContain("server_status");
+    expect(cards[0]!.question).not.toContain("merge line");
   });
 
   it("a landing before minute 45 meets the deadline: no fault, and the next clock starts from the landing", async () => {
@@ -439,7 +459,7 @@ describe("seat-no-check: a seat taken and no merge check within 3 minutes", () =
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ forAgentId: ctx.infra.id });
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("fixer");
-    expect(cards[0]!.question).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    expect(cards[0]!.question).toContain('"Seated change" has held a merge slot since 14:00 UTC');
     expect((await ctx.faultWakes()).map((w) => [w.agentId, w.ticketId])).toEqual([[ctx.infra.id, a.id]]);
   });
 
@@ -1337,6 +1357,64 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
   });
 });
 
+// BOS-3677 (review round 1): these close only on something after the fixer's part (30 quiet minutes, a merge, a queue that drains),
+// so the end of the fixer's run says nothing about them. Each stays with the fixer until its act-by time.
+describe("a fault that settles later stays with the fixer after their run ends (BOS-3677)", () => {
+  const failAgain = () => record(ctx.db, { companyId: ctx.companyId, kind: CHECK_FAILURE_KIND, summary: "failed", detail: { key: "check-step:typecheck:enospc", source: "gate_check", files: [] }, at: clock });
+  /** What still stands for each kind, so neither the closer nor the sweep ends the card before its act-by time. */
+  const raise = {
+    "shared-check-failure": async () => {
+      await failAgain();
+      return ctx.built.ledger.found("shared-check-failure", { companyId: ctx.companyId, subject: "check-step:typecheck:enospc", ref: { key: "check-step:typecheck:enospc", words: "The same check failure is on 2 tickets." } });
+    },
+    "main-red": async () => {
+      await ctx.db.update(projects).set({ mainState: "red", mainStateCommit: "d".repeat(40), mainStateSince: clock }).where(eq(projects.id, ctx.projectId));
+      return ctx.built.ledger.found("main-red", { companyId: ctx.companyId, subject: ctx.projectId, ref: { words: "Main failed its own check." } });
+    },
+    "restart-cap-held": async () => {
+      const t = await ctx.ticket("Held merge");
+      return ctx.built.ledger.found("restart-cap-held", { companyId: ctx.companyId, subject: t.id, ref: { words: "\"Held merge\" waited 60 minutes." } });
+    },
+    "quick-check-overdue": async () => {
+      const t = await ctx.ticket("Old quick change");
+      await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+      return ctx.built.ledger.found("quick-check-overdue", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "A quick check has waited 95 minutes." } });
+    },
+    "queue-growing": async () => {
+      await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 95 * MIN) });
+      return ctx.built.ledger.found("queue-growing", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "The check queue keeps growing." } });
+    },
+  } as const;
+
+  it.each(Object.keys(raise) as Array<keyof typeof raise>)("%s: the run ends, the card stays with the fixer, and it climbs at its act-by time", async (kind) => {
+    const card = await raise[kind]();
+    expect(await ctx.ladderOf(card!.id)).toMatchObject({ rung: "fixer", minutes: EXPECT_RULES[kind].actByMin });
+    const raisedAt = clock.getTime();
+    const [wake] = await ctx.faultWakes();
+    expect(wake!.agentId).toBe(ctx.infra.id);
+    ctx.advance(1);
+    const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: wake!.ticketId, startedAt: clock }).returning();
+    await ctx.db.update(wakes).set({ status: "launched", runId: run!.id }).where(eq(wakes.id, wake!.id));
+    ctx.advance(5);
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "end_turn" }).where(eq(runs.id, run!.id));
+
+    // Right after the run, and again a minute before the act-by time: still the fixer's, still open, and the CEO was not woken.
+    for (const minute of [7, EXPECT_RULES[kind].actByMin - 1]) {
+      clock = new Date(raisedAt + minute * MIN);
+      // The failure came back, so the 30 quiet minutes have not passed and only the act-by time can move the card.
+      if (kind === "shared-check-failure") await failAgain();
+      await ctx.built.ledger.pass();
+      await ctx.built.alerts.sweep();
+      expect((await ctx.ladderOf(card!.id)).rung).toBe("fixer");
+      expect((await ctx.faultCards(kind)).map((c) => c.status)).toEqual(["open"]);
+      expect((await ctx.faultWakes()).filter((w) => w.agentId === ctx.ceo.id && w.note?.includes(card!.id))).toEqual([]);
+    }
+    clock = new Date(raisedAt + EXPECT_RULES[kind].actByMin * MIN);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card!.id)).rung).toBe("ceo");
+  });
+});
+
 describe("quick-check-overdue: a quick check waits past the line's promised ceiling (BOS-3743, BOS-4085)", () => {
   it("stays open with its plan while a draining backlog still has overdue quick checks, and closes once none wait past 90", async () => {
     const old = await ctx.ticket("Old quick change");
@@ -1563,7 +1641,8 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     await withSeat.pass();
     const line = await lineOf();
     expect(line).toMatchObject({ state: "stuck", cause: "fault", others: 0 });
-    expect(String(line.reason)).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    expect(String(line.title)).toContain('"Seated change" has held a merge slot since 14:00 UTC');
+    expect(line.reason).toBe("");
     // The fixer rung: the infra engineer has it and has not started a run on it yet.
     expect(line.fix).toBe("Infra has it and has not started a run on it yet.");
     await ctx.db.insert((await import("../src/db/schema.js")).runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: a.id, startedAt: new Date(clock.getTime() + 60_000) });
@@ -1598,6 +1677,20 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     expect((await ledgerStatus(ctx.db, ctx.companyId, clock)).open[0]).toMatchObject({ actsNext: "the owner", planBy: null });
   });
 
+  it("drops a folded '(found N times)' suffix from the banner's fault words", async () => {
+    const a = await ctx.ticket("Waiting change");
+    await ctx.job(a.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const card = (await ctx.faultCards("no-landing"))[0]!;
+    await ctx.db.update(decisions).set({ question: `${card.question} (found 2 times)` }).where(eq(decisions.id, card.id));
+    const open = await openLineFaults(ctx.db, ctx.companyId, clock);
+    expect(open).toHaveLength(1);
+    expect(open[0]!.words).not.toContain("(found 2 times)");
+    expect(open[0]!.words).toContain("1 merge check is waiting or running in its queue");
+  });
+
   it("the fault comes ahead of the older causes", async () => {
     const a = await ctx.ticket("Waiting change");
     await ctx.job(a.id);
@@ -1607,7 +1700,13 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     const first = await lineOf();
     expect(first).toMatchObject({ state: "stuck", cause: "fault" });
     expect(first.ownerLevel).toBe(false);
-    expect(String(first.reason)).toContain("Nothing has merged");
+    // BOS-4118: the banner headline is the fault's first sentence, the body is the rest (never the head repeated word for word).
+    expect(String(first.title)).toBe('Nothing has merged in "Site" since 14:00 UTC while 1 merge check is waiting or running in its queue (45 minutes).');
+    expect(String(first.reason)).toBe("Look at the merge queue before anything is moved.");
+    expect(String(first.title)).not.toContain("server_status");
+    expect(String(first.title)).not.toContain("merge line");
+    expect(String(first.title)).not.toContain("(found");
+    expect(String(first.reason)).not.toContain("(found");
   });
 
   it("the jam alert pages the owner for a stuck line a fault explains only when that fault may reach them; older causes alert as before", async () => {

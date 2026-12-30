@@ -38,6 +38,7 @@ describe("OWNER_ONLY_ANSWER_TYPES", () => {
     "deploy",
     "deploy_wait",
     "engagement",
+    "engagement_step",
     "feature_portal_hold",
     "fence_default",
     "fence_unavailable",

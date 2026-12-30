@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { hostFactsService } from "../src/services/host-facts.js";
+import { flattenImageContainers, hostFactsService, type ImageContainersReport } from "../src/services/host-facts.js";
 import { checkAsk } from "../src/services/decisions.js";
 import { fillHostTokens, hostTokensIn, sh, step as stepText } from "../src/services/steps.js";
 
@@ -348,5 +348,174 @@ describe("backupsReport (BOS-4053)", () => {
     const unread = await withLimit("lots");
     expect(unread).toMatchObject(backups);
     expect(unread?.limitBytes).toBeUndefined();
+  });
+});
+
+describe("image install container readings (BOS-4655)", () => {
+  const MB = 1024 ** 2;
+  const GB = 1024 ** 3;
+  const sampleReport = (checkedAt: string): ImageContainersReport => ({
+    install: "my-bm",
+    checkedAt,
+    containers: {
+      "my-bm-server-blue": { memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, service: "server-blue", install: "my-bm" },
+      "my-bm-db-1": { memoryBytes: 300 * MB, logDriver: "json-file", logLimited: false, project: "my-bm", service: "db", install: "my-bm" },
+      "boss-man-mybm-runner-acme": { memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logDriver: "json-file", logLimitBytes: 50 * MB, logLimited: true, install: "my-bm", launcher: true },
+      "my-bm-launcher": { memoryLimitBytes: 512 * MB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, install: "my-bm" },
+      "my-bm-proxy-1": { memoryBytes: 64 * MB, memoryLimitBytes: 256 * MB, logDriver: "local", logLimited: true, project: "my-bm", service: "proxy", install: "my-bm" },
+    },
+  });
+
+  it("folds image-install container memory, memory limit and log limit into agent-readable host facts and leaves logBytes out (never 0)", async () => {
+    const opened = await openPglite();
+    try {
+      const baseMs = Date.now();
+      const firstAt = new Date(baseMs - 60_000).toISOString();
+      const secondAt = new Date(baseMs).toISOString();
+      let report: ImageContainersReport | null = sampleReport(firstAt);
+      const svc = hostFactsService({ db: opened.db, now: () => new Date(baseMs), imageContainers: async () => report });
+      const synced = await svc.sync();
+      expect(synced.hostName).toBeNull();
+      expect(synced.reportedAt).toBe(firstAt);
+
+      expect(synced.facts["container.my-bm-server-blue.memoryBytes"]?.value).toBe(String(900 * MB));
+      expect(synced.facts["container.my-bm-server-blue.memoryLimitBytes"]?.value).toBe(String(2 * GB));
+      expect(synced.facts["container.my-bm-server-blue.logLimitBytes"]?.value).toBe(String(10 * MB));
+      expect(synced.facts["container.my-bm-db-1.memoryBytes"]?.value).toBe(String(300 * MB));
+      expect(synced.facts["container.boss-man-mybm-runner-acme.memoryBytes"]?.value).toBe(String(3 * GB));
+      expect(synced.facts["container.boss-man-mybm-runner-acme.memoryLimitBytes"]?.value).toBe(String(6 * GB));
+      expect(synced.facts["container.boss-man-mybm-runner-acme.logLimitBytes"]?.value).toBe(String(50 * MB));
+      // Unread memory (failed stats) and unset limits are left out, never 0.
+      expect(synced.facts["container.my-bm-launcher.memoryBytes"]).toBeUndefined();
+      expect(synced.facts["container.my-bm-launcher.memoryLimitBytes"]?.value).toBe(String(512 * MB));
+      expect(synced.facts["container.my-bm-db-1.memoryLimitBytes"]).toBeUndefined();
+      expect(synced.facts["container.my-bm-db-1.logLimitBytes"]).toBeUndefined();
+      // logBytes is never written on an image install (never 0).
+      expect(Object.keys(synced.facts).filter((k) => k.endsWith(".logBytes"))).toEqual([]);
+
+      // Image installs have no host deployer: deployerScript() stays null (never flags "deployer too old").
+      expect(await svc.deployerScript()).toBeNull();
+      expect(await svc.serverHost()).toBeNull();
+
+      // When a container is removed in a later reading, its stale facts are dropped while owner facts stay.
+      await svc.confirm("network.publicAddress", "https://example.com");
+      report = {
+        install: "my-bm",
+        checkedAt: secondAt,
+        containers: { "my-bm-server-blue": sampleReport(secondAt).containers["my-bm-server-blue"]! },
+      };
+      const updated = await svc.sync();
+      expect(updated.facts["container.my-bm-server-blue.memoryBytes"]?.value).toBe(String(900 * MB));
+      expect(updated.facts["container.my-bm-db-1.memoryBytes"]).toBeUndefined();
+      expect(updated.facts["network.publicAddress"]?.value).toBe("https://example.com");
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("preserves an owner confirmation that lands while a slow imageContainers() sync is in flight (BOS-4655)", async () => {
+    const opened = await openPglite();
+    try {
+      const baseMs = Date.now();
+      const at = new Date(baseMs - 30_000).toISOString();
+      let holdNext = true;
+      let releaseSlow: () => void = () => undefined;
+      const slowGate = new Promise<void>((r) => (releaseSlow = r));
+      let enteredSlow: () => void = () => undefined;
+      const slowStarted = new Promise<void>((r) => (enteredSlow = r));
+
+      const svc = hostFactsService({
+        db: opened.db,
+        now: () => new Date(baseMs),
+        imageContainers: async () => {
+          if (holdNext) {
+            holdNext = false;
+            enteredSlow();
+            await slowGate;
+          }
+          return sampleReport(at);
+        },
+      });
+
+      const slowSync = svc.sync();
+      await slowStarted;
+      await svc.confirm("ntfy.baseUrl", "https://ntfy.example.com");
+      expect(await svc.value("ntfy.baseUrl")).toBe("https://ntfy.example.com");
+
+      releaseSlow();
+      await slowSync;
+      // The slow sync must not overwrite the owner fact confirmed while it waited on the updater.
+      expect(await svc.value("ntfy.baseUrl")).toBe("https://ntfy.example.com");
+      expect(await svc.value("container.my-bm-server-blue.memoryBytes")).toBe(String(900 * MB));
+
+      // Two concurrent owner confirmations both survive under the shared write lock.
+      await Promise.all([
+        svc.confirm("network.publicAddress", "https://bossman.example.com"),
+        svc.confirm("repo.deployKeyAdded", "true"),
+      ]);
+      expect(await svc.value("network.publicAddress")).toBe("https://bossman.example.com");
+      expect(await svc.value("repo.deployKeyAdded")).toBe("true");
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("classifies image-install containers by part and preserves logLimited with logBytes null", async () => {
+    const baseMs = Date.now();
+    const at = new Date(baseMs - 30_000).toISOString();
+    const svc = hostFactsService({ now: () => new Date(baseMs), imageContainers: async () => sampleReport(at) });
+    const rows = await svc.containers();
+    const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
+    expect(byName["my-bm-server-blue"]).toMatchObject({ part: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: null, logLimitBytes: 10 * MB, logLimited: true });
+    expect(byName["my-bm-db-1"]).toMatchObject({ part: "database", memoryBytes: 300 * MB, memoryLimitBytes: null, logBytes: null, logLimitBytes: null, logLimited: false });
+    expect(byName["boss-man-mybm-runner-acme"]).toMatchObject({ part: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: null, logLimitBytes: 50 * MB, logLimited: true });
+    expect(byName["my-bm-launcher"]).toMatchObject({ part: "other", memoryBytes: null, memoryLimitBytes: 512 * MB, logBytes: null, logLimitBytes: 10 * MB, logLimited: true });
+    expect(byName["my-bm-proxy-1"]).toMatchObject({ part: "other", memoryBytes: 64 * MB, memoryLimitBytes: 256 * MB, logBytes: null, logLimitBytes: null, logLimited: true });
+    const status = await svc.containersStatus();
+    expect(status.stale).toBe(false);
+    expect(status.readAt).toBe(at);
+    expect(status.readings).toHaveLength(5);
+  });
+
+  it("withholds old image-install readings past the staleness limit and reports readAt so Server health can say not read since (BOS-4655)", async () => {
+    const opened = await openPglite();
+    try {
+      const baseMs = Date.now();
+      const oldAt = new Date(baseMs - 2 * 3_600_000).toISOString();
+      const staleSvc = hostFactsService({
+        db: opened.db,
+        now: () => new Date(baseMs),
+        imageContainers: async () => sampleReport(oldAt),
+      });
+      expect(await staleSvc.containers()).toEqual([]);
+      expect(await staleSvc.containersStatus()).toEqual({ readings: [], readAt: oldAt, stale: true });
+
+      // Even if imageContainers() returns null after a server restart, the last persisted container reportedAt is surfaced as stale.
+      const freshAt = new Date(baseMs - 60_000).toISOString();
+      let nowMs = baseMs;
+      let live: ImageContainersReport | null = sampleReport(freshAt);
+      const persisted = hostFactsService({
+        db: opened.db,
+        now: () => new Date(nowMs),
+        imageContainers: async () => live,
+      });
+      await persisted.sync();
+      live = null;
+      nowMs = baseMs + 2 * 3_600_000;
+      expect(await persisted.containersStatus()).toEqual({ readings: [], readAt: freshAt, stale: true });
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("flattenImageContainers ignores zero limits and never emits logBytes even if extra properties exist", () => {
+    const flat = flattenImageContainers({
+      install: "boss-man",
+      checkedAt: new Date().toISOString(),
+      containers: {
+        "boss-man-db-1": { memoryBytes: 100, memoryLimitBytes: 0, logLimitBytes: 0, ...({ logBytes: 999 } as object) },
+      },
+    });
+    expect(flat).toEqual({ "container.boss-man-db-1.memoryBytes": "100" });
   });
 });

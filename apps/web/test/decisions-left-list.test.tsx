@@ -40,7 +40,7 @@ const stubFetch = () => {
 describe("a card that leaves the list says why (BOS-1691)", () => {
   it("a card with marks left from an old re-check is an ordinary card with its answer buttons and no re-check line (BOS-3984)", () => {
     stubFetch();
-    // What an older server put on such a card; the page has no field for any of it now.
+    // What an older server put on such a card. Only staleReason has a line on the page now (BOS-5038); it holds nothing up.
     const marks = { staleAt: new Date().toISOString(), staleReason: 'the owner answered "Sign off BOS-1641?"', recheckStage: "author", rechecking: { by: "CEO", stage: "author", hidden: true }, notRechecked: "Nobody confirmed it within the hour." };
     render(<Decisions decisions={[decision(marks as Partial<Decision>)]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByRole("button", { name: /^Stripe/ })).toBeTruthy();

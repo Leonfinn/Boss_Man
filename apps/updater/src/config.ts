@@ -40,6 +40,8 @@ export type SwapConfig = {
   selfAlias: string;
   /** BOS-2804: UPDATER_NAME_PROJECT. Set = colours and the launcher are made as `<project>-server-blue`, `<project>-launcher`; null = the old fixed names. */
   nameProject: string | null;
+  /** BOS-4820: the compose project this updater belongs to (the name project, else what its two network names agree on), or null. */
+  composeProject: string | null;
   /** The Docker socket's path on the host, for the next updater's one bind. */
   socketHostPath: string;
   serverMemory: number;
@@ -269,12 +271,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     }
     const frontNetwork = need("UPDATER_FRONT_NETWORK", NAME_RE, "the private network the proxy and the colours share");
     const selfNetwork = need("UPDATER_SELF_NETWORK", NAME_RE, "the updater's own network");
-    // BOS-4805: an updater made by an older one keeps that one's settings, which may not name the way out. Compose calls a project's
-    // networks <project>_<name>; two of them must agree on the project before a third is worked out.
-    if (!egressNetwork) {
-      const project = /^(.+)_updater$/.exec(selfNetwork)?.[1];
-      if (project && frontNetwork === `${project}_front`) egressNetwork = `${project}_egress`;
-    }
+    // Compose calls a project's networks <project>_<name>; two of them must agree on the project before it is taken from them.
+    const fromNetworks = /^(.+)_updater$/.exec(selfNetwork)?.[1];
+    const networkProject = fromNetworks && frontNetwork === `${fromNetworks}_front` ? fromNetworks : null;
+    // BOS-4805: an updater made by an older one keeps that one's settings, which may not name the way out.
+    if (!egressNetwork && networkProject) egressNetwork = `${networkProject}_egress`;
     swap = {
       frontNetwork,
       launcherNetwork: need("UPDATER_LAUNCHER_NETWORK", NAME_RE, "the network the server shares with the launcher"),
@@ -287,6 +288,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       selfName: env["UPDATER_SELF_NAME"]?.trim() || projectName(nameProject, "updater"),
       selfAlias: env["UPDATER_SELF_ALIAS"]?.trim() || "updater",
       nameProject,
+      composeProject: nameProject ?? networkProject,
       socketHostPath: env["UPDATER_DOCKER_SOCK_HOST"]?.trim() || "/var/run/docker.sock",
       serverMemory: Number(env["UPDATER_SERVER_MEMORY"] || 0) || 0,
       serverMemoryReserved: Number(env["UPDATER_SERVER_MEMORY_RESERVED"] || 0) || 0,

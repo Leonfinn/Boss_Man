@@ -156,7 +156,7 @@ export function judge(f: Facts, now: Date): Verdict {
   // it is live (the wait is then cleared and the ticket is woken). Too long a wait tells the CEO, never "stopped".
   let slowGoLive: string | null = null;
   if (f.goLive) {
-    const what = f.goLive.wait === "own" ? "the company's own deploy" : f.goLive.wait === "runner" ? "the runner rebuild" : f.goLive.wait === "both" ? "the server update and the runner rebuild" : "the server update";
+    const what = f.goLive.wait === "own" ? "the company's own deploy" : f.goLive.wait === "runner" ? "the runner rebuild" : f.goLive.wait === "both" ? "the server update and the runner rebuild" : f.goLive.wait === "later" ? "the later commits to be merged" : "the server update";
     step(`merged, waiting for ${what}`);
     if (f.goLive.since && now.getTime() - f.goLive.since.getTime() >= GO_LIVE_SLOW_MS) slowGoLive = `merged ${ageWords(now.getTime() - f.goLive.since.getTime())} ago and still waiting for ${what}`;
   }
@@ -167,7 +167,7 @@ export function judge(f: Facts, now: Date): Verdict {
   const alarms: Verdict["alarms"] = [];
   const seen = (what: string) => `${what}; still on live state: ${under.length ? under.join("; ") : "nothing under way"}`;
   if (f.movedBack) alarms.push({ cause: "moved_back", key: `moved_back:${f.movedBack.id}`, text: seen(`moved backwards (${f.movedBack.text})`) });
-  if (f.left) alarms.push({ cause: "left_line", key: `left:${f.left.id}`, text: seen(`sent back from the merge line (left, moved to ${f.left.to})`) });
+  if (f.left) alarms.push({ cause: "left_line", key: `left:${f.left.id}`, text: seen(`sent back from the merge queue (left, moved to ${f.left.to})`) });
   const lr = f.lastRun;
   // BOS-4404: a run cut off while a wake is already queued or held for the ticket (the never-started retry, a resume) is
   // not news: that wake is the next step. On 17-18 Dec these alarms woke the CEO every few minutes for runs Boss Man was
@@ -177,13 +177,13 @@ export function judge(f: Facts, now: Date): Verdict {
     alarms.push({ cause: "cut_off", key: `cut_off:${lr.id}`, text: seen(`its last run was cut off (${lr.outcome}, ended ${ageWords(now.getTime() - lr.endedAt.getTime())} ago)`) });
   }
   // BOS-3879: the alarm's words say which wait it is. A seat waiter whose train's places are all taken (seated >= capacity) is
-  // stuck behind a full line, and Move to front is the lever: the seats taken and the capacity come from the project's train,
+  // stuck behind a full queue, and Move to front is the lever: the places taken and the capacity come from the project's queue,
   // never from the check-slot count. A place free while the ticket waits is the odd state this alarm exists to flag; when the
-  // train's facts are unknown (no train on this server) fall back to the check-slot reading and the older words.
+  // queue's facts are unknown (no queue on this server) fall back to the check-slot reading and the older words.
   if (waitingSeat && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
     const took = `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())}`;
     const full = f.taken !== null && f.capacity !== null && f.capacity > 0 && f.taken >= f.capacity;
-    // No train facts on this server: the older check-slot reading, kept so a free slot is still flagged.
+    // No queue facts on this server: the older check-slot reading, kept so a free slot is still flagged.
     const text = full
       ? `${took} for a place in the merge queue (all ${f.capacity} places taken): moves first once one frees`
       : f.taken !== null

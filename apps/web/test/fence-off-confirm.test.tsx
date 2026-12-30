@@ -17,13 +17,13 @@ const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, head
 const company = (over: Partial<Company> = {}): Company => ({ id: "c1", name: "Acme", mission: null, paused: false, agents: [], fenceMode: "watch", fenceModeChosenAt: null, ...over });
 const runner = (level: "full" | "unavailable") => ({ registered: true, sandbox: { level, missing: [], probe: true }, sandboxCheckedAt: "2026-11-09T10:00:00Z" });
 
-function stub(level: "full" | "unavailable" = "full") {
+function stub(level: "full" | "unavailable" = "full", runWithout = false) {
   const calls: Array<{ url: string; method: string; body: unknown }> = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
-      return json(url.endsWith("/runner") ? runner(level) : {});
+      return json(url.endsWith("/runner") ? { ...runner(level), safety: { fence: { proven: level === "full", runWithout, keptStopped: false }, guard: { proven: true, runWithout: false, keptStopped: false } } } : {});
     }),
   );
   return calls;
@@ -64,22 +64,22 @@ describe("Agent fence in Settings", () => {
     const confirm = vi.fn((_text: string) => true);
     vi.stubGlobal("confirm", confirm);
     const { unmount } = render(<FenceSetting company={company({ fenceMode: "off" })} onChanged={() => {}} />);
-    expect(await screen.findByText(`Nobody chose Off, so agent work is held while this host can't fence. Choose Off below only if you accept: ${FENCE_OFF_CONSEQUENCE}`)).toBeTruthy();
-    expect(screen.getByText(/Agent work is held until the host can fence, or you choose Off/)).toBeTruthy();
+    expect(await screen.findByText(/on this machine, so agents are stopped\./)).toBeTruthy();
     fireEvent.click(screen.getByTestId("fence-choose-off"));
     expect(confirm.mock.calls[0]![0]).toContain(CHATGPT_FENCE_OFF_WARNING);
     await vi.waitFor(() => expect(patches(calls)).toEqual([expect.objectContaining({ body: { fenceMode: "off" } })]));
+    expect(await screen.findByText("Saved. Tasks can start.")).toBeTruthy();
     unmount();
-    // A Watch the host can't keep: held too, and Off from the list is the way out.
+    // A Watch the machine can't keep: stopped too, and Off from the list is the way out.
     stub("unavailable");
     render(<FenceSetting company={company({ fenceMode: "watch", fenceModeChosenAt: "2026-11-09T10:00:00Z" })} onChanged={() => {}} />);
-    expect(await screen.findByText(/Agent work is held until the host can fence, or you choose Off/)).toBeTruthy();
+    expect(await screen.findByText(/on this machine, so agents are stopped\./)).toBeTruthy();
     expect(screen.queryByTestId("fence-choose-off")).toBeNull();
     cleanup();
-    // The owner's Off on such a host: agents run, unfenced, as chosen.
-    stub("unavailable");
+    // The owner's Off on such a machine: agents run without the fence, as chosen.
+    stub("unavailable", true);
     render(<FenceSetting company={company({ fenceMode: "off", fenceModeChosenAt: "2026-11-09T10:00:00Z" })} onChanged={() => {}} />);
-    expect(await screen.findByText(/Agents run unfenced, as you chose\./)).toBeTruthy();
+    expect(await screen.findByText(/you chose to run agents without it\./)).toBeTruthy();
     cleanup();
   });
 

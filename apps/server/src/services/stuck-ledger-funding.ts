@@ -329,6 +329,7 @@ export const FUNDING_RULES: Record<FundingKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "adapter",
+    closesWhen: "the daily check finds the two figures agree again",
     met: async () => "a funding-figure mismatch is a reading, not a wait to end",
     // The CEO decides what a mismatch means (a wrongly booked run, a stale reading, the owner's own use).
     fixer: async () => null,
@@ -422,6 +423,12 @@ export async function fundingFigureMismatch(
       const one: Exact = { source: s, r: deps.reading ? await deps.reading(s.id, at) : { ok: false, why: "the provider's figure is not read on this server" } };
       const joins = accounts.filter((g) => g.some((x) => sameAccount(x, one)));
       accounts = [...accounts.filter((g) => !joins.includes(g)), [...joins.flat(), one]];
+      continue;
+    }
+    // A Synthetic source with no single key to read is never asked about (BOS-4715), so its missing reading is not a mismatch.
+    const asked = s.provider === "synthetic" && deps.reading ? await deps.reading(s.id, at) : null;
+    if (asked && !asked.ok && asked.account === undefined) {
+      await unread(s.id, asked.why);
       continue;
     }
     const v = await fundingFigureVerdict(db, s.id, at);

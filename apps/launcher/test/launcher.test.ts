@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
+import { PACK_MAX_AUTO_RETRIES, readPackFault, readPackRetryState } from "../src/claude-pack.js";
 import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOpencodeTotalMaxGb, parsePackageImportMethod, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
@@ -20,7 +21,7 @@ function fakeDocker() {
   const byId = (id: string) => [...containers.values()].find((c) => c.id === id);
   const guardReadyFor = (runnerId: string) => [...containers.values()].some((g) => g.labels["boss-man.netguard"] && g.state === "running" && g.health === "healthy" && (g.spec as { HostConfig: { NetworkMode: string } }).HostConfig.NetworkMode === `container:${runnerId}`);
   let clock = 0;
-  const image = { current: "img1" };
+  const image = { current: "img1", previous: "img0" };
   const calls: string[] = [];
   let n = 0;
   const docker: Docker = {
@@ -34,7 +35,7 @@ function fakeDocker() {
     async inspect(name) {
       calls.push(`inspect ${name}`);
       const c = containers.get(name);
-      return c ? ({ Id: c.id, Name: `/${name}`, Config: { Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
+      return c ? ({ Id: c.id, Name: `/${name}`, Image: c.imageId, Config: { Image: (c.spec as { Image?: string }).Image, Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
     },
     async createVolume() {},
     async unusedVolumes() {
@@ -51,7 +52,7 @@ function fakeDocker() {
     },
     async imageId(ref) {
       if (fail.guardImage && ref.includes("netguard")) return null;
-      if (fail.noPrevious && ref.endsWith(":previous")) return null;
+      if (ref.endsWith(":previous")) return fail.noPrevious ? null : image.previous;
       return image.current;
     },
     async pause(id) {
@@ -74,7 +75,8 @@ function fakeDocker() {
       if (containers.has(name)) throw new Error(`409 name conflict: ${name}`);
       const id = `id${++n}`;
       const mode = (spec as { HostConfig: { NetworkMode: string } }).HostConfig.NetworkMode;
-      containers.set(name, { id, labels: (spec as { Labels: Record<string, string> }).Labels, spec, state: "created", imageId: image.current, startedAt: 0, networks: new Set(mode.startsWith("container:") ? [] : [mode]) });
+      const specImage = (spec as { Image?: string }).Image;
+      containers.set(name, { id, labels: (spec as { Labels: Record<string, string> }).Labels, spec, state: "created", imageId: specImage?.endsWith(":previous") ? image.previous : image.current, startedAt: 0, networks: new Set(mode.startsWith("container:") ? [] : [mode]) });
       return id;
     },
     async start(id) {
@@ -285,7 +287,7 @@ describe("the runner launcher (R55)", () => {
 
     await s.call("PUT", "/runners/app-co", { token: TOKEN });
     expect(s.calls.slice(18)).toEqual(["inspect boss-man-claude-pack-app-co", "create boss-man-claude-pack-app-co", "start id4", "wait id4", "remove id4", "inspect boss-man-runner-app-co", "remove id2", "list boss-man.launcher=1", "create boss-man-runner-app-co", "disconnect id5", "start id5", "inspect boss-man-netguard-app-co", "remove id3", "create boss-man-netguard-app-co", "start id6", "inspect boss-man-netguard-app-co", "inspect boss-man-runner-app-co", "connect id5", "inspect boss-man-netguard-app-co", "signal id6 USR1"]);
-    expect(await (await s.call("GET", "/runners")).json()).toEqual([{ slug: "app-co", state: "running", status: "running", image: "boss-man-runner:current", current: true, guard: "on" }]);
+    expect(await (await s.call("GET", "/runners")).json()).toEqual([{ slug: "app-co", state: "running", status: "running", image: "boss-man-runner:current", current: true, guard: "on", packInstalled: true }]);
 
     // Every call is logged, never the token.
     expect(s.log.map((e) => [e.method, e.path, e.status])).toContainEqual(["PUT", "/runners/app-co", 200]);
@@ -459,13 +461,265 @@ describe("the runner launcher (R55)", () => {
     s.fail.pack = false;
     await s.call("POST", "/runners/app-co/recreate");
     expect((await list())[0]).not.toHaveProperty("packFault");
+    expect((await list())[0]).toMatchObject({ packInstalled: true });
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
-    // A failed one again, then Stop: the note goes with the runner.
+    // A failed one again clears the installed mark and records the fault; Stop takes the note with the runner.
     s.fail.pack = true;
     await s.call("POST", "/runners/app-co/recreate");
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(true);
+    expect((await list())[0]).not.toHaveProperty("packInstalled");
     await s.call("DELETE", "/runners/app-co");
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
+  });
+
+  it("BOS-5077: on a compose install (only companies/ writable) a failure is shown, retried and then marked installed", async () => {
+    const cfg = config();
+    mkdirSync(path.join(cfg.dataRoot, "companies"));
+    chmodSync(cfg.dataRoot, 0o500);
+    try {
+      const fake = fakeDocker();
+      fake.fail.pack = true;
+      const api = launcher(cfg, fake.docker);
+      await api.put("app-co", TOKEN);
+      const faultOf = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+      expect(faultOf()).toMatchObject({ reason: "the install stopped with an error", attempt: 1 });
+      expect(readPackRetryState(cfg.dataRoot)).toMatchObject({ attempt: 1 });
+      expect((await api.list())[0]).not.toHaveProperty("packInstalled");
+      // A restarted launcher carries on from the saved state.
+      const restarted = launcher(cfg, fake.docker);
+      fake.fail.pack = false;
+      expect(await restarted.retryPackInstalls(Date.parse(faultOf()!.nextTryAt!) + 1)).toBe(true);
+      expect(faultOf()).toBeNull();
+      expect(readPackRetryState(cfg.dataRoot)).toBeNull();
+      expect((await restarted.list())[0]).toMatchObject({ packInstalled: true });
+    } finally {
+      chmodSync(cfg.dataRoot, 0o700);
+    }
+  });
+
+  it("BOS-5077: when the retry state can't be saved, the failure reason is still saved", async () => {
+    const cfg = config();
+    mkdirSync(path.join(cfg.dataRoot, "companies/.claude-pack-retry.json"), { recursive: true });
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    await launcher(cfg, fake.docker).put("app-co", TOKEN);
+    expect(readPackFault(path.join(cfg.dataRoot, "companies/app-co"))).toMatchObject({ attempt: 1 });
+  });
+
+  it("BOS-5077: a failed Claude Code install is retried by itself with a gap, cleared on success, without recreating the runner", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    await api.put("homelab", TOKEN);
+    const faultOf = (slug: string) => readPackFault(path.join(cfg.dataRoot, `companies/${slug}`));
+    const runnerId = fake.containers.get("boss-man-runner-app-co")!.id;
+    // The shared pack failed: every company's runner list says why, when it will be tried again, and that it is automatic.
+    expect(faultOf("app-co")).toMatchObject({ reason: "the install stopped with an error", kind: "error", attempt: 1 });
+    expect(faultOf("homelab")).toMatchObject({ attempt: 1 });
+    const firstNext = Date.parse(faultOf("app-co")!.nextTryAt!);
+    // Not due yet: no attempt. Once the gap has passed it runs by itself, and moves the count on.
+    expect(await api.retryPackInstalls(firstNext - 1)).toBe(false);
+    expect(await api.retryPackInstalls(firstNext + 1)).toBe(true);
+    expect(faultOf("app-co")).toMatchObject({ attempt: 2, kind: "error" });
+    expect(faultOf("homelab")).toMatchObject({ attempt: 2 });
+    // Running the installer again never recreates or restarts the runner, so running work is not disturbed.
+    expect(fake.containers.get("boss-man-runner-app-co")!.id).toBe(runnerId);
+    expect(fake.calls.filter((c) => c === "create boss-man-runner-app-co")).toHaveLength(1);
+    // A later retry works: both faults and the retry state clear, still without touching the runner.
+    fake.fail.pack = false;
+    const secondNext = Date.parse(faultOf("app-co")!.nextTryAt!);
+    expect(await api.retryPackInstalls(secondNext + 1)).toBe(true);
+    expect(faultOf("app-co")).toBeNull();
+    expect(faultOf("homelab")).toBeNull();
+    expect(readPackRetryState(cfg.dataRoot)).toBeNull();
+    expect(fake.containers.get("boss-man-runner-app-co")!.id).toBe(runnerId);
+  });
+
+  it("BOS-5077: automatic retries stop at the limit, and Try again runs the installer now and restarts the count", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+    let now = Date.now();
+    // After the first failure, each automatic retry runs at its due time until the limit is reached.
+    for (let attempt = 2; attempt <= PACK_MAX_AUTO_RETRIES + 1; attempt++) {
+      const due = Date.parse(fault()!.nextTryAt!);
+      expect(due).toBeGreaterThan(now);
+      now = due + 1;
+      expect(await api.retryPackInstalls(now)).toBe(true);
+      expect(fault()).toMatchObject({ attempt });
+    }
+    expect(fault()).toMatchObject({ attempt: PACK_MAX_AUTO_RETRIES + 1, gaveUp: true });
+    expect(fault()!.nextTryAt).toBeUndefined();
+    expect(await api.retryPackInstalls(now + 24 * 60 * 60_000)).toBe(false);
+    // The button: the installer runs at once, without waiting for a gap; a failure starts the automatic retries again.
+    expect(await api.retryPack("app-co")).toMatchObject({ ok: false, attempt: 1 });
+    expect(fault()).toMatchObject({ attempt: 1 });
+    expect(fault()!.nextTryAt).toBeDefined();
+    fake.fail.pack = false;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(fault()).toBeNull();
+    expect(readPackRetryState(cfg.dataRoot)).toBeNull();
+  });
+
+  it("BOS-5077: the runner list says an install is running while one is in flight (packInstalling)", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    // Hold the installer open during Try again, so a list read happens while it is in flight.
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((r) => (release = r));
+    fake.docker.wait = async () => {
+      await held;
+      return { stopped: true, exitCode: 0 };
+    };
+    const retry = api.retryPack("app-co");
+    let seeing = false;
+    for (let i = 0; i < 100 && !seeing; i++) {
+      seeing = (await api.list())[0]?.packInstalling === true;
+      if (!seeing) await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(seeing).toBe(true);
+    release!();
+    expect(await retry).toEqual({ ok: true });
+    expect((await api.list())[0]).not.toHaveProperty("packInstalling");
+  });
+
+  it("BOS-5077: a launcher restart resumes the retry from the saved state, and the HTTP retry route works for the server", async () => {
+    const s = await serve();
+    const list = async () => (await (await s.call("GET", "/runners")).json()) as Array<{ packFault?: { reason: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean } }>;
+    s.fail.pack = true;
+    expect((await s.call("PUT", "/runners/app-co", { token: TOKEN })).status).toBe(200);
+    expect((await list())[0]!.packFault).toMatchObject({ attempt: 1, reason: "the install stopped with an error" });
+    // A new launcher on the same data folder reads the saved state and retries when due.
+    const again = launcher(s.cfg, s.docker);
+    const due = Date.parse((await list())[0]!.packFault!.nextTryAt!);
+    s.fail.pack = false;
+    expect(await again.retryPackInstalls(due + 1)).toBe(true);
+    expect((await list())[0]).not.toHaveProperty("packFault");
+    // Try again through the HTTP route: fails, reports the plain reason and keeps the fault; then succeeds and clears it.
+    s.fail.pack = true;
+    const bad = await s.call("POST", "/runners/app-co/pack/retry");
+    expect(bad.status).toBe(200);
+    expect(await bad.json()).toMatchObject({ ok: false, reason: "the install stopped with an error", attempt: 1 });
+    expect((await list())[0]!.packFault).toMatchObject({ attempt: 1 });
+    s.fail.pack = false;
+    expect(await (await s.call("POST", "/runners/app-co/pack/retry")).json()).toEqual({ ok: true });
+    expect((await list())[0]).not.toHaveProperty("packFault");
+    // A retry for a company with no runner is refused.
+    expect((await s.call("POST", "/runners/nope/pack/retry")).status).toBe(404);
+  });
+
+  it("BOS-5077: 'the installer couldn't start' (a missing image) counts as given up at once, without useless retries", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    const create = fake.docker.create;
+    fake.docker.create = async (name, spec) => {
+      if (name.includes("claude-pack")) throw new Error("No such image: boss-man-runner:current");
+      return create(name, spec);
+    };
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+    expect(fault()).toMatchObject({ reason: "the installer couldn't start", kind: "installer", attempt: 1, gaveUp: true });
+    expect(fault()!.nextTryAt).toBeUndefined();
+    const now = Date.now();
+    expect(await api.retryPackInstalls(now + 24 * 60 * 60_000)).toBe(false);
+    // The button still tries there and then; with the image there it works and clears the fault.
+    fake.docker.create = create;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(fault()).toBeNull();
+  });
+
+  it("BOS-5077: a retry installs from the image the running runner uses (the previous one after a rollback)", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const packImages: string[] = [];
+    const create = fake.docker.create;
+    fake.docker.create = async (name, spec) => {
+      if (name.includes("claude-pack")) packImages.push((spec as { Image: string }).Image);
+      return create(name, spec);
+    };
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    await api.rollback("app-co");
+    const fault = () => readPackFault(path.join(cfg.dataRoot, "companies/app-co"));
+    expect(packImages).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
+    expect(fault()).toMatchObject({ attempt: 1 });
+    // Try again and the automatic retry both install from the previous image the runner is on (its image ID, not the tag).
+    fake.fail.pack = false;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(packImages.at(-1)).toBe("img0");
+    fake.fail.pack = true;
+    await api.retryPack("app-co");
+    const due = Date.parse(fault()!.nextTryAt!);
+    fake.fail.pack = false;
+    expect(await api.retryPackInstalls(due + 1)).toBe(true);
+    expect(packImages.at(-1)).toBe("img0");
+  });
+
+  it("BOS-5077 (infra review): a retry uses the running container's image ID, not a tag that has since moved", async () => {
+    const cfg = config();
+    const fake = fakeDocker();
+    fake.fail.pack = true;
+    const packImages: string[] = [];
+    const create = fake.docker.create;
+    fake.docker.create = async (name, spec) => {
+      if (name.includes("claude-pack")) packImages.push((spec as { Image: string }).Image);
+      return create(name, spec);
+    };
+    const api = launcher(cfg, fake.docker);
+    await api.put("app-co", TOKEN);
+    expect(fake.containers.get("boss-man-runner-app-co")!.imageId).toBe("img1");
+    fake.image.current = "img2"; // the current tag now points at a new build; the runner is still on img1
+    fake.fail.pack = false;
+    expect(await api.retryPack("app-co")).toEqual({ ok: true });
+    expect(packImages.at(-1)).toBe("img1");
+  });
+
+  it("BOS-5077 (reviews): a held-open install doesn't hold a company lock; guard repair, restart, allow-list and Stop finish during it", async () => {
+    for (const mode of ["automatic", "try-again"] as const) {
+      const cfg = config();
+      const fake = fakeDocker();
+      fake.fail.pack = true;
+      const api = launcher(cfg, fake.docker);
+      await api.put("app-co", TOKEN);
+      await api.put("homelab", TOKEN);
+      const fault = readPackFault(path.join(cfg.dataRoot, "companies/app-co"))!;
+      let release: (() => void) | undefined;
+      const held = new Promise<void>((r) => (release = r));
+      fake.docker.wait = async () => {
+        await held;
+        return { stopped: true, exitCode: 0 };
+      };
+      const pending = mode === "automatic" ? api.retryPackInstalls(Date.parse(fault.nextTryAt!) + 1) : api.retryPack("app-co");
+      let installing = false;
+      for (let i = 0; i < 100 && !installing; i++) {
+        installing = (await api.list())[0]?.packInstalling === true;
+        if (!installing) await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(installing).toBe(true);
+      expect(api.busy().busy).toBe(true);
+      // Both runners restart by themselves while the installer is still held open.
+      await fake.docker.restart(fake.containers.get("boss-man-runner-app-co")!.id);
+      await fake.docker.restart(fake.containers.get("boss-man-runner-homelab")!.id);
+      const deadline = <T>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for work that should not need the install lock (${mode})`)), 2_000))]);
+      expect((await deadline(api.reconcileGuards())).sort()).toEqual(["app-co", "homelab"]);
+      await deadline(api.restart("app-co"));
+      expect((await deadline(api.setAllow("app-co", ["example.com:443"]))).allow).toEqual(["example.com:443"]);
+      await deadline(api.remove("homelab"));
+      expect(fake.containers.has("boss-man-runner-homelab")).toBe(false);
+      release!();
+      expect(await pending).toEqual(mode === "automatic" ? true : { ok: true });
+      expect(api.busy().busy).toBe(false);
+    }
   });
 
   it("BOS-3777: a fault file that is unreadable or isn't ours is no line", async () => {
@@ -623,7 +877,15 @@ describe("the runner launcher (R55)", () => {
       expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 10 * GIB });
     });
 
-    it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
+    it("BOS-5070: reports whether Docker can apply memory limits", async () => {
+    const fake = fakeDocker();
+    const api = launcher(config(), { ...fake.docker, hostInfo: async () => ({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false }) });
+    expect((await api.checks()).memoryLimitSupported).toBe(false);
+    const unknown = launcher(config(), fake.docker);
+    expect((await unknown.checks()).memoryLimitSupported).toBeNull();
+  });
+
+  it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
       const s = await serve();
       const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };
       expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies })).status).toBe(200);

@@ -26,7 +26,8 @@ describe("Resume a paused company", () => {
     });
     render(<RightNow lines={[]} paused companyId="c1" onResume={onResume} />);
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("The server could not resume.");
+    // BOS-5074 (Soo's section J): no answer/status 0 has its own words instead of the raw server message.
+    expect((await screen.findByRole("alert")).textContent).toBe("Boss Man didn't answer, so this company may still be paused. Wait a few seconds, then press Resume again.");
     expect((screen.getByRole("button", { name: "Resume" }) as HTMLButtonElement).disabled).toBe(false);
   });
 

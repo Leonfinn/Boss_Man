@@ -238,7 +238,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/f
   GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme PUBLISH_IMAGES="boss-man-server boss-man-launcher" \
   "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "the workflow-change cause must lead even with a probe reason, got: $out" ;; esac
-echo "$out" | grep -q "images missing" || fail "the probe's per-commit reason should still be shown as detail: $out"
+grep -q "images missing" <<<"$out" || fail "the probe's per-commit reason should still be shown as detail: $out"
 # The Release Manager records a check of the workflow-change commit: it is picked.
 printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$W10" >"$G9/CHANGELOG.md"
 L10="$(c9 "docs checked up to the workflow change")"
@@ -312,7 +312,7 @@ case "$out" in skip=*|refuse=*) ;; *) fail "a rehearsal with no good commit must
 # The workflow carries more than one weekly line, each off :00 and :30 (BOS-3198) and in the same Tuesday-to-Friday week.
 crons="$(sed -n 's/^ *- cron: "\(.*\)"$/\1/p' "$REPO_ROOT/.github/workflows/release.yml")"
 # BOS-4148: the one daily line starts a rehearsal, not a release (its minute is off :00 and :30 as well); the rest are weekly.
-echo "$crons" | grep -qx '17 5 \* \* \*' || fail "release.yml must keep the daily rehearsal line, got: $crons"
+grep -qx '17 5 \* \* \*' <<<"$crons" || fail "release.yml must keep the daily rehearsal line, got: $crons"
 crons="$(echo "$crons" | grep -vx '17 5 \* \* \*')"
 [ "$(echo "$crons" | wc -l)" -ge 2 ] || fail "release.yml must have more than one schedule line, got: $crons"
 while read -r min hour dom mon dow; do
@@ -323,38 +323,38 @@ done <<< "$crons"
 # --- notes -------------------------------------------------------------------------------------------------------------
 N="$REPO_ROOT/scripts/release-notes.sh"
 notes="$(cd "$G" && "$N" "$C1" "$C4")"
-echo "$notes" | grep -qx -- "- New line one." || fail "notes should hold the first added line: $notes"
-echo "$notes" | grep -qx -- "- New line two." || fail "notes should hold the second added line: $notes"
-echo "$notes" | grep -q "Old line" && fail "notes must not repeat lines the last release already had"
-echo "$notes" | grep -q "release.json.sigstore.json" || fail "notes should keep the signed-files sentence"
+grep -qx -- "- New line one." <<<"$notes" || fail "notes should hold the first added line: $notes"
+grep -qx -- "- New line two." <<<"$notes" || fail "notes should hold the second added line: $notes"
+grep -q "Old line" <<<"$notes" && fail "notes must not repeat lines the last release already had"
+grep -q "release.json.sigstore.json" <<<"$notes" || fail "notes should keep the signed-files sentence"
 # Only lines added after the previous release: c2 -> c4 gives line two only.
 notes="$(cd "$G" && "$N" "$C2" "$C4")"
-echo "$notes" | grep -qx -- "- New line two." || fail "c2..c4 should hold line two"
-echo "$notes" | grep -q "New line one" && fail "c2..c4 must not hold line one"
+grep -qx -- "- New line two." <<<"$notes" || fail "c2..c4 should hold line two"
+grep -q "New line one" <<<"$notes" && fail "c2..c4 must not hold line one"
 # No change to the file, an empty previous commit and an unknown commit all give the plain sentence, never a failure.
-notes="$(cd "$G" && "$N" "$C3" "$C3")"; echo "$notes" | grep -q "No changes you will notice" || fail "no new lines should say so"
-notes="$(cd "$G" && "$N" "" "$C4")"; echo "$notes" | grep -q "No changes you will notice" || fail "no previous commit should say so"
-notes="$(cd "$G" && "$N" "0123456789abcdef0123456789abcdef01234567" "$C4")"; echo "$notes" | grep -q "No changes you will notice" || fail "an unknown previous commit should not fail the release"
+notes="$(cd "$G" && "$N" "$C3" "$C3")"; grep -q "No changes you will notice" <<<"$notes" || fail "no new lines should say so"
+notes="$(cd "$G" && "$N" "" "$C4")"; grep -q "No changes you will notice" <<<"$notes" || fail "no previous commit should say so"
+notes="$(cd "$G" && "$N" "0123456789abcdef0123456789abcdef01234567" "$C4")"; grep -q "No changes you will notice" <<<"$notes" || fail "an unknown previous commit should not fail the release"
 
 # BOS-2903: one "What's new" pointer line at the end, from the configured site address (SITE_URL), never a host in the repo.
 grep -Eq "https://[a-z0-9]" "$N" && fail "release-notes.sh must not hardcode a site address, it comes from SITE_URL"
 notes="$(cd "$G" && SITE_URL=https://example.test "$N" "$C1" "$C4")"
-echo "$notes" | tail -n1 | grep -qx "Built from source? You get each change as soon as it is added. Update your server to pick it up. What's new shows which image has each change: https://example.test/whats-new" \
+tail -n1 <<<"$notes" | grep -x "Built from source? You get each change as soon as it is added. Update your server to pick it up. What's new shows which image has each change: https://example.test/whats-new" >/dev/null \
   || fail "the last line should be the What's new pointer, got: $notes"
 # The words match the website's "Built from source" explainer box (apps/site/scripts/build.mjs), so the two never drift.
 box="$(grep -o 'Built from source</h3><p>You get each change as soon as it is added[^<]*' "$REPO_ROOT/apps/site/scripts/build.mjs" | sed 's/.*<p>//')"
 if [ -z "$box" ]; then fail "could not read the Built from source explainer box from build.mjs"; fi
-echo "$notes" | grep -qF "$box" || fail "the pointer should keep the explainer box's words: $box"
+grep -qF "$box" <<<"$notes" || fail "the pointer should keep the explainer box's words: $box"
 # A trailing slash on the address is trimmed, so the link is never ...//whats-new.
 notes="$(cd "$G" && SITE_URL=https://example.test/ "$N" "$C1" "$C4")"
-echo "$notes" | grep -q "https://example.test/whats-new$" || fail "a trailing slash should be trimmed: $notes"
+grep -q "https://example.test/whats-new$" <<<"$notes" || fail "a trailing slash should be trimmed: $notes"
 # An address that is not https does not go into the notes: the line is left out rather than ship a link that cannot work.
 notes="$(cd "$G" && SITE_URL=http://example.test "$N" "$C1" "$C4")"
-echo "$notes" | grep -q "What's new shows" && fail "an address that is not https must not be linked: $notes"
+grep -q "What's new shows" <<<"$notes" && fail "an address that is not https must not be linked: $notes"
 # No address (a fork has no website): no pointer line, and the notes still print.
 notes="$(cd "$G" && env -u SITE_URL "$N" "$C1" "$C4")"
-echo "$notes" | grep -q "What's new shows" && fail "with no SITE_URL there should be no pointer: $notes"
-echo "$notes" | grep -qx -- "- New line one." || fail "with no SITE_URL the notes should still print: $notes"
+grep -q "What's new shows" <<<"$notes" && fail "with no SITE_URL there should be no pointer: $notes"
+grep -qx -- "- New line one." <<<"$notes" || fail "with no SITE_URL the notes should still print: $notes"
 
 # BOS-2903: the release job must pass SITE_URL to the notes step, or the pointer above never appears in a real release.
 # The job runs in the `publish` environment, so it can only read a variable as ${{ vars.SITE_URL }} from the repository or
@@ -362,7 +362,7 @@ echo "$notes" | grep -qx -- "- New line one." || fail "with no SITE_URL the note
 wf="$REPO_ROOT/.github/workflows/release.yml"
 grep -Eq '^      SITE_URL: \$\{\{ vars\.SITE_URL \}\}$' "$wf" \
   || fail "release.yml must pass SITE_URL from a variable (vars.SITE_URL) to the release step that writes the notes"
-awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /^    environment:/{print; exit}' "$wf" | grep -qx '    environment: publish' \
+awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /^    environment:/{print; exit}' "$wf" | grep -x '    environment: publish' >/dev/null \
   || fail "release.yml's release job should still run in the publish environment"
 
 # 13. BOS-4158: release run #11 (10 Dec 2026) refused because the "Docs checked up to" line named 19979be94 (its CI was
@@ -388,8 +388,8 @@ out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fa
   RELEASE_CANDIDATE_SH="$S/bin/fake-candidate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*) ;; *) fail "run #11's shape should be a refusal, got: $out" ;; esac
-echo "$out" | grep -q "no commit has a recorded docs check" && fail "the refusal must not hide the real reason: $out"
-echo "$out" | grep -q "no green CI run" || fail "the refusal should name a real reason (no green CI run): $out"
+grep -q "no commit has a recorded docs check" <<<"$out" && fail "the refusal must not hide the real reason: $out"
+grep -q "no green CI run" <<<"$out" || fail "the refusal should name a real reason (no green CI run): $out"
 
 # 14. BOS-4141: transient 503 on GitHub is retried; a 403 refusal fails at once; a persistent registry 503 fails loudly
 # rather than silently skipping a good commit.
@@ -477,5 +477,53 @@ if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" F
 fi
 grep -q "could not read the CI runs of $C4" "$S/err" || fail "the outage should be explained: $(cat "$S/err")"
 grep -q "try 1/2" "$S/err" || fail "a 503 on the CI list should be retried: $(cat "$S/err")"
+
+# 16. BOS-5090: QA walked C3 and its record landed after it (C4 here). A real run takes C3, not the newest commit; a
+# rehearsal still takes the newest one, which is what QA walks next.
+reset; good "$C3"; good "$C4"
+# shellcheck disable=SC2016 # "$1 $2" is for the fake script to expand
+printf '#!/usr/bin/env bash\n[ "$1 $2" = "commit 0.1.0-beta.11" ] && echo %s\n' "$C3" >"$S/bin/fake-qa"; chmod +x "$S/bin/fake-qa"
+qa_pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" RELEASE_QA_GATE_SH="$S/bin/fake-qa" \
+  GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="$1" PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
+out="$(qa_pick 0)"
+[ "$(field "$out" sha)" = "$C3" ] || fail "a real run should take the commit QA passed, got: $out"
+[ "$(field "$(qa_pick 1)" sha)" = "$C4" ] || fail "a rehearsal should still take the newest commit"
+# A passed commit that can't be released is never swapped for another.
+rm "$S/fake/img/boss-man-server_$(tagof "$C3")"
+out="$(qa_pick 0)"
+[ -z "$(field "$out" sha)" ] || fail "no other commit may stand in for the one QA passed, got: $out"
+case "$out" in refuse=*"QA passed ${C3:0:12}"*"images are not all published"*) ;; *) fail "a passed commit that cannot go fails the run and says why, got: $out" ;; esac
+
+# 17. BOS-5090, with the real docs and QA gates: QA walks X17, its pass lands, then a newer docs check is recorded. The
+# weekly run still releases X17. A walked commit no check covers is refused with advice about that commit.
+G17="$S/repo17"; mkdir -p "$G17/apps/server/src" "$G17/docs/qa-passes"
+git -C "$G17" init -q -b main
+git -C "$G17" config user.email t@example.com; git -C "$G17" config user.name t
+c17() { git -C "$G17" add -A; git -C "$G17" commit -qm "$@"; git -C "$G17" rev-parse HEAD; }
+log17() { printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$1" >"$G17/CHANGELOG.md"; }
+pass17() { { printf 'Version: 0.1.0-beta.11\nCommit: %s\n\n' "$1"; for step in install first-run add-subscription task update screens; do echo "- [pass] $step"; done; } >"$G17/docs/qa-passes/0.1.0-beta.11.md"; }
+pick17() { (cd "$G17" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
+echo one >"$G17/apps/server/src/a.ts"; printf "# What's new\n\n## 1 January 2026\n\n- Old line.\n" >"$G17/CHANGELOG.md"
+R17="$(c17 "the last release")"
+echo two >"$G17/apps/server/src/a.ts"; C17="$(c17 "code")"
+log17 "$C17"; X17="$(c17 "docs checked: the commit QA walks")"
+pass17 "$X17"; P17="$(c17 "QA's pass" --author="Test - QA <t@example.com>")"
+echo three >"$G17/apps/server/src/a.ts"; D17="$(c17 "code after the walk")"
+log17 "$D17"; L17="$(c17 "a newer docs check")"
+git -C "$G17" update-ref refs/remotes/origin/main "$L17"
+reset; echo "$R17" >"$S/fake/target"; for c in "$X17" "$P17" "$D17" "$L17"; do good "$c"; done
+out="$(pick17)"
+[ "$(field "$out" sha)" = "$X17" ] || fail "a newer docs check must not take the walked commit away, got: $out ($(cat "$S/err"))"
+# QA walked the code commit after the walk instead, and the line on main names neither it nor anything it holds after C17.
+log17 "$C17"; pass17 "$D17"; L18="$(c17 "QA's pass for an unchecked commit" --author="Test - QA <t@example.com>")"
+git -C "$G17" update-ref refs/remotes/origin/main "$L18"
+out="$(pick17)"
+case "$out" in refuse=*"QA passed ${D17:0:12}"*"compare the docs with that commit itself"*) ;; *) fail "an unchecked walked commit needs its own check, got: $out ($(cat "$S/err"))" ;; esac
+[ "$(echo "$out" | wc -l)" = 1 ] || fail "the refusal is exactly one line, got: $out"
+mkdir -p "$G17/.github/workflows"; echo "on: push" >"$G17/.github/workflows/release.yml"; W17="$(c17 "workflow change")"
+git -C "$G17" update-ref refs/remotes/origin/main "$W17"
+out="$(pick17)"
+case "$out" in refuse=*"workflow files changed after it"*"QA must walk a newer commit"*) ;; *) fail "a walked commit behind a workflow change needs a new walk, got: $out" ;; esac
 
 echo "release-pick.test.sh: ok"

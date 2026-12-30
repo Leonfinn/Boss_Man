@@ -193,6 +193,67 @@ describe("the merge gate renumbers a clashing migration (BOS-690)", () => {
     const r = await ws.merge(two, "main", "m2");
     expect(r.status).toBe("conflicts");
     expect((r as { files: string[] }).files).toContain("app.txt");
+    // BOS-4982: the reason names the file too, on the merge and on the trial made while the ticket waits in the merge queue.
+    expect((r as { why?: string }).why).toContain("app.txt");
+    const waiting = await ws.clash(two, "main");
+    expect(waiting.files).toContain("app.txt");
+    expect(waiting.why).toBe((r as { why?: string }).why);
+  });
+
+  describe("main's snapshot stores its untouched parts with their keys in another order (BOS-4982)", () => {
+    type Link = Record<string, unknown>;
+    type Linked = { tables: Record<string, { columns: Record<string, unknown>; foreignKeys?: Record<string, Link> }> };
+    const LINK = "u_t_id_t_id_fk";
+    const linkOf = (s: unknown) => (s as Linked).tables["public.u"]!.foreignKeys![LINK]!;
+    const addLinkedTable = (s: Snap) => {
+      const link = { name: LINK, tableFrom: "u", tableTo: "t", columnsFrom: ["t_id"], columnsTo: ["id"], onDelete: "no action", onUpdate: "no action" };
+      (s as Linked).tables["public.u"] = { columns: { t_id: { name: "t_id", type: "uuid" } }, foreignKeys: { [LINK]: link } };
+    };
+    /** Every object's keys written backwards: the same schema, another text (drizzle-kit did this to the links in 0215 and 0282). */
+    const backwards = (v: unknown): unknown =>
+      Array.isArray(v) ? v.map(backwards) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, backwards(x)])) : v;
+    const reorderedThen = (edit: (s: Snap) => void) => (s: Snap) => {
+      edit(s);
+      s.tables = backwards(s.tables) as Snap["tables"];
+    };
+    /** Main with a linked table, then two branches that both add 0004: `first` lands, with its snapshot reordered. */
+    async function twoBranches(first: (s: Snap) => void, second: (s: Snap) => void) {
+      const o = origin();
+      const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-rb-ws-")));
+      const linked = await ticket(ws, o, 1, (d) => addMigration(d, 3, "linked", 3000, addLinkedTable));
+      expect((await ws.merge(linked, "main", "m1")).status).toBe("merged");
+      const one = await ticket(ws, o, 2, (d) => addMigration(d, 4, "alpha", 4000, reorderedThen(first)));
+      const two = await ticket(ws, o, 3, (d) => addMigration(d, 4, "beta", 4100, second));
+      expect((await ws.merge(one, "main", "m2")).status).toBe("merged");
+      return { o, ws, two };
+    }
+
+    it("a branch that changes one of those parts is renumbered and lands, with both sides' changes", async () => {
+      const { o, ws, two } = await twoBranches(addColumn("alpha"), (s) => void (linkOf(s).onDelete = "cascade"));
+      // Read the reason first: before the fix this fails with the false "both change the same part of the schema".
+      const prep = await ws.merge(two, "main", "m3", {}, { phase: "prepare" });
+      expect((prep as { why?: string }).why).toBeUndefined();
+      expect(prep.status).toBe("prepared");
+      expect(await ws.clash(two, "main")).toEqual({ clashes: false, files: [] });
+      expect(await ws.merge(two, "main", "m3")).toMatchObject({ status: "merged", renamed: [{ from: "0004_beta", to: "0005_beta" }] });
+      const main = mainCheckout(o);
+      expect(readJson(path.join(main, DR, "meta", "_journal.json")).entries.map((e: { tag: string }) => e.tag)).toEqual(["0001_init", "0002_second", "0003_linked", "0004_alpha", "0005_beta"]);
+      expect(lintTree(main)).toEqual([]);
+      const last = readJson(path.join(main, DR, "meta", "0005_snapshot.json"));
+      expect(last.tables["public.t"].columns).toHaveProperty("alpha");
+      expect(linkOf(last)).toMatchObject({ onDelete: "cascade", tableTo: "t" });
+    });
+
+    it("two branches that really change the same part are still refused, and told which part", async () => {
+      const { ws, two } = await twoBranches((s) => void (linkOf(s).onDelete = "set null"), (s) => void (linkOf(s).onDelete = "cascade"));
+      const why = `the migration and main both change the same part of the schema (tables.public.u.foreignKeys.${LINK})`;
+      const waiting = await ws.clash(two, "main");
+      expect(waiting.clashes).toBe(true);
+      expect(waiting.why).toContain(why);
+      const r = await ws.merge(two, "main", "m3");
+      expect(r.status).toBe("conflicts");
+      expect((r as { why?: string }).why).toContain(why);
+    });
   });
 
   it("(e) prepare and finish build the same tree", async () => {
@@ -423,6 +484,16 @@ describe("mergeSnapshots", () => {
     expect(() => mergeSnapshots(base, withCol, { ...withCol, id: "t" })).toThrow();
     const withTable = { id: "o", tables: { ...base.tables, u: { columns: { id: { type: "uuid" } } } } };
     expect(() => mergeSnapshots(base, withTable, { ...withTable, id: "t" })).toThrow();
+  });
+  it("ignores the order of an object's keys, but not of a list (BOS-4982)", () => {
+    const key = (o: object) => ({ id: "x", tables: { t: { uniques: { k: o } } } });
+    const was = key({ name: "k", columns: ["a", "b"], where: null });
+    const dropped = { id: "o", tables: { t: { uniques: {} } } };
+    expect((mergeSnapshots(was, dropped, key({ where: null, columns: ["a", "b"], name: "k" })) as typeof was).tables.t.uniques).toEqual({});
+    expect(() => mergeSnapshots(was, dropped, key({ name: "k", columns: ["b", "a"], where: null }))).toThrow();
+    // A field that is gone, or one more than before, is a change, whatever its value.
+    expect(() => mergeSnapshots(was, dropped, key({ name: "k", columns: ["a", "b"] }))).toThrow();
+    expect(() => mergeSnapshots(was, dropped, key({ name: "k", columns: ["a", "b"], where: null, more: null }))).toThrow();
   });
   it("throws when both sides change the same column differently", () => {
     const ours = { id: "o", tables: { t: { columns: { a: { type: "y" } } } } };

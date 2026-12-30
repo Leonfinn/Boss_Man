@@ -51,7 +51,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const watches = [{ systemState: "watching", goLiveWaiting: true }, { systemState: "watching", goLiveWaiting: false }, { systemState: "watching", goLiveWaiting: false, countedWithParent: true }];
 const lane = (name: string, id: string, cards: string[]) =>
   `<section class="lane" data-testid="${id}"><header class="lane-head"><div class="lane-title"><h2>${name}</h2><span class="mono">${cards.length}</span></div></header>${cards.map((c) => `<article class="card">${c}</article>`).join("")}</section>`;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
   <WorkStands working={1} counts={{ inProgress: 2, nextUp: 1, beingChecked: 0, waitingGoLive: 1, watching: 1 }} hrefFor="#/board" />,
 )}<div class="board-scroll"><div class="board">${lane("In progress", "lane-progress", ["Made-up build"])}${lane("Blocked", "lane-blocked", ["Really stuck: waits on a made-up ticket"])}<section class="lane parked" data-testid="lane-watching">${renderToStaticMarkup(
   <WatchLaneHead tickets={watches} />,

@@ -56,7 +56,7 @@ cp "$G/CHANGELOG.md" "$S/before.md"
 
 # 1. The gate refuses the commit (this is the failure the helper exists for).
 if out="$(cd "$G" && "$GATE" check 0.1.0-beta.4 "$prev" "$cur" 2>&1)"; then fail "the gate passed an unlabelled commit"; fi
-echo "$out" | grep -q '01 December 2026\|CHANGELOG.md:.*Not in an image yet' || fail "the refusal names no line: $out"
+grep -q '01 December 2026\|CHANGELOG.md:.*Not in an image yet' <<<"$out" || fail "the refusal names no line: $out"
 
 # 2. The helper labels exactly what the release will list.
 (cd "$G" && "$L" label-release 0.1.0-beta.4 "$prev" "$cur" > "$S/out")

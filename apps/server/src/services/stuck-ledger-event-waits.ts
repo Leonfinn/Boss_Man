@@ -38,6 +38,7 @@ export const EVENT_WAIT_RULES: Record<EventWaitKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "table",
+    closesWhen: "the wait ends (the event is recorded, or you book a new wait with schedule_check waitFor), or the ticket is handed to someone else or finished",
     async met(db, row) {
       const w = await waitRow(db, row.subject);
       if (!w) return "that wait is no longer on record";

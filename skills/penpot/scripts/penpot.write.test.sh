@@ -185,11 +185,11 @@ jq -e '.changes[] | select(.obj.name == "Photo") | .obj.fills[0]["fill-image"] |
 jq -e '.changes[] | select(.obj.name == "Nope") | .obj.fills[0]["fill-color"] == "#cccccc"' "$u" >/dev/null || fail "non-picture file should become a grey placeholder"
 grep -q "does not look like a real picture" "$t/err" || fail "no note about the bad picture"
 jq -e '.changes[] | select(.obj.name == "Image") | .obj.fills[0]["fill-color"] == "#cccccc"' "$u" >/dev/null || fail "image without a path should be a grey Image"
-grep -c 'upload-file-media-object' "$t/curl.log" | grep -qx 1 || fail "should upload exactly the one real picture"
+grep -c 'upload-file-media-object' "$t/curl.log" | grep -x 1 >/dev/null || fail "should upload exactly the one real picture"
 FAKE_UPLOAD_FAIL=1 run apply FILE1 "$t/img.json" >/dev/null || fail "apply should survive a refused upload"
 jq -e '.changes[] | select(.obj.name == "Photo") | .obj.fills[0]["fill-color"] == "#cccccc"' "$u" >/dev/null || fail "refused upload should fall back to grey"
 grep -q "Penpot did not accept the upload" "$t/err" || fail "no note about the refused upload"
-if grep '^curl ' "$t/curl.log" | grep -q SUPERSECRET123; then fail "token on a command line (upload)"; fi
+if grep '^curl ' "$t/curl.log" | grep SUPERSECRET123 >/dev/null; then fail "token on a command line (upload)"; fi
 
 # ---- BOS-94: text sizing, line height, font weights, pages, the guard in a team the agent only belongs to ----------
 rm -f "$u"
@@ -262,7 +262,7 @@ if FAKE_TEAMS='[{"id":"T1","name":"Boss Man","permissions":{"type":"viewer","isO
 run link FILE1 >"$t/link"
 grep -q "file-id=FILE1" "$t/link" || fail "link missing file id"
 if grep -rq 'SUPERSECRET123' "$t/link" "$t/err" "$t/out"; then fail "token printed"; fi
-if grep '^curl ' "$t/curl.log" | grep -q SUPERSECRET123; then fail "token on a command line"; fi
+if grep '^curl ' "$t/curl.log" | grep SUPERSECRET123 >/dev/null; then fail "token on a command line"; fi
 if grep -rqs 'SUPERSECRET123' "$t/penpot-agent-files.txt"; then fail "token saved in the file list"; fi
 
 echo "penpot.write.test.sh: ok"

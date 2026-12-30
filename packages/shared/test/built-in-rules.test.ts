@@ -26,8 +26,10 @@ describe("built-in rules", () => {
     expect(text).toMatch(/sed -i/);
   });
 
-  it("tells the agent to run scripts by a literal path or $BOSSMAN_SCRATCH, not a variable it set", () => {
+  it("tells the agent to run scripts by a literal path or $BOSSMAN_SCRATCH, not a variable it set, and says when $BOSSMAN_SCRATCH isn't readable", () => {
     expect(text).toMatch(/literal path or `\$BOSSMAN_SCRATCH\/…`, never through a variable you set yourself/);
+    expect(text).toMatch(/`\$BOSSMAN_SCRATCH\/…` is only readable in a plain command on its own/);
+    expect(text).toMatch(/full path out instead/);
   });
 
   // BOS-4035: six HolidayHours delete cards (5 from reviewers) were a probe file removed in the same command as a

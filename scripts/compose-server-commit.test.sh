@@ -14,7 +14,7 @@ if ! command -v docker >/dev/null || ! docker compose version >/dev/null; then e
 sha=0123456789abcdef0123456789abcdef01234567
 render() { (cd "$repo" && env -u BOSSMAN_COMMIT "$@" COMPOSE_FILE=docker-compose.yml POSTGRES_PASSWORD=x docker compose config 2>&1); }
 out="$(render BOSSMAN_COMMIT="$sha")" || fail "compose config failed: $out"
-awk '/^  server:/{s=1;next} /^  [a-z]/{s=0} s' <<<"$out" | grep -qx "        BOSSMAN_COMMIT: $sha" || fail "server build arg is not the commit set in the environment"
+awk '/^  server:/{s=1;next} /^  [a-z]/{s=0} s' <<<"$out" | grep -x "        BOSSMAN_COMMIT: $sha" >/dev/null || fail "server build arg is not the commit set in the environment"
 out="$(render)" || fail "compose config failed: $out"
-awk '/^  server:/{s=1;next} /^  [a-z]/{s=0} s' <<<"$out" | grep -qx "        BOSSMAN_COMMIT: dev" || fail "server build arg is not dev when unset"
+awk '/^  server:/{s=1;next} /^  [a-z]/{s=0} s' <<<"$out" | grep -x "        BOSSMAN_COMMIT: dev" >/dev/null || fail "server build arg is not dev when unset"
 echo "compose-server-commit.test.sh: ok"

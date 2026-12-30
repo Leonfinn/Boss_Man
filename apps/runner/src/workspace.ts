@@ -29,13 +29,13 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type InstructionFilesResult, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, isInstructionFile, sortInstructionFiles, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type InstructionFilesResult, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, isInstructionFile, sortInstructionFiles, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceBranchState, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
 import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
 import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
-import { clearUnsafeGitConfig, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
+import { clearUnsafeGitConfig, copyNeedsNoMend, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { asLeft, onDisk, readSetAside, same, writeSetAside, type SetAside } from "./set-aside.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
@@ -351,6 +351,9 @@ export function gitAuthorEnv(by?: string) {
   return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: "bossman@localhost", GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: "bossman@localhost" };
 }
 
+/** How one check is run: its output and stop hooks, and the environment and fence it runs in (no `wrap` where the runner can't fence). */
+type CheckJobRun = { onOutput?: (tail: string) => void; onStart?: (kill: () => void) => void; fence: { env: Record<string, string>; wrap?: (bin: string, args: string[]) => { bin: string; args: string[] } } };
+
 export class Workspaces {
   /** What new instances start with for fenceCloneGit; the test suites that run every operation fenced turn it on. */
   static fenceCloneGitByDefault = false;
@@ -361,9 +364,9 @@ export class Workspaces {
     private readonly baseEnv: NodeJS.ProcessEnv = process.env,
     /** check-all.sh's shared queue folder (checkQueueEnv), so the merge check takes turns with agents' checks. */
     private readonly coordDir?: string,
-    /** The pnpm store a check's install uses (BOS-568), so its packages aren't copied into the root disk's HOME; the gate gets its own, outside the fence's grant. */
+    /** The gate's own pnpm store (BOS-568), outside the fence's grant. No check installs from it since BOS-4700; only its disk use is counted. */
     private readonly pnpmStore?: string,
-    /** Fence for server-queued check jobs (BOS-316, security F1): a job runs a commit nobody has reviewed yet. */
+    /** Fence for every check: server-queued jobs (BOS-316, security F1), which run a commit nobody has reviewed yet, and pull-request landings (BOS-4700). */
     private readonly jobFence?: { level: FenceLevel; pnpmStore?: string },
   ) {}
 
@@ -374,8 +377,8 @@ export class Workspaces {
   /**
    * BOS-4472: makes the kept scratch of a run that has no checkout (a ticket in a project with no repo, or a run with
    * no ticket, named by its agent's id) and marks it. A repo ticket's scratch goes a few hours after its checkout is
-   * released; this one has no checkout to release, so the mark keeps it to the week after its last write, which this
-   * also resets: a run starting in it keeps it alive. Returns the folder.
+   * released; this one has no checkout to release, so the mark keeps it until the server releases its finished ticket,
+   * or else to the week after its last write, which this also resets: a run starting in it keeps it alive. Returns the folder.
    */
   openNoCheckoutScratch(id: string): string {
     if (!UUID.test(id)) throw new Error("the scratch name isn't an id");
@@ -428,12 +431,8 @@ export class Workspaces {
   /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
 
-  /**
-   * Where a fenced merge check lives (BOS-323), set at start-up when the runner can fence: its own
-   * home, shared by every fenced check (caches, harness state), and the pnpm store it installs from.
-   * Null: a check asked to run fenced runs as before, and says so.
-   */
-  checkFence: { home: string; pnpmStore?: string; tmpRoot?: string } | null = null;
+  /** BOS-4840: last repo address confirmed in both .url and the bare repo's config, keyed by repo folder. */
+  private syncedOriginUrl = new Map<string, { url: string; hash: string | null }>();
 
   /**
    * BOS-4885: takes the owner's saved ChatGPT login off this runner's disk (chatgpt-signin.ts). Called before a check or an
@@ -523,9 +522,59 @@ export class Workspaces {
   /** Where a repo's fetches and pushes go: the address the runner recorded, outside the repo, so no config can move it (BOS-332). */
   private urlFile = (repo: string) => repo.replace(/\.git$/, ".url");
 
-  private recordUrl(repo: string, url: string) {
+  /** SHA-256 of a regular git config file, or null if absent or not a regular file. */
+  private configFingerprint(configPath: string): string | null {
+    try {
+      if (!lstatSync(configPath).isFile()) return null;
+      return createHash("sha256").update(readFileSync(configPath)).digest("hex");
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * BOS-4840: takes up the project's current upstream address in both repos/<projectId>.url and the shared
+   * bare repo's own config (remote.origin.url). Callers hold the repo lock. Does nothing when no address
+   * was sent (an older server) or the shared repo isn't cloned yet.
+   */
+  private async syncRepoUrl(repo: string, repoUrl?: string) {
+    const url = repoUrl?.trim();
+    if (!url || url.startsWith("-") || !existsSync(path.join(repo, "HEAD"))) return;
     const file = this.urlFile(repo);
-    if (url && (!existsSync(file) || readFileSync(file, "utf8") !== url)) writeFileSync(file, url);
+    const prev = existsSync(file) ? readFileSync(file, "utf8") : null;
+    if (prev !== url) {
+      writeFileSync(file, url);
+      // A new upstream invalidates the cached fetch time so the next trial merge fetches from it.
+      if (prev !== null) this.lastFetchAt.delete(repo);
+    }
+    const configPath = path.join(repo, "config");
+    const hash = this.configFingerprint(configPath);
+    const cached = this.syncedOriginUrl.get(repo);
+    if (cached && cached.url === url && cached.hash !== null && cached.hash === hash) return;
+    const urls = (await this.git(["config", "--get-all", "remote.origin.url"], { cwd: repo }).catch(() => "")).split("\n").filter(Boolean);
+    if (urls.length !== 1 || urls[0] !== url) {
+      await this.git(["config", "--replace-all", "--", "remote.origin.url", url], { cwd: repo });
+    }
+    this.syncedOriginUrl.set(repo, { url, hash: this.configFingerprint(configPath) });
+  }
+
+  /**
+   * BOS-4840: keeps an existing copy's `origin` remote pointed at the project's recorded address,
+   * so `git fetch origin` in the copy matches copyGitConfig's insteadOf rewrite and goes to the
+   * origin view (never the old address) and pushes hit NO_PUSH_URL. Runs through the copy's fenced
+   * git; skips any address that carries a credential.
+   */
+  private async syncCopyOrigin(repo: string, dir: string) {
+    const url = (await this.remoteUrl(repo).catch(() => "")).trim();
+    if (!url || url.startsWith("-") || hasCredential(url)) return;
+    const urls = (await this.git(["config", "--get-all", "remote.origin.url"], { cwd: dir, repo }).catch(() => "")).split("\n").filter(Boolean);
+    if (urls.length !== 1 || urls[0] !== url) {
+      await this.git(["config", "--replace-all", "--", "remote.origin.url", url], { cwd: dir, repo });
+    }
+    const fetchSpecs = (await this.git(["config", "--get-all", "remote.origin.fetch"], { cwd: dir, repo }).catch(() => "")).split("\n").filter(Boolean);
+    if (fetchSpecs.length === 0) {
+      await this.git(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], { cwd: dir, repo });
+    }
   }
 
   /**
@@ -644,6 +693,9 @@ export class Workspaces {
       (err: unknown) => err,
     );
     if (r) console.warn(`[runner] couldn't bring origin's branches into ticket copy ${dir} at run start (BOS-853): ${firstLine(r)}`);
+    await this.syncCopyOrigin(repo, dir).catch((err: unknown) =>
+      console.warn(`[runner] couldn't update origin address in copy ${dir} at run start (BOS-4840): ${firstLine(err)}`),
+    );
   }
 
   /**
@@ -792,6 +844,22 @@ export class Workspaces {
   private async mendCopy(repo: string, dir: string) {
     const gitDir = path.join(dir, ".git");
     if (this.fenceCloneGit) {
+      // BOS-5025: a healthy copy needs no cleanup child (two per review prep at ~340 ms each on the CI runner). Read-only check
+      // first, then the guard; anything unusual falls through to the fenced child as before.
+      if (copyNeedsNoMend(dir)) {
+        const guardOk = await this.configGuard.check(path.join(gitDir, "config"), dir).then(
+          () => true,
+          () => false,
+        );
+        if (guardOk) {
+          const index = lstatSync(path.join(gitDir, "index"), { throwIfNoEntry: false });
+          if (!index) return;
+          if (index.isFile()) {
+            await this.ensureIndexReadable(repo, dir);
+            return;
+          }
+        }
+      }
       const mended = await runFencedCleanup<MendCopyResult>({
         roots: [dir],
         op: { kind: "mendCopy", dir, pathEnv: this.baseEnv.PATH },
@@ -809,15 +877,7 @@ export class Workspaces {
         console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
         await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
       } else if (mended.indexIsFile) {
-        const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
-          () => "",
-          (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
-        );
-        if (/index file|bad signature|bad index/i.test(err)) {
-          await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
-          console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
-          await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
-        }
+        await this.ensureIndexReadable(repo, dir);
       }
       return;
     }
@@ -825,6 +885,18 @@ export class Workspaces {
     openCopy(dir);
     await this.mendConfig(repo, dir, gitDir);
     await this.mendIndex(repo, dir, gitDir);
+  }
+
+  /** Replaces a copy's index with one made from its last commit when git can't read it (BOS-4417). */
+  private async ensureIndexReadable(repo: string, dir: string) {
+    const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
+      () => "",
+      (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
+    );
+    if (!/index file|bad signature|bad index/i.test(err)) return;
+    await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
+    console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
+    await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
   }
 
   /** The copy's index entries as [tag, path]: `H` is an ordinary one, `S` one git doesn't look for on disk (skip-worktree). */
@@ -1149,11 +1221,11 @@ export class Workspaces {
   }
 
   /**
-   * A ticket's copy for its check or diff. One released or cleaned up since (the branch is
+   * A ticket's copy for its diff. One released or cleaned up since (the branch is
    * kept) is put back from the branch, with any work saved at release; with no branch either,
    * there is nothing to check.
    */
-  private async reopen(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<string> {
+  private async reopen(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }): Promise<string> {
     const dir = this.ticketDir(spec.ticketId);
     if (await this.hasCopy(dir)) return dir;
     return this.withRepoLock(spec.projectId, async () => {
@@ -1162,6 +1234,7 @@ export class Workspaces {
       const branch = branchFor(spec.ticketId);
       const has = existsSync(repo) && (await this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: repo }).then(() => true, () => false));
       if (!has) throw new Error("That ticket has no workspace or branch on this runner.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       await this.addCopy(repo, dir, await this.git(["rev-parse", `refs/heads/${branch}`], { cwd: repo }), branch);
       const patch = this.patchFile(spec.ticketId);
       if (existsSync(patch)) {
@@ -1188,14 +1261,56 @@ export class Workspaces {
     });
   }
 
+  /**
+   * BOS-3681: the ticket's branch head against the freshly fetched default branch. Read without reopening, syncing
+   * or diffing the ticket's copy, so a released copy stays released and its saved patch file is left alone. A fetch
+   * or comparison that fails comes back as `staleBase`, never as "no later commits". A squash or rebase merge counts
+   * as merged when merging the head into the default branch would change nothing.
+   */
+  async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
+    const repo = this.repoDir(spec.projectId);
+    const head = await this.head(spec);
+    const dir = this.ticketDir(spec.ticketId);
+    // A clone copy carries commits of its own that the shared repo may not have yet: compare from inside it.
+    const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+    let step = "fetching origin";
+    try {
+      const tip = await this.withRepoLock(spec.projectId, async () => {
+        await this.syncRepoUrl(repo, spec.repoUrl);
+        await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
+        step = `reading origin/${baseRef}`;
+        return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+      });
+      step = `comparing head with origin/${baseRef}`;
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code === 0) return { head, inDefaultBranch: true, commits: [] };
+      // BOS-3681: a hand squash or rebase merge leaves the branch head outside the default branch even though its work
+      // is already in it. Merging the head into the default branch would change nothing when the merge's tree is the
+      // default branch's own tree. A clash stays "later" (an accepted limit).
+      step = `checking whether merging ${head} into origin/${baseRef} changes anything`;
+      const tried = await this.gitCode(["merge-tree", "--write-tree", "--no-messages", tip, head], opts);
+      if (tried.code === 0) {
+        const mergedTree = (tried.stdout.split("\n")[0] ?? "").trim();
+        const baseTree = await this.git(["rev-parse", `${tip}^{tree}`], opts);
+        if (mergedTree && mergedTree === baseTree) return { head, inDefaultBranch: true, commits: [] };
+      } else if (tried.code !== 1) {
+        return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: git merge-tree failed (exit ${tried.code}): ${firstLine(tried.stderr)}`.slice(0, 300) };
+      }
+      const log = await this.git(["log", "--format=%H%x09%s", `${tip}..${head}`], opts);
+      const commits = log ? log.split("\n").map((l) => ({ sha: l.slice(0, 40), subject: l.slice(41) })) : [];
+      return { head, inDefaultBranch: false, commits };
+    } catch (err) {
+      return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: ${firstLine(err)}`.slice(0, 300) };
+    }
+  }
+
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {
     const repo = this.repoDir(spec.projectId);
-    if (existsSync(path.join(repo, "HEAD"))) return this.recordUrl(repo, spec.repoUrl);
+    if (existsSync(path.join(repo, "HEAD"))) return this.syncRepoUrl(repo, spec.repoUrl);
     mkdirSync(path.dirname(repo), { recursive: true });
     await this.git(["clone", "--bare", "--quiet", spec.repoUrl, repo], { env: auth });
     // Remote branches go under refs/remotes, so fetching never touches the bossman/* branches.
     await this.git(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], { cwd: repo });
-    this.recordUrl(repo, spec.repoUrl);
+    await this.syncRepoUrl(repo, spec.repoUrl);
   }
 
   /**
@@ -1575,7 +1690,10 @@ export class Workspaces {
       if (opts.keepScratch) {
         mkdirSync(path.dirname(marker), { recursive: true });
         writeFileSync(marker, `${new Date().toISOString()}\n`);
-      } else rmSync(marker, { force: true });
+      } else {
+        rmSync(marker, { force: true });
+        this.dropNoCheckoutMark(spec.ticketId);
+      }
       const result = await this.releaseCopy(spec, opts);
       this.releaseFailures.delete(spec.ticketId);
       return result;
@@ -1592,7 +1710,19 @@ export class Workspaces {
   /** BOS-3938: its presence keeps a released ticket's scratch past the 6-hour rule (a merged ticket still being watched). */
   private scratchKeepMarker = (ticketId: string) => path.join(this.root, "scratch-keep", ticketId);
 
+  /** BOS-5007: a finished ticket's no-checkout folder falls under the quiet-hours rule again; its age is kept. */
+  private dropNoCheckoutMark(ticketId: string) {
+    const dir = this.scratchDir(ticketId);
+    const mark = path.join(dir, NO_CHECKOUT_SCRATCH_MARK);
+    if (!existsSync(mark)) return;
+    const { atime, mtime } = statSync(dir);
+    rmSync(mark, { force: true });
+    utimesSync(dir, atime, mtime);
+  }
+
   private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, opts: { keepScratch?: boolean } = {}): Promise<{ savedPatch: boolean }> {
+    // A project with no code has no repo, copy or review copy to release (BOS-5007).
+    if (![this.repoDir(spec.projectId), this.ticketDir(spec.ticketId), this.reviewDir(spec.ticketId)].some((d) => existsSync(d))) return { savedPatch: false };
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
@@ -1723,7 +1853,7 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
@@ -1735,6 +1865,7 @@ export class Workspaces {
     }
     // Fetches under the repo lock, like every other git call that touches the shared refs.
     const { base: baseCommit, tip, staleBase, unsynced, dirty } = await this.withRepoLock(spec.projectId, async () => {
+      await this.syncRepoUrl(repo, spec.repoUrl);
       // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
       // only on the ticket's own branch name. A check job opens its work area from the shared repo, so head must be there
       // now, not after the turn. When it isn't (the sync failed, or the copy's HEAD is on another branch or detached, as an
@@ -1929,11 +2060,12 @@ export class Workspaces {
    * and the other open branches. Read-only on the bare clone: nothing is checked out or run, and a
    * branch it can't read gives "couldn't say" rather than stopping the ticket.
    */
-  async migrations(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, others: string[], secrets: Record<string, string | undefined> = {}): Promise<MigrationsResult> {
+  async migrations(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, others: string[], secrets: Record<string, string | undefined> = {}): Promise<MigrationsResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(repo)) return { needed: null, reason: "This runner has no copy of the repository yet, so there was nothing to compare." };
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       // Fetch from the recorded address (BOS-332), never `origin` from config, which an agent can repoint to take the token.
@@ -1949,11 +2081,12 @@ export class Workspaces {
    * branch, then the result is committed onto the branch and pushed there (a fast-forward: the branch head is a parent),
    * so its journal is right before the author hands it in. A clash beyond update numbers is refused and nothing moves.
    */
-  async adoptMerge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<AdoptMergeResult> {
+  async adoptMerge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, secrets: Record<string, string | undefined> = {}): Promise<AdoptMergeResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) return { status: "refused", reason: "this runner has no copy of that project's repo." };
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       if (await this.hasCopy(dir)) {
         const dirty = await this.uncommitted(repo, dir);
@@ -2015,11 +2148,30 @@ export class Workspaces {
   }
 
   /**
-   * Runs the ticket's check (e.g. "pnpm test") in its worktree (R47). Output is kept to the
-   * last 8 KB. It runs without the company's secrets: a check shouldn't need them.
+   * Runs the check (e.g. "pnpm test") of a merge that lands through a pull request (R47), on the branch commit about to be
+   * merged: `commit` (the approved head), else the ticket's branch head. It runs as a queued check job does, in a fresh clone
+   * and fenced where the runner can fence, never in the ticket's own copy: the agent writes that one, and code planted in a
+   * git-ignored folder there (node_modules) would run in the check without showing in any diff (BOS-4700). Output is kept to
+   * the last 8 KB. It runs without the company's secrets: a check shouldn't need them.
    */
-  async verify(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, command: string, timeoutMs = VERIFY_TIMEOUT_MS, queueMaxMs = VERIFY_QUEUE_MAX_MS, fence = false, scanList?: string): Promise<VerifyResult> {
-    return this.runCheck(await this.reopen(spec), command, timeoutMs, queueMaxMs, undefined, fence ? spec.projectId : null, { projectId: spec.projectId, list: scanList });
+  async verify(
+    spec: Pick<WorkspaceSpec, "projectId" | "ticketId">,
+    command: string,
+    opts: { commit?: string; scanList?: string; timeoutMs?: number; queueMaxMs?: number } = {},
+  ): Promise<VerifyResult> {
+    const commit = await this.withRepoLock(spec.projectId, async () => {
+      const repo = this.repoDir(spec.projectId);
+      const dir = this.ticketDir(spec.ticketId);
+      if (existsSync(path.join(dir, ".git")) && isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
+      if (opts.commit) return opts.commit;
+      const none = "That ticket has no workspace or branch on this runner.";
+      if (!existsSync(path.join(repo, "HEAD"))) throw new Error(none);
+      return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
+        throw new Error(none);
+      });
+    });
+    const { ok, exitCode, timedOut, output, ms } = await this.runCommitCheck({ projectId: spec.projectId, jobId: randomUUID(), commit }, command, opts.timeoutMs ?? VERIFY_TIMEOUT_MS, { scanList: opts.scanList, queueMaxMs: opts.queueMaxMs });
+    return { ok, exitCode, timedOut, output, ms, fenced: !!this.jobFence && this.jobFence.level !== "unavailable", commit };
   }
 
   /**
@@ -2059,30 +2211,27 @@ export class Workspaces {
     dir: string,
     command: string,
     timeoutMs: number,
-    queueMaxMs = VERIFY_QUEUE_MAX_MS,
-    job?: { onOutput?: (tail: string) => void; onStart?: (kill: () => void) => void; fence?: { env: Record<string, string>; wrap?: (bin: string, args: string[]) => { bin: string; args: string[] } } },
-    fenceProject: string | null = null,
-    scan?: { projectId: string; list?: string },
+    queueMaxMs: number,
+    job: CheckJobRun,
+    scan: { projectId: string; list?: string },
   ): Promise<VerifyResult> {
-    if (scan) {
-      const started = Date.now();
-      const blocked = await this.scanBeforeCheck(dir, scan.projectId, scan.list);
-      if (blocked) return { ok: false, exitCode: 1, timedOut: false, output: `${blocked}\ncheck stopped: the secrets and private-details scan found something, so the branch's own checks did not run.`, ms: Date.now() - started };
-    }
-    const check = () => this.spawnCheck(dir, command, timeoutMs, queueMaxMs, job, fenceProject);
-    const fenced = job ? !!job.fence?.wrap : fenceProject !== null && this.checkFence !== null;
-    return fenced ? check() : this.outsideFence(check);
+    const started = Date.now();
+    const blocked = await this.scanBeforeCheck(dir, scan.projectId, scan.list);
+    if (blocked) return { ok: false, exitCode: 1, timedOut: false, output: `${blocked}\ncheck stopped: the secrets and private-details scan found something, so the branch's own checks did not run.`, ms: Date.now() - started };
+    const check = () => this.spawnCheck(dir, command, timeoutMs, queueMaxMs, job);
+    return job.fence.wrap ? check() : this.outsideFence(check);
   }
 
   /**
    * Runs a server-queued check job (DR-003, BOS-316): a detached clone of exactly this commit, a process group the runner
    * owns, no lock files (the server holds the slots). Nothing here depends on an agent session. `cancel` is for the server only.
+   * The check of a pull-request landing (verify, BOS-4700) runs here too, so no check runs in a copy an agent can write.
    */
   async runCommitCheck(
     spec: { projectId: string; jobId: string; commit: string },
     command: string,
     timeoutMs: number,
-    hooks: { onOutput?: (tail: string) => void; onStart?: (cancel: () => void) => void; scanList?: string; limitsEnv?: Record<string, string> } = {},
+    hooks: { onOutput?: (tail: string) => void; onStart?: (cancel: () => void) => void; scanList?: string; limitsEnv?: Record<string, string>; queueMaxMs?: number } = {},
   ): Promise<VerifyResult> {
     if (!/^[0-9a-f-]{36}$/i.test(spec.jobId)) throw new Error("the job id isn't a UUID");
     const repo = this.repoDir(spec.projectId);
@@ -2107,7 +2256,7 @@ export class Workspaces {
         // job's environment is a whitelist built from the fence env, so they go there.
         const fence = this.jobFenceFor(repo, dir, home);
         Object.assign(fence.env, hooks.limitsEnv ?? {});
-        return await this.runCheck(dir, command, timeoutMs, VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, null, { projectId: spec.projectId, list: hooks.scanList });
+        return await this.runCheck(dir, command, timeoutMs, hooks.queueMaxMs ?? VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, { projectId: spec.projectId, list: hooks.scanList });
       } finally {
         await this.clear(dir);
       }
@@ -2344,54 +2493,37 @@ export class Workspaces {
   }
 
   /**
-   * One check command in a folder: its own process group, output kept to the last 8 KB. A server-queued job (BOS-316) brings
-   * its own fence and takes no lock; a merge check asked to run fenced (BOS-323) gets one from fenceCheck.
+   * One check command in a check job's folder: its own process group, output kept to the last 8 KB, in the job's fence (BOS-316).
    */
-  private spawnCheck(
-    dir: string,
-    command: string,
-    timeoutMs: number,
-    queueMaxMs = VERIFY_QUEUE_MAX_MS,
-    job?: { onOutput?: (tail: string) => void; onStart?: (kill: () => void) => void; fence?: { env: Record<string, string>; wrap?: (bin: string, args: string[]) => { bin: string; args: string[] } } },
-    fenceProject: string | null = null,
-  ): Promise<VerifyResult> {
-    const fence = fenceProject !== null;
+  private spawnCheck(dir: string, command: string, timeoutMs: number, queueMaxMs: number, job: CheckJobRun): Promise<VerifyResult> {
     const started = Date.now();
-    let tmp: string | null = null;
     return new Promise<VerifyResult>((resolve) => {
       // BOSSMAN_MERGE_CHECK: scripts/check-all.sh lets the merge check take the shared lock ahead of agents' hand-run checks.
       // A server-queued job (DR-003) takes no lock at all: the server holds the slots (BOSSMAN_CHECK_NO_LOCK).
-      // The shared pnpm store (BOS-568): without it pnpm starts a new one in HOME for every install, on the root disk.
-      // A merge check gets this.pnpmStore (its own gate store); a fenced job gets job.fence.env (the shared store);
-      // a job on a runner that can't fence falls back to the shared job store, never this.pnpmStore (the gate's), so it
-      // doesn't start a store in HOME either (BOS-568 review).
-      const storeVars = job ? (job.fence ? job.fence.env : this.jobFence?.pnpmStore ? storeEnv(this.jobFence.pnpmStore, this.baseEnv) : {}) : this.pnpmStore ? storeEnv(this.pnpmStore, this.baseEnv) : {};
+      // job.fence.env names the shared pnpm store (BOS-568), on a runner that can't fence too: without it pnpm starts a new
+      // one in HOME for every install, on the root disk. Never this.pnpmStore (the gate's).
       // BOS-805: a job also takes a runner slot from the same coord dir (the server's slot orders jobs, the runner's slots are the
       // machine's real limit, shared with hand-run checks and the vitest guard). Only the lock, the slot count (proof) and the
       // runner's slot script are passed on: the job keeps its own result store ("off" in its fence env).
       const queueEnv = this.coordDir ? checkQueueEnv(this.coordDir, this.baseEnv.BOSSMAN_CHECK_SLOT) : null;
-      const jobTakesSlot = !!job && !!queueEnv?.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"));
+      const jobTakesSlot = !!queueEnv?.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"));
       const jobQueueEnv = jobTakesSlot && queueEnv ? { CHECK_ALL_LOCK: queueEnv.CHECK_ALL_LOCK, CHECK_ALL_PAIR_PROOF: queueEnv.CHECK_ALL_PAIR_PROOF, BOSSMAN_CHECK_SLOT: queueEnv.BOSSMAN_CHECK_SLOT } : { BOSSMAN_CHECK_NO_LOCK: "1" };
-      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...(job ? jobQueueEnv : queueEnv ?? {}), ...storeVars } as NodeJS.ProcessEnv;
+      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...jobQueueEnv, ...job.fence.env } as NodeJS.ProcessEnv;
       // BOS-614: a tree that takes part in the check line (it has scripts/check-all.sh) waits for its slot through the runner's
       // own check-slot.sh, not through the branch's copy of the queue rules: a branch based on older main brought older rules,
       // and old and new waiters jammed with both slots free. Inside, the branch's script gets a private lock and goes straight on.
       // The slot is then held for the whole command (light steps too); that costs a minute, a jammed line cost hours.
       // A job does the same (BOS-805) unless it has no slot script or coord dir: then it runs with BOSSMAN_CHECK_NO_LOCK as before.
-      const inner = (job ? jobTakesSlot : env.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"))) ?'bash "$BOSSMAN_CHECK_SLOT" sh -c "$0"' : 'sh -c "$0"';
+      const inner = jobTakesSlot ? 'bash "$BOSSMAN_CHECK_SLOT" sh -c "$0"' : 'sh -c "$0"';
       // Own process group, so a timeout can take down pnpm, tsc, vitest and their workers, not just the shell.
       // The check starts with default HUP/INT/TERM handling: a server started with those ignored would pass that on, and a shell can't undo it
       // (so check-all's own signal trap and its tests never fire). env --default-signal needs GNU coreutils; without it the command runs as before.
       // Inside the fence this wrapper runs as the fenced command, so both paths get it.
       const sigScript = `if env --default-signal=HUP,INT,TERM true 2>/dev/null; then exec env --default-signal=HUP,INT,TERM ${inner}; fi; exec ${inner}`;
-      let launch = job?.fence?.wrap ? job.fence.wrap("sh", ["-c", sigScript, command]) : { bin: "sh", args: ["-c", sigScript, command] };
-      // A merge check asked to run fenced (BOS-323); a job already brings its own fence. fenceCheck swaps the gate's store for
-      // the shared one: the fenced check may write its store, and the unfenced gate must never install from one it could write.
-      if (fence && !job && this.checkFence) ({ env, launch, tmp } = this.fenceCheck(fenceProject, dir, env, launch));
-      const fenced = fence ? { fenced: tmp !== null } : {};
+      let launch = job.fence.wrap ? job.fence.wrap("sh", ["-c", sigScript, command]) : { bin: "sh", args: ["-c", sigScript, command] };
       // BOS-3867: a server-queued job runs in its own lane of CPUs (check workers), so it and every process it starts can
       // use no more than that lane, and BOSSMAN_CHECK_THREADS (what vitest, tsc and the web build size themselves to) is the lane's width.
-      const lane = job && this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
+      const lane = this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
       if (lane) {
         env = { ...env, BOSSMAN_CHECK_THREADS: String(lane.threads) };
         launch = withCpuLane(launch, lane.cpus);
@@ -2411,7 +2543,7 @@ export class Workspaces {
           // group already gone
         }
       };
-      job?.onStart?.(() => {
+      job.onStart?.(() => {
         timedOut = true;
         killGroup("SIGTERM");
         hardKill = setTimeout(() => finish(null), VERIFY_KILL_GRACE_MS);
@@ -2440,18 +2572,16 @@ export class Workspaces {
       const stageTracker = createStageTracker(started);
       const stepWatch = createStepWatch();
       const onData = (chunk: string) => {
-        const stepFinished = job ? stepWatch.feed(chunk) : false;
-        if (job) {
-          keepLog(chunk);
-          stageTracker.feed(chunk, Date.now());
-        }
+        const stepFinished = stepWatch.feed(chunk);
+        keepLog(chunk);
+        stageTracker.feed(chunk, Date.now());
         tail = (tail + chunk).slice(-8192);
-        job?.onOutput?.(tail);
+        job.onOutput?.(tail);
         if (!slotTaken && tail.includes(CHECK_STARTED_MARKER)) {
           slotTaken = true;
           slotTakenAt = Date.now();
           arm(timeoutMs);
-        } else if (job && (slotTaken || !queued) && stepFinished) {
+        } else if ((slotTaken || !queued) && stepFinished) {
           // BOS-2877 / BOS-4461: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
           const left = stepLimitMs({ now: Date.now(), slotTakenAt, limitMs: timeoutMs });
           arm(Math.max(left, 1));
@@ -2478,12 +2608,9 @@ export class Workspaces {
         clearTimeout(hardKill);
         killGroup("SIGKILL"); // strays left behind by a check that has already exited
         // Only a log that is going to be kept is cut and redacted (a pass is not stored); a stop by the server adds its own line after.
-        const fullLog = job && !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
-        const tracked = job ? stageTracker.result() : null;
-        const result: VerifyResult = { ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(tracked ? { stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) } : {}) };
-        // The branch's scripts wrote in the check's temp folder, so it goes like a checkout does; clear never rejects without `must`.
-        if (tmp) void this.clear(tmp).then(() => resolve(result));
-        else resolve(result);
+        const fullLog = !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
+        const tracked = stageTracker.result();
+        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...(fullLog !== undefined ? { fullLog } : {}), stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) });
       };
       let timer: NodeJS.Timeout;
       const arm = (ms: number) => {
@@ -2504,58 +2631,19 @@ export class Workspaces {
   }
 
   /**
-   * The merge check inside the fence (BOS-323), with what an agent's session gets for the same copy:
-   * read-write on the ticket's copy, a fresh home and temp folder for this check, the pnpm
-   * store and check-all's queue; read-only on the system, the runner's install, the global npm tools,
-   * the browsers, check-all's results and the shared repo (the copy is a clone, so a commit writes only its own .git).
-   * Nothing of the daemon's: not its HOME, its token or other tickets' copies.
-   */
-  private fenceCheck(projectId: string, dir: string, env: NodeJS.ProcessEnv, launch: { bin: string; args: string[] }) {
-    const { home, pnpmStore } = this.checkFence!;
-    // tmpRoot is short on a real runner (BOS-1087): a socket under TMPDIR must fit in 107 bytes. "c" + 6 characters here.
-    const tmpRoot = this.checkFence!.tmpRoot ?? path.join(home, "tmp");
-    mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
-    const tmp = mkdtempSync(path.join(tmpRoot, this.checkFence!.tmpRoot ? "c" : "check-"));
-    // A fresh HOME per check, gone with the temp folder: one ticket's check scripts can't plant dotfiles
-    // (.gitconfig, .npmrc) that a later ticket's check would run with write access to its copy (Jane's finding).
-    const checkHome = path.join(tmp, "home");
-    mkdirSync(checkHome);
-    const out: NodeJS.ProcessEnv = { ...env, HOME: checkHome, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp };
-    const readWrite: string[] = [];
-    const readOnly = [this.baseEnv.NPM_CONFIG_PREFIX, ...this.browserToolDirs()].filter((p): p is string => !!p);
-    if (pnpmStore) {
-      mkdirSync(pnpmStore, { recursive: true });
-      // pnpm keeps the store's location in HOME's config; without this it starts a new store in the copy.
-      Object.assign(out, storeEnv(pnpmStore, this.baseEnv));
-      readWrite.push(pnpmStore);
-    } else delete out.npm_config_store_dir; // never the gate's own store (BOS-568): the fence doesn't grant it
-    if (this.baseEnv.NPM_CONFIG_PREFIX) out.NPM_CONFIG_PREFIX = this.baseEnv.NPM_CONFIG_PREFIX;
-    if (this.baseEnv.PLAYWRIGHT_BROWSERS_PATH) out.PLAYWRIGHT_BROWSERS_PATH = this.baseEnv.PLAYWRIGHT_BROWSERS_PATH;
-    if (this.coordDir) {
-      const grant = checkQueueGrant(this.coordDir);
-      readWrite.push(grant.readWrite);
-      readOnly.push(grant.readOnly);
-    }
-    // The check's copy is thrown away at the end: auto-gc there is wasted work.
-    addGitConfig(out, "gc.auto", "0");
-    readWrite.push(...webkitMediaGrant()); // WebKit's media temp folder (BOS-3846)
-    const rules = fenceProfile({ cwd: dir, home: checkHome, tmp, repo: repoGrant(this.repoDir(projectId)), readOnly, readWrite });
-    return { env: out, launch: fencedCommand(rules, launch.bin, launch.args), tmp };
-  }
-
-  /**
    * Merges the ticket's branch into a named target without any working tree (R46). The merge is
    * tried with merge-tree (exit codes, never output text); a clean result becomes a merge
    * commit pushed to the target. Nothing is cleaned or reset, so files outside the ticket's
    * worktree can't be touched. If the target moved meanwhile, the push is rejected and the
    * merge is tried once more.
    */
-  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
+  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, message: string, secrets: Record<string, string | undefined> = {}, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
     if (phase?.phase === "publish" || phase?.phase === "unpublish") return this.ciPublish(spec, secrets, phase, scanList);
     if (phase) return this.mergePhase(spec, target, message, secrets, phase, pin);
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       const branch = `refs/heads/${branchFor(spec.ticketId)}`;
       if (await this.hasCopy(dir)) {
@@ -2590,7 +2678,7 @@ export class Workspaces {
    * ref so the queued check can open exactly that commit; nothing is pushed. "finish" pushes the checked commit only if the merge
    * of the branch and the target's current tip still has the checked tree; otherwise main_moved, and the server prepares again.
    */
-  private async mergePhase(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, phase: MergeStep, pin?: string): Promise<MergeResult> {
+  private async mergePhase(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, message: string, secrets: Record<string, string | undefined>, phase: MergeStep, pin?: string): Promise<MergeResult> {
     const auth = gitAuthEnv(secrets);
     // Merge train (BOS-1366): prepare stacks on a given base; finish refuses unless main's tip is exactly the expected base.
     const base = phase.phase === "prepare" ? phase.base : phase.expectBase;
@@ -2598,6 +2686,7 @@ export class Workspaces {
     const branch = `refs/heads/${branchFor(spec.ticketId)}`;
     const keep = `refs/bossman/merge/${spec.ticketId}`;
     return this.withRepoLock(spec.projectId, async (): Promise<MergeResult> => {
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const ticketDir = this.ticketDir(spec.ticketId);
       if (await this.hasCopy(ticketDir)) {
         const dirty = await this.uncommitted(repo, ticketDir);
@@ -2698,11 +2787,12 @@ export class Workspaces {
    * no CI to run, so nothing is pushed and the server is told. "unpublish" deletes that branch once the merge is done.
    * Neither records a refs/remotes/origin ref (unlike pushOrigin): the branch is the host's, not a ticket's.
    */
-  private async ciPublish(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, secrets: Record<string, string | undefined>, phase: { phase: "publish"; commit: string; mainWorkflows?: boolean } | { phase: "unpublish" }, scanList?: string): Promise<MergeResult> {
+  private async ciPublish(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, secrets: Record<string, string | undefined>, phase: { phase: "publish"; commit: string; mainWorkflows?: boolean } | { phase: "unpublish" }, scanList?: string): Promise<MergeResult> {
     const auth = gitAuthEnv(ciPushSecrets(secrets));
     const repo = this.repoDir(spec.projectId);
     const branch = ciBranchFor(spec.ticketId);
     return this.withRepoLock(spec.projectId, async (): Promise<MergeResult> => {
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const url = await this.remoteUrl(repo);
       if (phase.phase === "unpublish") {
         const r = await this.gitCode(["push", "--quiet", url, `:refs/heads/${branch}`], { cwd: repo, env: auth });
@@ -2819,19 +2909,20 @@ export class Workspaces {
    * Whether the ticket's branch still merges into the target (BOS-426): the same merge-tree try as a
    * merge, but nothing is built or pushed. A clone's branch is synced first (BOS-832), so it reads the
    * ticket's real head, not a stale one. A branch that is gone here, or a failed git call, throws:
-   * the caller must not read "couldn't tell" as "clean".
+   * the caller must not read "couldn't tell" as "clean". `why`: the renumber step's reason, when it looked and refused (BOS-4982).
    */
-  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[] }> {
+  async clash(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, secrets: Record<string, string | undefined> = {}): Promise<{ clashes: boolean; files: string[]; why?: string }> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       // A clone's branch reaches the shared repo only when it's synced (BOS-343). Merge and push sync
       // first; so must this check, or it merges a stale branch (BOS-832: false clashes, and real ones missed).
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       const tried = await this.tryMerge(repo, `refs/heads/${branchFor(spec.ticketId)}`, target, auth);
-      return tried.status === "conflicts" ? { clashes: true, files: tried.files } : { clashes: false, files: [] };
+      return tried.status === "conflicts" ? { clashes: true, files: tried.files, ...(tried.why ? { why: tried.why } : {}) } : { clashes: false, files: [] };
     });
   }
 
@@ -2840,11 +2931,12 @@ export class Workspaces {
    * merges it recorded, so a merge whose answer was lost (a runner swap between push and record) is still recorded.
    * Read-only. `filesFor`: commits to list changed files for, against their first parent (what a merge brought in).
    */
-  async mainLog(projectId: string, target: string, max: number, filesFor: string[] = [], secrets: Record<string, string | undefined> = {}): Promise<MainLogResult> {
+  async mainLog(projectId: string, target: string, max: number, filesFor: string[] = [], secrets: Record<string, string | undefined> = {}, repoUrl?: string): Promise<MainLogResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(projectId, async () => {
       const repo = this.repoDir(projectId);
       if (!existsSync(path.join(repo, "HEAD"))) return { commits: [] };
+      await this.syncRepoUrl(repo, repoUrl);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
       const ref = `refs/remotes/origin/${target}`;
       if ((await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo })).code !== 0) return { commits: [] };
@@ -2943,7 +3035,7 @@ export class Workspaces {
    * only, so merges don't wait the scan's ~20 s; the commit's objects can't change under it. The answer never holds a
    * matched value (the scanner prints none).
    */
-  async secretScan(projectId: string, target: string, secrets: Record<string, string | undefined> = {}): Promise<SecretScanResult> {
+  async secretScan(projectId: string, target: string, secrets: Record<string, string | undefined> = {}, repoUrl?: string): Promise<SecretScanResult> {
     const none = (reason: string): SecretScanResult => ({ scanned: null, reason, files: 0, skipped: [], findings: [] });
     const script = this.baseEnv.BOSSMAN_SCAN_SCRIPT;
     if (!script || !path.isAbsolute(script) || !existsSync(script)) return none("This runner has no secrets scanner installed (an older runner image).");
@@ -2951,6 +3043,7 @@ export class Workspaces {
     const repo = this.repoDir(projectId);
     const sha = await this.withRepoLock(projectId, async () => {
       if (!existsSync(path.join(repo, "HEAD"))) return null;
+      await this.syncRepoUrl(repo, repoUrl);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
       return (await this.gitCode(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${target}^{commit}`], { cwd: repo })).stdout.trim() || null;
     });
@@ -2973,11 +3066,12 @@ export class Workspaces {
    * The same three calls `tryMerge` makes, but nothing is written, built or pushed, and a branch that can't be read
    * here is left out rather than reported as clean: the caller shows this to the owner and mustn't invent a clash.
    */
-  async mergeLineConflicts(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<MergeLineConflictsResult> {
+  async mergeLineConflicts(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<MergeLineConflictsResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       // A clone's branch reaches the shared repo only when it's synced (BOS-343), as for a clash check (BOS-832).
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
@@ -3024,11 +3118,12 @@ export class Workspaces {
    * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS; one that
    * fails doesn't fail the trial.
    */
-  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}): Promise<TrialMergeResult> {
+  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}, repoUrl?: string): Promise<TrialMergeResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(projectId, async () => {
       const repo = this.repoDir(projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, repoUrl);
       let fetched = false;
       if (fetch && Date.now() - (this.lastFetchAt.get(repo) ?? 0) > TRIAL_MERGE_FETCH_FRESH_MS) {
         // The attempt counts, not only a success: with the remote not answering, the next batch must not wait for it again
@@ -3131,11 +3226,12 @@ export class Workspaces {
    * Whether the owner's sign-off on `signed` still covers the ticket's branch head (BOS-734, DR-038): only
    * clean automatic merges of the target came in since. Fails closed: any git doubt says "does not cover".
    */
-  async signoffCovers(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, signed: string, secrets: Record<string, string | undefined> = {}, expectHead?: string): Promise<SignoffCover> {
+  async signoffCovers(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, signed: string, secrets: Record<string, string | undefined> = {}, expectHead?: string): Promise<SignoffCover> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
       const head = await this.git(["rev-parse", "--verify", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo });
       // The caller checked this head; if the branch ref says otherwise, the answer would be about different code (BOS-734).
@@ -3201,11 +3297,12 @@ export class Workspaces {
    * A commit on this branch that only reached it by merging B means B was carried in; missing
    * branches are skipped, so a released branch on origin isn't known here and can't be checked.
    */
-  async carried(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<CarriedResult> {
+  async carried(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<CarriedResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
@@ -3268,10 +3365,11 @@ export class Workspaces {
    * Pushes the ticket's branch to origin for a pull request into target (R59), after the same
    * checks as a merge: nothing uncommitted, no conflicts with target. The host merges it.
    */
-  async pushForReview(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}, pin?: string): Promise<PushResult> {
+  async pushForReview(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, target: string, secrets: Record<string, string | undefined> = {}, pin?: string): Promise<PushResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
+      await this.syncRepoUrl(repo, spec.repoUrl);
       const dir = this.ticketDir(spec.ticketId);
       const name = branchFor(spec.ticketId);
       if (await this.hasCopy(dir)) {
@@ -3433,7 +3531,7 @@ export class Workspaces {
     // that meets it, so the parts always add up to the real disk use.
     const seen = new Set<string>();
     let storeBytes = 0;
-    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore, this.checkFence?.pnpmStore].filter((s): s is string => !!s))) {
+    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore].filter((s): s is string => !!s))) {
       if (existsSync(store)) storeBytes += await diskUsage(store, seen);
     }
     const tickets: DiskReport["tickets"] = [];
@@ -3465,7 +3563,7 @@ export class Workspaces {
       const staleReason = () => {
         // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
         const kept = existsSync(this.scratchKeepMarker(ticketId));
-        // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
+        // A no-checkout scratch (BOS-4472) has no checkout, so it is not "released" until a release drops its mark (BOS-5007).
         const released =
           !kept &&
           !existsSync(this.ticketDir(ticketId)) &&
@@ -3481,7 +3579,8 @@ export class Workspaces {
         if (outcome === "removed") removed.push(ticketId);
         continue;
       }
-      scratch.push({ ticketId, bytes: await diskUsage(dir, seen) });
+      const noCheckout = existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
+      scratch.push({ ticketId, bytes: await diskUsage(dir, seen), ...(noCheckout ? { noCheckout: true } : {}) });
     }
 
     // A keep marker whose scratch is gone has nothing left to keep.
