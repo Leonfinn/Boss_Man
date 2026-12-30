@@ -45,7 +45,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
-import { milestoneIdsOfTicket, recordMilestoneCreated, recordMilestoneDateChange, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
+import { milestoneIdsOfTicket, recordMilestoneCreated, recordMilestoneDateChange, syncMilestoneDone, syncMilestoneMembership, syncNewTicketMilestones, type MilestoneActor } from "./milestone-history.js";
 import { isDeliveryTicket } from "./feedback.js";
 import { markSystemTicket } from "./system-tickets.js";
 
@@ -750,12 +750,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       }
       await record(db, { companyId: p.companyId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${t!.title}" in ${t!.systemState}${t!.assigneeAgentId ? ", assigned" : ""}`, at: now() });
       // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day.
-      const createdMs = await milestoneIdsOfTicket(db, t!);
-      if (createdMs.length) {
-        const actor: MilestoneActor = { kind: input.createdByAgentId ? "agent" : "owner", agentId: input.createdByAgentId ?? null };
-        await syncMilestoneMembership(db, createdMs, now(), actor);
-        await syncMilestoneDone(db, createdMs, now());
-      }
+      const actor: MilestoneActor = { kind: input.createdByAgentId ? "agent" : "owner", agentId: input.createdByAgentId ?? null };
+      await syncNewTicketMilestones(db, t!, now(), actor);
       // BOS-2682: joining a released (baselined) feature is only for an exception, and the reason is kept on the ticket.
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
@@ -1116,7 +1112,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         if (ids.length) {
           const milestoneActor: MilestoneActor = { kind: patch.byAgentId ? "agent" : "owner", agentId: patch.byAgentId ?? null };
           await syncMilestoneMembership(db, ids, at, milestoneActor);
-          await syncMilestoneDone(db, ids, at);
+          await syncMilestoneDone(db, ids);
         }
       }
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))

@@ -433,7 +433,7 @@ export function feedbackService(
         const ids = [...new Set([f.milestoneId, u!.milestoneId].filter((x): x is string => !!x))];
         if (ids.length) {
           await syncMilestoneMembership(db, ids, now(), { kind: "system" });
-          await syncMilestoneDone(db, ids, now());
+          await syncMilestoneDone(db, ids);
         }
       }
       return u!;
@@ -444,7 +444,7 @@ export function feedbackService(
       // BOS-4925: its tickets lose the feature, so they leave the feature's milestone that day.
       if (f.milestoneId) {
         await syncMilestoneMembership(db, [f.milestoneId], now(), { kind: "system" });
-        await syncMilestoneDone(db, [f.milestoneId], now());
+        await syncMilestoneDone(db, [f.milestoneId]);
       }
     },
     /** One feature with its score, the feedback behind it, its subfeatures and its tickets. */

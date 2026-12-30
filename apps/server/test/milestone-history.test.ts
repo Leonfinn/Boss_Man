@@ -2,13 +2,21 @@
 // with old/new date, who, when and reason, and the day it was marked done) and the scope it had when its date was set
 // (tickets and points, with joins and leaves recorded). Roadmap and roadmap list show these; existing milestones are
 // backfilled once from the milestone review log and ticket creation times, marked estimated.
+import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
-import { activity, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, tickets, wikiPages } from "../src/db/schema.js";
+import { and, eq, sql } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { activity, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
 import { milestoneDateService } from "../src/services/milestone-date.js";
 import { backfillMilestoneHistory, parseMilestoneReviewEntries } from "../src/services/milestone-history.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 import { daysFromToday } from "./helpers/today.js";
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const at = (days: number, hour = 9) => new Date(`${daysFromToday(days)}T${String(hour).padStart(2, "0")}:00:00Z`);
+const reviewHeading = (d: Date) => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${d.getUTCHours()}:00 UTC`;
 
 let t: TestApp | undefined;
 afterEach(async () => {
@@ -33,51 +41,56 @@ async function setup() {
 describe("milestone history and scope (BOS-4925)", () => {
   it("records the day its date was set, its first target date and scope, then every date change with old/new date, who, when and reason", async () => {
     const c = await setup();
-    const m = await c.milestone("Launch", "2026-11-30");
+    const firstDate = daysFromToday(20);
+    const movedDate = daysFromToday(40);
+    const today = daysFromToday(1);
+    const m = await c.milestone("Launch", firstDate);
     const first = await c.history(m.id);
     const set = first.find((e) => e.kind === "date_set")!;
-    expect(set).toMatchObject({ newDate: "2026-11-30", oldDate: null, actorKind: "owner", estimated: false });
+    expect(set).toMatchObject({ newDate: firstDate, oldDate: null, actorKind: "owner", estimated: false });
     expect((await c.scopes(m.id))[0]).toMatchObject({ kind: "date_set", ticketCount: 0, totalPoints: 0, estimated: false });
 
     // A ticket joins after the date was set, so it shows as added since.
     const ticket = await c.ticket("Build the thing", { milestoneId: m.id, size: 3 });
     expect((await c.history(m.id)).some((e) => e.kind === "joined" && e.ticketId === ticket.id && !e.estimated)).toBe(true);
-    const road = (await c.req("GET", "/api/roadmap?today=2026-11-20")).json() as Array<{ objectives: Array<{ milestones: Array<Record<string, unknown>> }> }>;
+    const road = (await c.req("GET", `/api/roadmap?today=${today}`)).json() as Array<{ objectives: Array<{ milestones: Array<Record<string, unknown>> }> }>;
     const row = road[0]!.objectives[0]!.milestones.find((x) => x.id === m.id)!;
     expect(row.history).toMatchObject({
       dateSetAt: set.at.toISOString(),
-      firstTargetDate: "2026-11-30",
+      firstTargetDate: firstDate,
       dateSetEstimated: false,
       scope: { kind: "date_set", ticketCount: 0, points: 0, estimated: false },
       addedSince: { count: 1, points: 3, tickets: [{ id: ticket.id, ref: expect.stringMatching(/^[A-Z]+-\d+$/), title: "Build the thing", points: 3 }] },
     });
 
     // The owner moves the date: old, new, who, when and why are recorded, and the scope is re-taken that day.
-    const res = await c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: "2026-12-14", reason: "Waiting on a real install" });
+    const res = await c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: movedDate, reason: "Waiting on a real install" });
     expect(res.statusCode).toBe(200);
     const after = await c.history(m.id);
     const change = after.filter((e) => e.kind === "date_change").at(-1)!;
-    expect(change).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", actorKind: "owner", reason: "Waiting on a real install", estimated: false });
+    expect(change).toMatchObject({ oldDate: firstDate, newDate: movedDate, actorKind: "owner", reason: "Waiting on a real install", estimated: false });
     const scopes = await c.scopes(m.id);
     expect(scopes.at(-1)).toMatchObject({ kind: "date_change", ticketCount: 1, totalPoints: 3, estimated: false });
-    const road2 = (await c.req("GET", "/api/roadmap?today=2026-11-20")).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { dateChanges: Array<Record<string, unknown>>; scope: { kind: string }; addedSince: { count: number; points: number } } }> }> }>;
+    const road2 = (await c.req("GET", `/api/roadmap?today=${today}`)).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { dateChanges: Array<Record<string, unknown>>; scope: { kind: string }; addedSince: { count: number; points: number } } }> }> }>;
     const row2 = road2[0]!.objectives[0]!.milestones.find((x) => x.id === m.id)!;
-    expect(row2.history.dateChanges.at(-1)).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", who: "the owner", reason: "Waiting on a real install", estimated: false });
+    expect(row2.history.dateChanges.at(-1)).toMatchObject({ oldDate: firstDate, newDate: movedDate, who: "the owner", reason: "Waiting on a real install", estimated: false });
     expect(row2.history.scope).toMatchObject({ kind: "date_change" });
     expect(row2.history.addedSince).toMatchObject({ count: 0, points: 0 });
   });
 
   it("an approved date proposal records the owner and the proposal's reason", async () => {
     const c = await setup();
-    const m = await c.milestone("Launch", "2026-11-30");
+    const oldDate = daysFromToday(30);
+    const newDate = daysFromToday(60);
+    const m = await c.milestone("Launch", oldDate);
     // The milestone is created on the real clock, so the approval is dated a minute after it, never in the past.
     const approvedAt = new Date(Date.now() + 60_000);
     const svc = milestoneDateService(c.db, { wake: async () => undefined, now: () => approvedAt });
-    const ctx = { type: "milestone_date" as const, milestoneId: m.id, targetDate: "2026-12-14", oldTargetDate: "2026-11-30", milestoneTitle: "Launch", reason: "Needs a real install" };
+    const ctx = { type: "milestone_date" as const, milestoneId: m.id, targetDate: newDate, oldTargetDate: oldDate, milestoneTitle: "Launch", reason: "Needs a real install" };
     const result = await svc.answered(ctx, c.company.id, "Approve", { raisedByAgentId: null, question: "Move it?" });
     expect(result.applied).toBe(true);
     const change = (await c.history(m.id)).find((e) => e.kind === "date_change")!;
-    expect(change).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", actorKind: "owner", reason: "Needs a real install", estimated: false });
+    expect(change).toMatchObject({ oldDate, newDate, actorKind: "owner", reason: "Needs a real install", estimated: false });
     expect(change.at.toISOString()).toBe(approvedAt.toISOString());
     const scopes = await c.scopes(m.id);
     expect(scopes.at(-1)).toMatchObject({ kind: "date_change", estimated: false });
@@ -85,8 +98,8 @@ describe("milestone history and scope (BOS-4925)", () => {
 
   it("records each ticket joining or leaving a milestone, directly or through its feature, and the day it is marked done", async () => {
     const c = await setup();
-    const m = await c.milestone("Launch", "2026-11-30");
-    const m2 = await c.milestone("Later", daysFromToday(30));
+    const m = await c.milestone("Launch", daysFromToday(20));
+    const m2 = await c.milestone("Later", daysFromToday(40));
     // Through a feature: creating the feature in the milestone after the ticket exists would not move the ticket until
     // the ticket gets the feature, so put the ticket in the feature.
     const feature = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Search", milestoneId: m.id })).json() as { id: string };
@@ -111,8 +124,8 @@ describe("milestone history and scope (BOS-4925)", () => {
 
   it("records a direct ticket join and leave", async () => {
     const c = await setup();
-    const m = await c.milestone("Launch", "2026-11-30");
-    const m2 = await c.milestone("Later", daysFromToday(30));
+    const m = await c.milestone("Launch", daysFromToday(20));
+    const m2 = await c.milestone("Later", daysFromToday(40));
     const ticket = await c.ticket("Direct", { milestoneId: m.id });
     expect((await c.history(m.id)).some((e) => e.kind === "joined" && e.ticketId === ticket.id)).toBe(true);
     await c.req("PATCH", `/api/tickets/${ticket.id}`, { milestoneId: m2.id });
@@ -123,23 +136,30 @@ describe("milestone history and scope (BOS-4925)", () => {
 
 describe("existing milestone history backfill (BOS-4925)", () => {
   it("parses dated review headings, oldest first", () => {
-    const body = ["# Milestone review log", "## Reviews", "### Review 2: 26 Nov 2026, 21:00 UTC", "Launch is on track", "### Review 1: 23 Nov 2026, 21:00 UTC", "Launch starts"].join("\n");
+    const first = at(-3, 21);
+    const second = at(-1, 21);
+    const body = ["# Milestone review log", "## Reviews", `### Review 2: ${reviewHeading(second)}`, "Launch is on track", `### Review 1: ${reviewHeading(first)}`, "Launch starts"].join("\n");
     const entries = parseMilestoneReviewEntries(body);
     expect(entries).toHaveLength(2);
-    expect(entries[0]!.at.toISOString()).toBe("2026-11-23T21:00:00.000Z");
+    expect(entries[0]!.at.toISOString()).toBe(first.toISOString());
     expect(entries[0]!.text).toContain("Launch starts");
-    expect(entries[1]!.at.toISOString()).toBe("2026-11-26T21:00:00.000Z");
+    expect(entries[1]!.at.toISOString()).toBe(second.toISOString());
   });
 
   it("fills an existing milestone once from the review log and ticket creation times, every figure marked estimated, and never repeats", async () => {
     const c = await setup();
     // An existing milestone with its date and two tickets, one created before and one after the first review entry.
-    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Existing launch", targetDate: "2026-12-14" }).returning();
-    const old = new Date("2026-11-20T09:00:00Z");
-    const newer = new Date("2026-11-27T09:00:00Z");
-    const [t1] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Old ticket", milestoneId: ms!.id, size: 3, systemState: "done", outcome: "completed", createdAt: old, stateChangedAt: new Date("2026-11-24T09:00:00Z") } as never).returning();
-    const [t2] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 2, title: "New ticket", milestoneId: ms!.id, size: 5, systemState: "done", outcome: "completed", createdAt: newer, stateChangedAt: new Date("2026-12-01T09:00:00Z") } as never).returning();
-    await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "product/milestone-review-log", title: "Milestone review log", body: ["# Milestone review log", "### Review 2: 26 Nov 2026, 21:00 UTC", "| Existing launch | 14 Dec |", "### Review 1: 23 Nov 2026, 21:00 UTC", "There were no milestones in use before this."].join("\n") });
+    const targetDate = daysFromToday(30);
+    const old = at(-10, 9);
+    const newer = at(-2, 9);
+    const oldFinished = at(-6, 9);
+    const newFinished = at(-1, 9);
+    const firstReview = at(-7, 21);
+    const secondReview = at(-4, 21);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Existing launch", targetDate }).returning();
+    const [t1] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Old ticket", milestoneId: ms!.id, size: 3, systemState: "done", outcome: "completed", createdAt: old, stateChangedAt: oldFinished } as never).returning();
+    const [t2] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 2, title: "New ticket", milestoneId: ms!.id, size: 5, systemState: "done", outcome: "completed", createdAt: newer, stateChangedAt: newFinished } as never).returning();
+    await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "product/milestone-review-log", title: "Milestone review log", body: ["# Milestone review log", `### Review 2: ${reviewHeading(secondReview)}`, "| Existing launch | ... |", `### Review 1: ${reviewHeading(firstReview)}`, "There were no milestones in use before this."].join("\n") });
 
     const first = await backfillMilestoneHistory(c.db);
     expect(first.applied).toBe(true);
@@ -147,8 +167,8 @@ describe("existing milestone history backfill (BOS-4925)", () => {
 
     const events = await c.history(ms!.id);
     const set = events.find((e) => e.kind === "date_set")!;
-    expect(set).toMatchObject({ newDate: "2026-12-14", estimated: true, actorKind: "system" });
-    expect(set.at.toISOString()).toBe("2026-11-26T21:00:00.000Z");
+    expect(set).toMatchObject({ newDate: targetDate, estimated: true, actorKind: "system" });
+    expect(set.at.toISOString()).toBe(secondReview.toISOString());
     // Scope at the date set: only the ticket created by that day, and marked estimated.
     const scope = (await c.scopes(ms!.id))[0]!;
     expect(scope).toMatchObject({ ticketCount: 1, totalPoints: 3, estimated: true });
@@ -156,15 +176,15 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(events.find((e) => e.kind === "joined" && e.ticketId === t1!.id)).toMatchObject({ estimated: true, at: old });
     expect(events.find((e) => e.kind === "joined" && e.ticketId === t2!.id)).toMatchObject({ estimated: true, at: newer });
     expect(events.find((e) => e.kind === "done")).toMatchObject({ estimated: true });
-    expect(events.find((e) => e.kind === "done")!.at.toISOString()).toBe("2026-12-01T09:00:00.000Z");
+    expect(events.find((e) => e.kind === "done")!.at.toISOString()).toBe(newFinished.toISOString());
     const members = await c.db.select().from(milestoneMembers).where(eq(milestoneMembers.milestoneId, ms!.id));
     expect(members).toHaveLength(2);
     expect(members.every((x) => x.estimated)).toBe(true);
     // The roadmap shows the estimated figures with the estimate marks, and added since the date set.
-    const road = (await c.req("GET", "/api/roadmap?today=2026-11-20")).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: Record<string, unknown> }> }> }>;
+    const road = (await c.req("GET", `/api/roadmap?today=${daysFromToday(1)}`)).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: Record<string, unknown> }> }> }>;
     const row = road[0]!.objectives[0]!.milestones.find((x) => x.id === ms!.id)!;
     expect(row.history).toMatchObject({
-      firstTargetDate: "2026-12-14",
+      firstTargetDate: targetDate,
       dateSetEstimated: true,
       doneEstimated: true,
       scope: { kind: "date_set", ticketCount: 1, points: 3, estimated: true },
@@ -180,10 +200,69 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect((await c.db.select().from(activity).where(and(eq(activity.companyId, c.company.id), eq(activity.kind, "roadmap")))).length).toBe(0);
   });
 
+  it("rolls back a milestone's backfill on a failure part way and fills the full estimated history on retry", async () => {
+    const c = await setup();
+    const targetDate = daysFromToday(30);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Interrupted launch", targetDate }).returning();
+    const [ticket] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Done work", milestoneId: ms!.id, size: 3, systemState: "done", outcome: "completed", createdAt: at(-3, 9), stateChangedAt: at(-1, 9) } as never).returning();
+    // Fail the last write of this milestone's transaction, after date_set, scope, member and join were written.
+    await c.db.execute(sql.raw(`create function refuse_milestone_done() returns trigger language plpgsql as $$ begin if new.kind = 'done' and new.milestone_id = '${ms!.id}' then raise exception 'done write failed'; end if; return new; end $$`));
+    await c.db.execute(sql.raw("create trigger refuse_milestone_done before insert on milestone_history for each row execute function refuse_milestone_done()"));
+
+    const failed = await backfillMilestoneHistory(c.db);
+    expect(failed).toMatchObject({ applied: false, milestones: 0 });
+    expect(await c.history(ms!.id)).toHaveLength(0);
+    expect(await c.scopes(ms!.id)).toHaveLength(0);
+    expect(await c.db.select().from(milestoneMembers).where(eq(milestoneMembers.milestoneId, ms!.id))).toHaveLength(0);
+    expect(await c.db.select().from(settings).where(eq(settings.key, "milestone_history_backfill:bos-4925"))).toHaveLength(0);
+
+    await c.db.execute(sql.raw("drop trigger refuse_milestone_done on milestone_history"));
+    await c.db.execute(sql.raw("drop function refuse_milestone_done()"));
+    const retried = await backfillMilestoneHistory(c.db);
+    expect(retried).toMatchObject({ applied: true, milestones: 1 });
+    const events = await c.history(ms!.id);
+    expect(events.find((e) => e.kind === "date_set")).toMatchObject({ newDate: targetDate, estimated: true });
+    expect((await c.scopes(ms!.id))[0]).toMatchObject({ ticketCount: 1, totalPoints: 3, estimated: true });
+    expect(events.find((e) => e.kind === "joined" && e.ticketId === ticket!.id)).toMatchObject({ estimated: true });
+    expect(events.find((e) => e.kind === "done")).toMatchObject({ estimated: true });
+    expect(await c.db.select().from(milestoneMembers).where(eq(milestoneMembers.milestoneId, ms!.id))).toHaveLength(1);
+  });
+
+  it("records the join when an agent creates a ticket through create_ticket in a feature that sits in a milestone", async () => {
+    const c = await setup();
+    const m = await c.milestone("Launch", daysFromToday(30));
+    const feature = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Search", milestoneId: m.id })).json() as { id: string };
+    const worker = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer" })).json() as { id: string };
+    await c.app.listen({ host: "127.0.0.1", port: 0 });
+    const base = `127.0.0.1:${(c.app.server.address() as { port: number }).port}`;
+    const token = await issueRunToken(c.db, { companyId: c.company.id, agentId: worker.id, runId: randomUUID() });
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    try {
+      const before = new Date();
+      const out = (await client.callTool({ name: "create_ticket", arguments: { title: "Search ranking", size: 3, project: "Customer app", featureId: feature.id } })) as { content: Array<{ text: string }>; isError?: boolean };
+      expect(out.isError).not.toBe(true);
+      expect(out.content[0]?.text).toMatch(/^Created ticket /);
+      const [created] = await c.db.select().from(tickets).where(and(eq(tickets.companyId, c.company.id), eq(tickets.title, "Search ranking")));
+      expect(created).toBeTruthy();
+      const joined = (await c.history(m.id)).filter((e) => e.kind === "joined" && e.ticketId === created!.id);
+      expect(joined).toHaveLength(1);
+      expect(joined[0]).toMatchObject({ estimated: false, actorKind: "agent", agentId: worker.id });
+      expect(joined[0]!.at.getTime()).toBeGreaterThanOrEqual(before.getTime());
+      expect(joined[0]!.at.getTime()).toBeLessThanOrEqual(Date.now());
+      const members = await c.db.select().from(milestoneMembers).where(and(eq(milestoneMembers.milestoneId, m.id), eq(milestoneMembers.ticketId, created!.id)));
+      expect(members).toHaveLength(1);
+      expect(members[0]).toMatchObject({ estimated: false });
+      expect(members[0]!.joinedAt.toISOString()).toBe(joined[0]!.at.toISOString());
+    } finally {
+      await client.close();
+    }
+  });
+
   it("does not record a date set for a dateless milestone, then records its first date as fact when one is set", async () => {
     const c = await setup();
     const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Dateless", targetDate: null }).returning();
-    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Old work", milestoneId: ms!.id, size: 2, systemState: "in_progress", createdAt: new Date("2026-11-20T09:00:00Z") } as never);
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Old work", milestoneId: ms!.id, size: 2, systemState: "in_progress", createdAt: at(-20, 9) } as never);
 
     await backfillMilestoneHistory(c.db);
     const before = await c.history(ms!.id);

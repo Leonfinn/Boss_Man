@@ -52,7 +52,12 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
               title: o.title,
               priority: o.priority,
               projectId: o.projectId,
-              milestones: o.milestones.map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, horizon: m.horizon, status: read.get(m.id)?.status ?? null, ceoManagesRisk: m.ceoManagesRisk, ceoPlan: read.get(m.id)?.ceoPlan ?? null, history: read.get(m.id)?.history ?? null })),
+              milestones: o.milestones.map((m) => {
+                const shown = read.get(m.id);
+                // "Added since" is for open milestones; a done one keeps its history without the ticket list.
+                const history = shown?.history ? (shown.status === "done" ? { ...shown.history, addedSince: null } : shown.history) : null;
+                return { id: m.id, title: m.title, targetDate: m.targetDate, horizon: m.horizon, status: shown?.status ?? null, ceoManagesRisk: m.ceoManagesRisk, ceoPlan: shown?.ceoPlan ?? null, history };
+              }),
             })),
           ),
         );

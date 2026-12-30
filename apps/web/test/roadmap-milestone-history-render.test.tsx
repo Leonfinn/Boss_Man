@@ -2,7 +2,10 @@
 // BOS-4925 (rule BOS-2511): the Roadmap's milestone history and "added since the date was set" lines, in the real app
 // with apps/web/src/styles.css loaded as shipped, driven by playwright/chromium at the owner's three widths (724 the
 // phone app, 1667 Brave, 390 a small phone). It fails if the added line or a history line runs out of the card, if the
-// page scrolls sideways, or if the lines overlap. Skipped, not failed, where no browser is installed.
+// page scrolls sideways, or if the lines overlap. With BOSSMAN_SCRATCH set it saves an after screenshot per width.
+// Skipped, not failed, where no browser is installed.
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi } from "./real-page";
 
@@ -44,6 +47,10 @@ const api: Record<string, unknown> = {
   "/api/roadmap": [{ id: "c1", name: "Fernleaf Studio", objectives: [{ id: "o1", title: "Ready for anyone to install", priority: 1, status: "active", keyResults: [], milestones: [openOne, openTwo, doneOne] }] }],
   "/api/roadmap/features": [],
 };
+
+const out = process.env.BOSSMAN_SCRATCH;
+const shots = out ? path.join(out, "shots") : null;
+if (shots) mkdirSync(shots, { recursive: true });
 
 const browser = await launch();
 const vite = browser ? await startVite() : null;
@@ -98,6 +105,7 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         await page.waitForSelector(".rm-history", { timeout: 10_000 });
         // Open the Done group to measure its history line too.
         await page.locator(".rm-done > summary").click();
+        if (shots) await page.screenshot({ path: path.join(shots, `roadmap-milestone-history-${width}.png`), fullPage: true });
         const got = await page.evaluate(measure);
         expect(got.sideways, "no sideways scroll").toBe(false);
         expect(got.outside, "nothing runs out of the card").toEqual([]);
