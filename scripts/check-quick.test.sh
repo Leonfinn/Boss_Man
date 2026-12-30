@@ -1513,4 +1513,153 @@ run 0 "BOS-4943: merge check on single-parent commit falls back to origin/main" 
 logged "test/zz-render-css.test.ts" "single-parent commit: falls back to origin/main"
 ! grep -q "against merge-queue base" "$t/out" || fail "single-parent commit must not use merge-queue base: $(cat "$t/out")"
 
+# BOS-4949: on a real merge-queue commit, narrow related_list (package related_files + shared_consumer_tests) to
+# BOSSMAN_MERGE_BASE (unless this ticket itself changes root config), tighten heavy-phase build_web_for_browser to only
+# run when whole-repo web files include a browser test, and never record a narrowed merge pass in slotlog.
+g checkout -q -B mb49-base "$mb_main"
+wr apps/server/src/own.ts 'export const own = 1;'
+wr apps/server/test/shared-tabs-consumer.test.ts 'import { OWNER_TABS } from "@boss-man/shared"; it("x", () => OWNER_TABS);'
+wr apps/server/test/shared-other-consumer.test.ts 'import { OTHER_SHARED } from "@boss-man/shared"; it("x", () => OTHER_SHARED);'
+wr apps/web/test/shared-tabs-unit.test.ts 'import { OWNER_TABS } from "@boss-man/shared"; it("x", () => OWNER_TABS);'
+wr apps/web/test/shared-other-unit.test.ts 'import { OTHER_SHARED } from "@boss-man/shared"; it("x", () => OTHER_SHARED);'
+wr package.json '{"name":"boss-man-fixture","private":true}'
+g add -A; g commit -q -m "BOS-4949 related-base fixtures"; g update-ref refs/remotes/origin/main HEAD
+mb49_main="$(g rev-parse HEAD)"
+
+# 1. Non-server (docs-only) ticket stacked behind a server ticket: skips @boss-man/server related tests, keeps typecheck and whole-repo tests.
+g checkout -q -B mb49-a-srv "$mb49_main"; commit apps/server/src/svc.ts
+mb49_a_srv="$(make_queue_commit "$mb49_main" "$(g rev-parse HEAD)")"
+g checkout -q -B mb49-b-docs "$mb49_main"; commit docs/note.md
+mb49_b_docs_on_srv="$(make_queue_commit "$mb49_a_srv" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_docs_on_srv"
+run 0 "BOS-4949: docs ticket behind server ticket skips server related tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_srv"
+notlogged "@boss-man/server exec vitest related" "docs behind server: skips server related tests"
+logged "pnpm --filter @boss-man/server typecheck" "docs behind server: keeps server typecheck"
+logged "pnpm --filter @boss-man/server exec vitest run" "docs behind server: keeps server whole-repo tests"
+wrt "INFO  tests related to @boss-man/server changes: skipped against merge-queue base ${mb49_a_srv:0:12}" "docs behind server: logs skipped related tests with base SHA"
+
+# 2. Non-server (docs-only) ticket stacked behind a packages/shared ticket: skips server, web and shared related tests.
+g checkout -q -B mb49-a-shared "$mb49_main"; commit packages/shared/src/tabs.ts
+mb49_a_shared="$(make_queue_commit "$mb49_main" "$(g rev-parse HEAD)")"
+g checkout -q -B mb49-b-docs2 "$mb49_main"; commit docs/note2.md
+mb49_b_docs_on_shared="$(make_queue_commit "$mb49_a_shared" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_docs_on_shared"
+run 0 "BOS-4949: docs ticket behind shared ticket skips server, web and shared related tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_shared"
+notlogged "@boss-man/server exec vitest related" "docs behind shared: skips server consumer related tests"
+notlogged "@boss-man/web exec vitest related" "docs behind shared: skips web consumer related tests"
+notlogged "@boss-man/shared exec vitest related" "docs behind shared: skips shared related tests"
+wrt "INFO  tests related to @boss-man/server changes: skipped against merge-queue base ${mb49_a_shared:0:12}" "docs behind shared: logs skipped server related tests"
+wrt "INFO  tests related to @boss-man/web changes: skipped against merge-queue base ${mb49_a_shared:0:12}" "docs behind shared: logs skipped web related tests"
+wrt "INFO  tests related to @boss-man/shared changes: skipped against merge-queue base ${mb49_a_shared:0:12}" "docs behind shared: logs skipped shared related tests"
+
+# 3. Non-web tickets stacked behind a web ticket whose changed source file is statically imported by a browser test (once-only-web.ts -> zz-twice-browser.test.ts):
+#    3a. Docs-only ticket behind web ticket: skips web related tests AND skips heavy-phase build_web_for_browser (no browser tests run); post-slot build web still runs once after whole-repo tests.
+g checkout -q -B mb49-a-web "$mb49_main"; commit apps/web/src/lib/once-only-web.ts
+mb49_a_web="$(make_queue_commit "$mb49_main" "$(g rev-parse HEAD)")"
+g checkout -q -B mb49-b-docs-web "$mb49_main"; commit docs/note3.md
+mb49_b_docs_on_web="$(make_queue_commit "$mb49_a_web" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_docs_on_web"
+run 0 "BOS-4949: docs ticket behind web ticket skips web related tests and heavy-phase web build" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_web"
+notlogged "@boss-man/web exec vitest related" "docs behind web: skips web related tests"
+notlogged "zz-twice-browser.test.ts" "docs behind web: skips web browser test imported by ticket ahead"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "docs behind web: keeps non-browser web whole-repo test"
+wrt "INFO  tests related to @boss-man/web changes: skipped against merge-queue base ${mb49_a_web:0:12}" "docs behind web: logs skipped web related tests"
+! grep -q "build web (before the browser tests)" "$t/out" || fail "docs behind web: must not build web inside heavy phase when no browser tests run: $(cat "$t/out")"
+wrt "PASS  build web" "docs behind web: post-slot build web still runs"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "docs behind web: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF -m 1 "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "$LOG" | cut -d: -f1)" -lt "$(grep -nF -m 1 "pnpm --filter @boss-man/web build" "$LOG" | cut -d: -f1)" ] \
+  || fail "docs behind web: web build should run post-slot after non-browser whole-repo tests: $(cat "$LOG")"
+
+#    3b. Server-only ticket behind web ticket: skips web related tests, runs its own server related tests, and DOES build web before cross-package browser test zz-reads-server.test.ts (once total).
+g checkout -q -B mb49-b-srv-web "$mb49_main"; commit apps/server/src/own.ts
+mb49_b_srv_on_web="$(make_queue_commit "$mb49_a_web" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_srv_on_web"
+run 0 "BOS-4949: server ticket behind web ticket skips web related tests and builds web before cross-package browser test" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_web"
+notlogged "@boss-man/web exec vitest related" "server behind web: skips web related tests"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/own.ts" "server behind web: runs its own server related tests"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/zz-reads-server.test.ts" "server behind web: keeps cross-package browser test"
+wrt "PASS  build web (before the browser tests)" "server behind web: builds web before cross-package browser test"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "server behind web: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF -m 1 "pnpm --filter @boss-man/web build" "$LOG" | cut -d: -f1)" -lt "$(grep -nF -m 1 "test/zz-reads-server.test.ts" "$LOG" | cut -d: -f1)" ] \
+  || fail "server behind web: web build must precede cross-package browser test: $(cat "$LOG")"
+
+# 4. Stacked ticket changing server, web or shared itself runs ONLY its own related tests and own shared consumers (not tickets ahead).
+g checkout -q -B mb49-b-own-srv "$mb49_main"; commit apps/server/src/own.ts
+mb49_b_own_srv="$(make_queue_commit "$mb49_a_srv" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_own_srv"
+run 0 "BOS-4949: server ticket behind another server ticket runs only its own server related tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_srv"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/own.ts" "own server behind server: runs own related file"
+notlogged "src/svc.ts" "own server behind server: does not include ticket ahead's server file"
+
+g checkout -q -B mb49-b-own-web "$mb49_main"; commit apps/web/src/lib/render-a.ts
+mb49_b_own_web="$(make_queue_commit "$mb49_a_web" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_own_web"
+run 0 "BOS-4949: web ticket behind another web ticket runs only its own web related tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_web"
+logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/render-a.ts" "own web behind web: runs own related file"
+notlogged "src/lib/once-only-web.ts" "own web behind web: does not include ticket ahead's web file"
+
+g checkout -q -B mb49-b-own-shared "$mb49_main"; commit packages/shared/src/other-shared.ts
+mb49_b_own_shared="$(make_queue_commit "$mb49_a_shared" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_own_shared"
+run 0 "BOS-4949: shared ticket behind another shared ticket runs only its own shared and consumer related tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_shared"
+logged "pnpm --filter @boss-man/shared exec vitest related --run src/other-shared.ts" "own shared behind shared: runs own shared file"
+notlogged "src/tabs.ts" "own shared behind shared: does not include ticket ahead's shared file"
+logged "pnpm --filter @boss-man/server exec vitest related --run test/shared-other-consumer.test.ts" "own shared behind shared: runs own server consumer test"
+notlogged "shared-tabs-consumer.test.ts" "own shared behind shared: does not run ticket ahead's server consumer test"
+logged "pnpm --filter @boss-man/web exec vitest related --run test/shared-other-unit.test.ts test/zz-shared-other-browser.test.ts" "own shared behind shared: runs own web consumer tests"
+notlogged "shared-tabs-unit.test.ts" "own shared behind shared: does not run ticket ahead's web consumer test"
+
+# 5. Root config change by this ticket falls back related_list to origin/main; root config change only by ticket ahead stays narrowed.
+g checkout -q -B mb49-b-root "$mb49_main"; commit package.json
+mb49_b_root="$(make_queue_commit "$mb49_a_srv" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_root"
+run 0 "BOS-4949: ticket changing root config behind server ticket falls back related tests to origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_srv"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "own root config: runs stacked server related tests against origin/main"
+logged "pnpm --filter @boss-man/web typecheck" "own root config: typechecks all packages"
+logged "test/zz-render-css.test.ts" "own root config: runs all browser tests"
+! grep -q "skipped against merge-queue base" "$t/out" || fail "own root config: must not skip related tests: $(cat "$t/out")"
+
+g checkout -q -B mb49-a-root "$mb49_main"; commit package.json apps/server/src/svc.ts
+mb49_a_root="$(make_queue_commit "$mb49_main" "$(g rev-parse HEAD)")"
+g checkout -q -B mb49-b-behind-root "$mb49_main"; commit docs/note4.md
+mb49_b_behind_root="$(make_queue_commit "$mb49_a_root" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb49_b_behind_root"
+run 0 "BOS-4949: docs ticket behind root-config+server ticket stays narrowed and skips server related tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_root"
+notlogged "@boss-man/server exec vitest related" "behind root config: skips server related tests"
+wrt "INFO  tests related to @boss-man/server changes: skipped against merge-queue base ${mb49_a_root:0:12}" "behind root config: logs skipped server related tests"
+
+# 6. Pre-review checks, hand runs, lifted merge checks, missing/malformed/stale BOSSMAN_MERGE_BASE, explicit BASE and single-parent commits all compare related_list against origin/main.
+g checkout -q --detach "$mb49_b_docs_on_srv"
+run 0 "BOS-4949: hand run on stacked commit runs server related tests against origin/main even if BOSSMAN_MERGE_BASE is set" env BOSSMAN_MERGE_BASE="$mb49_a_srv"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "hand run: compares related_list against origin/main"
+run 0 "BOS-4949: pre-review check on stacked commit runs server related tests against origin/main even if BOSSMAN_MERGE_BASE is set" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_srv"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "pre-review: compares related_list against origin/main"
+run 0 "BOS-4949: merge check without BOSSMAN_MERGE_BASE falls back related_list to origin/main" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "missing BOSSMAN_MERGE_BASE: falls back to origin/main"
+run 0 "BOS-4949: merge check with malformed BOSSMAN_MERGE_BASE falls back related_list to origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="HEAD^1"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "malformed BOSSMAN_MERGE_BASE: falls back to origin/main"
+run 0 "BOS-4949: merge check with stale BOSSMAN_MERGE_BASE falls back related_list to origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_main"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "stale BOSSMAN_MERGE_BASE: falls back to origin/main"
+run 0 "BOS-4949: merge check with explicit BASE ignores BOSSMAN_MERGE_BASE for related_list" env BOSSMAN_MERGE_CHECK=1 BASE=origin/main BOSSMAN_MERGE_BASE="$mb49_a_srv"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "explicit BASE: compares related_list against origin/main"
+
+g checkout -q -B mb49-single "$mb49_main"; commit apps/server/src/svc.ts
+mb49_single_p1="$(g rev-parse HEAD)"
+commit docs/note5.md
+run 0 "BOS-4949: merge check on single-parent commit compares related_list against origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_single_p1"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "single-parent commit: compares related_list against origin/main"
+
+# 7. Narrowed merge check must not record quick-pass in slotlog, so a later hand run (or CHECK_QUICK_FORCE_RELATED=1) on the same tree against origin/main never reuses it.
+g checkout -q --detach "$mb49_b_docs_on_srv"
+rm -f "$sl"
+mb49_tree="$(g rev-parse 'HEAD^{tree}')"
+run 0 "BOS-4949: narrowed merge check does not write quick-pass to slotlog" env CHECK_QUICK_RERUN= BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb49_a_srv"
+notlogged "@boss-man/server exec vitest related" "slotlog test: merge check itself was narrowed"
+if [ -f "$sl" ] && grep -q " quick-pass .* tree=$mb49_tree " "$sl"; then
+  fail "narrowed merge check must not write quick-pass to slotlog: $(cat "$sl")"
+fi
+run 0 "BOS-4949: later hand run on same tree does not reuse narrowed merge pass" env CHECK_QUICK_RERUN=
+! grep -q "^PASS  reused:" "$t/out" || fail "hand run falsely reused narrowed merge pass: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/svc.ts" "hand run after narrowed merge check runs full related tests against origin/main"
+
 echo "check-quick.test.sh: ok"

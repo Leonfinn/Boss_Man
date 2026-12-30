@@ -49,7 +49,7 @@ import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { mergeHolds, openHold, ticketInForce, waitsOnFix } from "./review-holds.js";
 import { derivedSignoff } from "./signoff.js";
 import { addTicketDependency, LINK_ORIGIN_OVERLAP_HOLD, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { moveTicket } from "./ticket-moves.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds, type PlanMoveWake } from "./ticket-moves.js";
 import { clearClashesOf, openClashFile, recordClashes } from "./branch-clashes.js";
 import { realClashes, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
 
@@ -840,7 +840,7 @@ export async function stillHeldBy(db: Db, ticketId: string, prefix: string | nul
  * runs out of time counts as failed, and three failed passes raise an owner card.
  */
 export const RELEASE_WAIT_MS = 10_000;
-export type ReleaseWait = { waitMs?: number; clock?: () => number; /** The sweep already ran attributeLegacyHoldLinks before its release passes. */ attributed?: boolean };
+export type ReleaseWait = { waitMs?: number; clock?: () => number; /** The sweep already ran attributeLegacyHoldLinks before its release passes. */ attributed?: boolean; wake?: PlanMoveWake };
 
 /** Tickets whose release is under way. shortcut: in memory, lost on restart, which drops the releases too; the next pass starts them again. */
 const releasing = new Set<string>();
@@ -890,11 +890,13 @@ function releasesWithin(release: (ticketId: string) => Promise<unknown>, o: Rele
 export async function settleHeldBeforeReview(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date(), o: ReleaseWait = {}): Promise<{ moved: number; released: number }> {
   const out = { moved: 0, released: 0 };
   const parked = await db
-    .selectDistinct({ id: tickets.id, companyId: tickets.companyId, blockedUntil: tickets.blockedUntil, version: tickets.version })
+    .selectDistinct({ id: tickets.id, companyId: tickets.companyId, blockedUntil: tickets.blockedUntil, version: tickets.version, planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, assigneeAgentId: tickets.assigneeAgentId })
     .from(activity)
     .innerJoin(tickets, eq(tickets.id, activity.ticketId))
     .where(and(eq(activity.kind, OVERLAP_HOLD_KIND), eq(tickets.systemState, "blocked"), isNull(tickets.mergedAt), eq(tickets.noCode, false)));
+  const refused = await planMoveRefusedIds(db, parked.filter((p) => p.planFirst && !p.planApprovedAt).map((p) => p.id));
   for (const p of parked) {
+    if (p.planFirst && !p.planApprovedAt && refused.has(p.id)) continue;
     const at = now();
     if (p.blockedUntil && p.blockedUntil.getTime() > at.getTime()) continue;
     const by = await heldBeforeReviewBy(db, p.id);
@@ -903,10 +905,12 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
     if ((await openBlockers(db, p.id)).length !== by.length || (await openCardIds(db, p.id)).length) continue;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId));
     const behind = list(by.map((b) => ticketRef(c?.prefix, b.number) ?? `"${b.title}"`));
-    const moved = await moveTicket(db, p.id, "review", { from: ["blocked"], expectedVersion: p.version, internal: true, overLimit: true, reviewRound: "keep", note: `Boss Man: finished work held before review waits in Review, not Blocked (behind ${behind}, same files)`, fields: { reviewHeldAt: at, stateNote: heldStateNote(behind), stateNoteAt: at, stateNoteStaleAt: null }, now: at }).then(
-      (r) => r.changed,
-      () => false,
-    );
+    let moved = false;
+    try {
+      moved = (await moveTicket(db, p.id, "review", { from: ["blocked"], expectedVersion: p.version, internal: true, overLimit: true, reviewRound: "keep", note: `Boss Man: finished work held before review waits in Review, not Blocked (behind ${behind}, same files)`, fields: { reviewHeldAt: at, stateNote: heldStateNote(behind), stateNoteAt: at, stateNoteStaleAt: null }, now: at })).changed;
+    } catch (err) {
+      if (isPlanApprovalError(err)) await notePlanMoveRefused(db, p, { source: "overlap_hold", at, wake: o.wake });
+    }
     if (moved) out.moved++;
   }
   const held = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)));

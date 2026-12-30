@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isActHold, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, ASK_A_QUESTION, ATTACH_FIRST, DEPLOY, DEPLOY_AND_RUNNERS, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isActHold, isAskAQuestion, LEAVE_FOR_NOW, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, recommendDeploy, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -124,6 +124,13 @@ const agentOf = (d: Decision) => d.agentName ?? "The agent";
  * The line under an answer button: what pressing it sets off (BOS-1236). Keyed on the option text and the kind
  * of card; an option with no known effect gets none, never a guess. A question's own options are their own effect.
  */
+/** BOS-3850: the second line under a Leave it for now recommendation, from the facts saved on the card. */
+export function asksAgainOf(d: Decision): string | null {
+  if (d.context?.type !== "self_deploy" || !d.context.ruleFacts) return null;
+  const rule = recommendDeploy(d.context.ruleFacts);
+  return rule.action === "leave" ? rule.asksAgain ?? null : null;
+}
+
 export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): string | null {
   const type = d.context?.type;
   const agent = agentOf(d);
@@ -147,6 +154,15 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
     if (option === "Deny") return `The command doesn't run. ${agent} is told and has to find another way or ask again.`;
     const always = d.context?.always?.find((a) => a.label === option);
     if (always?.what) return `Always allow ${alwaysWho} to ${always.what}.`;
+  }
+  if (type === "self_deploy") {
+    if (option === DEPLOY) return `Updates Boss Man, then runs its 15-minute trial.${d.options.includes(DEPLOY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
+    if (option === DEPLOY_AND_RUNNERS) return "Updates Boss Man. Once its 15-minute trial is over, Boss Man updates the runners for you.";
+    if (option === APPROVE_HAND_APPLY) return `Gives you the commands to run yourself. Nothing changes until you run them.${d.options.includes(APPROVE_HAND_APPLY_AND_RUNNERS) ? " The runners stay on the old version until you update them." : ""}`;
+    if (option === APPROVE_HAND_APPLY_AND_RUNNERS) return "Gives you the commands to run yourself. Once the update is live, Boss Man updates the runners for you.";
+    if (option === LEAVE_FOR_NOW) {
+      return d.recommendedOption === LEAVE_FOR_NOW ? "Boss Man stays on the version it runs now." : "Boss Man stays on the version it runs now and asks again later.";
+    }
   }
   const help = OPTION_HELP[option];
   if (help && d.evidence) return help.replace(/^[^:]+:\s*/, "").replace(/^./, (c) => c.toUpperCase());
@@ -397,7 +413,8 @@ function StepText({ text, refs, companyId, stored }: { text: string; refs?: Deci
  * turned into a ticket. It reads the card's own resolved tickets (`refs`), which keep the server's wording exactly,
  * and the company, so [[slug]] names a page in this company's wiki. A new report card writes each page as a
  * Markdown link carrying the page's stored address, so that link opens it. Old cards that still carry the plain
- * "(page <slug>)" text are left as plain text; links are made when shown, never guessed into a slug (BOS-4167).
+ * "(page <slug>)" text link that literal address too (BOS-4494); links are made when shown, never guessed from
+ * ordinary text into a slug.
  */
 export function Linked({ text, refs, companyId }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links. */ companyId?: string }) {
   const ctx = linkContext(companyId, refs ? Object.values(refs).find((t) => t.ref)?.ref.replace(/-\d+$/, "") : null, { tickets: refs ? Object.values(refs).map((t) => ({ id: t.ticketId, number: Number(t.ref.replace(/^.*-/, "")), prefix: t.ref.replace(/-\d+$/, "") })) : undefined });
@@ -1321,6 +1338,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} companyId={d.companyId} /></p>
                         ))}
                       </>
+                    ) : d.context?.type === "fence_unavailable" || d.context?.type === "guard_unavailable" ? (
+                      // BOS-5076: what each answer does is read before it is pressed, so none of it folds away.
+                      <>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}>{d.question.split("\n\n")[0]}</h2>
+                        <p style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} /></p>
+                      </>
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
@@ -1863,12 +1886,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     // BOS-3849: the reason for the recommended answer, as "Why: …" directly under its button.
                                     const why = rec ? whyUnderRecommended(d, eff.option) : null;
                                     const whyId = `why-${d.id}`;
+                                    // BOS-3850: when Leave it for now is recommended, a second line says when Boss Man asks again.
+                                    const recAgain = rec ? asksAgainOf(d) : null;
+                                    const againId = `again-${d.id}`;
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
                                     // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null, recAgain ? againId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
                                         {rec && !stacked && <> {recTag}</>}
                                       </button>
@@ -1878,11 +1904,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                         {button}
                                         {(effect || rec) && <p className="effect" id={effectId}>{effect}{rec && <> {recTag}</>}</p>}
                                         {why && <p className="rec-why" id={whyId}>{why}</p>}
+                                        {why && recAgain && <p className="rec-again" id={againId}>{recAgain}</p>}
                                       </div>
                                     ) : why ? (
                                       <div className="rec-wrap" key={o}>
                                         {button}
                                         <p className="rec-why" id={whyId}>{why}</p>
+                                        {recAgain && <p className="rec-again" id={againId}>{recAgain}</p>}
                                       </div>
                                     ) : button;
                                   })}

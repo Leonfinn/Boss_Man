@@ -26,6 +26,7 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { releaseResultWatchOkReason } from "./release-result-watch.js";
 import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
@@ -113,6 +114,8 @@ export type ClearWhen =
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
   | { kind: "ceoCanAct"; companyId: string }
+  /** BOS-5088: the CEO-cannot-work owner card's cause (a shared start-hold code) is gone. */
+  | { kind: "ceoStartCauseGone"; companyId: string; cause: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -122,6 +125,8 @@ export type ClearWhen =
   /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
   | { kind: "sweepStepOk"; step: string }
   | { kind: "hostWarningGone"; key: string }
+  /** A release-result watch alert (BOS-4769): the GitHub releases list was read successfully again. */
+  | { kind: "releaseResultWatchOk"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
   /** A token-expiry card (BOS-2825): that secret now has a newer version (a new value was saved), or its end date changed (BOS-4012). */
@@ -267,11 +272,17 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "ceoCanAct":
         if (typeof c.companyId === "string") out.push({ kind: "ceoCanAct", companyId: c.companyId });
         break;
+      case "ceoStartCauseGone":
+        if (typeof c.companyId === "string" && typeof c.cause === "string") out.push({ kind: "ceoStartCauseGone", companyId: c.companyId, cause: c.cause });
+        break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
         break;
       case "hostWarningGone":
         if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
+        break;
+      case "releaseResultWatchOk":
+        if (typeof c.key === "string") out.push({ kind: "releaseResultWatchOk", key: c.key });
         break;
       case "ceoCardAnswered":
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
@@ -393,6 +404,8 @@ export type AlertClearingDeps = {
   freeSlots?: (companyId: string) => Promise<number>;
   /** BOS-4616: whether the company's CEO can act on a card now (google-stopped-card.ts stuckCeo); without it that condition never clears. */
   ceoCanAct?: (companyId: string) => Promise<boolean>;
+  /** BOS-5088: the cause that stops the CEO starting, or null; for the CEO-cannot-work card's closer. */
+  ceoStartCause?: (companyId: string) => Promise<{ code: string; retrying?: boolean } | null>;
   /** BOS-2359: whether the ticket still holds a landing turn in the company; without it the landing-turn-late card stays open. */
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
@@ -412,10 +425,10 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  * is read back (held-off portal), and one that only hands the news to someone else (ceoCanAct).
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
-  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
+  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
-  "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
 ]);
 
@@ -584,12 +597,19 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       case "ceoCanAct":
         return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
+      case "ceoStartCauseGone": {
+        const cause = await deps.ceoStartCause?.(c.companyId);
+        if (!cause || cause.retrying) return "this problem is fixed or no longer applies";
+        return cause.code === c.cause ? null : "the CEO is stopped by a different problem now";
+      }
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":
         return sweepStepOkReason(db, c.step);
       case "hostWarningGone":
         return hostWarningGoneReason(db, c.key);
+      case "releaseResultWatchOk":
+        return releaseResultWatchOkReason(db, c.key);
       case "ceoCardAnswered":
         return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {

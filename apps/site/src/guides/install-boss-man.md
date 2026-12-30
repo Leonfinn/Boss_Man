@@ -8,8 +8,6 @@ lead: Pick the machine you are installing on. Each choice opens one page with on
 time: {{install-time}}About 5 minutes of your own time once Docker is installed. The first page can take a few minutes to answer, which is normal. You need a 64-bit Linux machine and a web browser on the same network.
 ---
 
-{{> install/known-fault}}
-
 {{install-test}}
 
 Known problems in the beta, and what to do about them, are listed on [Known issues](/known-issues).
