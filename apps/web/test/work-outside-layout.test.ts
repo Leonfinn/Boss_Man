@@ -148,9 +148,9 @@ for (const [engine, browser] of [
             const rowBox = row.getBoundingClientRect();
             const name = row.querySelector(".work-outside-name")!.getBoundingClientRect();
             const meta = row.querySelector(".work-outside-meta")!.getBoundingClientRect();
-            return { boxes: boxes.map((b) => ({ x: b.x, y: b.y, width: b.width, height: b.height })), rowBox: { left: rowBox.left, right: rowBox.right }, name: { y: name.y, bottom: name.bottom, x: name.x }, meta: { y: meta.y, left: meta.left } };
+            return { boxes: boxes.map((b: DOMRect) => ({ x: b.x, y: b.y, width: b.width, height: b.height })), rowBox: { left: rowBox.left, right: rowBox.right }, name: { y: name.y, bottom: name.bottom, x: name.x }, meta: { y: meta.y, left: meta.left } };
           });
-          expect(layout.boxes.every((b) => b.height >= 43.5), `${engine} ${device.name}: each option is 44 px tall`).toBe(true);
+          expect(layout.boxes.every((b: { height: number }) => b.height >= 43.5), `${engine} ${device.name}: each option is 44 px tall`).toBe(true);
           if (device.width < 640) {
             expect(layout.boxes[1]!.y, "phone: options stack").toBeGreaterThanOrEqual(layout.boxes[0]!.y + layout.boxes[0]!.height - 1);
             expect(Math.round(layout.boxes[0]!.width), "phone: an option fills the card width").toBeGreaterThan(250);
