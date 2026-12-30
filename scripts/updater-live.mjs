@@ -32,6 +32,7 @@ const docker = dockerClient(socketTransport(cfg.dockerSock), {
   networks: [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork, ...(sw.egressNetwork ? [sw.egressNetwork] : [])],
   volumes: [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source),
   socketBind: `${sw.socketHostPath}:/var/run/docker.sock`,
+  composeProject: sw.composeProject,
   launcherVolumes: sw.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
 });
 

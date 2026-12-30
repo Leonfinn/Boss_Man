@@ -7,7 +7,7 @@
 import { redact } from "@boss-man/shared";
 
 /** What a tell resolves with: the wake row (scheduler.wake/notify, with its outcome) or the notification row; null when nothing was sent. */
-export type Told = { id: string; outcome?: string } | null;
+export type Told = { id: string | null; outcome?: string } | null;
 
 /**
  * Sends one tell and returns its row id, or null (logged) when it did not get through. `key` names the tell in the log
@@ -20,6 +20,8 @@ export async function tellOnce(key: string, send: () => Promise<unknown>, log?: 
     const row = (await send()) as Partial<NonNullable<Told>> | null | undefined;
     // A dropped wake never starts a run (the owner-replies sweep counts it the same way): not told.
     if (row?.id && row.outcome !== "dropped") return row.id;
+    // BOS-3538: the owner turned this kind of work down, so there is no wake and trying again would change nothing.
+    if (row?.outcome === "stepped_down") return "stepped_down";
     why = !row ? "nothing was sent (no one to tell, or not saved)" : "the wake was dropped";
   } catch (err) {
     why = redact(err instanceof Error ? err.message : String(err)).slice(0, 300);

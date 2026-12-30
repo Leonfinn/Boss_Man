@@ -100,7 +100,7 @@ export type GithubWatchDeps = {
   feedback: { createExternalNote: (companyId: string, input: { title: string; text: string; externalId: string }) => Promise<{ id: string } | null> };
   notify: (agentId: string, input: { reason: string; note: string; priority?: number; ticketId?: string }) => Promise<unknown>;
   /** work.createTicket (BOS-1929: one ticket per security alert). */
-  createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string | null; urgent?: boolean; risk?: "low" | "medium" | "high" | "critical"; state?: "ready"; planFirst?: boolean }) => Promise<{ id: string }>;
+  createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string | null; urgent?: boolean; keptBySystem?: boolean; risk?: "low" | "medium" | "high" | "critical"; state?: "ready"; planFirst?: boolean }) => Promise<{ id: string }>;
   /** Closes a ticket whose alert was closed on GitHub (work.updateTicket to done). */
   closeTicket: (ticketId: string, note: string) => Promise<unknown>;
   /** Raises the owner's card (alerts.raise); the watcher gives it a fixed dedupe key, so one episode makes one card. */
@@ -527,7 +527,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
           "The secret's value is deliberately not in this ticket. Never copy it into a ticket, file, commit or message.",
           "What to do: treat it as leaked. Revoke or rotate it with whoever issued it first, then remove it from the code and history if needed, then close the alert. To see its details (type, whether it is still valid, every file, line and commit) use the security_alert tool with action read and this ticket's id; no screenshots needed. To close it, use security_alert with action close: reason revoked plus `rotation` (what was rotated, with whom), or another reason (false_positive, used_in_tests, wont_fix) plus `locationChecked` (the file and commit you looked at). This ticket closes when the alert does.",
         ].join("\n");
-        const t = await deps.createTicket(row.projectId, { title: `Leaked secret: ${type} in ${repo}`.slice(0, 160), body, assigneeAgentId: reviewer?.id ?? null, urgent: true, risk: "high", state: "ready", planFirst: false });
+        const t = await deps.createTicket(row.projectId, { title: `Leaked secret: ${type} in ${repo}`.slice(0, 160), body, assigneeAgentId: reviewer?.id ?? null, urgent: true, keptBySystem: true, risk: "high", state: "ready", planFirst: false });
         await db.insert(githubAlertTickets).values({ projectId: row.projectId, alertKey: key, ticketId: t.id, repo }).onConflictDoNothing();
         if (reviewer) await deps.notify(reviewer.id, { ticketId: t.id, reason: "github secret alert", priority: 3, note: `GitHub secret scanning found ${type} in ${repo} (alert #${n}). Ticket made, urgent: start with rotating the secret. The value is not in the ticket and must not be copied anywhere.` }).catch(() => undefined);
       }

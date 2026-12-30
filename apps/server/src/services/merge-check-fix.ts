@@ -1,12 +1,13 @@
 // BOS-4386: a ticket marked as the fix for the merge check (fixesMergeCheck) is the one thing every approved merge waits on, so
 // marking it starts it: a ticket in Backlog goes to Ready, its assignee is woken at once (the mark also lets it past the agent's
-// limits, see jumpsLimits in agent-wip.ts), and the CEO is told. Before this, a fix marked while in Backlog was never woken and the
-// red banner on Decisions said "nobody is working on it" for hours (17 Dec, BOS-4381).
+// in-progress limit, see jumpsLimits in agent-wip.ts; past the work-in-hand limit only with the CEO's own mark, BOS-4466), and the
+// CEO is told. Before this, a fix marked while in Backlog was never woken and the red banner on Decisions said "nobody is working
+// on it" for hours (17 Dec, BOS-4381).
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
-import { hasOpenPlanCard, runningOtherTicket } from "./agent-wip.js";
+import { agentWipHold, hasKeptMark, hasOpenPlanCard, runningOtherTicket } from "./agent-wip.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { openBlockers, type OpenBlocker } from "./ticket-links.js";
 
@@ -120,6 +121,14 @@ async function start(db: Db, wake: Wake | undefined, input: Start): Promise<{ sa
     const gone = assignee.retiredAt ? "has been retired" : "is paused";
     await tellCeo("paused", `, but ${who} ${gone}, so nobody will start it. Give it to someone who can.`);
     return done(`It is marked as the fix, ${moved}but ${who} ${gone}, so nobody will start it: give it to someone else.`);
+  }
+  // BOS-4466: the work-in-hand limit holds a fix that has no kept place; a wake would only be refused.
+  const [marked] = await db.select().from(tickets).where(eq(tickets.id, t.id));
+  const { hold } = await agentWipHold(db, marked!, { by: input.byAgentId });
+  if (hold?.scope === "in_hand") {
+    const kept = hasKeptMark(marked!) ? "" : " If you mark it urgent yourself, it may take a kept place.";
+    await tellCeo("in hand", `, but the work-in-hand limit holds it, so ${who} was not woken. ${hold.reason}${kept}`);
+    return done(`It is marked as the fix, ${moved}but ${who} was not woken. ${hold.reason}`);
   }
   if (t.assigneeAgentId === input.byAgentId) {
     await tellCeo("started", `: ${moved}${who} marked it and is its assignee, so no wake was sent. Once their run starts, the banner on Decisions says who is fixing it and since when.`);

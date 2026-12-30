@@ -202,7 +202,8 @@ export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean 
     state.finish("done", updatedMessage(s.version ?? "the new version"), "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
     return null;
   }
-  if (s.stage === "updating-updater" && !cfg.rawEnv["UPDATER_IS_NEXT"]) {
+  // The replacement that took over has already left this stage, so this is the updater that was waiting for one.
+  if (s.stage === "updating-updater") {
     await docker.remove(`${d.cfg.swap.selfName}${NEXT_SUFFIX}`).catch(() => undefined);
     state.finish("done", "Updater update failed: the updater was restarted while the new one was being started, so the new one was removed and this updater keeps running. Nothing live is affected.", "problem", { nextUpdater: null });
   }

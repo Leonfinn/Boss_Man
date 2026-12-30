@@ -29,11 +29,27 @@ describe("parseLimitReset: the reset time a refusal states", () => {
     expect(parseLimitReset("weekly limit · resets Dec 6, 2pm (Europe/London)", new Date("2026-12-05T12:00:00Z"))?.toISOString()).toBe("2026-12-06T14:00:00.000Z");
     expect(parseLimitReset("weekly limit · resets Jul 6 at 2:30pm (Europe/London)", new Date("2026-07-05T12:00:00Z"))?.toISOString()).toBe("2026-07-06T13:30:00.000Z");
   });
-  it("reads a time alone as the next one to come, a 24-hour time, an epoch and a relative time", () => {
+  it("reads a time alone as the next one to come, a 24-hour time, an epoch, a relative time, and Codex's Try again at/on forms", () => {
     expect(parseLimitReset("5-hour limit reached · resets 3pm", new Date("2026-11-14T16:00:00Z"))?.toISOString()).toBe("2026-11-15T15:00:00.000Z");
     expect(parseLimitReset("session limit · resets 17:30 (UTC)", at)?.toISOString()).toBe("2026-11-14T17:30:00.000Z");
     expect(parseLimitReset(`Claude AI usage limit reached|${at.getTime() / 1000 + 7200}`, at)?.toISOString()).toBe("2026-11-14T17:00:00.000Z");
     expect(parseLimitReset("weekly usage limit reached, try again in 2h 30m", at)?.toISOString()).toBe("2026-11-14T17:30:00.000Z");
+    // BOS-4886: real Codex usage_limit_reached emits "You’ve hit your usage limit. Try again at 7:09 PM."
+    // and on a later day includes an ordinal day and year, e.g. "Try again at Dec 29th, 2026 8:19 PM."
+    expect(
+      parseLimitReset(
+        "The ChatGPT plan hit its usage limit, so work on it is paused until the limit resets (Boss Man never switches to a paid key by itself). You’ve hit your usage limit. Try again at 7:09 PM.",
+        at,
+      )?.toISOString(),
+    ).toBe("2026-11-14T19:09:00.000Z");
+    const decAt = new Date("2026-12-28T18:19:00Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Dec 29th, 2026 8:19 PM.", decAt)?.toISOString()).toBe("2026-12-29T20:19:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Jan 1st, 2027 6:19 PM.", decAt)?.toISOString()).toBe("2027-01-01T18:19:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Jan 2nd, 2027 12:05 AM.", decAt)?.toISOString()).toBe("2027-01-02T00:05:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at Jan 3rd, 2027 12:00 PM.", decAt)?.toISOString()).toBe("2027-01-03T12:00:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at 8:19 PM on Dec 29th, 2026.", decAt)?.toISOString()).toBe("2026-12-29T20:19:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again on Nov 16, 7:09 PM.", at)?.toISOString()).toBe("2026-11-16T19:09:00.000Z");
+    expect(parseLimitReset("You’ve hit your usage limit. Try again at 7:09 PM on Nov 16.", at)?.toISOString()).toBe("2026-11-16T19:09:00.000Z");
   });
   it("gives null rather than a guess", () => {
     expect(parseLimitReset("You've hit your weekly limit · resets later", at)).toBeNull();

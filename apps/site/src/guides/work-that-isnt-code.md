@@ -37,7 +37,7 @@ You can add a code project later. Once any project has a repository, the app sho
 Some parts of Boss Man are only for code. While none of your projects has a repository:
 
 - The menu has no **Merge queue**.
-- The Dashboard has no merge lines, such as "Nothing in the merge line" or "Merged: nothing".
+- The Dashboard has no merge rows, such as "Nothing in the merge queue" or "Merged: nothing".
 - On the board, the lane for approved work is called **Approved**, not "Approved, merging".
 - A task page has no **Files changed** row.
 - On your project's **Config** tab, the project reads "Documents and research · work is kept in the wiki and on each task".
@@ -79,7 +79,9 @@ Write the task as you would brief a person. Say what you want back and where. Fo
 - **Title**: "Compare the three biggest garden centres near us"
 - **Description**: "Write a one-page summary as a wiki page: opening hours, prices for compost and bedding plants, and what each does better than us."
 
-Tick **Give it to** your CEO **now (it starts straight away)**, then choose **Add the task to** your project.
+Tick **Give it to the CEO now**, then choose **Add this task**. If you renamed your CEO, the box shows that name. If you leave it unticked, the task waits on the Board until you give it to someone. If you don't want a first task yet, leave the form empty and choose **Skip for now**.
+
+In older releases the button is called **Add the task to**, followed by your project's name. Press it before **Next**, or the task isn't added.
 
 The CEO plans the work and may suggest hiring a researcher or a writer. See [Hiring your first team](/guides/hiring-your-first-team).
 

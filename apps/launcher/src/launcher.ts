@@ -6,7 +6,7 @@ import { chmod, lstat, readdir, rm } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
-import { clearPackFault, ensurePackResult, packContainerName, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
+import { clearPackFault, clearPackInstalled, clearPackRetryState, ensurePackResult, markPackInstalled, packContainerName, packInstallInFlight, packNextRetry, readPackFault, readPackInstalled, readPackRetryState, writePackFault, writePackRetryState, type PackFault, type PackResult } from "./claude-pack.js";
 import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, ownEntry, ownServerOrDb, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
 
 /** The Claude pack installer's label (claude-pack.ts packInstallerSpec). */
@@ -46,7 +46,7 @@ export class LauncherError extends Error {
 }
 
 /** `current` is true when the container runs the image `boss-man-runner:current` points at now. */
-export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault };
+export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault; /** BOS-5077: an install (automatic retry or Try again) is running beside the runner right now. */ packInstalling?: boolean; /** BOS-5077 (review): the last install on this stack succeeded (a ready pack is on the shared volume). */ packInstalled?: boolean };
 /**
  * "on": the guard container is running and newer than the runner; "off": turned off by BOSSMAN_NETGUARD=off; "unavailable": this
  * host can't load the rules (BOSSMAN_NETGUARD=auto lets the runner go without); "down": the guard is missing, stopped, unhealthy or
@@ -124,6 +124,18 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     return c;
   }
 
+  /**
+   * BOS-5077: the image the slug's runner was made from (a rollback leaves it on the previous image), so a retry
+   * installs the pack that runner needs. Unset when the runner isn't there yet: the current image is used then.
+   */
+  async function runnerImageFor(slug: string): Promise<string | undefined> {
+    const c = await ours(slug).catch(() => null);
+    // The running container's image ID, not the tag: if the tag has moved since it was made, the retry must install the
+    // pack this runner actually expects.
+    const image = c?.Image ?? c?.Config.Image;
+    return typeof image === "string" && image ? image : undefined;
+  }
+
   /** The slug's network guard, if there is one; a container of that name that isn't ours is refused. */
   async function guardOf(slug: string) {
     const g = await docker.inspect(netguardName(slug, cfg.stack));
@@ -137,15 +149,21 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   const chains = new Map<string, Promise<unknown>>();
   /** BOS-1227: how many locked jobs (a runner put, restart, recreate or guard start) are queued or running; the updater reads it through GET /busy. */
   let inFlight = 0;
-  function locked<T>(slug: string, work: () => Promise<T>): Promise<T> {
+  /** Counts work as launcher-busy without taking a company lock, so a long install keeps /busy true without blocking guard repair. */
+  async function countBusy<T>(work: () => Promise<T>): Promise<T> {
     inFlight++;
-    const counted = async () => {
-      try {
-        return await work();
-      } finally {
-        inFlight--;
-      }
-    };
+    try {
+      return await work();
+    } finally {
+      inFlight--;
+    }
+  }
+  /**
+   * Never hold this across a long job such as a download or install: network guard repair, Stop and Restart wait behind it,
+   * and the repair stops for every company.
+   */
+  function locked<T>(slug: string, work: () => Promise<T>): Promise<T> {
+    const counted = () => countBusy(work);
     const run = (chains.get(slug) ?? Promise.resolve()).then(counted, counted);
     const tail = run.catch(() => undefined);
     chains.set(slug, tail);
@@ -351,6 +369,52 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   }
   let lastOthers: HostContainer[] | undefined;
 
+  /** BOS-5077: companies with a runner token (the ones whose fault files and retries this launcher keeps). */
+  function packCompanySlugs(): string[] {
+    try {
+      return readdirSync(path.join(cfg.dataRoot, "companies")).filter((d) => SLUG.test(d) && existsSync(tokenFile(cfg, d)));
+    } catch {
+      return [];
+    }
+  }
+  // The same install promise is shared by companies that start together, so its result object is recorded once.
+  const recordedPackResults = new WeakSet<object>();
+  /**
+   * BOS-5077: remembers an install's outcome for every company on this host (the pack volume is shared), and moves the
+   * automatic retry on: a failed attempt schedules the next with a growing gap up to the limit; a working install clears
+   * every fault and the retry state. A manual try (Reconnect runner or Try again) starts the count again.
+   */
+  function recordPackOutcome(slug: string, pack: PackResult, opts: { reset?: boolean } = {}) {
+    if (recordedPackResults.has(pack)) return;
+    recordedPackResults.add(pack);
+    // Each save stands alone: one that fails must not lose the others (the reason the owner sees comes first).
+    const save = (write: () => void) => {
+      try {
+        write();
+      } catch (err) {
+        console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
+      }
+    };
+    const slugs = [...new Set([slug, ...packCompanySlugs()])].filter((s) => SLUG.test(s) && existsSync(tokenFile(cfg, s)));
+    if (pack.ok) {
+      for (const s of slugs) save(() => clearPackFault(companyDir(cfg, s)));
+      save(() => clearPackRetryState(cfg.dataRoot));
+      save(() => markPackInstalled(cfg.dataRoot));
+      return;
+    }
+    const now = new Date();
+    const prev = opts.reset ? null : readPackRetryState(cfg.dataRoot);
+    const attempt = (prev?.attempt ?? 0) + 1;
+    // "The installer couldn't start" is what an image Docker doesn't have looks like (BOS-5082); trying the same
+    // command again cannot change it, so it counts as given up at once. A working install or Try again clears it.
+    const next = pack.kind === "installer" ? null : packNextRetry(attempt, now);
+    const fault = { reason: pack.reason, kind: pack.kind, attempt, ...(next ? { nextTryAt: next.toISOString() } : { gaveUp: true }) };
+    for (const s of slugs) save(() => writePackFault(companyDir(cfg, s), fault, now));
+    save(() => writePackRetryState(cfg.dataRoot, { attempt, nextTryAt: (next ?? now).toISOString(), ...(next ? {} : { gaveUp: true }) }));
+    save(() => clearPackInstalled(cfg.dataRoot));
+  }
+  let packRetrying = false;
+
   async function create(slug: string, image?: string) {
     // Every bind source must exist first: Docker would make a missing one owned by root, which the runner can't write.
     for (const [sub] of MOUNTS) mkdirSync(path.join(companyDir(cfg, slug), sub), { recursive: true, mode: 0o700 });
@@ -360,12 +424,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image);
     if (!pack.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
     // BOS-3777: remembered for the runner list (the server reads it for Settings → Server and runner); gone once an install works.
-    try {
-      if (pack.ok) clearPackFault(companyDir(cfg, slug));
-      else writePackFault(companyDir(cfg, slug), pack.reason);
-    } catch (err) {
-      console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
-    }
+    recordPackOutcome(slug, pack, { reset: true });
     await retireLegacy(slug);
     const old = await ours(slug);
     if (old) await removeSettled(docker, old.Id);
@@ -583,6 +642,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       trouble.delete(slug);
       rmSync(tokenFile(cfg, slug), { force: true });
       clearPackFault(companyDir(cfg, slug));
+      if (!packCompanySlugs().some((s) => readPackFault(companyDir(cfg, s)))) clearPackRetryState(cfg.dataRoot);
       return { slug, removed: !!c };
     }),
 
@@ -602,6 +662,10 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       const current = await docker.imageId(runnerImageOf(cfg));
       // BOS-2904: a runner stamped with another install's label is never ours, whatever its name.
       const mine = mineOf(all);
+      // BOS-5077: whether an install is running beside the runner now (automatic retry or Try again); the screens use it
+      // for the "Installing Claude Code" state instead of showing an old fault as if it were still waiting.
+      const packInstalling = packInstallInFlight(cfg.stack);
+      const packInstalled = readPackInstalled(cfg.dataRoot);
       return Promise.all(
         mine.map(async (c) => {
           const slug = c.Labels[COMPANY_LABEL]!;
@@ -610,9 +674,48 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
           // DR-007: a guard being started again, or one that didn't come back, is named as such; the owner sees why.
           const t = read === "off" || read === "unavailable" || read === "on" ? undefined : trouble.get(slug);
           const packFault = readPackFault(companyDir(cfg, slug));
-          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}) };
+          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}), ...(packInstalling ? { packInstalling: true } : {}), ...(packInstalled ? { packInstalled: true } : {}) };
         }),
       );
+    },
+
+    /**
+     * BOS-5077: retries a failed Claude Code install by itself when its gap has passed, up to the limit in
+     * `PACK_RETRY_GAPS_MS`. The one-shot installer runs beside the running runner and never recreates it, so
+     * running work is not disturbed; a runner whose pack at first failed picks the pack up when a run starts.
+     * Returns whether an attempt was made. Runs on the launcher's 5 s timer and resumes after a launcher restart
+     * from the retry state kept under the data folder.
+     */
+    async retryPackInstalls(nowMs = Date.now()) {
+      if (packRetrying || packInstallInFlight(cfg.stack)) return false;
+      const state = readPackRetryState(cfg.dataRoot);
+      if (!state || state.gaveUp || nowMs < Date.parse(state.nextTryAt)) return false;
+      const slugs = packCompanySlugs();
+      const slug = slugs.find((s) => readPackFault(companyDir(cfg, s))) ?? slugs[0];
+      if (!slug) return false;
+      packRetrying = true;
+      try {
+        // The installer runs outside the company lock: a slow download must not block guard repair, Stop or Restart.
+        const image = await runnerImageFor(slug);
+        const result = await countBusy(() => ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code install retry (attempt ${state.attempt + 1}): ${msg}`, slug })), image));
+        if (!result.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install (retry failed: ${result.reason})`, slug }));
+        recordPackOutcome(slug, result);
+        return true;
+      } finally {
+        packRetrying = false;
+      }
+    },
+
+    /** BOS-5077: the "Try again" button: runs the installer now, beside the runner, and restarts the automatic retries on failure. */
+    retryPack: async (slug: string) => {
+      if (!existsSync(tokenFile(cfg, slug)) && !(await ours(slug))) throw new LauncherError(404, "There's no runner for that company.");
+      // Outside the company lock, like the automatic retry: guard repair and Stop must not wait on an install.
+      const image = await runnerImageFor(slug);
+      const result = await countBusy(() => ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image));
+      recordPackOutcome(slug, result, { reset: true });
+      if (result.ok) return { ok: true as const };
+      const state = readPackRetryState(cfg.dataRoot);
+      return { ok: false as const, reason: result.reason, kind: result.kind, ...(state ? { attempt: state.attempt, ...(state.gaveUp ? { gaveUp: true } : { nextTryAt: state.nextTryAt }) } : {}) };
     },
 
     /**
@@ -875,13 +978,18 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
         if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");
         return send(200, await api.wanted());
       }
-      const m = /^\/runners\/([^/]+)(\/restart|\/recreate|\/previous|\/allow|\/purge)?$/.exec(url.pathname);
+      const m = /^\/runners\/([^/]+)(\/restart|\/recreate|\/previous|\/allow|\/purge|\/pack\/retry)?$/.exec(url.pathname);
       if (!m) throw new LauncherError(404, "Unknown call.");
       const slug = decodeURIComponent(m[1]!);
       if (!SLUG.test(slug)) throw new LauncherError(400, "Bad company slug.");
       entry.slug = slug;
       const body = await readJson(req);
 
+      if (m[2] === "/pack/retry") {
+        if (req.method !== "POST") throw new LauncherError(405, "Only POST here.");
+        if (body !== undefined && !(typeof body === "object" && body && Object.keys(body).length === 0)) throw new LauncherError(400, "Retrying the Claude Code install takes no body.");
+        return send(200, await api.retryPack(slug));
+      }
       if (m[2] === "/allow") {
         if (req.method !== "PUT") throw new LauncherError(405, "Only PUT here.");
         const { allow, trusted } = allowFrom(body);

@@ -54,7 +54,7 @@ describe("new-company first screen (BOS-3864)", () => {
     });
     render(<FirstScreenSetup company={unfunded} onChanged={() => {}} onDone={() => {}} />);
     const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
-    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Choose an account", "Our Claude"]));
     expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
   });
 

@@ -2,7 +2,7 @@
 // home and working copy, and fail-closed behaviour when the fenced clean-up child cannot start on a fenced runner.
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { fencedCommand, levelFor, probeLandlock, runnerFence } from "../src/fence.js";
 import { cleanupFenceRules } from "../src/fenced-cleanup.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 
 const failFence = vi.hoisted(() => ({ on: false }));
 vi.mock("../src/fence.js", async (original) => {
@@ -45,9 +46,9 @@ beforeEach(() => {
   failFence.on = false;
 });
 
-afterEach(() => {
+afterEach(async () => {
   failFence.on = false;
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 function makePlantedOpencodeDb(file: string) {

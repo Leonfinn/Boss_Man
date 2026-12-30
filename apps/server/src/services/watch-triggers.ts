@@ -6,6 +6,7 @@ import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
 import { tickets, updateHolds } from "../db/schema.js";
 import type { Db } from "../db/client.js";
 import { DAILY_WATCH_NOTE } from "./check-wording.js";
+import { stagesLine, updateStages } from "./update-stages.js";
 import { markFired, pruneEndedSubscriptions, subscribersOf } from "./event-subscriptions.js";
 
 export type WatchNotify = (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
@@ -147,7 +148,11 @@ export async function wakeUpdateWatchers(db: Db, notify: WatchNotify | undefined
     const from = new Date((u.started ?? u.ended).getTime() - 10 * 60_000);
     const rec = await wrapUpRecord(db, from, u.ended);
     const wrapUpAt = u.wrapUpAt ?? rec.asked;
-    return await wakeWatchers(db, notify, u.what === "server" ? "server_update" : "runner_update", updateDetail({ ...u, wrapUpAt, wrapLines: rec.lines }), { liveSince: u.started ?? u.ended });
+    // BOS-4576: how long each stage took, from the runner update's own record (a build that broke has none).
+    const [row] = u.what === "runner" && u.started ? await db.select().from(updateHolds).where(eq(updateHolds.startedAt, u.started)) : [];
+    const stages = row ? updateStages(row) : null;
+    const detail = updateDetail({ ...u, wrapUpAt, wrapLines: rec.lines }) + (stages ? `; stages: ${stagesLine(stages)}` : "");
+    return await wakeWatchers(db, notify, u.what === "server" ? "server_update" : "runner_update", detail, { liveSince: u.started ?? u.ended });
   } catch (err) {
     log?.(`waking the ${u.what}-update watchers failed: ${(err as Error).message}`);
     return 0;

@@ -88,6 +88,30 @@ describe("loginLimiter", () => {
     expect(limiter.retryAfter("10.0.0.1", "owner")).toBe(0);
   });
 
+  it("clearBefore removes failures at or before the cutoff and keeps newer ones (BOS-4985)", () => {
+    const { limiter, advance } = setup(3, 60_000);
+    limiter.failed("10.0.0.1", "owner");
+    advance(1_000);
+    limiter.failed("10.0.0.1", "owner");
+    advance(1_000);
+    limiter.failed("10.0.0.1", "owner");
+    expect(limiter.retryAfter("10.0.0.1", "owner")).toBeGreaterThan(0);
+
+    // A failure strictly after the cutoff survives clearBefore.
+    const resetAt = 1_002_000;
+    advance(1_000);
+    limiter.failed("10.0.0.2", "other");
+
+    limiter.clearBefore(resetAt);
+    expect(limiter.retryAfter("10.0.0.1", "owner")).toBe(0);
+
+    // 2 more failures for 10.0.0.2 / other (total 3 with the 1 post-cutoff failure) lock it out.
+    limiter.failed("10.0.0.2", "other");
+    expect(limiter.retryAfter("10.0.0.2", "other")).toBe(0);
+    limiter.failed("10.0.0.2", "other");
+    expect(limiter.retryAfter("10.0.0.2", "other")).toBeGreaterThan(0);
+  });
+
   // BOS-2177: the owner is told once when a lock starts.
   describe("lockout notice", () => {
     function withNotice(maxFailures = 3, windowMs = 60_000) {
