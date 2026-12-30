@@ -51,12 +51,12 @@ export function fundingKindLabel(kind: string): string {
 }
 
 /** How the chosen account charges, in plain words for the form and the agent's row (BOS-3590). */
-export const fundingChargeText = (kind: string | null | undefined): string | null =>
-  !kind ? null : kind === "subscription" ? "Fixed monthly plan (nothing extra per run)." : "Pay as you go (each run is charged to this account).";
+export const fundingChargeText = (kind: string | null | undefined, provider?: string | null): string | null =>
+  !kind ? null : kind === "subscription" ? (provider === "ollama" ? "Fixed monthly plan (its included credit first, then any credit you have bought)." : "Fixed monthly plan (nothing extra per run).") : "Pay as you go (each run is charged to this account).";
 
 /** The same beside the account's name on an agent's row: "Claude Max · fixed monthly plan (nothing extra per run)". */
-export const fundingChargeBeside = (kind: string | null | undefined): string | null =>
-  !kind ? null : kind === "subscription" ? "fixed monthly plan (nothing extra per run)" : "pay as you go (each run is charged to this account)";
+export const fundingChargeBeside = (kind: string | null | undefined, provider?: string | null): string | null =>
+  !kind ? null : kind === "subscription" ? (provider === "ollama" ? "fixed monthly plan (its included credit first, then any credit you have bought)" : "fixed monthly plan (nothing extra per run)") : "pay as you go (each run is charged to this account)";
 
 /**
  * The daily readback (BOS-3545, generalising BOS-3392): what outside figure Boss Man compares each provider's use with once a
@@ -308,6 +308,8 @@ export type ConnectOption = {
   valueStarts: string | null;
   /** Steps on the provider's own website (BOS-5078): the address to open, one action per line, and how they were checked. */
   steps: { site: string; url: string; actions: readonly string[]; spendingLimit: boolean; checkedLine: string } | null;
+  /** What using this account costs beyond any included amount, in plain words; shown under its steps. */
+  billingNote?: string;
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
@@ -443,27 +445,28 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     guide: "agents-and-models",
   },
   {
+    // BOS-4796: an API key is Ollama's documented route and the one OpenCode already reads, so a plan is saved
+    // as a subscription with the same OLLAMA_API_KEY variable as the pay-as-you-go row.
     id: "ollama-plan",
     name: "Ollama Cloud plan",
     cost: "Fixed monthly",
-    needs: "command",
+    needs: "browser",
     kind: "subscription",
     provider: "ollama",
-    secret: null,
+    secret: { kind: "generic", envName: "OLLAMA_API_KEY" },
     harness: "opencode",
     model: "ollama-cloud/kimi-k3.1-pro",
-    notAvailable: "Signing in to Ollama on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
-    steps: null,
-    command: null,
-    signIn: {
-      tool: "Ollama",
-      installUrl: "https://ollama.com/download",
-      site: "ollama.com: install Ollama, then run ollama signin and sign in with the account your Cloud plan is on",
-      url: "https://ollama.com/download",
-      checked: "not yet confirmed",
-      note: "Ollama's install and sign-in are set up on the computer the runner runs on; nothing is pasted into this page.",
+    steps: {
+      site: "ollama.com",
+      url: "https://ollama.com/settings/keys",
+      actions: ["On ollama.com, open Settings, then Keys, and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so Ollama's page may look different. The key you need is the one it calls an API key.",
     },
+    billingNote: "Your plan's included credit is used first. After that, Ollama uses any credit you have bought, which is real money.",
+    command: null,
+    signIn: null,
     guide: "agents-and-models",
   },
   {
