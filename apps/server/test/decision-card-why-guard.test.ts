@@ -147,12 +147,11 @@ function stringValues(expr: string, seen = new Set<string>()): Set<string> | nul
   if (!e) return null;
   const tri = ternaryParts(e);
   if (tri) {
-    const [a, b, c] = tri;
-    const x = stringValues(a, seen);
-    const y = stringValues(b, seen);
-    const z = stringValues(c, seen);
-    if (!x || !y || !z) return null;
-    return new Set([...x, ...y, ...z]);
+    const [, b, c] = tri;
+    const y = stringValues(b, new Set(seen));
+    const z = stringValues(c, new Set(seen));
+    if (!y || !z) return null;
+    return new Set([...y, ...z]);
   }
   if (/^[A-Z][A-Z0-9_]+$/.test(e)) {
     if (seen.has(e) || !consts.has(e)) return null;
@@ -175,12 +174,11 @@ function optionValues(expr: string, seen = new Set<string>()): Set<string> | nul
   if (!e) return null;
   const tri = ternaryParts(e);
   if (tri) {
-    const [a, b, c] = tri;
-    const x = optionValues(a, seen);
-    const y = optionValues(b, seen);
-    const z = optionValues(c, seen);
-    if (!x || !y || !z) return null;
-    return new Set([...x, ...y, ...z]);
+    const [, b, c] = tri;
+    const y = optionValues(b, new Set(seen));
+    const z = optionValues(c, new Set(seen));
+    if (!y || !z) return null;
+    return new Set([...y, ...z]);
   }
   if (/^[A-Z][A-Z0-9_]+$/.test(e)) {
     if (seen.has(e) || !consts.has(e)) return null;
@@ -386,6 +384,8 @@ describe("the Why-line guard over every card-raising place (BOS-3855 / BOS-3847 
     expect(alertGotItWithReason.problems).toEqual([]);
     const decisionsWhy = scan("[decisions.raise]", `decisions.raise({ companyId, agentId, question: "Which?", options: ["Yes", "No"], recommended: "Yes", why: "yes keeps the work as it is" })`);
     expect(decisionsWhy.problems).toEqual([]);
+    const ternaryRecommendation = scan("[ternary recommendation]", `db.insert(decisions).values({ options: ["Yes", "No"], recommendedOption: condition ? "Yes" : "Maybe", recommendedWhy: condition ? "the safe choice" : "No keeps the work as it is" })`);
+    expect(ternaryRecommendation.problems.map((p) => p.kind)).toEqual(expect.arrayContaining(["not-an-option", "bare-safe"]));
   });
 
   it("scans cards held in a .map return, an array or a variable, not only a direct call argument", () => {

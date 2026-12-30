@@ -359,7 +359,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
       let number = 3800;
       for (const [sha, touches] of opts.merges ?? []) {
-        await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `Merge ${number}`, number: number, mergeCommit: sha, mergedAt: new Date(Date.UTC(2026, 10, 2, 10, number++)), touchesRunner: touches });
+        await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `Merge ${number}`, number: number, mergeCommit: sha, mergedAt: new Date(Date.now() + number++ * 60_000), touchesRunner: touches });
       }
       await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: opts.image });
       await c.available({ deployed: opts.deployed, tip: opts.deployed });
