@@ -1,0 +1,103 @@
+// BOS-5053: workspace.landed answers whether the ticket's branch head is already in the fetched default branch, with
+// the commit that brought it in and its files, without reopening, syncing or diffing the ticket's copy.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Workspaces } from "../src/workspace.js";
+
+const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
+
+const dirs: string[] = [];
+const tmp = (prefix: string) => {
+  const d = mkdtempSync(path.join(tmpdir(), prefix));
+  dirs.push(d);
+  return d;
+};
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+const project = "11111111-1111-4111-8111-111111111111";
+const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+function origin() {
+  const bare = tmp("bm-origin-");
+  git(bare, "init", "-q", "--bare", "-b", "main");
+  const seed = tmp("bm-seed-");
+  git(seed, "clone", "-q", bare, ".");
+  writeFileSync(path.join(seed, "a.txt"), "1\n");
+  git(seed, "add", ".");
+  git(seed, "commit", "-qm", "init");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  return bare;
+}
+
+describe("workspace.landed (BOS-5053)", () => {
+  it("reports the merge commit and its files for a released copy without rebuilding it or touching its patch", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    const seed = tmp("bm-merge-");
+    git(seed, "clone", "-q", bare, ".");
+    git(seed, "fetch", "-q", info.path, "HEAD");
+    git(seed, "merge", "--no-ff", "--no-edit", "-m", "Merge ticket", committed);
+    const mergeCommit = git(seed, "rev-parse", "HEAD");
+    // Uncommitted work so release saves a patch beside the released copy.
+    writeFileSync(path.join(info.path, "b.txt"), "2\nmore\n");
+    expect(await ws.release({ projectId: project, ticketId: A })).toEqual({ savedPatch: true });
+    expect(existsSync(info.path)).toBe(false);
+    const patch = ws.savedPatch(A);
+    git(seed, "push", "-q", "origin", "HEAD:main");
+
+    expect(await ws.landed({ projectId: project, ticketId: A }, "main")).toEqual({
+      head: committed,
+      inDefaultBranch: true,
+      mergedInto: { commit: mergeCommit, files: ["b.txt"] },
+    });
+    // Read-only: the released copy stays released and its patch file stays where it was.
+    expect(existsSync(info.path)).toBe(false);
+    expect(ws.savedPatch(A)).toBe(patch);
+  });
+
+  it("reports a fast-forward as the head itself, and an unlanded branch as not in the default branch", async () => {
+    const bare = origin();
+    const root = tmp("bm-ws-root-");
+    const ws = new Workspaces(root);
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+
+    expect(await ws.landed({ projectId: project, ticketId: A }, "main")).toEqual({ head: committed, inDefaultBranch: false });
+
+    git(bare, "fetch", "-q", info.path, "+HEAD:refs/heads/main");
+    // A fresh runner instance has no cached fetch, so it sees the updated main at once.
+    const ws2 = new Workspaces(root);
+    expect(await ws2.landed({ projectId: project, ticketId: A }, "main")).toEqual({
+      head: committed,
+      inDefaultBranch: true,
+      mergedInto: { commit: committed },
+    });
+  });
+
+  it("reports a stale base instead of claiming the branch is not landed when the fetch or base fails", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    git(info.path, "commit", "-q", "--allow-empty", "-m", "work");
+    const out = await ws.landed({ projectId: project, ticketId: A }, "no-such-branch");
+    expect(out.inDefaultBranch).toBe(false);
+    expect(out.staleBase).toMatch(/no-such-branch|fetching origin/);
+  });
+});

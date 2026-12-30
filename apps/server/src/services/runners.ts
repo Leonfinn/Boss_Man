@@ -64,6 +64,8 @@ export const RUNNER_SETTLE_MS = 10 * 60_000;
  * Matches the runner's 60 s fetch timeout; fast local-only reads (workspace.head, workspace.file, workspace.image) keep the 15 s default.
  */
 export const RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS = 60_000;
+/** BOS-5053: a landed-check must fit inside the sweep step's 20 s limit even if the runner is slow or stalled. */
+export const RUNNER_LANDED_REQUEST_TIMEOUT_MS = 8_000;
 
 export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
   let onPermission: PermissionHook | null = null;

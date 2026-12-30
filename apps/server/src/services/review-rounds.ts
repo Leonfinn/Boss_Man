@@ -6,11 +6,11 @@
 import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
-import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
+import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff, type WorkspaceLanded } from "@boss-man/shared";
 import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
+import { RUNNER_LANDED_REQUEST_TIMEOUT_MS, RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
@@ -90,6 +90,29 @@ export async function head(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): 
   try {
     const out = await deps.runners.request<{ head: string }>(runner.id, (requestId) => ({ type: "workspace.head", requestId, projectId: t.projectId, ticketId }));
     return out.head || null;
+  } catch (err) {
+    throw new ReviewError(409, (err as Error).message);
+  }
+}
+
+/**
+ * BOS-5053: asks a runner with the "landed-check" feature whether the ticket's branch head is already in the fetched
+ * default branch, and when it is, the commit that brought it in and the files of a merge commit. Read-only: no copy
+ * rebuild, sync or diff. Null when there is nothing to ask or the runner can't answer (no repo, branch or runner, a
+ * runner without "landed-check"); a runner error is thrown for the sweep to log rather than read as "not landed".
+ */
+export async function landedCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<WorkspaceLanded | null> {
+  const { db, deps, ticketWithRepo } = ctx;
+  const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId);
+  if (!repoUrl || !t.branch) return null;
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "landed-check")) return null;
+  try {
+    return await deps.runners.request<WorkspaceLanded>(
+      runner.id,
+      (requestId) => ({ type: "workspace.landed", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }),
+      RUNNER_LANDED_REQUEST_TIMEOUT_MS,
+    );
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }

@@ -21,7 +21,7 @@ const WORK = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, su
 /** What the runner reports once the push landed: the head is inside main, so nothing is left to diff. */
 const LANDED = { baseCommit: HEAD, head: HEAD, commits: [], files: [], diff: "", truncated: false, mergedInto: { commit: MERGE, files: ["src/a.ts"] } };
 
-async function setup() {
+async function setup(features: string[] = ["carried-check"]) {
   setInfraRetryBase(1);
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
@@ -37,18 +37,22 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
   const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
-  const state = { diff: LANDED as object };
+  const state = { diff: LANDED as object, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } } as object, diffDelayMs: 0 };
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     const requestId = (c as { requestId: string }).requestId;
     const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
-    if (c.type === "workspace.diff") ok(state.diff);
+    if (c.type === "workspace.diff") {
+      if (state.diffDelayMs > 0) setTimeout(() => built.runners.resolveReply({ requestId, ok: true, data: state.diff }), state.diffDelayMs);
+      else ok(state.diff);
+    }
+    if (c.type === "workspace.landed") ok(state.landed);
     if (c.type === "workspace.carried") ok({ carried: [] });
     if (c.type === "workspace.migrations") ok({ needed: false, reason: "none" });
     if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
     if (c.type === "workspace.merge") ok({ status: "merged", commit: "c".repeat(40) });
     return true;
-  }, ["carried-check"]);
+  }, features);
   /** A ticket whose review passed on HEAD, in the given state. */
   const approved = async (systemState: string) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id })).json() as { id: string };
@@ -106,5 +110,48 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     const t = await c.approved("blocked");
     await c.built.sweeps.run();
     expect((await c.row(t.id)).mergeCommit).toBeNull();
+  });
+
+  // BOS-5053: a runner with the read-only landed lookup answers the sweep without a full workspace.diff.
+  it("records a landed ticket from the read-only lookup, without asking for a full diff", async () => {
+    const c = await setup(["landed-check"]);
+    const t = await c.approved("in_progress");
+    await c.built.sweeps.run();
+    const after = await c.row(t.id);
+    expect(after.mergeCommit).toBe(MERGE);
+    expect(after.mergedAt).not.toBeNull();
+    expect(after.systemState).toBe("done");
+    expect(c.asked("workspace.landed")).toBe(1);
+    expect(c.asked("workspace.diff")).toBe(0);
+    expect(c.asked("workspace.merge")).toBe(0);
+  });
+
+  // BOS-5053: the old path asked for a full workspace.diff per candidate; eight slow diffs ran the 20 s step out.
+  // With the read-only lookup the step finishes inside its limit while the slow full diff is never called.
+  it("finishes inside the 20 s step limit with eight candidates when full diffs are slow", async () => {
+    const c = await setup(["landed-check"]);
+    c.state.landed = { head: HEAD, inDefaultBranch: false };
+    c.state.diffDelayMs = 3_000; // old path: 8 × 3 s = 24 s, past the step's 20 s limit
+    for (const state of ["in_progress", "blocked", "ready", "in_progress", "blocked", "ready", "in_progress", "blocked"]) {
+      await c.approved(state);
+    }
+    const pass = await c.built.sweeps.run();
+    expect(pass.failedSteps).not.toContain("landed unrecorded");
+    expect(c.asked("workspace.landed")).toBe(8);
+    expect(c.asked("workspace.diff")).toBe(0);
+  });
+
+  // BOS-5053: a stale/failed lookup is logged and never cached as "not landed", so the next pass asks again.
+  it("logs a lookup that couldn't tell and tries again on the next pass", async () => {
+    const c = await setup(["landed-check"]);
+    c.state.landed = { head: "", inDefaultBranch: false, staleBase: "fetching origin: remote timed out" };
+    const t = await c.approved("blocked");
+    await c.built.sweeps.run();
+    expect((await c.row(t.id)).mergeCommit).toBeNull();
+    c.state.landed = { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } };
+    await c.built.sweeps.run();
+    expect((await c.row(t.id)).mergeCommit).toBe(MERGE);
+    expect(c.asked("workspace.landed")).toBe(2);
+    expect(c.asked("workspace.diff")).toBe(0);
   });
 });

@@ -1432,7 +1432,9 @@ export async function buildApp(opts: AppOptions) {
     // The run time limit stops a run through the Stop button's own cancel (BOS-846).
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-1647: a push that landed but was never recorded is recorded, wherever the ticket sits now.
-    recordLanded: (ticketId) => review.recordLanded(ticketId).then((r) => !!r),
+    // BOS-5053: the sweep first asks the read-only landed lookup; a runner that can't answer falls back to the full diff.
+    recordLanded: (ticketId, landed) => review.recordLanded(ticketId, null, landed ? { head: landed.head, files: [], mergedInto: landed.mergedInto } : undefined).then((r) => !!r),
+    landedCheck: (ticketId) => review.landedCheck(ticketId),
     // An approved merge cut off (e.g. by a deploy's hand-over) is tried once more, in the background.
     retryLand: (ticketId) => review.startLanding(ticketId, "Boss Man (trying an interrupted merge again)"),
     resumeLand: (ticketId, adopt) => review.startLanding(ticketId, adopt ? "Boss Man (the server restarted; carrying on with the merge check that is still running)" : "Boss Man (the server restarted during this merge; starting it again)", undefined, adopt ? { adopt } : undefined),

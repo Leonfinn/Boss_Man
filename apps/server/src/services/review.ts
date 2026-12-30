@@ -12,7 +12,7 @@ import type { NotifyHook } from "./review-common.js";
 import { reviewContext, type ReviewDeps, type Rest } from "./review-ctx.js";
 import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWaiters, releaseHold } from "./review-hold-actions.js";
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
-import { approve, diff, diffPin, head, keptRound, landApproved, migrations, needsChanges, uncommittedRefusal, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, sweepStuckChangesRequested, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
+import { approve, diff, diffPin, head, keptRound, landedCheck, landApproved, migrations, needsChanges, uncommittedRefusal, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, sweepStuckChangesRequested, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
 import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, sweepCiBranches, syncPullRequests, branchHasLaterCommits, branchLaterCheck } from "./merge-status.js";
@@ -68,6 +68,8 @@ export function reviewService(
     saveDiffPin(...a: Rest<typeof saveDiffPin>) { return saveDiffPin.call(this, ctx, ...a); },
     /** BOS-3150: the branch head alone, cheaply where the runner can. */
     head(...a: Rest<typeof head>) { return head.call(this, ctx, ...a); },
+    /** BOS-5053: whether the branch head is already in the fetched default branch, cheaply and read-only where the runner can. */
+    landedCheck(...a: Rest<typeof landedCheck>) { return landedCheck.call(this, ctx, ...a); },
     /** BOS-2179: on a move to review, record the branch's files and post any overlap notes owed. Never throws; a runner that can't answer records nothing. */
     async recordFiles(ticketId: string): Promise<void> {
       const d = await this.diff(ticketId).catch(() => null);

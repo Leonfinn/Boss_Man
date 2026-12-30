@@ -1489,6 +1489,21 @@ export class SessionManager {
           );
         return;
       }
+      case "workspace.landed": {
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.landed({ projectId: command.projectId, ticketId: command.ticketId }, command.baseRef, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
       case "workspace.carried": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;

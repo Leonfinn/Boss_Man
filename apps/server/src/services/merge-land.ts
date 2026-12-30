@@ -470,7 +470,7 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
  * merge attempt, no push, no bounce. Null when the ticket isn't in that state (head not on main, not approved on this
  * head, uncommitted work, already done), so the caller carries on as before. `known` is a diff the caller just read.
  */
-export async function recordLanded(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, causedByRunId?: string | null, known?: WorkspaceDiff | null): Promise<{ outcome: "merged"; delivered: string | null; detail?: unknown } | null> {
+export async function recordLanded(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, causedByRunId?: string | null, known?: Pick<WorkspaceDiff, "head" | "files" | "mergedInto"> | null): Promise<{ outcome: "merged"; delivered: string | null; detail?: unknown } | null> {
   const { db, ticketWithRepo, closeAfterMerge } = ctx;
   const { t, repoUrl, landing } = await ticketWithRepo(ticketId);
   if (t.systemState === "done" || !repoUrl || !t.branch || t.noCode || landing === "pull_request") return null;

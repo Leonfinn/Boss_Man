@@ -33,7 +33,7 @@ import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, D
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
-import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
+import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX, type WorkspaceLanded } from "@boss-man/shared";
 import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
 import { clearUnsafeGitConfig, copyNeedsNoMend, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { asLeft, onDisk, readSetAside, same, writeSetAside, type SetAside } from "./set-aside.js";
@@ -71,6 +71,10 @@ export const RUN_START_FETCH_TIMEOUT_MS = 60_000;
 export const FETCH_TIMEOUT_MS = 60_000;
 /** A trial merge's fetch (BOS-4470): short, because the server's sweep step waits for the answer and can do without a newer main. */
 export const TRIAL_FETCH_TIMEOUT_MS = 10_000;
+/** BOS-5053: a landed-check fetch is short too, so it fits inside the sweep step's 20 s limit if the remote stalls. */
+export const LANDED_FETCH_TIMEOUT_MS = 5_000;
+/** BOS-5053: reuse a repo fetch this recent across the several tickets one sweep pass checks. */
+export const LANDED_FETCH_FRESH_MS = 10_000;
 
 /** Runs a command in its own process group, killed whole at the timeout; output kept to the last 4 KB. Never rejects on exit. */
 function runGroup(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; timedOut: boolean; output: string }> {
@@ -427,6 +431,8 @@ export class Workspaces {
 
   /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
+  // BOS-5053: when a landed check last fetched origin, kept apart from other fetches so one pass reuses its own fetch.
+  private landedFetchAt = new Map<string, number>();
 
   /**
    * Where a fenced merge check lives (BOS-323), set at start-up when the runner can fence: its own
@@ -1249,6 +1255,40 @@ export class Workspaces {
     }
   }
 
+  /**
+   * BOS-5053: whether the ticket's branch head is already in the fetched default branch, and if so the commit that
+   * brought it in and the files of a merge commit. Read-only: no reopen, syncBranch, status, add or diff, so it never
+   * rebuilds a released copy or waits on a full diff; a recent fetch of the repo is reused. The fetch runs under the
+   * repo lock with a short timeout; the comparison and landedOn run outside it. A failure comes back as staleBase,
+   * never as "not landed".
+   */
+  async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
+    const repo = this.repoDir(spec.projectId);
+    let step = "reading the branch head";
+    try {
+      const head = await this.head(spec);
+      const dir = this.ticketDir(spec.ticketId);
+      const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+      step = "fetching origin";
+      let tip: string;
+      if (Date.now() - (this.landedFetchAt.get(repo) ?? 0) <= LANDED_FETCH_FRESH_MS) {
+        tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+      } else {
+        tip = await this.withRepoLock(spec.projectId, async () => {
+          await this.fetchOrigin(repo, gitAuthEnv(secrets), Math.min(this.fetchTimeoutMs, LANDED_FETCH_TIMEOUT_MS));
+          this.landedFetchAt.set(repo, Date.now());
+          return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+        });
+      }
+      step = `comparing head with origin/${baseRef}`;
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code !== 0) return { head, inDefaultBranch: false };
+      const mergedInto = await this.landedOn(repo, dir, head, tip);
+      return { head, inDefaultBranch: true, ...(mergedInto ? { mergedInto } : {}) };
+    } catch (err) {
+      return { head: "", inDefaultBranch: false, staleBase: `${step}: ${firstLine(err)}`.slice(0, 300) };
+    }
+  }
+
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {
     const repo = this.repoDir(spec.projectId);
     if (existsSync(path.join(repo, "HEAD"))) return this.recordUrl(repo, spec.repoUrl);
@@ -1873,15 +1913,16 @@ export class Workspaces {
    */
   private async landedOn(repo: string, dir: string, head: string, tip: string): Promise<{ commit: string; files?: string[] } | null> {
     try {
-      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], { cwd: dir, repo })).code !== 0) return null;
+      const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code !== 0) return null;
       if (head === tip) return { commit: head };
-      const line = (await this.git(["rev-list", "--first-parent", "--ancestry-path", `${head}..${tip}`], { cwd: dir, repo })).split("\n").filter(Boolean);
+      const line = (await this.git(["rev-list", "--first-parent", "--ancestry-path", `${head}..${tip}`], opts)).split("\n").filter(Boolean);
       const first = line[line.length - 1];
       if (!first) return { commit: head };
-      const parents = (await this.git(["rev-list", "--parents", "-n", "1", first], { cwd: dir, repo })).split(" ").slice(1);
+      const parents = (await this.git(["rev-list", "--parents", "-n", "1", first], opts)).split(" ").slice(1);
       // The first commit of the target's own line that holds head: a merge of the branch when head isn't its first parent.
       if (parents[0] === head || parents.length < 2) return { commit: head };
-      const names = await this.git(["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", parents[0]!, first], { cwd: dir, repo });
+      const names = await this.git(["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", parents[0]!, first], opts);
       return { commit: first, files: names ? names.split("\n") : [] };
     } catch {
       return null;
