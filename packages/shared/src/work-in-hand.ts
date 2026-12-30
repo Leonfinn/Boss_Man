@@ -110,15 +110,22 @@ function agentShortClause(a: NonNullable<InHandHoldDetail["alsoAgent"]>): string
   return `${need} of ${who}'s ${a.count} finish`;
 }
 
-function agentFullClause(a: NonNullable<InHandHoldDetail["alsoAgent"]>, withVerb: boolean): string {
+function agentFullClause(a: NonNullable<InHandHoldDetail["alsoAgent"]>): string {
   const who = a.who?.trim() || "the assignee";
   const need = Math.max(1, a.count - a.limit + 1);
-  const endOne = withVerb ? " is merged, done or cancelled" : " is";
-  const endMany = withVerb ? " are merged, done or cancelled" : " are";
-  if (a.count === 1) return `${a.nextRef ?? `${who}'s ticket in hand`}${endOne}`;
-  if (need === 1) return `one of ${who}'s${endOne}`;
-  if (need >= a.count) return `all ${a.count} of ${who}'s${endMany}`;
-  return `${need} of ${who}'s${endMany}`;
+  if (a.count === 1) return `${a.nextRef ?? `${who}'s ticket in hand`} is merged, done or cancelled`;
+  if (need === 1) return `one of ${who}'s is merged, done or cancelled`;
+  if (need >= a.count) return `all ${a.count} of ${who}'s are merged, done or cancelled`;
+  return `${need} of ${who}'s are merged, done or cancelled`;
+}
+
+function agentFinishedClause(a: NonNullable<InHandHoldDetail["alsoAgent"]>): string {
+  const who = a.who?.trim() || "the assignee";
+  const need = Math.max(1, a.count - a.limit + 1);
+  if (a.count === 1) return `${a.nextRef ?? `${who}'s ticket in hand`} has finished`;
+  if (need === 1) return `one of ${who}'s ${a.count} has finished`;
+  if (need >= a.count) return `all ${a.count} of ${who}'s have finished`;
+  return `${need} of ${who}'s ${a.count} have finished`;
 }
 
 /** Short live "Can start when…" line for a Board card held by the work-in-hand limit. */
@@ -165,12 +172,18 @@ export function inHandStartsWhenFull(d: InHandHoldDetail): string {
         if (d.alsoCompany) {
           const coRaw = d.alsoCompany.who?.trim() || "the company";
           const coOrd = d.alsoCompany.ordinaryLimit;
+          const coKept = d.alsoCompany.kept;
+          const coKeptNote = coKept === 0
+            ? ""
+            : coKept === 1
+              ? ", with 1 place kept for urgent work, in use"
+              : `, with ${coKept} places kept for urgent work, all in use`;
           const orDrop = need >= d.count || coOrd <= 1
             ? ""
             : need === 1
-              ? `, or once fewer than ${coOrd} are in hand and any one of ${whoRaw}'s ${d.count} is`
-              : `, or once fewer than ${coOrd} are in hand and any ${need} of ${whoRaw}'s ${d.count} are`;
-          return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${placeWhy}), and ${coRaw} has ${d.alsoCompany.count} (limit ${d.alsoCompany.limit}). This can start by itself when ${target} is merged, done or cancelled${orDrop}.`;
+              ? `, or once fewer than ${coOrd} are in hand and any one of ${whoRaw}'s ${d.count} has finished`
+              : `, or once fewer than ${coOrd} are in hand and any ${need} of ${whoRaw}'s ${d.count} have finished`;
+          return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${placeWhy}), and ${coRaw} has ${d.alsoCompany.count} (limit ${d.alsoCompany.limit}${coKeptNote}). This can start by itself when ${target} is merged, done or cancelled${orDrop}.`;
         }
         const orDrop = need >= d.count
           ? ""
@@ -210,7 +223,7 @@ export function inHandStartsWhenFull(d: InHandHoldDetail): string {
   if (d.keptTaken) {
     const aWho = d.alsoAgent ? (d.alsoAgent.who?.trim() || "the assignee") : null;
     const agentPart = d.alsoAgent ? `, ${aWho} has ${d.alsoAgent.count} (limit ${d.alsoAgent.limit})` : "";
-    const orTail = d.alsoAgent && ord > 1 ? `${onceThreshold} and ${agentFullClause(d.alsoAgent, false)}` : onceThreshold;
+    const orTail = d.alsoAgent && ord > 1 ? `${onceThreshold} and ${agentFinishedClause(d.alsoAgent)}` : onceThreshold;
     if (d.kept === 1) {
       const target = d.keptRef ?? "the urgent ticket in hand";
       return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit})${agentPart}, and the 1 place for urgent work is in use. This can start by itself when ${target} is merged, done or cancelled, or ${orTail}.`;
@@ -219,19 +232,15 @@ export function inHandStartsWhenFull(d: InHandHoldDetail): string {
     return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit})${agentPart}, and all ${d.kept} places for urgent work are in use. This can start by itself when one of those ${d.kept} tickets is merged, done or cancelled${closest}, or ${orTail}.`;
   }
   const keptNote = d.kept === 0 ? "" : d.kept === 1 ? ", with 1 place kept for urgent work" : `, with ${d.kept} places kept for urgent work`;
-  if (d.alsoAgent) {
-    const aWho = d.alsoAgent.who?.trim() || "the assignee";
-    const head = `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}), and ${aWho} has ${d.alsoAgent.count} (limit ${d.alsoAgent.limit}).`;
-    if (d.count === 1) {
-      const target = d.nextRef ?? "it";
-      return `${head} This can start by itself when ${target} is merged, done or cancelled.`;
-    }
-    if (ord <= 1) return `${head} This can start by itself once none are in hand.`;
-    return `${head} This can start by itself ${onceThreshold} and ${agentFullClause(d.alsoAgent, true)}.`;
-  }
   if (d.count === 1) {
     const target = d.nextRef ?? "it";
     return `${whoCap} has 1 ticket in hand (limit ${d.limit}${keptNote}). This can start by itself when ${target} is merged, done or cancelled.`;
+  }
+  if (d.alsoAgent) {
+    const aWho = d.alsoAgent.who?.trim() || "the assignee";
+    const head = `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}), and ${aWho} has ${d.alsoAgent.count} (limit ${d.alsoAgent.limit}).`;
+    if (ord <= 1) return `${head} This can start by itself once none are in hand.`;
+    return `${head} This can start by itself ${onceThreshold} and ${agentFullClause(d.alsoAgent)}.`;
   }
   if (need === 1) {
     const closest = d.nextRef ? ` ${d.nextRef} looks closest.` : "";

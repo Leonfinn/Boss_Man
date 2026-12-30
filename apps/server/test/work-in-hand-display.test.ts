@@ -176,7 +176,7 @@ describe("Criterion 1: held ticket shows a live 'starts when' line naming what f
     expect(urgentCard?.startHold?.code).toBe("hand_agent");
     expect(startHoldShort(urgentCard!.startHold!)).toBe(`Can start when APP-${keptTicket.number} finishes`);
     expect(startHoldFull(urgentCard!.startHold!)).toBe(
-      `Ann has 3 tickets in hand (limit 2, plus 1 extra for urgent work, used by APP-${keptTicket.number}), and App Co has 3 (limit 4). This can start by itself when APP-${keptTicket.number} is merged, done or cancelled, or once fewer than 3 are in hand and any 2 of Ann's 3 are.`,
+      `Ann has 3 tickets in hand (limit 2, plus 1 extra for urgent work, used by APP-${keptTicket.number}), and App Co has 3 (limit 4, with 1 place kept for urgent work, in use). This can start by itself when APP-${keptTicket.number} is merged, done or cancelled, or once fewer than 3 are in hand and any 2 of Ann's 3 have finished.`,
     );
 
     // Bob has 0 in hand, so only the company is full (3 in hand against limit 4 with 1 kept, ordinary limit 3).
@@ -224,7 +224,7 @@ describe("Criterion 1: held ticket shows a live 'starts when' line naming what f
     expect(keptCoCard?.startHold?.inHand?.alsoAgent).toMatchObject({ count: 4, limit: 2 });
     expect(startHoldShort(keptCoCard!.startHold!)).toBe(`Can start when APP-${kitKept.number} finishes`);
     expect(startHoldFull((await c.detail(keptCompanyTaken.id)).startHold!)).toBe(
-      `App Co has 6 tickets in hand (limit 4), Geoffrey has 4 (limit 2), and the 1 place for urgent work is in use. This can start by itself when APP-${kitKept.number} is merged, done or cancelled, or once fewer than 3 are in hand and 3 of Geoffrey's are.`,
+      `App Co has 6 tickets in hand (limit 4), Geoffrey has 4 (limit 2), and the 1 place for urgent work is in use. This can start by itself when APP-${kitKept.number} is merged, done or cancelled, or once fewer than 3 are in hand and 3 of Geoffrey's 4 have finished.`,
     );
 
     const keptAgCard = cards.find((t) => t.id === keptAgentTaken.id);
@@ -232,7 +232,7 @@ describe("Criterion 1: held ticket shows a live 'starts when' line naming what f
     expect(keptAgCard?.startHold?.inHand?.alsoCompany).toMatchObject({ count: 6, limit: 4, ordinaryLimit: 3 });
     expect(startHoldShort(keptAgCard!.startHold!)).toBe(`Can start when APP-${kitKept.number} finishes`);
     expect(startHoldFull((await c.detail(keptAgentTaken.id)).startHold!)).toBe(
-      `Kit has 2 tickets in hand (limit 2, plus 1 extra for urgent work, used by APP-${kitKept.number}), and App Co has 6 (limit 4). This can start by itself when APP-${kitKept.number} is merged, done or cancelled, or once fewer than 3 are in hand and any one of Kit's 2 is.`,
+      `Kit has 2 tickets in hand (limit 2, plus 1 extra for urgent work, used by APP-${kitKept.number}), and App Co has 6 (limit 4, with 1 place kept for urgent work, in use). This can start by itself when APP-${kitKept.number} is merged, done or cancelled, or once fewer than 3 are in hand and any one of Kit's 2 has finished.`,
     );
 
     // If the company has a spare kept place (kept: 2, 1 in use), Kit's kept ticket is only blocked by Kit's own extra place (no alsoCompany).
@@ -531,13 +531,22 @@ describe("Board, Workflow report, Settings figures, and pause/starts-when wordin
       "Can start when EX-1 finishes",
     );
     expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 1, limit: 1, ordinaryLimit: 1, kept: 0, nextRef: "EX-1", alsoAgent: { who: "Geoffrey", count: 1, limit: 1, nextRef: "EX-1" } })).toBe(
-      "Example Co has 1 ticket in hand (limit 1), and Geoffrey has 1 (limit 1). This can start by itself when EX-1 is merged, done or cancelled.",
+      "Example Co has 1 ticket in hand (limit 1). This can start by itself when EX-1 is merged, done or cancelled.",
     );
     expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 40, limit: 40, ordinaryLimit: 37, kept: 3, keptTaken: true, keptRef: "EX-99", alsoAgent: { who: "Geoffrey", count: 4, limit: 4 } })).toBe(
-      "Example Co has 40 tickets in hand (limit 40), Geoffrey has 4 (limit 4), and all 3 places for urgent work are in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or once fewer than 37 are in hand and one of Geoffrey's is.",
+      "Example Co has 40 tickets in hand (limit 40), Geoffrey has 4 (limit 4), and all 3 places for urgent work are in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or once fewer than 37 are in hand and one of Geoffrey's 4 has finished.",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 40, limit: 40, ordinaryLimit: 37, kept: 3, keptTaken: true, keptRef: "EX-99", alsoAgent: { who: "Geoffrey", count: 4, limit: 1 } })).toBe(
+      "Example Co has 40 tickets in hand (limit 40), Geoffrey has 4 (limit 1), and all 3 places for urgent work are in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or once fewer than 37 are in hand and all 4 of Geoffrey's have finished.",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 40, limit: 40, ordinaryLimit: 37, kept: 3, keptTaken: true, keptRef: "EX-99", alsoAgent: { who: "Geoffrey", count: 1, limit: 1, nextRef: "EX-1" } })).toBe(
+      "Example Co has 40 tickets in hand (limit 40), Geoffrey has 1 (limit 1), and all 3 places for urgent work are in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or once fewer than 37 are in hand and EX-1 has finished.",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 40, limit: 40, ordinaryLimit: 37, kept: 3, keptTaken: true, keptRef: "EX-99", alsoAgent: { who: "Geoffrey", count: 1, limit: 1 } })).toBe(
+      "Example Co has 40 tickets in hand (limit 40), Geoffrey has 1 (limit 1), and all 3 places for urgent work are in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or once fewer than 37 are in hand and Geoffrey's ticket in hand has finished.",
     );
     expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 5, limit: 4, kept: 3, keptTaken: true, agentKeptTaken: true, keptRef: "EX-99", alsoCompany: { who: "Example Co", count: 169, limit: 40, ordinaryLimit: 37, kept: 3 } })).toBe(
-      "Geoffrey has 5 tickets in hand (limit 4, plus 1 extra for urgent work, used by EX-99), and Example Co has 169 (limit 40). This can start by itself when EX-99 is merged, done or cancelled, or once fewer than 37 are in hand and any 2 of Geoffrey's 5 are.",
+      "Geoffrey has 5 tickets in hand (limit 4, plus 1 extra for urgent work, used by EX-99), and Example Co has 169 (limit 40, with 3 places kept for urgent work, all in use). This can start by itself when EX-99 is merged, done or cancelled, or once fewer than 37 are in hand and any 2 of Geoffrey's 5 have finished.",
     );
 
     // Section 5: Settings -> Limits and checks.
