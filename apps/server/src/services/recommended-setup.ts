@@ -144,8 +144,11 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
     // An applied row whose own difference is gone still shows until it is undone.
     for (const [key, a] of Object.entries(applied)) {
       if (seen.has(key)) continue;
+      // BOS-5137: a stored applied row for a toggle that no longer exists is ignored, left in storage with no migration.
+      const kind = key.split(":")[0];
+      if (kind === "toggle" && !PURPOSE_TOGGLES.includes(key.slice(key.indexOf(":") + 1) as PurposeToggle)) continue;
       const u = a.undo as { title?: string; lines?: string[]; what?: string };
-      items.push({ key, kind: key.split(":")[0] as RecommendedItem["kind"], title: u.title ?? key, what: u.what ?? "Applied from this list.", lines: u.lines ?? [], status: "applied", canApply: true });
+      items.push({ key, kind: kind as RecommendedItem["kind"], title: u.title ?? key, what: u.what ?? "Applied from this list.", lines: u.lines ?? [], status: "applied", canApply: true });
     }
     return { purpose: c.purpose ?? null, items };
   }
