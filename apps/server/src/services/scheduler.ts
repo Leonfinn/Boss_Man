@@ -193,6 +193,7 @@ import { askUnnamedWatches } from "./watch-triggers.js";
 import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
 import { TEST_SHAPES_REVIEW_LINE } from "./hand-offs.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
+import { SITE_SHOTS_REVIEW_GUIDANCE } from "./site-shots-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
@@ -497,12 +498,14 @@ export function schedulerService(
   async function wipHeldRefusal(ticketId: string): Promise<string | null> {
     const [t] = await db.select({ state: tickets.systemState, heldAt: tickets.wipHeldAt, agentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId));
     if (t?.state !== "ready" || !t.heldAt || !t.agentId) return null;
-    // BOS-1489: held for a long merge line or check queue, not for the agent's own limit: say so.
+    // BOS-1489: held for a long check queue or owner's list, not for the agent's own limit: say so.
     const [full] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     const hold = full ? (await agentWipHold(db, full)).hold : null;
     if (hold?.scope === "queue") return `${hold.reason.replace(/\. It starts by itself.*$/, "")}, so it stays in Ready and starts by itself when the line is shorter. (Not started.)`;
     // BOS-1908: waiting behind the agent's own live run on another ticket, not at a limit: it starts by itself when that run ends.
     if (hold?.scope === "next_up") return `${hold.reason.replace(/^Waiting: /, "")} It stays in Ready and starts by itself then. (Not started.)`;
+    // BOS-4466: the work-in-hand limit holds it.
+    if (hold?.scope === "in_hand") return `${hold.reason.replace(/^Waiting: /, "").replace(/; this starts when.*$/, "")}, so it stays in Ready and starts by itself when there is room. (Not started.)`;
     const oldest = await oldestMovableInProgress(db, t.agentId);
     if (!oldest) return `a WIP limit holds it in Ready, and it starts when there is room. (Not started.)`;
     const [o] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, oldest));
@@ -1264,7 +1267,7 @@ export function schedulerService(
     if (w.reason === REVIEW_REASON) {
       // BOS-3262: the screen-change and Surfaces checks are Boss Man's own repo's; another company's reviewers aren't told to apply them.
       const ownRepo = await serverIsGoLive(db, agent.companyId);
-      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE] : []));
+      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE, SITE_SHOTS_REVIEW_GUIDANCE] : []));
       const copy = await reviewCopy(w);
       if (copy) lines.push(`Your working folder is your own copy of "${copy.title}" as its author left it, uncommitted work included, with its packages installed from the shared store. Read the code around the change and run one related test with \`pnpm vitest run <path/to/that.test.ts>\` there (no permission card) before you give your verdict; nothing you change there reaches the ticket. If the install didn't happen (node_modules is missing or the test command can't find vitest), run \`pnpm install --frozen-lockfile --prefer-offline --store-dir "$(pnpm store path)"\` in that folder first, then run the test. For any other ticket listed, use the review tool's diff and tickets read.`);
     }
@@ -3073,7 +3076,20 @@ export function schedulerService(
       // The fence hold (BOS-373, DR-047): a company's agent work waits while its connected runner can't fence, unless
       // the owner chose Off. An offline runner is left to launch()'s own RUNNER_OFFLINE.
       const fenceRows = await db
-        .select({ companyId: companies.id, fenceMode: companies.fenceMode, fenceModeChosenAt: companies.fenceModeChosenAt, fenceOffFingerprint: companies.fenceOffFingerprint, guardOffChosenAt: companies.guardOffChosenAt, guardOffFingerprint: companies.guardOffFingerprint, runnerId: runners.id, sandbox: runners.sandbox, sandboxCheckedAt: runners.sandboxCheckedAt })
+        .select({
+          companyId: companies.id,
+          fenceMode: companies.fenceMode,
+          fenceModeChosenAt: companies.fenceModeChosenAt,
+          fenceOffWhileWorking: companies.fenceOffWhileWorking,
+          fenceOffHostId: companies.fenceOffHostId,
+          fenceOffFingerprint: companies.fenceOffFingerprint,
+          guardOffChosenAt: companies.guardOffChosenAt,
+          guardOffHostId: companies.guardOffHostId,
+          guardOffFingerprint: companies.guardOffFingerprint,
+          runnerId: runners.id,
+          sandbox: runners.sandbox,
+          sandboxCheckedAt: runners.sandboxCheckedAt,
+        })
         .from(companies)
         .innerJoin(runners, eq(runners.companyId, companies.id));
       const fenceHeld = new Map<string, string>();

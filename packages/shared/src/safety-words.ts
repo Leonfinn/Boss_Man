@@ -2,11 +2,14 @@
 // panels in Settings so the two never say different things. Wiki: engineering/copy/bos-5076-words-for-the-fence-and-network-guard.
 
 export type SafetyFeature = "fence" | "guard";
+export type SafetyAskReason = "different_machine" | "stopped_working" | "platform_changed_no_host_id";
 
 export const SAFETY_KEEP_STOPPED = "Keep agents stopped";
 export const SAFETY_STOP = "Stop agents";
-export const SAFETY_ASK_AGAIN = "If this machine's system or Docker is updated, Boss Man may stop agents and ask again.";
+export const SAFETY_ASK_AGAIN = "Boss Man keeps your choice when this machine's system or Docker is updated, unless it can't tell that this is still the same machine. Then no new tasks start until you choose again. The same happens if this protection starts working and later stops.";
 export const SAFETY_CHATGPT = "Without the fence you are signed out of ChatGPT. Your next chat with the CEO does this too.";
+export const SAFETY_NOT_CHECKED = "Your choice wasn't saved, because Boss Man hasn't checked this machine yet. The check usually finishes within a minute of the runner connecting. Then try again.";
+export const SAFETY_NO_PLATFORM = "Your choice wasn't saved, because this runner is too old to tell Boss Man which machine it runs on. Update the runner in Settings → Server and runner → Updates, then try again.";
 
 const keyAndLogin = (company: string) => `read the key this runner uses, ${company}'s git login, and other agents' work and keys while they run.`;
 const otherDevices = "reach other devices on your network, such as a router or storage box.";
@@ -41,7 +44,80 @@ export const SAFETY_WORDS = {
 
 export const safetyCheckSaid = (reason: string | null | undefined) => (reason ? `What the check said: ${reason}` : null);
 
-export type SafetyState = { proven: boolean; runWithout: boolean; keptStopped: boolean };
+/** Plain lead sentence when Boss Man is asking the owner after a regression or host change (BOS-5083, Soo's copy). */
+export function safetyAskReasonLine(feature: SafetyFeature, reason: SafetyAskReason | null | undefined): string | null {
+  if (!reason) return null;
+  if (reason === "stopped_working") {
+    return feature === "fence"
+      ? "The fence was working before and has stopped. This can happen after a system or Docker update, or when Boss Man moves to another machine."
+      : "The network guard was working before and has stopped. This can happen after a system or Docker update, or when Boss Man moves to another machine. Tasks already running carry on without it until they finish.";
+  }
+  if (reason === "platform_changed_no_host_id") {
+    return "Boss Man is asking again because the system or Docker version is different from last time, and it can't tell whether this is the same machine.";
+  }
+  return "Boss Man is asking again because it can't tell whether this is the machine you made your last choice on.";
+}
+
+/** Shown in Settings or on a late card answer when the protection has already started working (BOS-5083, Soo's copy). */
+export function safetyAlreadyWorking(feature: SafetyFeature): string {
+  return feature === "fence"
+    ? "Your choice wasn't saved, because the agent fence is now working on this machine. Boss Man uses it for new tasks."
+    : "Your choice wasn't saved, because the network guard is now working on this machine. Boss Man uses it for new tasks.";
+}
+
+/** Non-blocking owner notification when a routine same-machine update kept one or both saved safety choices (BOS-5083, Soo's copy). */
+export function safetyUpdateKeptNotice(company: string, features: SafetyFeature[]): { title: string; body: string } {
+  const hasFence = features.includes("fence");
+  const hasGuard = features.includes("guard");
+  if (hasFence && hasGuard) {
+    return {
+      title: `${company}: your choices to run without the agent fence and network guard are kept`,
+      body: "This machine's system or Docker was updated. The agent fence and network guard still aren't working, so Boss Man kept your choices to run agents without them. You don't need to choose again. To change them, open Settings → Server and runner → Runner.",
+    };
+  }
+  if (hasFence) {
+    return {
+      title: `${company}: your choice to run without the agent fence is kept`,
+      body: "This machine's system or Docker was updated. The agent fence still isn't working, so Boss Man kept your choice to run agents without it. You don't need to choose again. To change it, open Settings → Server and runner → Runner.",
+    };
+  }
+  return {
+    title: `${company}: your choice to run without the network guard is kept`,
+    body: "This machine's system or Docker was updated. The network guard still isn't working, so Boss Man kept your choice to run agents without it. You don't need to choose again. To change it, open Settings → Server and runner → Runner.",
+  };
+}
+
+export type SafetyRecoveredStatus = "started" | "running" | { stoppedBy: SafetyFeature };
+
+/** Non-blocking owner notification when an update made one or both safety protections work again (BOS-5083, Soo's copy). */
+export function safetyRecoveredNotice(company: string, features: SafetyFeature[], status: SafetyRecoveredStatus = "running"): { title: string; body: string } {
+  const hasFence = features.includes("fence");
+  const hasGuard = features.includes("guard");
+  const middle =
+    status === "started"
+      ? "Tasks that were waiting can start. You don't need to do anything."
+      : status === "running"
+        ? "You don't need to do anything."
+        : `Agents are still stopped, because the ${status.stoppedBy === "fence" ? "agent fence" : "network guard"} isn't working. To change that, open Settings → Server and runner → Runner.`;
+  if (hasFence && hasGuard) {
+    return {
+      title: `${company}: the agent fence and network guard are now working`,
+      body: `The agent fence and network guard are now working on this machine, so Boss Man uses them for every new task. ${middle} If either stops working, no new tasks start and Boss Man asks you what to do.`,
+    };
+  }
+  if (hasFence) {
+    return {
+      title: `${company}: the agent fence is now working`,
+      body: `The agent fence is now working on this machine, so Boss Man uses it for every new task. ${middle} If it stops working, no new tasks start and Boss Man asks you what to do.`,
+    };
+  }
+  return {
+    title: `${company}: the network guard is now working`,
+    body: `The network guard is now working on this machine, so Boss Man uses it for every new task. ${middle} If it stops working, no new tasks start and Boss Man asks you what to do.`,
+  };
+}
+
+export type SafetyState = { proven: boolean; runWithout: boolean; keptStopped: boolean; askReason?: SafetyAskReason | null };
 export type SafetyPanel = {
   heading: string;
   paragraphs: Array<{ lead?: string; text?: string }>;
@@ -104,9 +180,11 @@ export function safetyPanel(feature: SafetyFeature, o: { company: string; states
       buttons: [run],
     };
   }
+  const askLine = safetyAskReasonLine(feature, state.askReason);
   return {
     heading: `${w.notWorking}, so agents are stopped`,
     paragraphs: [
+      ...(askLine ? [{ text: askLine }] : []),
       { text: `${w.lock} You can still chat with the CEO. Choose what to do:` },
       { lead: `${SAFETY_KEEP_STOPPED}:`, text: `no tasks start. ${w.keepNext}` },
       { lead: `${w.runLabel}:`, text: `tasks can start. ${w.couldThen(o.company)}${chatgpt}` },
@@ -126,10 +204,11 @@ export function safetySaved(feature: SafetyFeature, run: boolean, states: Record
 }
 
 /** The card on Decisions: heading, what waits, what each answer does, and where to change it. */
-export function safetyCardQuestion(feature: SafetyFeature, o: { company: string; chatgpt?: boolean; reason?: string | null }): string {
+export function safetyCardQuestion(feature: SafetyFeature, o: { company: string; chatgpt?: boolean; reason?: string | null; askReason?: SafetyAskReason | null }): string {
   const w = SAFETY_WORDS[feature];
   return [
     `Agents can't start: ${w.notWorking.charAt(0).toLowerCase()}${w.notWorking.slice(1)}`,
+    safetyAskReasonLine(feature, o.askReason),
     `${o.company}'s tasks wait until you choose. ${w.lock} You can still chat with the CEO. Choose what to do:`,
     `${SAFETY_KEEP_STOPPED}: no tasks start. ${w.keepNext}`,
     `${w.runLabel}: tasks can start. ${w.couldThen(o.company)}${feature === "fence" && o.chatgpt ? ` ${SAFETY_CHATGPT}` : ""}`,

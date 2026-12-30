@@ -55,6 +55,8 @@ for t in "${tests[@]}"; do
   [ -z "${INSTALL_HELPER_MOVE:-}" ] || extra+=("INSTALL_HELPER_MOVE=$INSTALL_HELPER_MOVE")
   # BOS-4285: also run the live blue/green swap, request-loop flip, spec parity and updater self-update on the live stack.
   [ -z "${INSTALL_UPDATER_LIVE:-}" ] || extra+=("INSTALL_UPDATER_LIVE=$INSTALL_UPDATER_LIVE")
+  # BOS-4985: skip the password-reset check only for older releases made before dist/reset-password.js existed.
+  [ -z "${INSTALL_BEFORE_RESET_PASSWORD:-}" ] || extra+=("INSTALL_BEFORE_RESET_PASSWORD=$INSTALL_BEFORE_RESET_PASSWORD")
   # BOS-4805: updater-fetch.test.sh downloads a real release in the updater's container only with the image to test named here.
   [ -z "${UPDATER_FETCH_IMAGE:-}" ] || extra+=("UPDATER_FETCH_IMAGE=$UPDATER_FETCH_IMAGE")
   # BOS-4711: move-guide-commands.test.sh uses a fake docker without this.

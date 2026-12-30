@@ -121,16 +121,25 @@ export const companies = pgTable("companies", {
    */
   fenceModeChosenAt: timestamp("fence_mode_chosen_at", { withTimezone: true }),
   /**
-   * The runner platform (kernel, Docker version, OS type) the owner was on when they answered the fence card with
-   * "Run agents without the fence" (DR-049 point 1). A different platform asks again. Null for an Off chosen in Settings.
+   * The runner platform (kernel, Docker version, OS type) last seen for the owner's choice to run without the fence
+   * (DR-049 point 1, BOS-5083). Kept updated across routine same-machine updates; null for a deliberate Off chosen while
+   * the fence was proven working (`fenceOffWhileWorking`).
    */
   fenceOffFingerprint: text("fence_off_fingerprint"),
-  /** When the owner chose to run agents without the network guard, and on which runner platform; a different platform asks again (DR-049 point 1). */
+  /** True only when the owner chose fenceMode="off" while the runner's fence was proven working (BOS-5083). */
+  fenceOffWhileWorking: boolean("fence_off_while_working").notNull().default(false),
+  /** Stable host key (`<32-hex hostId>|<osType>`) the owner's fence-off choice is pinned to (BOS-5083). */
+  fenceOffHostId: text("fence_off_host_id"),
+  /** When the owner chose to run agents without the network guard, and on which runner host/platform (DR-049 point 1, BOS-5083). */
   guardOffChosenAt: timestamp("guard_off_chosen_at", { withTimezone: true }),
   guardOffFingerprint: text("guard_off_fingerprint"),
+  guardOffHostId: text("guard_off_host_id"),
   /** BOS-5076: the owner answered "Keep agents stopped"; while set, nothing asks again. Cleared once the lock works or the owner chooses to run without it. */
   fenceKeptStoppedAt: timestamp("fence_kept_stopped_at", { withTimezone: true }),
   guardKeptStoppedAt: timestamp("guard_kept_stopped_at", { withTimezone: true }),
+  /** BOS-5083: why Boss Man is asking the owner again ("stopped_working" | "different_machine" | "platform_changed_no_host_id"). */
+  fenceAskReason: text("fence_ask_reason"),
+  guardAskReason: text("guard_ask_reason"),
   /** The Scrum Master watchdog's switch and limits (BOS-58), edited by the owner. */
   watchdog: jsonb("watchdog").$type<WatchdogSettings>().notNull().default(DEFAULT_WATCHDOG),
   /** Set when the watchdog hit its hourly cap and switched itself off; cleared when the owner switches it back on. */
@@ -638,6 +647,22 @@ export const tickets = pgTable(
     lastPostAt: timestamp("last_post_at", { withTimezone: true }),
     /** When an owner action made the state note possibly out of date (BOS-123). */
     stateNoteStaleAt: timestamp("state_note_stale_at", { withTimezone: true }),
+    /**
+     * BOS-4466: when the ticket was first started (it first reached In progress, or went straight to Review). Set by a database
+     * trigger on every write path, never by the caller, and cleared when the ticket is done (so a reopened one starts again). A
+     * ticket with this set and not merged or done is "work in hand", whatever column it sits in: the one count the start limits read.
+     */
+    firstStartedAt: timestamp("first_started_at", { withTimezone: true }),
+    /**
+     * BOS-4466: who marked this ticket urgent or as fixing a live fault, when that mark may take one of the kept places past the
+     * work-in-hand limit: "owner" or "ceo". Null for an agent's own mark (or none). A trigger clears it when the mark changes
+     * in a write that did not stamp `keptMarkAt`, so a writer that forgets it fails closed. Written only by `services/kept-mark.ts`.
+     */
+    keptMarkBy: text("kept_mark_by"),
+    /** BOS-4466: when the owner or CEO made the mark `keptMarkBy` names; every such write stamps it (the trigger reads it). */
+    keptMarkAt: timestamp("kept_mark_at", { withTimezone: true }),
+    /** BOS-4466: this ticket took a kept place when it started. Written by the start move and cleared by the trigger when the ticket is done. */
+    keptPlace: boolean("kept_place").notNull().default(false),
     /** When the agent's WIP limit first held this ticket in Ready (BOS-1180). A field, not note text, so a state note can't erase it; cleared when the ticket leaves Ready. */
     wipHeldAt: timestamp("wip_held_at", { withTimezone: true }),
     /**
@@ -684,6 +709,8 @@ export const tickets = pgTable(
     // Read on every scheduler pass (watchDue and monitorDue, every 5 s). BOS-407.
     index("tickets_watcher").on(t.watcherAgentId).where(sql`${t.watcherAgentId} is not null`),
     index("tickets_monitor_at").on(t.monitorAt).where(sql`${t.monitorAt} is not null`),
+    // BOS-4466: the work-in-hand count reads this on every start.
+    index("tickets_in_hand").on(t.companyId, t.assigneeAgentId).where(sql`${t.firstStartedAt} is not null and ${t.mergedAt} is null and ${t.systemState} <> 'done'`),
   ],
 );
 
@@ -2069,6 +2096,11 @@ export const ownerChatMessages = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     /** BOS-2555: the information-request card this system line reports the result of, so each card gets one line. */
     infoAskCardId: uuid("info_ask_card_id"),
+    /**
+     * BOS-3866: when the chat-push sweep has dealt with this message. Null on a new message the owner might
+     * need to hear about; set once it was pushed, or found to be a reply to an owner message so no push was due.
+     */
+    pushHandledAt: timestamp("push_handled_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [
@@ -2338,6 +2370,12 @@ export const features = pgTable(
     createdAt: createdAt(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     releasedAt: timestamp("released_at", { withTimezone: true }),
+    /**
+     * BOS-3632: when someone set this feature's status by hand (updateFeature). Automatic syncing waits until a
+     * delivery ticket is added, linked, goes live or changes state after this, so a manual reopen or move to Planned
+     * is not undone by the minute sweep while a finished, live feature still gets released.
+     */
+    statusSetAt: timestamp("status_set_at", { withTimezone: true }),
     /**
      * BOS-2686: when the feature first went live. The first ticket that delivers it is live once it is done and live,
      * or once this is set. Tickets on the feature from before this are delivery work; one created after it is a
@@ -2918,6 +2956,24 @@ export const ticketImages = pgTable(
     createdAt: createdAt(),
   },
   (t) => [index("ticket_images_ticket").on(t.ticketId)],
+);
+
+/**
+ * BOS-4147: which agent opened which attachment via open_attachment, so an approving review of an apps/site/
+ * change can be refused until that reviewer has actually opened the per-engine screenshots.
+ */
+export const ticketImageOpens = pgTable(
+  "ticket_image_opens",
+  {
+    imageId: uuid("image_id").notNull().references(() => ticketImages.id, { onDelete: "cascade" }),
+    agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.imageId, t.agentId] }),
+    index("ticket_image_opens_company_agent").on(t.companyId, t.agentId),
+  ],
 );
 
 export const agentAvatars = pgTable("agent_avatars", {

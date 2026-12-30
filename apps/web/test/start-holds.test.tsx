@@ -40,11 +40,11 @@ describe("Soo's wording fixes for the shared holds", () => {
 
   it("words the queue wait by which limits are over", () => {
     expect(startHoldShort({ ...base, code: "queue" })).toBe("Waiting: queue is long");
-    expect(startHoldFull({ ...base, code: "queue" })).toBe("Finished work is still waiting to be checked or merged. This starts when that queue is shorter.");
+    expect(startHoldFull({ ...base, code: "queue" })).toBe("Finished work is still waiting to be checked. This starts when that queue is shorter.");
     expect(startHoldShort({ ...base, code: "queue", variant: "ownerQueue" })).toBe("Waiting: items need you");
     expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueue" })).toBe("You set new tasks to wait while this many items need your answer. This starts when fewer are waiting.");
     expect(startHoldShort({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("Waiting: items need you");
-    expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter.");
+    expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("New tasks wait because items need your answer and finished work is still waiting to be checked. This starts when both queues are shorter.");
   });
 });
 

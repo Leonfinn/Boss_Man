@@ -8,9 +8,12 @@ import {
   DEPLOY_REF,
   FENCE_DENIED_PATTERN,
   OriginRef,
+  PlatformReport,
   Toolchain,
   ciBranchFor,
+  hostKey,
   platformFingerprint,
+  sameMachine,
   toolCompareVersion,
   toolchainDifferences,
   toolchainMissing,
@@ -28,6 +31,60 @@ describe("platformFingerprint", () => {
 
   it("still makes a fingerprint from empty fields, so an empty report is not 'no report'", () => {
     expect(platformFingerprint({ kernel: "", dockerVersion: "", osType: "" })).toBe("|docker |");
+  });
+});
+
+describe("hostKey and sameMachine (BOS-5083)", () => {
+  const ID_A = "a".repeat(32);
+  const ID_B = "b".repeat(32);
+  const hostA1 = { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux", hostId: ID_A };
+  const hostA2 = { kernel: "6.8.12-new", dockerVersion: "29.10.2", osType: "linux", hostId: ID_A };
+  const hostB1 = { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux", hostId: ID_B };
+  const noId1 = { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" };
+  const noId2 = { kernel: "6.8.12-new", dockerVersion: "27.0.1", osType: "linux" };
+
+  it("PlatformReport validates optional 32-hex hostId", () => {
+    expect(PlatformReport.safeParse(hostA1).success).toBe(true);
+    expect(PlatformReport.safeParse(noId1).success).toBe(true);
+    for (const bad of ["", "abc", "A".repeat(32), "g".repeat(32), "a".repeat(31), "a".repeat(33)]) {
+      expect(PlatformReport.safeParse({ ...noId1, hostId: bad }).success, bad).toBe(false);
+    }
+  });
+
+  it("hostKey pairs valid hostId with non-empty osType, else null", () => {
+    expect(hostKey(hostA1)).toBe(`${ID_A}|linux`);
+    expect(hostKey(noId1)).toBeNull();
+    expect(hostKey({ ...hostA1, osType: "  " })).toBeNull();
+    expect(hostKey({ ...noId1, hostId: "not-hex" } as never)).toBeNull();
+    expect(hostKey(null)).toBeNull();
+  });
+
+  it("empty pins never match anything", () => {
+    expect(sameMachine(null, null, null)).toBe(false);
+    expect(sameMachine(null, null, undefined)).toBe(false);
+    expect(sameMachine(null, null, hostA1)).toBe(false);
+    expect(sameMachine("", "", hostA1)).toBe(false);
+    expect(sameMachine(`${ID_A}|linux`, platformFingerprint(hostA1), null)).toBe(false);
+  });
+
+  it("matches the same hostKey across routine kernel and Docker updates", () => {
+    expect(sameMachine(`${ID_A}|linux`, platformFingerprint(hostA1), hostA2)).toBe(true);
+  });
+
+  it("never falls through to fingerprint when two machines have different hostIds and identical versions", () => {
+    expect(sameMachine(`${ID_A}|linux`, platformFingerprint(hostA1), hostB1)).toBe(false);
+    expect(sameMachine(`${ID_A}|linux`, platformFingerprint(hostA1), { ...hostA1, osType: "windows" })).toBe(false);
+  });
+
+  it("falls back fail-closed to exact fingerprint when hostId is absent on either side", () => {
+    // Legacy choice without hostId: exact version matches, changed kernel/Docker does not.
+    expect(sameMachine(null, platformFingerprint(noId1), hostA1)).toBe(true);
+    expect(sameMachine(null, platformFingerprint(noId1), hostA2)).toBe(false);
+    // Runner without hostId against a hostId-pinned choice: exact version matches, changed kernel does not.
+    expect(sameMachine(`${ID_A}|linux`, platformFingerprint(hostA1), noId1)).toBe(true);
+    expect(sameMachine(`${ID_A}|linux`, platformFingerprint(hostA1), noId2)).toBe(false);
+    // Saved hostId with no fingerprint fails closed when runner omits hostId.
+    expect(sameMachine(`${ID_A}|linux`, null, noId1)).toBe(false);
   });
 });
 

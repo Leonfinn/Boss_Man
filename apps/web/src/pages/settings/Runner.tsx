@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { RUNNER_ADDONS, claudePackFaultSentence, nextTryWords as nextTryWordsShared, safetyPanel, safetySaved, type AddonReport, type SafetyFeature, type SafetyState } from "@boss-man/shared";
+import { RUNNER_ADDONS, claudePackFaultSentence, nextTryWords as nextTryWordsShared, safetyAlreadyWorking, safetyPanel, safetySaved, type AddonReport, type SafetyFeature, type SafetyState } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
@@ -343,9 +343,9 @@ export function SafetyCards({ company, safety, connected, onChanged }: { company
   if (!safety || !connected) return null;
   const choose = (feature: SafetyFeature, run: boolean) =>
     act.run(async () => {
-      await api(`/api/companies/${company.id}/safety-choice`, { method: "POST", body: { feature, run } });
+      const res = await api<{ ok: boolean; alreadyWorking?: boolean }>(`/api/companies/${company.id}/safety-choice`, { method: "POST", body: { feature, run } });
       onChanged();
-      return safetySaved(feature, run, safety);
+      return res.alreadyWorking ? safetyAlreadyWorking(feature) : safetySaved(feature, run, safety);
     });
   const panels = (["fence", "guard"] as const).flatMap((feature) => {
     const panel = safetyPanel(feature, { company: company.name, states: safety, chatgpt: safety.chatgpt, reason: safety.guard.reason });

@@ -298,7 +298,7 @@ sections:
   - Agents at once
   - Check workers
   - Checks
-  - Tickets in progress
+  - Work in hand and in progress
 reads: 
   - /api/companies
   - /api/host-facts
@@ -308,6 +308,7 @@ reads:
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
   - /api/wip-limits
+  - /api/work-in-hand-limits
 
 ## #/settings/<company>/notifications
 sections: 
