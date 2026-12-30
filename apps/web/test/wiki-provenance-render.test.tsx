@@ -59,7 +59,7 @@ const later = [
 ];
 
 const section = (name: string, node: React.ReactNode) => `<section data-case="${name}" class="card" style="margin-bottom:12px"><h2>Guide</h2>${renderToStaticMarkup(<>{node}</>)}</section>`;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${[
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${[
   section("ticket", <Provenance p={{ createdByTicket: made, createdIn: null, updatedByTickets: later, updatedByMore: 3 }} />),
   section("created-only", <Provenance p={{ createdByTicket: made, createdIn: null, updatedByTickets: [], updatedByMore: 0 }} />),
   section("chat", <Provenance p={{ createdByTicket: null, createdIn: { kind: "chat", by: "Florence" }, updatedByTickets: later, updatedByMore: 0 }} />),

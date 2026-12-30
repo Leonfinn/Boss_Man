@@ -6,10 +6,11 @@
 // open ticket, that ticket is the real bottleneck: this marks it urgent and tells the CEO once, so it shows at
 // the top of the Merge queue.
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { ticketRef, type ReviewStage } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, engagements, reviewHolds, reviewHoldWaits, tickets, ticketDependencies } from "../db/schema.js";
 import { linkFinished, remergingBlockers } from "./ticket-links.js";
+import { ticketLaneFacts } from "./ticket-lane.js";
 import { heldTicketIds, ticketInForce } from "./review-holds.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { record } from "./activity.js";
@@ -23,6 +24,9 @@ export type WaitChainLink = {
   ref: string | null;
   title: string;
   state: string;
+  /** BOS-3711: the same lane facts the Board and ticket page's "belongs on" line use, so a blocker waiting on the owner reads "waiting for you" here too. Absent on a card or an older server. */
+  reviewStage?: ReviewStage | null;
+  waitingOnOwner?: boolean;
   /** The agent on the ticket (its name), or the owner on a card; null when nobody is assigned or it isn't a ticket. */
   assignee: string | null;
   open: boolean;
@@ -91,11 +95,16 @@ type BlockerTicketRow = {
   id: string;
   number: number | null;
   title: string;
-  state: string;
+  state: (typeof tickets.$inferSelect)["systemState"];
   mergeCommit: string | null;
   mergedAt: Date | null;
   assignee: string | null;
   companyId: string;
+  projectId: string;
+  risk: (typeof tickets.$inferSelect)["risk"];
+  checkHoldAt: Date | null;
+  reviewHeldAt: Date | null;
+  pullRequestUrl: string | null;
   prefix: string | null;
   fixesMergeCheck: boolean;
   paused: boolean | null;
@@ -113,6 +122,11 @@ async function loadBlockerTickets(db: Db, ids: string[]): Promise<BlockerTicketR
       mergedAt: tickets.mergedAt,
       assignee: agents.name,
       companyId: tickets.companyId,
+      projectId: tickets.projectId,
+      risk: tickets.risk,
+      checkHoldAt: tickets.checkHoldAt,
+      reviewHeldAt: tickets.reviewHeldAt,
+      pullRequestUrl: tickets.pullRequestUrl,
       prefix: companies.ticketPrefix,
       fixesMergeCheck: tickets.fixesMergeCheck,
       paused: companies.paused,
@@ -168,6 +182,11 @@ export async function waitChain(db: Db, ticketId: string): Promise<{ links: Wait
       loadBlockerTickets(db, tIds),
     ]);
     const waitedUntilMerged = new Set([...waits.values()].filter((w) => w.kind === "ticket" && w.until === "merged").map((w) => w.id));
+    // BOS-3711: word each ticket blocker from the same lane facts as the Board (an owner wait is "waiting for you").
+    const laneFacts = await ticketLaneFacts(
+      db,
+      blockerRows.map((b) => ({ id: b.id, systemState: b.state, companyId: b.companyId, projectId: b.projectId, risk: b.risk, checkHoldAt: b.checkHoldAt, reviewHeldAt: b.reviewHeldAt, pullRequestUrl: b.pullRequestUrl })),
+    );
     const remerging = await remergingBlockers(
       db,
       blockerRows.filter((b) => waitedUntilMerged.has(b.id)).map((b) => ({ id: b.id, systemState: b.state, mergeCommit: b.mergeCommit, mergedAt: b.mergedAt })),
@@ -180,8 +199,22 @@ export async function waitChain(db: Db, ticketId: string): Promise<{ links: Wait
         const b = blockerRows.find((r) => r.id === w.id);
         if (!b) continue;
         const open = !(await ticketWaitFinished(db, w, b, remerging, inForce));
+        const lane = laneFacts.get(b.id);
         seenLinks.add(key);
-        links.push({ kind: "ticket", id: b.id, ref: ticketRef(b.prefix, b.number), title: b.title, state: b.state, assignee: b.assignee ?? null, open, until: w.until, depth, link: `#/tickets/${b.id}` });
+        links.push({
+          kind: "ticket",
+          id: b.id,
+          ref: ticketRef(b.prefix, b.number),
+          title: b.title,
+          state: b.state,
+          reviewStage: lane?.reviewStage ?? null,
+          waitingOnOwner: lane?.waitingOnOwner ?? false,
+          assignee: b.assignee ?? null,
+          open,
+          until: w.until,
+          depth,
+          link: `#/tickets/${b.id}`,
+        });
         if (open) next.push(b.id);
       } else if (w.kind === "engagement") {
         const e = engagementRows.find((r) => r.id === w.id);

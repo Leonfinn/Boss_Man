@@ -170,6 +170,11 @@ services:
         		health_timeout 5s
         		health_fails 3
         		lb_try_duration 15s
+        		# BOS-4808: open a fresh upstream connection per request so moving the server-live alias
+        		# during an update or rollback cannot keep sending traffic over the old standby's pool.
+        		transport http {
+        			keepalive off
+        		}
         	}
         }
         :3101 {
@@ -181,6 +186,10 @@ services:
         		health_timeout 5s
         		health_fails 3
         		lb_try_duration 15s
+        		# BOS-4808: same as :3100 so portal requests switch immediately when server-live moves.
+        		transport http {
+        			keepalive off
+        		}
         	}
         }
         CADDY

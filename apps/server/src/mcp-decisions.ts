@@ -28,6 +28,8 @@ import { WatchdogError } from "./services/watchdog.js";
 import { RetroError } from "./services/retro.js";
 import { ADDONS } from "./services/addons.js";
 import { seenImageDates } from "./services/ticket-images.js";
+import { serverIsGoLive } from "./services/go-live-wait.js";
+import { siteDiffShotsBlock } from "./services/site-shots-move.js";
 import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { projectNames } from "./services/go-live-wait.js";
 import { openWorkflowReds } from "./services/ci-red-cards.js";
@@ -384,7 +386,7 @@ export function registerDecisionTools(
           .union([z.literal(OWNER_STEPS_OK), z.array(z.object({ step: z.string().min(1).max(500), why: z.string().min(1).max(1000) })).max(30)])
           .optional()
           .describe(`With submit: your verdict on the ticket's owner setup steps. Required on a code or infra approval of a ticket that has them. "${OWNER_STEPS_OK}", or a list of {step, why} for each step that is wrong, not needed, missing or unclear. Any listed step means the verdict must be changes_requested.`),
-        lesson: z.string().max(1000).optional(),
+        lesson: z.string().max(10_000).optional(),
         kind: z.enum(["code", ...REVIEW_KINDS]).optional(),
         order: z.array(z.enum(["code", ...REVIEW_KINDS])).max(4).optional(),
         reason: z.string().max(2000).optional(),
@@ -418,14 +420,15 @@ export function registerDecisionTools(
           const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, scope.companyId)));
           if (!t) return fail("No such ticket in your company.");
           const job = await checkQueue(db).moveToFront(scope.companyId, input.ticketId, me.name, input.reason.trim());
-          // BOS-1516: a ticket still waiting for a merge train seat has no job yet: it moves on the train. BOS-3879: this now
+          // BOS-1516: a ticket still waiting for a merge slot has no job yet: it moves in the merge queue. BOS-3879: this now
           // also moves an urgent ticket (already tier 0), which the old tier-only raise left where it was.
           const seat = await checkQueue(db).moveSeatWaiter(scope.companyId, input.ticketId, me.name, input.reason.trim());
-          if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge line (it may be running, held, already first, or not queued yet), so there is nothing to move.");
+          if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge queue (it may be running, held, already first, or not queued yet), so there is nothing to move.");
           // BOS-4234: wake the CEO when this ticket's next check ends, pass or fail.
           await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: input.ticketId, trigger: "prioritise_merge" });
-          const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge line)";
-          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
+          const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge queue)";
+          const place = job && job.kind !== "merge" ? "next in line" : "next in the merge queue";
+          return text(`This ${what} is ${place}, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
         }
         if (input.action === "release_hold" || input.action === "cancel_hold") {
           const by = { name: me.name, agentId: scope.agentId, isCeo: me.role === "ceo" };
@@ -497,6 +500,9 @@ export function registerDecisionTools(
             ? `Fixes live: ${rt.fixesLive.trim()}\nWhen this merges the deploy card is headed "Urgent: contains the fix for" these words and pages the owner. Check it names a real live symptom this change fixes; correct it with submit fixesLive, or request changes.\n\n`
             : "";
           const gate = usabilityGateBlock(rt, d.files.map((f) => f.path), d.diff);
+          const siteShots = (await serverIsGoLive(db, scope.companyId))
+            ? await siteDiffShotsBlock(db, { ticketId: rt.id, companyId: scope.companyId, ticketCreatedAt: rt.createdAt, reviewerAgentId: scope.agentId ?? null, diff: d, staleBase })
+            : "";
           // BOS-3954: a passed quick check's squeeze finding (report only in the log) is a must-fix, so it heads the diff.
           const squeezed = d.head ? await checkQueue(db).squeezeFindings(rt.id, d.head).catch(() => [] as string[]) : [];
           const squeeze =
@@ -506,7 +512,7 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, projects, tickets, workflowColumns } from "../src/db/schema.js";
+import { activity, features, projects, tickets, workflowColumns } from "../src/db/schema.js";
 import { addTicketDependency } from "../src/services/ticket-links.js";
 import { systemMoveTicket } from "../src/services/ticket-transition.js";
 
@@ -58,5 +58,18 @@ describe("system ticket moves are recorded", () => {
     const moved = await systemMoveTicket(ctx.db, { ticketId: t.id, from: ["ready"], to: "blocked", reason: "x", now: new Date() });
     const [col] = await ctx.db.select().from(workflowColumns).where(eq(workflowColumns.id, moved!.columnId!));
     expect(col!.systemState).toBe("blocked");
+  });
+
+  it("BOS-3632: onFeature re-checks the feature this ticket delivers, like a person's move does", async () => {
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.co.company.id, title: "Dark mode", status: "planned" }).returning();
+    const t = await ctx.ticket({ systemState: "blocked", featureId: f!.id });
+    const seen: string[] = [];
+    await systemMoveTicket(ctx.db, { ticketId: t.id, from: ["blocked"], to: "in_progress", reason: "x", now: new Date(), onFeature: (id) => void seen.push(id) });
+    expect(seen).toEqual([f!.id]);
+    // Without the hook, nothing is re-checked (the callers that don't pass it are covered by the sweep).
+    seen.length = 0;
+    const t2 = await ctx.ticket({ systemState: "blocked", featureId: f!.id });
+    await systemMoveTicket(ctx.db, { ticketId: t2.id, from: ["blocked"], to: "in_progress", reason: "x", now: new Date() });
+    expect(seen).toEqual([]);
   });
 });

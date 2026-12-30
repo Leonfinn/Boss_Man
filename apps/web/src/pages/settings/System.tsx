@@ -59,7 +59,7 @@ export function WorkspaceDisk({ company, onChanged }: { company: Company; onChan
   return (
     <Section id="workspace-disk-h" title="Workspace disk">
       <p className="muted" style={{ fontSize: 14 }}>
-        Each ticket keeps its working files on the runner's disk until it has been done for a while. When the company's workspaces grow past this amount, Boss Man tells you once a day with the biggest ones named. It is a warning only: it never stops runs or refuses new workspaces. The working files of tickets done more than 7 days ago are cleared automatically.
+        Each ticket keeps its working files on the runner's disk while it is being worked on. Once it is finished or cancelled, they are cleared automatically, usually within a day and sometimes after about a week. When the company's workspaces grow past the amount below, Boss Man tells you once a day and names the biggest ones. It is a warning only: it never stops runs or refuses new workspaces.
       </p>
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
         <label htmlFor="disk-cap">
@@ -181,10 +181,10 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
         The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
       </p>
       <div style={{ overflowX: "auto" }} data-testid="update-impact">
-        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
+        <table className="update-impact" style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
           <thead>
             <tr className="muted" style={{ textAlign: "left" }}>
-              <th style={impactHead}>Day</th>
+              <th style={{ ...impactHead, whiteSpace: "nowrap" }}>Day</th>
               <th style={impactHead}>Server updates</th>
               <th style={impactHead}>Runner updates</th>
               <th style={impactHead}>Held starts</th>
@@ -337,17 +337,19 @@ export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
         <p className="muted" style={{ margin: "4px 0" }}>
           What Docker keeps on the disk. <strong>Rebuild leftovers</strong>: pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.
         </p>
-        <div style={{ overflowX: "auto", marginTop: 4 }}>
-          <table style={{ borderCollapse: "collapse" }}>
+        <div style={{ maxWidth: "100%", overflowX: "auto", marginTop: 4 }}>
+          {/* stack-table: on a phone each row stacks as label/value lines so a figure is never squeezed into slivers (BOS-3137, BOS-4895). */}
+          <table className="table stack-table" style={{ borderCollapse: "collapse", minWidth: 0, width: "100%" }}>
             <tbody>
               {rows.map((r) => {
                 const diff = r.weekAgoBytes === null ? null : r.sizeBytes - r.weekAgoBytes;
+                const freed = r.reclaimableBytes > 0 ? `${healthGb(r.reclaimableBytes)} that can be freed` : "";
                 return (
                   <tr key={r.key}>
-                    <td style={{ paddingRight: 16 }}>{NAME[r.key]}</td>
-                    <td style={{ paddingRight: 16 }}>{healthGb(r.sizeBytes)}</td>
-                    <td className="muted" style={{ paddingRight: 16 }}>{diff === null ? "" : `${healthChange(diff)} in 7 days`}</td>
-                    <td className="muted">{r.reclaimableBytes > 0 ? `${healthGb(r.reclaimableBytes)} that can be freed` : ""}</td>
+                    <td data-label="Category" style={{ paddingRight: 16 }}>{NAME[r.key]}</td>
+                    <td data-label="Size" style={{ paddingRight: 16 }}>{healthGb(r.sizeBytes)}</td>
+                    <td data-label="7-day change" className="muted" style={{ paddingRight: 16 }}>{diff === null ? "" : `${healthChange(diff)} in 7 days`}</td>
+                    <td data-label="Can be freed" className={freed ? "muted" : "muted stack-empty"} style={{ paddingRight: 16 }}>{freed}</td>
                   </tr>
                 );
               })}
@@ -763,8 +765,15 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
   );
 }
 
-/** BOS-4811: the plain line under the release notice on an image install. */
-export function updatesImageLine(rw: Extract<ReleaseWatchView, { active: true }>): string {
+/** BOS-4811, BOS-5186: the plain line under the release notice on an image install. */
+export function updatesImageLine(
+  rw: Extract<ReleaseWatchView, { active: true }>,
+  opts: { runnerDrainKind?: "update" | "settings" | null; outdatedRunners?: number } = {},
+): string {
+  if (opts.runnerDrainKind === "settings") return `You run ${rw.current}. Restarting runners with your new settings now.`;
+  if (opts.runnerDrainKind === "update") return `You run ${rw.current}. Updating runners now.`;
+  const outdated = opts.outdatedRunners ?? 0;
+  if (outdated > 0) return `You run ${rw.current}, but ${outdated === 1 ? "1 runner is" : `${outdated} runners are`} still on an older version.`;
   return `You run ${rw.current}. New releases appear here; ${releaseNoticeAsks(rw) ? "see the notice above for what to do now." : "nothing to do now."}`;
 }
 
@@ -790,14 +799,36 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
     // BOS-2821 (F27): on an image install the updater delivers releases, so there is no deployer, no scripts/update-runner.sh
     // and nothing to press here. The release notice above already says what is new; one plain line says whether to act.
     if (rw?.active === true) {
-      // BOS-4180 and BOS-4811: never "nothing to do" right under a notice that asks for something (a newer release, an update
-      // running or failed, or a command to run).
+      // BOS-4180, BOS-4811, BOS-5186: never "nothing to do" right under a notice that asks for something (a newer release, an
+      // update running or failed, or a command to run), while a runner drain is running, or while any runner is still outdated.
+      const runnerDrainKind = maint.data?.on && maint.data.kind !== "wrapup" ? (maint.data.kind === "settings" ? "settings" : "update") : null;
+      const outdatedRunners = (report.data?.live ?? []).filter((r) => r.current === false).length;
       return (
         <Section id="deploy-h" title="Updates">
           <ReleaseNotice />
           <p className="muted" style={{ fontSize: 14 }} data-testid="updates-image-line">
-            {updatesImageLine(rw)}
+            {updatesImageLine(rw, { runnerDrainKind, outdatedRunners })}
           </p>
+          {!runnerDrainKind && outdatedRunners > 0 && (
+            <div style={{ margin: "8px 0" }}>
+              <button
+                type="button"
+                className="btn"
+                data-testid="image-update-runners"
+                disabled={act.busy}
+                onClick={() =>
+                  act.run(async () => {
+                    await api("/api/maintenance/start", { method: "POST", body: {} });
+                    maint.reload();
+                    report.reload();
+                  })
+                }
+              >
+                Update runners
+              </button>
+              {act.view}
+            </div>
+          )}
           <p style={{ fontSize: 14 }}>
             <GuideLink slug="how-updates-work">What happens in an update?</GuideLink>
           </p>
@@ -1410,6 +1441,7 @@ function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onC
   return (
     <>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+
         <label htmlFor="hold-checks">Hold new starts while this many quick checks are queued (leave empty for off)</label>
         <input id="hold-checks" type="number" min={1} max={1000} placeholder="Off" value={v.checks} onChange={(e) => setEdit({ ...v, checks: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>Off by default. While at least this many quick checks are waiting in the check queue, a Ready ticket is not started: it shows "Held: 12 quick checks queued (limit 10)" and starts by itself when the queue is shorter. If this limit and the one below are both set, either one holds new starts. Work already started, tickets that need no code, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.</p>
@@ -1688,7 +1720,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
       <label style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
         <input type="checkbox" data-testid="merge-train" checked={v.train} onChange={(e) => setEdit({ ...v, train: e.target.checked })} />
         <span>
-          <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge train</code>{" "}
+          <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge queue</code>{" "}
           <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. For a project whose "GitHub CI" is "Every merge", each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Turning it off takes effect for the next merge.</span>
         </span>
       </label>

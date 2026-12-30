@@ -124,7 +124,7 @@ If the ticket waits on cards from you, they are listed at the top under "Waiting
 
 On the ticket page you can also:
 
-- tick **Priority 1**. The ticket goes first in the check queue and the merge line, and keeps running when other work is paused because a plan is nearly used up (the quota hold). You get one alert when it is ready to go live.
+- tick **Priority 1**. The ticket goes first in the check queue and the merge queue, and keeps running when other work is paused because a plan is nearly used up (the quota hold). You get one alert when it is ready to go live.
 - tick **Doesn't need code changes** for research, wiki or docs work, so it can close with no change to the repository
 - under **After it goes live**, write what you must do once the change is live, one step per line. When the change is live, a card on Decisions brings these steps to you. It names the ticket that went live, says why the steps matter and what happens if you skip them, then lists the steps.
 

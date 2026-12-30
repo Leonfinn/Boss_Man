@@ -181,6 +181,8 @@ describe("a plan is shown against what it names (BOS-3953)", () => {
     expect(await milestonePlan()).toBe(`Starts once ${ref} is done. (Now: ${ref} ready.)`);
     await ctx.db.update(ticketsTable).set({ systemState: "in_progress" }).where(eq(ticketsTable.id, ctx.ticket.id));
     expect(await milestonePlan()).toBe(`Starts once ${ref} is done. (Now: ${ref} in progress.)`);
+    await ctx.db.update(ticketsTable).set({ systemState: "backlog" }).where(eq(ticketsTable.id, ctx.ticket.id));
+    expect(await milestonePlan()).toBe(`Starts once ${ref} is done. (Now: ${ref} in the backlog.)`);
   });
 
   it("a cancelled ticket a plan names reads cancelled, not done", async () => {
