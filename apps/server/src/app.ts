@@ -177,7 +177,7 @@ import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-mea
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
-import { WorkKindError, workKindSettingsService } from "./services/work-kind-settings.js";
+import { raiseStraightCard, WorkKindError, workKindSettingsService } from "./services/work-kind-settings.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
 import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
@@ -899,7 +899,15 @@ export async function buildApp(opts: AppOptions) {
     // company's own work, through the reply lane (the only wake a drain lets through while work is going); the owner is not asked.
     wakeCeo: async (companyId, note) => {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (ceo) await scheduler.notify(ceo.id, { reason: UPDATE_ALERT_REASON, ticketId: null, priority: 4, note });
+      if (ceo) {
+        await scheduler.notify(ceo.id, {
+          reason: UPDATE_ALERT_REASON,
+          ticketId: null,
+          priority: 4,
+          note,
+          ownerCard: async () => !!(await raiseStraightCard(db, { companyId, question: `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.` })),
+        });
+      }
     },
     // `sweeps` is built further down; this only runs when a hold lifts.
     afterHold: (since, toldRunIds) => sweeps.resumeAfterUpdate(since, toldRunIds),
@@ -1750,9 +1758,9 @@ export async function buildApp(opts: AppOptions) {
     facts: () => hostFacts.sync(),
     homeCompany: serverCo,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
-    card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
+    card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, tier: decisions.tier, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
     // BOS-3369: the streak's own card by id (answering frees the key), the receipt and the re-wake.
-    cardById: async (id) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.id, id)).limit(1))[0] ?? null,
+    cardById: async (id) => (await db.select({ id: decisions.id, status: decisions.status, tier: decisions.tier, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.id, id)).limit(1))[0] ?? null,
     ceoRanSince: async (companyId, since) =>
       (await db.select({ id: runsTable.id }).from(runsTable).innerJoin(agents, eq(agents.id, runsTable.agentId)).where(and(eq(runsTable.companyId, companyId), eq(agents.role, "ceo"), eq(runsTable.origin, HOST_WARNING_REASON), gte(runsTable.startedAt, since))).limit(1)).length > 0,
     wakeCeo: async (companyId, note) => {
@@ -2047,7 +2055,15 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2058: through the CEO's reply lane, which an update's hold never holds and no wait counts (wake-classes.ts PASSES_UPDATE_HOLD).
     wakeCeo: async (note) => {
       const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
-      if (ceo) await scheduler.notify(ceo.id, { reason: UPDATE_ALERT_REASON, ticketId: null, priority: 4, note });
+      if (ceo) {
+        await scheduler.notify(ceo.id, {
+          reason: UPDATE_ALERT_REASON,
+          ticketId: null,
+          priority: 4,
+          note,
+          ownerCard: async () => !!(await raiseStraightCard(db, { companyId: ceo.companyId, question: `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.` })),
+        });
+      }
     },
     released: async () => {
       await review.gatePump();

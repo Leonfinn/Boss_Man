@@ -6,12 +6,13 @@
 // Master, "CEO manages at risk" on milestones, search by meaning, the second opinion) is read and written where it always
 // was, so there is no second copy to disagree and nothing for the owner to move after an update.
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { positionOf, positionRefusal, savedPositionsOf, WORK_KIND_ORDER, WORK_KIND_SWITCHES, WORK_KINDS, type SavedPositions, type WorkKind } from "@boss-man/shared";
+import { positionOf, positionRefusal, savedPositionsOf, straightWarning, WORK_KIND_ORDER, WORK_KIND_SWITCHES, WORK_KINDS, type SavedPositions, type WorkKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, milestones, objectives, settings, wakes } from "../db/schema.js";
+import { agents, companies, decisions, milestones, objectives, settings, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { findWikiKeeper } from "./project-brief.js";
 import type { SecondOpinionSettings } from "./second-opinion.js";
+import { serverCompany } from "./server-company.js";
 import { DEFAULTS as SEMANTIC_DEFAULTS, type SemanticSettings } from "./wiki-semantic.js";
 
 const keyOf = (companyId: string) => `work_kinds:${companyId}`;
@@ -35,6 +36,69 @@ export class WorkKindError extends Error {
 export async function readSavedPositions(db: Db, companyId: string): Promise<SavedPositions> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, keyOf(companyId)));
   return savedPositionsOf(row?.value);
+}
+
+/**
+ * BOS-5039: whether this kind is set to "Straight to me". Update and host alerts follow the company chosen to look
+ * after this server (serverCompany); if the setting can't be read, falls back to false ("CEO first").
+ */
+export async function isStraightToOwner(db: Db, companyId: string, kind: "manager_cards" | "update_alerts" | "security"): Promise<boolean> {
+  try {
+    const targetCompanyId = kind === "update_alerts" ? ((await serverCompany(db)) ?? companyId) : companyId;
+    return positionOf(kind, await readSavedPositions(db, targetCompanyId)) === "straight";
+  } catch {
+    return false;
+  }
+}
+
+const FOURTEEN_DAYS_MS = 14 * 86_400_000;
+const ANSWERED_BY_CEO_SQL = sql`(${decisions.status} = 'answered' and ${decisions.context}->'settled'->>'name' is not null)`;
+const UPDATE_ALERT_CARD_SQL = sql`(${decisions.context}->'ladder'->>'kind' = 'host_warning' or ${decisions.context}->'fault'->>'kind' = 'update-wait-overdue')`;
+const SECURITY_ALERT_CARD_SQL = sql`(${decisions.context}->'ladder'->>'kind' = 'github_watch')`;
+
+/** BOS-5039: how many cards the CEO handled in the last 14 days, for the warning beside "Straight to me". */
+export async function ceoHandledCardsLast14Days(db: Db, companyId: string, at: Date, kind: "manager_cards" | "update_alerts" | "security"): Promise<number> {
+  const targetCompanyId = kind === "update_alerts" ? ((await serverCompany(db)) ?? companyId) : companyId;
+  const since = new Date(at.getTime() - FOURTEEN_DAYS_MS).toISOString();
+  const when = sql`coalesce(${decisions.answeredAt}, ${decisions.createdAt})`;
+  const kindFilter = kind === "update_alerts" ? UPDATE_ALERT_CARD_SQL : kind === "security" ? SECURITY_ALERT_CARD_SQL : undefined;
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(decisions)
+    .where(and(eq(decisions.companyId, targetCompanyId), ANSWERED_BY_CEO_SQL, sql`${when} >= ${since}::timestamptz`, kindFilter));
+  return row?.n ?? 0;
+}
+
+/**
+ * BOS-5039: raises one owner card in place of a wake-only update/host or security alert when the owner chose
+ * "Straight to me". Deduplicated by `dedupeKey` when given, so a repeated pass never raises a second card.
+ * Returns the new (or already-open) card's id, or null when no card could be raised.
+ */
+export async function raiseStraightCard(
+  db: Db,
+  input: { companyId: string; question: string; dedupeKey?: string; options?: string[]; recommendedOption?: string; at?: Date },
+): Promise<string | null> {
+  const options = input.options ?? ["Got it"];
+  const recommendedOption = input.recommendedOption ?? options[0] ?? "Got it";
+  const [row] = await db
+    .insert(decisions)
+    .values({
+      companyId: input.companyId,
+      kind: "question",
+      question: input.question,
+      options,
+      recommendedOption,
+      tier: "owner",
+      ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
+      context: { type: "question", ownerOnly: "owner_choice", ownerOnlyWhy: "you chose “Straight to me” for this kind of alert" },
+      ...(input.at ? { createdAt: input.at } : {}),
+    })
+    .onConflictDoNothing()
+    .returning({ id: decisions.id });
+  if (row) return row.id;
+  if (!input.dedupeKey) return null;
+  const [open] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, input.dedupeKey), eq(decisions.status, "open"))).limit(1);
+  return open?.id ?? null;
 }
 
 /** Saves one kind, merged in the database so two saves at once can't lose one another. The default is stored as nothing. */
@@ -63,6 +127,10 @@ export type WorkKindView = {
   live: boolean;
   /** Something the owner should know about the position shown. */
   note?: string;
+  /** BOS-5039: warning beside "Straight to me" showing how many cards the CEO handled in the last 14 days. */
+  warning?: string;
+  /** BOS-5039: the 14-day count of cards the CEO handled, carried by `warning`. */
+  ceoHandled14d?: number;
 };
 
 type Deps = {
@@ -186,7 +254,11 @@ export function workKindSettingsService(db: Db, deps: Deps) {
       for (const kind of WORK_KIND_ORDER) {
         const s = WORK_KIND_SWITCHES[kind];
         if (s.multiCompanyOnly && !many) continue;
-        kinds.push({ kind, label: WORK_KINDS[kind].label, live: s.live, ...(await current(companyId, kind, saved)) });
+        const extra =
+          kind === "manager_cards" || kind === "update_alerts" || kind === "security"
+            ? await ceoHandledCardsLast14Days(db, companyId, now(), kind).then((ceoHandled14d) => ({ ceoHandled14d, warning: straightWarning(ceoHandled14d) }))
+            : {};
+        kinds.push({ kind, label: WORK_KINDS[kind].label, live: s.live, ...(await current(companyId, kind, saved)), ...extra });
       }
       return { kinds };
     },

@@ -78,7 +78,7 @@ export type HostWarningDeps = {
   log?: (m: string) => void;
 };
 
-type Card = { id?: string; status: string; createdAt: Date; answer: string | null };
+type Card = { id?: string; status: string; tier?: string; createdAt: Date; answer: string | null };
 
 /** BOS-3369: how long after the CEO's card is raised, with no host-warning run started, the CEO is woken again. */
 export const HOST_WARNING_REWAKE_MS = 5 * 60_000;
@@ -177,7 +177,8 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
     async rewake(companyId: string, k: string): Promise<void> {
       if (!deps.ceoRanSince || !deps.wakeCeo) return;
       const card = await deps.card?.(hostWarningAlertKey(k));
-      if (!card || card.status !== "open") return;
+      // BOS-5039: when "Update and host alerts" is "Straight to me", the card is already with the owner, so never re-wake the CEO.
+      if (!card || card.status !== "open" || card.tier === "owner") return;
       if (deps.now().getTime() - card.createdAt.getTime() < HOST_WARNING_REWAKE_MS) return;
       if (await deps.ceoRanSince(companyId, card.createdAt)) return;
       await deps.wakeCeo(
@@ -195,7 +196,8 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       // BOS-3397: the streak's own card by id, so an answered card is seen as answered; else the open card by key.
       const card = (cardId && deps.cardById ? await deps.cardById(cardId).catch(() => null) : null) ?? (await deps.card?.(hostWarningAlertKey(k)));
       const id = card?.id ?? cardId;
-      if (!card || !id) return;
+      // BOS-5039: when the host-warning card itself is already on the owner's queue, do not raise a second owner follow-up card.
+      if (!card || !id || card.tier === "owner") return;
       const result = await ownerFollowUp(db, { now: deps.now, raise: deps.raise })({
         companyId,
         ceoCard: { id, status: card.status, createdAt: card.createdAt, answer: card.answer },

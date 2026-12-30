@@ -157,6 +157,7 @@ import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { runCapabilities } from "./run-capabilities.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 /**
  * (BOS-2382) The Answered list's kind of card: a plan card is "plan" whatever its type; a merge review is "merge",
@@ -632,8 +633,9 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
     : "";
   await lineEvent(db, t, { event: "hold_started", hold: "card", note: `the merge didn't finish: ${why}`.slice(0, 200) });
   // BOS-1873: every merge card goes to the CEO first (the CEO retries gate faults), except the workflow-scope one: only the
-  // owner can change the git token.
-  const ladder = fix ? null : ceoFirstLadder(t.id, opts?.ceoFirst?.why ?? CEO_FIRST_MERGE_WHY);
+  // owner can change the git token. BOS-5039: when "Cards and your answers" is "Straight to me", it starts with the owner.
+  const straight = await isStraightToOwner(db, t.companyId, "manager_cards");
+  const ladder = fix || straight ? null : ceoFirstLadder(t.id, opts?.ceoFirst?.why ?? CEO_FIRST_MERGE_WHY);
   const rows = await db
     .insert(decisions)
     .values({
@@ -643,7 +645,7 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
       options: [CHECK_AGAIN, CHECK_SEND_BACK],
       recommendedOption: CHECK_AGAIN,
       // The CEO first, like a stuck check (BOS-1015): it can run the check again or send the work back; skipping the check stays the owner's.
-      tier: "ceo",
+      tier: straight ? "owner" : "ceo",
       dedupeKey: `merge-stuck:${t.id}`,
       // The one closer, on any tier: a retry card goes once its ticket finishes (DR-016, BOS-470).
       context: { type: "check_stuck", ticketId: t.id, command: "", output: why, clearWhen: [{ kind: "ticketDone", ticketId: t.id }], ...(ladder ? { ladder } : {}) },
@@ -2620,8 +2622,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       }
       const [agent] = run?.agentId ? await db.select({ name: agents.name, role: agents.role }).from(agents).where(eq(agents.id, run.agentId)) : [];
       const explain = explainPermission(info, agent?.name ?? "An agent");
-      // A CEO never approves its own request: those go to the owner.
-      let tier = outcome === "ceo" && agent?.role === "ceo" ? "owner" : outcome;
+      // A CEO never approves its own request: those go to the owner. BOS-5039: "Straight to me" skips the CEO step too.
+      const straightCards = outcome === "ceo" ? await isStraightToOwner(db, runner.companyId, "manager_cards") : false;
+      let tier = outcome === "ceo" && (agent?.role === "ceo" || straightCards) ? "owner" : outcome;
       // Any request the rules send to the CEO waits with the CEO on the alert ladder (BOS-119), so it
       // stays off the owner's queue and notifications and moves to the owner if the CEO doesn't settle
       // it in time or escalates it. Permission requests get a short handover: the runner denies at 10 minutes.
@@ -2658,7 +2661,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         } else tier = "owner";
       }
       // BOS-793: say in one line why the owner has it and not the CEO. Display only; routing is already decided.
-      const ownerReason = tier !== "owner" ? null : outcome === "ceo" ? (agent?.role === "ceo" ? "Sent to you, not the CEO, because it is the CEO's own request." : "Sent to you, not the CEO, because the CEO could not take it first (paused, or the delete has no checkout of its own).") : ownerWhy(commandOf(info.rawInput), rule);
+      const ownerReason = tier !== "owner" ? null : outcome === "ceo" ? (agent?.role === "ceo" ? "Sent to you, not the CEO, because it is the CEO's own request." : straightCards ? "Sent straight to you because “Cards and your answers” is set to “Straight to me”." : "Sent to you, not the CEO, because the CEO could not take it first (paused, or the delete has no checkout of its own).") : ownerWhy(commandOf(info.rawInput), rule);
       if (ownerReason) explain.ownerWhy = ownerReason;
       // Standing rules are the owner's call, never an agent's.
       const always = tier === "owner" ? alwaysChoices(info, explain) : [];
@@ -2797,10 +2800,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if ((input.ceoFirst || input.hostConfirm) && !input.plan) {
         const [me] = input.agentId ? await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))) : [];
         const [ceo] = await db.select({ id: agents.id, paused: agents.paused, companyPaused: companies.paused }).from(agents).innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.companyId, input.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+        const straight = await isStraightToOwner(db, input.companyId, "manager_cards");
         // BOS-4483: a non-CEO's new-host card waits with the CEO to confirm the host, whatever else it has; only the CEO reissues it to the owner.
         route = input.hostConfirm
           ? { tier: "ceo", why: `a new host Boss Man has no record for: ${input.hostConfirm.host}` }
-          : routeAgentCard({ ownerOnly: input.ownerOnly, ownerMustDo: input.ownerMustDo, steps: input.steps, setsUp: input.setsUp, criterionIndexes: input.criterionIndexes, raiserRole: me?.role ?? null, ceoAvailable: !!ceo && !ceo.paused && !ceo.companyPaused && !!wake, recordSays: input.recordSays });
+          : routeAgentCard({ ownerOnly: input.ownerOnly, ownerMustDo: input.ownerMustDo, steps: input.steps, setsUp: input.setsUp, criterionIndexes: input.criterionIndexes, raiserRole: me?.role ?? null, ceoAvailable: !!ceo && !ceo.paused && !ceo.companyPaused && !!wake, recordSays: input.recordSays, straightToOwner: straight });
         if (route.tier === "ceo") ceoRow = ceo;
       }
       if (input.plan && input.blocksTicketId && input.agentId) {
@@ -4983,7 +4987,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
       }
-      if (holdAction && holdSource && wake) {
+      const straightManagerCards = await isStraightToOwner(db, d.companyId, "manager_cards");
+      if (holdAction && holdSource && wake && !straightManagerCards) {
         await notifyStaleHoldWording(db, {
           companyId: d.companyId,
           trigger: { action: holdAction, ticketId: holdSource.ticketId, cardTitle: d.question },
@@ -5072,11 +5077,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
             parkedWoken.add(`${assignedNow!.assignee}:${onTicket.id}`);
           }
-          try {
-            const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-            if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
-          } catch (err) {
-            log(`telling the CEO that the answer to ${id} went to the ticket's assignee failed: ${(err as Error).message}`);
+          if (!straightManagerCards) {
+            try {
+              const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+              if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
+            } catch (err) {
+              log(`telling the CEO that the answer to ${id} went to the ticket's assignee failed: ${(err as Error).message}`);
+            }
           }
         } else {
           await wake({ agentId: d.raisedByAgentId, reason: "decision answered", ticketId: onTicket?.id ?? null, note: answerNote });
@@ -5139,7 +5146,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "decision answered", ticketId: t.id, note: `Not your card${d.raisedByAgentId ? "" : " (Boss Man raised it)"}: it held this ticket in review, and you need to act only if the answer changes your work.\nThe card "${d.question}" on this ticket was answered: ${answer}. The ticket stays in review; its merge goes on now nothing holds it.` });
       }
       // BOS-1591 (R21): the owner's answer to a question may be what other parked tickets wait for in a note only. Tell the CEO once.
-      if (wake && ctx.type === "question" && !extra.settledBy && extra.by !== "ceo" && !(ctx as { plan?: boolean }).plan) {
+      if (wake && !straightManagerCards && ctx.type === "question" && !extra.settledBy && extra.by !== "ceo" && !(ctx as { plan?: boolean }).plan) {
         try {
           const waiting = await unlinkedWaiters(db, { companyId: d.companyId, question: d.question, releasedIds: freed.map((f) => f.ticketId) });
           const [ceo] = waiting.length ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))) : [];

@@ -14,6 +14,7 @@ import { agents, companies, runners, settings, tickets } from "../db/schema.js";
 import { liveServerCommit } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { companyMerges } from "./ticket-merges.js";
+import { raiseStraightCard } from "./work-kind-settings.js";
 
 export type RunnerNeed =
   | { state: "needed"; image: string; live: string; tickets: string[]; words: string }
@@ -105,7 +106,7 @@ export async function runnerUpdateNeed(db: Db, companyId: string, opts: { liveFa
   return { state: "not_needed", image, live, tickets: refs, words: `Runners are up to date: the changes since they were built (${list(refs)}) are server-only.` };
 }
 
-export type CeoWake = (agentId: string, input: { reason: string; note: string }) => Promise<unknown>;
+export type CeoWake = (agentId: string, input: { reason: string; note: string; ownerCard?: () => Promise<boolean> }) => Promise<unknown>;
 const UNKNOWN_KEY = (companyId: string) => `runner_need_unknown:${companyId}`;
 export const RUNNER_NEED_UNKNOWN_REASON = "runner update: can't tell";
 
@@ -128,6 +129,16 @@ export async function wakeCeoIfRunnerNeedUnknown(db: Db, companyId: string, need
   const w = await wake(ceo.id, {
     reason: RUNNER_NEED_UNKNOWN_REASON,
     note: `Settings → Server and runner → Updates can't say whether the runners need an update. ${need.words}\nFind and fix the cause (for an unrecorded live merge: which ticket it belongs to, and why its merge wasn't recorded); log it in the cock-ups log if it is a new kind. Boss Man wakes you once per cause.`,
+    ownerCard: async () => {
+      const fix = need.key.startsWith("live-unplaced:")
+        ? "You can still press Build and update runners in Settings → Server and runner → Updates to rebuild them from the server's version."
+        : need.fix;
+      return !!(await raiseStraightCard(db, {
+        companyId: ceoCompanyId,
+        dedupeKey: `runner-need-unknown:${need.key}`,
+        question: `Boss Man can't tell whether the runners need an update: ${need.reason.replace(/[.!?]+$/, "")}. ${fix.replace(/[.!?]?$/, ".")} No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+      }));
+    },
   });
   if (w && typeof w === "object" && (w as { status?: string }).status === "dropped") return false;
   const value = { key: need.key, at: new Date().toISOString() };
