@@ -18,7 +18,7 @@
 // (sedReadsPlain); one in a file (sed -f) isn't read.
 
 import { containerProgram } from "./env-print-more.js";
-import { envPrints, findsEnviron, isEnvironFile, isSystemProgram, mayShowEnvironment, movesAway, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
+import { envPrints, findsEnviron, isEnvironFile, isSystemProgram, jsonEnvPrints, mayShowEnvironment, movesAway, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
 
 export type Risk = {
   kind: "destroys" | "pushes";
@@ -761,7 +761,8 @@ const PNPM_YARN_VALUED = [
 // several lists and the command is judged under every one (see `follow`). The first is the one used before BOS-4568: keep it
 // first, so that a wrong entry in a later list can only add a card, never lose one.
 const NPM_VALUED = ["-p", "--package", "-w", "--workspace"];
-const NPX_READINGS = [NPM_VALUED, [...NPM_VALUED, "--prefix", "--registry", "--loglevel", "--cache"]];
+const NPM_VALUED_LONG = [...NPM_VALUED, "--prefix", "--registry", "--loglevel", "--cache"];
+const NPX_READINGS = [NPM_VALUED, NPM_VALUED_LONG];
 const DLX_READINGS = [[], ["-p", "--package", "--allow-build"]];
 // bunx and `bun x` take a value only after -p/--package (bun's bunx_command.zig).
 const BUNX_READINGS = [[], ["-p", "--package"]];
@@ -816,6 +817,12 @@ const TS_RUNTIME_BOOL_FLAGS = new Set([
   "--no-experimental-fetch", "--experimental-websocket", "--use-system-ca", "--permission",
   "--allow-addons", "--allow-child-process", "--allow-wasi", "--allow-worker", "--watch-preserve-output",
 ]);
+
+// The package managers corepack starts, with an optional version (`pnpm@9`). It takes no option before the name; any other
+// first word is its own command, such as `enable` (corepack's runMain, BOS-4843).
+const COREPACK_MANAGER = /^(npm|npx|pnpm|pnpx|yarn|yarnpkg)(?:@|$)/;
+// `pnpm dlx -c` and `pnpm exec -c`: hand the words to a shell.
+const RUNNER_SHELL_MODE = /^(?:-[a-zA-Z]*c|--shell-mode)$/;
 
 /** Strips a package version/tag pin (`tsx@4` -> `tsx`, `@scope/pkg@1.2.3` -> `@scope/pkg`) when unwrapping a package runner (BOS-4568). */
 function stripPackageVersion(w: Word): Word {
@@ -3135,7 +3142,7 @@ export function printsEnvironment(command: string | string[]): boolean {
   return mayShowEnvironment(typeof command === "string" ? command : command.join(" ")) && readCommand(command, true).printsEnv;
 }
 
-const PACKAGE_RUNNERS = new Set(["npx", "pnpx", "bunx", "pnpm", "yarn", "yarnpkg", "npm", "bun"]);
+const PACKAGE_RUNNERS = new Set(["npx", "pnpx", "bunx", "pnpm", "yarn", "yarnpkg", "npm", "bun", "corepack"]);
 
 /** How many characters were read again for this command: never more than MAX_REREAD_CHARS. For the test that holds it to that. */
 export function charactersReread(command: string | string[]): number {
@@ -3562,6 +3569,30 @@ function readCommand(
           }
           return goOnWith(last);
         };
+        // `pnpm dlx -c 'eslint src/env'` gives a shell the words after -c, joined with spaces, so a first word with a space
+        // in it is a script, not the path of a program called `env` (BOS-4843). Reads those here and returns the other readings.
+        // `optionsFrom`: where the runner's own options start in `w`.
+        const withoutScripts = (optionsFrom: number, readings: Tail[]): Tail[] =>
+          readings.filter((reading) => {
+            const script = reading.words[reading.from];
+            if (!script || script.dynamic || !/\s/.test(script.text)) return true;
+            let shellMode = false;
+            for (let i = optionsFrom; i < w.length && w[i] !== script && !shellMode; i++) {
+              work.wordsScanned++;
+              shellMode = RUNNER_SHELL_MODE.test(w[i]!.text);
+            }
+            if (!shellMode) return true;
+            const key = tailKey(reading.words, reading.from, [], cmd, depth, bulk);
+            if (scriptsRead.has(key)) return false;
+            scriptsRead.add(key);
+            const words = sliceTail(reading);
+            work.wordsCopied += words.length;
+            const text = words.map((x) => x.text).join(" ");
+            rereadChars += text.length;
+            if (rereadChars > MAX_REREAD_CHARS) destroys("commands nested too deeply to read");
+            else readScript(text, depth + 1, cmd.elsewhere);
+            return false;
+          });
         // docker/podman compose and the standalone docker-compose/podman-compose, given the words after `compose`
         // (BOS-856): `down -v` deletes the project's named volumes (its databases), `down --rmi` its images and `rm`
         // its containers, like docker rm/rmi. exec/run are judged with `inside`, as for docker exec.
@@ -3578,11 +3609,27 @@ function readCommand(
           inside(words.slice(runAt + 1));
         };
 
+        if (prog === "corepack") {
+          // `corepack pnpm@9 exec …` is `pnpm exec …`; `corepack $PM …` runs whatever $PM names, so it is judged like `$PM …`.
+          const next = w[wFrom + 1];
+          const manager = next && COREPACK_MANAGER.exec(next.text)?.[1];
+          if (next && (manager || next.dynamic)) {
+            wFrom++;
+            // Copied only to take a version off, so a chain of plain ones isn't (BOS-4995).
+            if (manager && (next.dynamic || next.text !== manager)) {
+              w = [{ ...next, text: manager, dynamic: false }, ...w.slice(wFrom + 1)];
+              wFrom = 0;
+              work.wordsCopied += w.length;
+            }
+            wrapped = true;
+            continue;
+          }
+        }
         if (prog === "pnpm" || prog === "yarn" || prog === "yarnpkg") {
           const argsFrom = wFrom + 1;
           // What the `exec` or `dlx` at w[at] runs, one entry per reading of its options.
           const subReadings = (at: number): Tail[] =>
-            w[at]!.text === "dlx" ? dlxReadingsFrom(w, at + 1, DLX_READINGS) : [{ words: w, from: skipOptionsFrom(w, at + 1) }];
+            withoutScripts(at + 1, w[at]!.text === "dlx" ? dlxReadingsFrom(w, at + 1, DLX_READINGS) : [{ words: w, from: skipOptionsFrom(w, at + 1) }]);
           // Any option before the word read below as the program or as `run` may have taken a word as its value, so that
           // reading may be wrong: `yarn --otp node exec env` runs env, not node, and with `--otp` listed,
           // `yarn --otp run node exec env` reads `node` (Jane, yarn 1.22.22). A missing or mistaken list entry is covered too.
@@ -3608,6 +3655,12 @@ function readCommand(
             restFrom = skipOptions(restFrom + 2);
           }
           const restFirst = w[restFrom];
+          // yarn 1 has its own `env` script, which prints the whole environment whatever follows it; `yarn env` is short for
+          // `yarn run env` (BOS-4843). It never starts the system's git or printenv, so those two need no rule here.
+          if (checkEnv && prog !== "pnpm" && !cmd.pattern && cmd.guess !== "container") {
+            const name = restFirst?.text === "run" ? w[skipOptions(restFrom + 1)] : restFirst;
+            if (name?.text === "env" && jsonEnvPrints(cmd)) printsEnv = true;
+          }
           if (restFirst?.text === "exec" || restFirst?.text === "dlx") {
             ({ words: w, from: wFrom } = follow([...(restFrom === subIdx ? [] : firstSub()), ...subReadings(restFrom)]));
             wrapped = true;
@@ -3632,6 +3685,35 @@ function readCommand(
           }
           if (subIdx >= 0) {
             ({ words: w, from: wFrom } = follow(subReadings(subIdx)));
+            wrapped = true;
+            continue;
+          }
+        }
+        // npm's own `env` script runs the system's env with the words given to it: `npm run env -- node x.js` (BOS-4843).
+        if (prog === "npm") {
+          const runAt = skipOptionsFrom(w, wFrom + 1, NPM_VALUED_LONG);
+          const scriptAt = /^(?:run|run-script|rum|urn)$/.test(w[runAt]?.text ?? "") ? skipOptionsFrom(w, runAt + 1, NPM_VALUED_LONG) : -1;
+          if (w[scriptAt]?.text === "env") {
+            const script = w.slice(scriptAt);
+            const sep = script.findIndex((a) => a.text === "--");
+            // Options before the `--` are npm's, and env never sees them or their values: `npm run env -w server` prints.
+            // Which ones take the next word can't be told for sure, so the words are read three ways: only the options known
+            // to take one do, every option does (as npm reads one it doesn't know), and none does.
+            const own = sep < 0 ? script : script.slice(0, sep);
+            const given = sep < 0 ? [] : script.slice(sep + 1);
+            const without = (takesNext: (option: string) => boolean): Tail => {
+              work.wordsCopied += script.length;
+              return {
+                words: [
+                  ...own.filter((a, i) => !a.text.startsWith("-") && !(i > 0 && own[i - 1]!.text.startsWith("-") && takesNext(own[i - 1]!.text))),
+                  ...given,
+                ],
+                from: 0,
+              };
+            };
+            // With no option there, the three are the same.
+            const anyOption = own.some((a) => a.text.startsWith("-"));
+            ({ words: w, from: wFrom } = follow(anyOption ? [without((o) => NPM_VALUED_LONG.includes(o)), without((o) => !o.includes("=")), without(() => false)] : [without(() => false)]));
             wrapped = true;
             continue;
           }
@@ -3664,7 +3746,14 @@ function readCommand(
             work.wordsCopied += Math.max(0, tail.words.length - tail.from);
             return { words: filtered, from: 0 };
           };
-          let readings = prog === "pnpx" ? dlxReadingsFrom(w, restFrom, lists) : lists.map((valued) => dropSeps({ words: w, from: skipOptionsFrom(w, restFrom, valued) }));
+          // Lists that end at the same word give one tail, so it is copied once: a long command has a chain of these (BOS-4843).
+          const tails: Tail[] = prog === "pnpx" ? [] : [...new Set(lists.map((valued) => skipOptionsFrom(w, restFrom, valued)))].map((from) => ({ words: w, from }));
+          let readings = prog === "pnpx" ? dlxReadingsFrom(w, restFrom, lists) : tails.map(dropSeps);
+          // But npx puts its own "--" before the program, and so may the caller of npm exec; a later one then reaches the
+          // program: `npx git checkout -- file` drops that file's edits (BOS-4843).
+          if (sep && (prog === "npx" || prog === "npm")) readings.push(...tails);
+          // bunx has no -c, but its words are read like pnpm's, so that a script isn't taken for a program's path.
+          if (prog === "bunx") readings = withoutScripts(restFrom, readings);
           if (call >= 0) {
             const a = w[call]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : w[call + 1];
@@ -4562,7 +4651,12 @@ function readCommand(
             return false;
           };
 
-          const opts = args.filter((a) => a.text.startsWith("-") || prog === "deno");
+          // Words after node's script file belong to the script: `node scripts/build.js -p "$PORT"` prints no code (BOS-4843).
+          // An option the parser doesn't know may take the next word, so then every word is read, as is `node inspect …`.
+          const nodeArgs = prog === "node" || prog === "nodejs" ? parseTsRuntimeArgs(prog, args, roots) : null;
+          const nodeScript = nodeArgs && !nodeArgs.unknownFlag ? nodeArgs.scriptIndex : -1;
+          const own = nodeScript >= 0 && !/^(?:inspect|debug)$/.test(args[nodeScript]!.text) ? args.slice(0, nodeScript) : args;
+          const opts = own.filter((a) => a.text.startsWith("-") || prog === "deno");
           const tsParsed = isTsRuntimeProgram(prog) ? parseTsRuntimeArgs(prog, args, roots) : null;
           if (tsParsed && !tsParsed.unknownFlag) {
             if (tsParsed.hasPreload && !tsParsed.hasEval && tsParsed.preloadValues.length > 0) {

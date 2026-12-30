@@ -11,6 +11,7 @@ import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
 import { agentHold } from "./fence-default.js";
+import { claudePackHoldReason, claudePackMissing, type ClaudePackSnap } from "./claude-pack-state.js";
 import { runCapabilities } from "./run-capabilities.js";
 import { runFolder } from "./run-folder.js";
 import type { Db } from "../db/client.js";
@@ -192,6 +193,7 @@ import { askUnnamedWatches } from "./watch-triggers.js";
 import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
 import { TEST_SHAPES_REVIEW_LINE } from "./hand-offs.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
+import { SITE_SHOTS_REVIEW_GUIDANCE } from "./site-shots-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
@@ -444,6 +446,8 @@ export function schedulerService(
     requireRunnerProof?: boolean;
     /** Server errors; a company id files the line under that company's recent errors in server_status. */
     log?: (msg: string, companyId?: string) => void;
+    /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */
+    packFault?: (companyId: string) => Promise<ClaudePackSnap>;
   },
 ) {
   const limits = { ...DEFAULT_LIMITS, ...deps.limits };
@@ -494,12 +498,14 @@ export function schedulerService(
   async function wipHeldRefusal(ticketId: string): Promise<string | null> {
     const [t] = await db.select({ state: tickets.systemState, heldAt: tickets.wipHeldAt, agentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId));
     if (t?.state !== "ready" || !t.heldAt || !t.agentId) return null;
-    // BOS-1489: held for a long merge line or check queue, not for the agent's own limit: say so.
+    // BOS-1489: held for a long check queue or owner's list, not for the agent's own limit: say so.
     const [full] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     const hold = full ? (await agentWipHold(db, full)).hold : null;
     if (hold?.scope === "queue") return `${hold.reason.replace(/\. It starts by itself.*$/, "")}, so it stays in Ready and starts by itself when the line is shorter. (Not started.)`;
     // BOS-1908: waiting behind the agent's own live run on another ticket, not at a limit: it starts by itself when that run ends.
     if (hold?.scope === "next_up") return `${hold.reason.replace(/^Waiting: /, "")} It stays in Ready and starts by itself then. (Not started.)`;
+    // BOS-4466: the work-in-hand limit holds it.
+    if (hold?.scope === "in_hand") return `${hold.reason.replace(/^Waiting: /, "").replace(/; this starts when.*$/, "")}, so it stays in Ready and starts by itself when there is room. (Not started.)`;
     const oldest = await oldestMovableInProgress(db, t.agentId);
     if (!oldest) return `a WIP limit holds it in Ready, and it starts when there is room. (Not started.)`;
     const [o] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, oldest));
@@ -1261,7 +1267,7 @@ export function schedulerService(
     if (w.reason === REVIEW_REASON) {
       // BOS-3262: the screen-change and Surfaces checks are Boss Man's own repo's; another company's reviewers aren't told to apply them.
       const ownRepo = await serverIsGoLive(db, agent.companyId);
-      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE] : []));
+      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE, SITE_SHOTS_REVIEW_GUIDANCE] : []));
       const copy = await reviewCopy(w);
       if (copy) lines.push(`Your working folder is your own copy of "${copy.title}" as its author left it, uncommitted work included, with its packages installed from the shared store. Read the code around the change and run one related test with \`pnpm vitest run <path/to/that.test.ts>\` there (no permission card) before you give your verdict; nothing you change there reaches the ticket. If the install didn't happen (node_modules is missing or the test command can't find vitest), run \`pnpm install --frozen-lockfile --prefer-offline --store-dir "$(pnpm store path)"\` in that folder first, then run the test. For any other ticket listed, use the review tool's diff and tickets read.`);
     }
@@ -2090,17 +2096,17 @@ export function schedulerService(
     },
 
     /**
-     * Whether the CEO could run right now (DR-015 A, BOS-469 point 1 and 7): an account with room and no
-     * usage/auth failure standing in the way. Used by the alert ladder so a card that stops at the CEO
-     * waits instead of landing on the owner.
+     * Why the CEO can't run right now, or null when it can (BOS-5088): "usage" clears by itself (a quota
+     * window or used-up hold passes), "refused" is a refused key, sign-in or credit and waits for a new
+     * credential, and "google" waits for Google's tool on the runner.
      */
-    async ceoCanRun(companyId: string): Promise<boolean> {
+    async ceoRunBlock(companyId: string): Promise<"usage" | "refused" | "google" | null> {
       const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, agentKind: agents.agentKind, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (!ceo) return true;
+      if (!ceo) return null;
       // BOS-3730: a CEO on the company's default login can't run while that login is used up.
       if (onDefaultLogin(ceo)) {
         const login = await defaultLogin(db, companyId);
-        if (login && usedUpView(login, now()).state !== "free") return false;
+        if (login && usedUpView(login, now()).state !== "free") return "usage";
       }
       // A clean run since the last usage/auth failure says the account has room again.
       const since = new Date(now().getTime() - 24 * 3_600_000);
@@ -2114,18 +2120,22 @@ export function schedulerService(
       // BOS-3701: a usage-limit refusal is tracked by the used-up hold below, per account, so a CEO whose ranked list still
       // has an account with room can run; the run history decides only for login problems and an agent with no account set.
       const trackedByHold = lastFail !== -1 && !!ceo.fundingSourceId && !isInfiniteModel(ceo.model) && !!usedUpLimit(recent[lastFail]!.outcome);
-      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) return false;
+      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) {
+        const outcome = recent[lastFail]!.outcome ?? "";
+        // A short rate limit and a quota window reset by themselves; a refused key, sign-in or credit does not.
+        return !!usedUpLimit(outcome) || /rate limit/i.test(outcome) ? "usage" : "refused";
+      }
       // The account test the scheduler uses for a routine run: soft hold only, and no window at its limit.
       // A CEO on an Infinite-mode model is never held by the quota (BOS-279), so the plan's reading doesn't stop it.
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          if (source.provider === "google" && !(await companyAgyReady(companyId))) return false;
-          if (isChatgptPlan(source) && !(await companyChatgptReady(companyId, source.id))) return false;
+          if (source.provider === "google" && !(await companyAgyReady(companyId))) return "google";
+          if (isChatgptPlan(source) && !(await companyChatgptReady(companyId, source.id))) return "refused";
           // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
           // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
           const accounts = await accountsFor(db, source);
-          if (holdOf(accounts, now())) return false;
+          if (holdOf(accounts, now())) return "usage";
           let room = false;
           for (const a of accounts) {
             if (usedUpView(a, now()).state !== "free") continue;
@@ -2133,10 +2143,19 @@ export function schedulerService(
             const full = holdingWindows(a, await sourceSamplesFor(a, await latestQuotaWindows(a), ceo.model), now());
             if (!(full.length && (a.quotaOverage !== "all" || full.some((s) => s.utilization >= 1)))) room = true;
           }
-          if (!room) return false;
+          if (!room) return "usage";
         }
       }
-      return true;
+      return null;
+    },
+
+    /**
+     * Whether the CEO could run right now (DR-015 A, BOS-469 point 1 and 7): an account with room and no
+     * usage/auth failure standing in the way. Used by the alert ladder so a card that stops at the CEO
+     * waits instead of landing on the owner.
+     */
+    async ceoCanRun(companyId: string): Promise<boolean> {
+      return (await this.ceoRunBlock(companyId)) === null;
     },
 
     /**
@@ -3057,7 +3076,20 @@ export function schedulerService(
       // The fence hold (BOS-373, DR-047): a company's agent work waits while its connected runner can't fence, unless
       // the owner chose Off. An offline runner is left to launch()'s own RUNNER_OFFLINE.
       const fenceRows = await db
-        .select({ companyId: companies.id, fenceMode: companies.fenceMode, fenceModeChosenAt: companies.fenceModeChosenAt, fenceOffFingerprint: companies.fenceOffFingerprint, guardOffChosenAt: companies.guardOffChosenAt, guardOffFingerprint: companies.guardOffFingerprint, runnerId: runners.id, sandbox: runners.sandbox, sandboxCheckedAt: runners.sandboxCheckedAt })
+        .select({
+          companyId: companies.id,
+          fenceMode: companies.fenceMode,
+          fenceModeChosenAt: companies.fenceModeChosenAt,
+          fenceOffWhileWorking: companies.fenceOffWhileWorking,
+          fenceOffHostId: companies.fenceOffHostId,
+          fenceOffFingerprint: companies.fenceOffFingerprint,
+          guardOffChosenAt: companies.guardOffChosenAt,
+          guardOffHostId: companies.guardOffHostId,
+          guardOffFingerprint: companies.guardOffFingerprint,
+          runnerId: runners.id,
+          sandbox: runners.sandbox,
+          sandboxCheckedAt: runners.sandboxCheckedAt,
+        })
         .from(companies)
         .innerJoin(runners, eq(runners.companyId, companies.id));
       const fenceHeld = new Map<string, string>();
@@ -3112,8 +3144,18 @@ export function schedulerService(
             ).map((c) => [c.id, c])
           : [],
       );
-      // The runner's agy and ChatGPT sign-in states (BOS-3379, BOS-4886) come with it, so wakes read no runner row of their own.
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId, sandbox: runners.sandbox }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // The runner's agy and ChatGPT sign-in states (BOS-3379, BOS-4886) and its sandbox state come with it, so wakes read no runner row of their own.
+      // BOS-5077: its harness report comes too, to decide whether Claude Code is ready on this runner.
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId, sandbox: runners.sandbox, harnessVersions: runners.harnessVersions }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // BOS-5077: a connected runner that reports no Claude Code pack holds only wakes that would run Claude. Whether it
+      // is missing comes from the runner's hello (harnessVersions), not from the launcher's fault note, so a stale fault
+      // never holds work on a runner where Claude Code works. The reason comes from the launcher's fault note (cached).
+      const claudePackHeld = new Map<string, string>();
+      for (const r of passRunners.values()) {
+        if (!deps.runners.isConnected(r.id) || !claudePackMissing(r.harnessVersions)) continue;
+        const snap = await deps.packFault?.(r.companyId).catch(() => null);
+        claudePackHeld.set(r.companyId, claudePackHoldReason(snap?.fault ?? null));
+      }
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -3430,6 +3472,14 @@ export function schedulerService(
         const fenceWhy = fenceHeld.get(w.companyId);
         if (fenceWhy && !boardToolsOnly(w)) {
           await wait(fenceWhy);
+          continue;
+        }
+        // BOS-5077: Claude Code missing holds a Claude agent's work (it would fail at the runner) with a visible reason;
+        // the wake stays queued and starts by itself as soon as the runner reports a ready pack. Codex and OpenCode
+        // agents are untouched. Chat and reply lanes keep their own path and still say directly that Claude is missing.
+        const packWhy = claudePackHeld.get(w.companyId);
+        if (packWhy && w.reason !== CHAT_REASON && !isReplyLane(w.reason) && passAgents.get(w.agentId)?.agentKind === "claude") {
+          await wait(packWhy);
           continue;
         }
         // A wake that outlived its ticket is a replay of an old note or nudge, and starting it wakes its

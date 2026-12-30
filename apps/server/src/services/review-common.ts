@@ -98,6 +98,11 @@ export const MERGE_WAIT_MS = 10 * 60_000;
 export const RUNNER_BACK_MS = Number(process.env.BOSSMAN_RUNNER_BACK_MS) > 0 ? Number(process.env.BOSSMAN_RUNNER_BACK_MS) : 10 * 60_000;
 /** Set for the project check when the deeper check runs straight after it on the same tree (BOS-665); scripts/check-quick.sh reads it. */
 export const FULL_CHECK_NEXT = "BOSSMAN_FULL_CHECK_NEXT";
+/**
+ * The commands a merge asks a runner for, each run in its own fresh clone. The project check and a different deeper check go as
+ * one (BOS-1365), so the deeper one finds what the first installed, whether the merge is queued or lands by pull request (BOS-4700).
+ */
+export const checkCommands = (a: { checks: string[]; combinedCommand: string | null }): string[] => (a.combinedCommand && a.checks.length > 1 ? [a.combinedCommand] : [...new Set(a.checks)]);
 /** How often a landing re-reads its check job row (BOS-316). Tests shorten it with BOSSMAN_CHECK_JOB_POLL_MS. */
 /** BOS-1344: how often a waiting merge looks for a moved main. Tests shorten it with BOSSMAN_MERGE_RETARGET_MS. */
 export const MERGE_RETARGET_MS = Number(process.env.BOSSMAN_MERGE_RETARGET_MS) > 0 ? Number(process.env.BOSSMAN_MERGE_RETARGET_MS) : 60_000;

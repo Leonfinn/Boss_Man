@@ -1,5 +1,5 @@
 {
-  "id": "f68331e0-4f68-4fb9-9716-c7d5bfb73ec1",
+  "id": "5ff43e8a-6340-4bc7-a76e-58b5eb2c3103",
   "prevId": "3893d70d-30c2-42ef-a5d1-12c8d7abf9ae",
   "version": "7",
   "dialect": "postgresql",
@@ -9773,6 +9773,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used": {
           "name": "used",
           "type": "integer",
@@ -9834,6 +9840,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "provider_quota_readings_secret_id_secrets_id_fk": {
+          "name": "provider_quota_readings_secret_id_secrets_id_fk",
+          "tableFrom": "provider_quota_readings",
+          "tableTo": "secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
@@ -10693,12 +10712,6 @@
         "read_head": {
           "name": "read_head",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "read_omitted": {
-          "name": "read_omitted",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

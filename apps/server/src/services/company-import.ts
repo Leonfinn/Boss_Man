@@ -8,7 +8,8 @@ import { z } from "zod";
 import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, harnessLabel, harnessProviderProblem, providerLabel, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
-import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
+import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, settings, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
+import { NEW_COMPANY_TOKEN_CHECKS, tokenChecksKey } from "./setup.js";
 import { EXPORT_FORMAT } from "./company-export.js";
 import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
@@ -741,6 +742,8 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     // the caller read a generic failure or a company with no id (BOS-927).
     if (!c) throw new ImportError(500, "The import could not create the company: the database returned no row for it, so nothing was saved. Try the import again.");
     const companyId = c.id;
+    // BOS-5087 review: an imported company is a new company too, so its tokens need a real test before they tick.
+    await tx.insert(settings).values({ key: tokenChecksKey(companyId), value: NEW_COMPANY_TOKEN_CHECKS }).onConflictDoNothing();
 
     // BOS-3586: when the owner names no account for the import, each imported agent is saved paid from a
     // subscription that can run it when one is connected, so none starts unpaid. A named account is kept as given;

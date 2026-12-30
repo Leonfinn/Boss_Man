@@ -17,6 +17,8 @@ import { dataHealthService, type BackupsReport, type DockerDf } from "./data-hea
  */
 export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number; releaseMerged: boolean; mergedGraceMs: number };
 export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, releaseMerged: true, mergedGraceMs: 6 * 3_600_000 };
+/** BOS-4561: how many of a company's own ticket copy sizes server_status lists (the biggest ones). */
+export const WORKSPACE_DISK_TICKET_LIMIT = 50;
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -63,6 +65,13 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
     limits,
 
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
+      // Release worktrees whose ticket is long done, or gone.
+      const ids = report.tickets.map((t) => t.ticketId);
+      const known = ids.length
+        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
+        : [];
+      const byId = new Map(known.map((t) => [t.id, t]));
+
       // BOS-3455, BOS-3475: the folder sizes ride on only some reports; a report without them keeps the last ones.
       // The summary is said on the Runner working data line, so it counts only agents' own databases (in their homes there);
       // the runner's own database (agentId null) is in the OpenCode run history folder.
@@ -72,20 +81,18 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
       // from an older runner has none and keeps the last ones.
       const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
+      // BOS-4561: keep the company's own ticket copy sizes only; a report doesn't get to choose another company's tickets.
+      const ownTickets = report.tickets
+        .filter((t) => byId.get(t.ticketId)?.companyId === runner.companyId)
+        .sort((a, b) => b.bytes - a.bytes);
+      const diskTickets = { total: ownTickets.length, tickets: ownTickets.slice(0, WORKSPACE_DISK_TICKET_LIMIT).map(({ ticketId, bytes }) => ({ ticketId, bytes })) };
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, diskTickets, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
       // BOS-4911: keep each runner's reported disk total even on reports without folder walks, so runners sharing a disk can be grouped immediately.
       if (report.totalBytes && report.totalBytes > 0) {
         const key = `${DISK_TOTAL_PREFIX}${runner.id}`;
         const value = { totalBytes: report.totalBytes, at: at.toISOString() };
         await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
       }
-
-      // Release worktrees whose ticket is long done, or gone.
-      const ids = report.tickets.map((t) => t.ticketId);
-      const known = ids.length
-        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
-        : [];
-      const byId = new Map(known.map((t) => [t.id, t]));
       // BOS-3938, BOS-4305: a ticket with a run still going, of any kind, keeps its copy, whatever else is true of it:
       // deleting it would break the run's working folder. The next hourly pass frees it.
       const busy = await withOpenRun(ids);

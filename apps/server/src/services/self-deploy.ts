@@ -10,6 +10,7 @@ import { infraEngineer } from "./stuck-ledger.js";
 import { z } from "zod";
 import { deploysNothing, DEPLOY_RULE, LEAVE_FOR_NOW, recommendDeploy, ticketRef, type DeployRuleFacts, type DeployRuleResult, type DeployRunnerNeedState } from "@boss-man/shared";
 import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
+import { noteTrial } from "./update-stages.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, githubAlertTickets, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { companyMerges } from "./ticket-merges.js";
@@ -333,7 +334,7 @@ const holdSubject = (target: "server" | "runner"): HoldSubject => (target === "s
 /** BOS-2554 (DR-076 A): what the CEO is told about a hold Boss Man just opened, and how to release it. */
 const RELEASE_HOW = `If someone else diagnoses it, link the hold to their ticket (deploy tool, action link_hold, ticketId) so its assignee can release it; only you or that assignee can. When the cause is known, call the deploy tool with action release_hold, outcome retry_safe (the same version can go out again) or do_not_retry (only a newer one), and ownerText: what was wrong and why the next step is safe, in plain words for the owner; it goes on their card.`;
 
-export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: NotifyInput) => Promise<unknown>; /** The live-commit record and the Release Manager's wake (BOS-284). */ releaseLog?: ReleaseLog; /** What each host recorded about itself (BOS-427): its name goes on every command's block. */ hosts?: () => Promise<HostFacts[]>; /** BOS-990: the deployer script fingerprints from the host's report; null = no report. */ deployerScript?: () => Promise<{ scriptSha: string; repoSha: string } | null>; /** BOS-4512: the commit the running launcher image was built from; undefined = no launcher here, null = it can't say. */ launcherCommit?: () => Promise<string | null | undefined>; /** The settings record's facts as key → value (BOS-419): used for what the update file doesn't say. */ facts?: () => Promise<Record<string, string>>; /** True when nothing is running that a few seconds' outage would cut short (BOS-487); absent = always quiet. */ hostQuiet?: () => Promise<boolean>; /** Both colours' health, the same probe as GET /api/bluegreen (DR-020 E): the trial ends as soon as the standby is stopped (BOS-953). */ colours?: () => Promise<BlueGreen | null>; /** Wakes an agent (the CEO) when Boss Man can't tell whether a runner update is needed (BOS-1648), and the diagnosis of a failed update (BOS-2609). */ wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>; /** BOS-2609: opens the diagnosis ticket for a failed update (work.createTicket). Absent: the CEO is woken with no ticket. */ createTicket?: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; urgent: true; risk: "medium"; state: "ready" }) => Promise<{ id: string }>; /** BOS-3850: the merge line's size (same figure as the menu badge) and the held-behind-fix count per fix ticket. */ mergeLine?: (companyId: string) => Promise<{ count: number; heldByFix: Map<string, number> }>; /** BOS-3850: update an open card's notification row when its recommended answer changed. */ refreshCardNotice?: (decisionId: string) => Promise<unknown>; log?: (msg: string) => void }) {
+export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: NotifyInput) => Promise<unknown>; /** The live-commit record and the Release Manager's wake (BOS-284). */ releaseLog?: ReleaseLog; /** What each host recorded about itself (BOS-427): its name goes on every command's block. */ hosts?: () => Promise<HostFacts[]>; /** BOS-990: the deployer script fingerprints from the host's report; null = no report. */ deployerScript?: () => Promise<{ scriptSha: string; repoSha: string } | null>; /** BOS-4512: the commit the running launcher image was built from; undefined = no launcher here, null = it can't say. */ launcherCommit?: () => Promise<string | null | undefined>; /** The settings record's facts as key → value (BOS-419): used for what the update file doesn't say. */ facts?: () => Promise<Record<string, string>>; /** True when nothing is running that a few seconds' outage would cut short (BOS-487); absent = always quiet. */ hostQuiet?: () => Promise<boolean>; /** Both colours' health, the same probe as GET /api/bluegreen (DR-020 E): the trial ends as soon as the standby is stopped (BOS-953). */ colours?: () => Promise<BlueGreen | null>; /** Wakes an agent (the CEO) when Boss Man can't tell whether a runner update is needed (BOS-1648), and the diagnosis of a failed update (BOS-2609). */ wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>; /** BOS-2609: opens the diagnosis ticket for a failed update (work.createTicket). Absent: the CEO is woken with no ticket. */ createTicket?: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; urgent: true; keptBySystem: true; risk: "medium"; state: "ready" }) => Promise<{ id: string }>; /** BOS-3850: the merge line's size (same figure as the menu badge) and the held-behind-fix count per fix ticket. */ mergeLine?: (companyId: string) => Promise<{ count: number; heldByFix: Map<string, number> }>; /** BOS-3850: update an open card's notification row when its recommended answer changed. */ refreshCardNotice?: (decisionId: string) => Promise<unknown>; log?: (msg: string) => void }) {
   const dir = deps.dir;
   const inboxFile = dir && path.join(dir, "inbox", "request.json");
   const readJson = async <T>(file: string, schema: z.ZodType<T>): Promise<T | null> => {
@@ -591,7 +592,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
             "",
             `Do: read server_status, find the cause, and release the hold with the deploy tool (action release_hold, outcome retry_safe or do_not_retry, ownerText in plain words for the owner). You may release it because this ticket is linked to the hold. Tell the owner on this ticket what went wrong.`,
           ].join("\n");
-          const t = await deps.createTicket(projectId, { title: diagnosisTitle(targetKind, s.result), body, assigneeAgentId: who.id, urgent: true, risk: "medium", state: "ready" });
+          const t = await deps.createTicket(projectId, { title: diagnosisTitle(targetKind, s.result), body, assigneeAgentId: who.id, urgent: true, keptBySystem: true, risk: "medium", state: "ready" });
           // Linked only if nothing linked it meanwhile (the CEO's link_hold wins).
           if (await linkNewDiagnosis(db, hold.id, t.id)) ticketId = t.id;
           else ticketId = (await currentHold(db, hold.subject as HoldSubject))?.ticketId ?? t.id;
@@ -1662,7 +1663,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   const RUNNER_DUE = "self_deploy_runner_due";
   const LAST_SERVER = "self_deploy_last_server";
   /** `offer`: the runner needs updating once the window is over; without it the hold only blocks (a row from before BOS-401 is an offer). */
-  type RunnerDue = { commit: string; fromCommit: string; after: string; offer?: boolean; /** BOS-2616: the retry of a runner update that failed, kept while its hold is diagnosed. The host just tried to build from `commit`, and it builds only from what the server runs, so the last server deploy's record (stale after a hand-apply) doesn't decide whether it is still for the live version. */ retry?: boolean; /** The newest commit that carried a runner change (BOS-764): the offer is dropped when the live runner image already has it. */ needs?: string; /** BOS-1086: when the owner pressed Build and update runners (or the combined deploy button) and it was queued: the update then starts by itself, with no card, once nothing blocks it. */ pressed?: string; /** The `offer` the hold had before the press, restored if the owner cancels the queued update. */ priorOffer?: boolean; /** BOS-2887: queued by a hand-applied update's combined approval. A hand-apply never writes the deployer's status, so the last deploy record names an older version: the host's deployed commit decides whether it is still for what runs. */ hand?: boolean };
+  type RunnerDue = { commit: string; fromCommit: string; after: string; offer?: boolean; /** BOS-2616: the retry of a runner update that failed, kept while its hold is diagnosed. The host just tried to build from `commit`, and it builds only from what the server runs, so the last server deploy's record (stale after a hand-apply) doesn't decide whether it is still for the live version. */ retry?: boolean; /** The newest commit that carried a runner change (BOS-764): the offer is dropped when the live runner image already has it. */ needs?: string; /** BOS-1086: when the owner pressed Build and update runners (or the combined deploy button) and it was queued: the update then starts by itself, with no card, once nothing blocks it. */ pressed?: string; /** The `offer` the hold had before the press, restored if the owner cancels the queued update. */ priorOffer?: boolean; /** BOS-2887: queued by a hand-applied update's combined approval. A hand-apply never writes the deployer's status, so the last deploy record names an older version: the host's deployed commit decides whether it is still for what runs. */ hand?: boolean; /** BOS-4576: when this trial began, for the record of how long each stage took. Absent when there was no trial (a retry). */ trialFrom?: string };
   /** BOS-1086: the one server deploy approved while a runner update was queued or under way; sent once the runner update is with the host. */
   const HELD_SERVER = "self_deploy_held_server";
   type HeldServer = { id: string; commit: string; since: string };
@@ -2001,6 +2002,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       }
       return;
     }
+    // BOS-4576: the first pass after the trial: its times are kept before this entry goes. A pass that comes late (the
+    // server was down) still ends it at the window's own end.
+    if (due.trialFrom && Number.isFinite(Date.parse(due.after)))
+      await noteTrial(db, new Date(due.trialFrom), new Date(Math.min(Date.now(), Date.parse(due.after)))).catch((err: Error) => deps.log?.(`self-deploy: keeping the trial's times failed: ${err.message}`));
     // BOS-3240: the trial banner shows the one answer (BOS-1648), so the card at the trial's end follows that answer
     // too, not the offer worked out at the switch from the deployer's range alone. That offer missed runners already
     // behind from an older change whose own offer was dropped: the banner said "needed" and no card came. Trusted only
@@ -2218,7 +2223,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (runnersAfter) await putSetting(RUNNERS_AFTER, null);
       const pressed = old?.pressed ?? (runnersAfter ? new Date().toISOString() : undefined);
       const needs = wants || (runnersAfter && !old?.pressed) ? s.to_commit : old?.needs ?? ticketNeeds ?? cardNeeds;
-      await putSetting(RUNNER_DUE, { commit: s.to_commit, fromCommit: old ? old.fromCommit : s.from_commit, after: new Date((Number.isFinite(ended) ? ended : Date.now()) + trialMs(a, s)).toISOString(), offer: wants || !!held || !!pressed || onlyTickets.length > 0 || staleCards.length > 0, ...(needs ? { needs } : {}), ...(pressed ? { pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } : {}) } satisfies RunnerDue);
+      const trialFrom = Number.isFinite(ended) ? ended : Date.now();
+      await putSetting(RUNNER_DUE, { commit: s.to_commit, fromCommit: old ? old.fromCommit : s.from_commit, trialFrom: new Date(trialFrom).toISOString(), after: new Date(trialFrom + trialMs(a, s)).toISOString(), offer: wants || !!held || !!pressed || onlyTickets.length > 0 || staleCards.length > 0, ...(needs ? { needs } : {}), ...(pressed ? { pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } : {}) } satisfies RunnerDue);
     }
     if (d && ctx?.type === "self_deploy") {
       await db.update(decisions).set({ context: { ...ctx, result: { result: s.result, message: s.message, at: s.ended } } }).where(eq(decisions.id, d.id));
@@ -2491,7 +2497,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // finished() does for an automatic deploy: the owner asked for the runners after this update, so it must not be
       // cancelled as "no longer on the version". Its trial still runs from here.
       if (old?.pressed && old.commit.toLowerCase() !== live.toLowerCase() && !old.retry) {
-        await putSetting(RUNNER_DUE, { ...old, commit: live, after: new Date(Date.now() + trialMs(a)).toISOString(), needs: old.needs ?? live, hand: true } satisfies RunnerDue);
+        await putSetting(RUNNER_DUE, { ...old, commit: live, trialFrom: new Date().toISOString(), after: new Date(Date.now() + trialMs(a)).toISOString(), needs: old.needs ?? live, hand: true } satisfies RunnerDue);
         deps.log?.(`self-deploy: the by-hand update to ${short(live)} is applied; the runner update queued before it now follows it`);
       }
       if (!old?.pressed) {
@@ -2499,7 +2505,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         // sees the host on the applied commit (a standby already stopped ends it early, trialState). An automatic
         // deploy's window for the same commit is kept.
         const after = old && old.commit === live ? old.after : new Date(Date.now() + trialMs(a)).toISOString();
-        await putSetting(RUNNER_DUE, { commit: live, fromCommit: c.fromCommit ?? live, after, offer: true, needs: old?.needs ?? live, pressed: new Date().toISOString(), priorOffer: old?.offer ?? false, hand: true } satisfies RunnerDue);
+        await putSetting(RUNNER_DUE, { commit: live, fromCommit: c.fromCommit ?? live, ...(old && old.commit === live ? (old.trialFrom ? { trialFrom: old.trialFrom } : {}) : { trialFrom: new Date().toISOString() }), after, offer: true, needs: old?.needs ?? live, pressed: new Date().toISOString(), priorOffer: old?.offer ?? false, hand: true } satisfies RunnerDue);
         await putSetting(QUEUE_CANCELLED, null);
         deps.log?.(`self-deploy: the by-hand update to ${short(live)} is applied; the runner update the owner approved with it is queued`);
       }
@@ -3243,7 +3249,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (trial || notNow || gap) {
         const old = await getSetting<RunnerDue>(RUNNER_DUE);
         const pressed = old?.pressed ?? new Date().toISOString();
-        await putSetting(RUNNER_DUE, { commit: old?.commit ?? live, fromCommit: old?.fromCommit ?? live, after: trial ? trial.endsAt : old?.after ?? pressed, offer: true, needs: old?.needs ?? live, pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } satisfies RunnerDue);
+        await putSetting(RUNNER_DUE, { commit: old?.commit ?? live, fromCommit: old?.fromCommit ?? live, ...(old?.trialFrom ? { trialFrom: old.trialFrom } : {}), after: trial ? trial.endsAt : old?.after ?? pressed, offer: true, needs: old?.needs ?? live, pressed, priorOffer: old?.pressed ? old.priorOffer ?? false : old?.offer ?? false } satisfies RunnerDue);
         await putSetting(QUEUE_CANCELLED, null);
         const message = trial
           ? `Runners will update at ${clock(trial.endsAt)}, when this server update's ${trialWords(soakSeconds(a, st))} trial ends. You don't need to press again.`

@@ -10,7 +10,7 @@ import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
-import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
+import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer, SafetyChoiceError } from "./fence-default.js";
 import { matchingFaultKind } from "./fault-match.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -18,6 +18,7 @@ import {
   evaluatePermission,
   ruleProblems,
   isBossmanCall,
+  safetyAlreadyWorking,
   readCriteria,
   criterionText,
   criteriaForCard,
@@ -129,10 +130,10 @@ import {
   LESSON_DONT_ADD,
   LESSON_EDIT,
   LESSON_DROP,
-  LESSON_MAX,
   companyLessons,
   lessonsFrom,
   lessonsPageRow,
+  lessonTooLongMessage,
   normalizeLesson,
   writeCompanyLesson,
   writeLesson,
@@ -1748,6 +1749,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (problem) throw new AnswerError(problem);
     }
     if (ctx.type === "lesson" && answer === LESSON_EDIT && !extra.note?.trim()) throw new AnswerError("Write the corrected lesson in the note box.");
+    if (ctx.type === "lesson") {
+      const tooLong = lessonTooLongMessage(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
+      if (tooLong) throw new AnswerError(tooLong);
+    }
     if (ctx.type === "lesson_replace" && !extra.custom && answer !== LESSON_DONT_ADD && !replacedLesson(answer)) throw new AnswerError(`Answer must be one of the listed lessons, or "${LESSON_DONT_ADD}".`);
     if (ctx.type === "lesson_replace" && !extra.custom) {
       const dropped = replacedLesson(answer);
@@ -1788,8 +1793,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Adds the approved lesson to the project's brief (or the company's, when the owner ticked it), unless the cap needs a line first (R-review-lessons). */
   async function answerLessons(d: typeof decisions.$inferSelect, ctx: Extract<DecisionContext, { type: "lesson" }>, answer: string, extra: AnswerExtra) {
     if (answer === LESSON_DROP) return lessonOutcome(d, ctx.projectName, `not added: "${ctx.lesson}".`, extra.note, ctx.company);
-    const text = normalizeLesson(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
-    if (text.length > LESSON_MAX) throw new AnswerError(`A lesson is one line, up to ${LESSON_MAX} characters.`);
+    const typed = answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson;
+    const tooLong = lessonTooLongMessage(typed);
+    if (tooLong) throw new AnswerError(tooLong);
+    const text = normalizeLesson(typed);
     // An edit with no usable note adds nothing: nothing reaches the brief without words behind it.
     if (!text) return lessonOutcome(d, ctx.projectName, `not added: the edited wording was empty ("${ctx.lesson}").`, undefined, ctx.company);
     const { shared, own } = await lessonLines(d, ctx);
@@ -4800,12 +4807,30 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       } else if (ctx.type === "run_time_limit") {
         // Only lifts a limit that is still the one the card was about, so a limit the owner changed meanwhile isn't overwritten.
         if (answer === "Raise the limit") await db.update(companies).set({ maxRunMinutes: Math.min(10080, Math.ceil(ctx.minutes * 1.5)) }).where(and(eq(companies.id, d.companyId), eq(companies.maxRunMinutes, ctx.minutes)));
-      } else if (ctx.type === "fence_default") {
-        await applyFenceAnswer(db, d.companyId, answer, now());
-      } else if (ctx.type === "fence_unavailable") {
-        await applyFenceUnavailableAnswer(db, d.companyId, answer, now());
-      } else if (ctx.type === "guard_unavailable") {
-        await applyGuardAnswer(db, d.companyId, answer, now());
+      } else if (ctx.type === "fence_default" || ctx.type === "fence_unavailable" || ctx.type === "guard_unavailable") {
+        try {
+          if (ctx.type === "fence_default") {
+            await applyFenceAnswer(db, d.companyId, answer, now());
+          } else {
+            const res = ctx.type === "fence_unavailable" ? await applyFenceUnavailableAnswer(db, d.companyId, answer, now()) : await applyGuardAnswer(db, d.companyId, answer, now());
+            if (res.alreadyWorking) {
+              const feature = ctx.type === "fence_unavailable" ? "fence" : "guard";
+              const msg = safetyAlreadyWorking(feature);
+              const withdrawn = { by: "system", note: msg, at: now().toISOString() };
+              await db
+                .update(decisions)
+                .set({ status: "withdrawn", answer: null, answeredAt: now(), dedupeKey: null, context: mergeContext({ withdrawn }) })
+                .where(eq(decisions.id, id));
+              throw new AnswerError(msg);
+            }
+          }
+        } catch (err) {
+          if (err instanceof SafetyChoiceError) {
+            await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+            throw new AnswerError(err.message);
+          }
+          throw err;
+        }
       } else if (ctx.type === "risk_review") {
         await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
         // The sign-off is answered: any "sign-off still waiting" retry card for this ticket is stale now (BOS-446), and the merge starts below.

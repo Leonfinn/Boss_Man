@@ -40,6 +40,7 @@ describe.skipIf(!server)("BOS-5076 Permissions on a phone, agents stopped", () =
 const unchosen = { proven: false, runWithout: false, keptStopped: false };
 const states = {
   "no choice": { fence: unchosen, guard: { ...unchosen, reason: "connected to the gateway." }, chatgpt: true },
+  "asking again": { fence: { ...unchosen, askReason: "stopped_working" as const }, guard: { ...unchosen, askReason: "different_machine" as const, reason: "connected to the gateway." }, chatgpt: true },
   "kept stopped": { fence: { ...unchosen, keptStopped: true }, guard: { ...unchosen, keptStopped: true, reason: null }, chatgpt: true },
   "run without": { fence: { ...unchosen, runWithout: true }, guard: { ...unchosen, runWithout: true, reason: null } },
 };
@@ -72,7 +73,7 @@ describe.skipIf(!browser)("BOS-5076 safety panels", () => {
             }),
           }));
           expect(got.overflow).toBeLessThanOrEqual(0);
-          expect(got.panels.map((p) => p.buttons.length)).toEqual(name === "no choice" ? [2, 2] : [1, 1]);
+          expect(got.panels.map((p) => p.buttons.length)).toEqual(name === "no choice" || name === "asking again" ? [2, 2] : [1, 1]);
           for (const p of got.panels) {
             expect(p.spill).toBeLessThanOrEqual(0);
             expect(p.gap, "paragraphs don't run together").toBeGreaterThanOrEqual(8);

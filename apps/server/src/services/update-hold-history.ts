@@ -5,6 +5,7 @@
 import { desc, eq, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { updateHolds } from "../db/schema.js";
+import { forgetBuild, noteBuild, openingMoments } from "./update-stages.js";
 
 export const EVENTS_CAP = 200;
 export const KEEP_ROWS = 200;
@@ -70,6 +71,13 @@ export function updateHoldHistory(db: Db, now: () => Date, log?: (m: string) => 
       }),
     /** A notable moment, recorded once per text. */
     event: (since: string, text: string) => safe("event", () => addEvents(since, [text])),
+    /** BOS-4576: a runner update's drain begins now: noted with the trial and the runner build that came before it. */
+    drainBegins: (since: string) =>
+      safe("drain start", async () => {
+        for (const m of await openingMoments(db, now())) await addEvents(since, [m.text], new Date(m.at));
+      }),
+    /** BOS-4576: the host began a runner build (true), or gave it up (false). */
+    build: (on: boolean) => safe("build", () => (on ? noteBuild(db, now()) : forgetBuild(db))),
     swapTry: (since: string, t: { slug: string; n: number; outcome: string; error?: string }) =>
       safe("swap try", async () => {
         const row = await rowOf(since);

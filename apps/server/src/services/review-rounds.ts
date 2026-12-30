@@ -15,7 +15,7 @@ import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonTooLongMessage, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
@@ -27,9 +27,11 @@ import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
 import { diffSectionForPath, diffSections, omittedHandWrittenFiles, sectionWasCut } from "./review-diff-page.js";
+import { siteReviewCheck } from "./site-shots-move.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 import { OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND } from "./overlap-return.js";
+import { needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./ticket-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
 
@@ -309,9 +311,11 @@ export async function submit(
   if (input.reviewerAgentId && t.assigneeAgentId === input.reviewerAgentId) throw new ReviewError(403, "You can't review a ticket assigned to you.");
   if (t.systemState === "done") throw new ReviewError(409, "That ticket is already done.");
   if (input.lesson?.trim() && input.verdict !== "changes_requested") throw new ReviewError(422, "A lesson goes with changes requested, not with an approval.");
-  if ((input.lesson?.trim().length ?? 0) > LESSON_MAX) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
-  const lesson = normalizeLesson(input.lesson ?? "");
-  if (input.lesson?.trim() && !lesson) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
+  const rawLesson = input.lesson ?? "";
+  const tooLong = lessonTooLongMessage(rawLesson);
+  if (tooLong) throw new ReviewError(422, tooLong);
+  const lesson = normalizeLesson(rawLesson);
+  if (rawLesson.trim() && !lesson) throw new ReviewError(422, `A lesson is one line, up to ${LESSON_MAX} characters.`);
   const rows = input.reviewerAgentId ? await latestRows(db, ticketId) : [];
   if (input.verdict === "changes_requested" && !input.comments?.length && !input.summary?.trim()) throw new ReviewError(422, "Say what needs changing: add comments or a summary.");
   // BOS-2074: a reviewer who says an owner step is wrong can't approve; a code or infra approval of a ticket with owner setup steps must give a verdict on them.
@@ -379,6 +383,11 @@ export async function submit(
   // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
   // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. A recorded read
   // for this same head is used first; otherwise read the live diff, and refuse if that can't be read. Never skip the check.
+  let approvalDiff: WorkspaceDiff | null | undefined;
+  const getApprovalDiff = async (): Promise<WorkspaceDiff | null> => {
+    if (approvalDiff === undefined) approvalDiff = await this.diff(ticketId).catch(() => null);
+    return approvalDiff;
+  };
   const checkUnshown = async (summary: string | undefined, approvedHead?: string | null, recorded?: Pick<ReviewRow, "readHead" | "readOmitted">): Promise<void> => {
     if (!input.reviewerAgentId || !needsBranchHead) return;
     let missing: string[] | null = null;
@@ -386,7 +395,7 @@ export async function submit(
     // fall back to the live diff when there is no matching record.
     if (approvedHead && recorded?.readHead === approvedHead && recorded.readOmitted != null) missing = recorded.readOmitted;
     else {
-      const d = await this.diff(ticketId).catch(() => null);
+      const d = await getApprovalDiff();
       if (d) missing = omittedHandWrittenFiles(d);
     }
     if (missing === null) throw new ReviewError(409, DIFF_UNREADABLE_REFUSAL);
@@ -395,6 +404,12 @@ export async function submit(
   if (!rows.length) {
     if (input.hold) throw new ReviewError(422, "You have no review on this ticket to hold the merge from.");
     if (input.verdict === "approved") {
+      // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+      // This path never calls readNowHead(), so the diff read cannot use up BOS-4503's retries.
+      if (ownRepo) {
+        const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId!, diff: await getApprovalDiff() });
+        if (siteProblem) throw new ReviewError(422, siteProblem);
+      }
       await checkUnshown(input.summary);
       return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
     }
@@ -462,6 +477,12 @@ export async function submit(
       // BOS-4503: never record an unstamped approval on a code branch when both submit-time head lookup and readHead are missing;
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
+    }
+    // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+    // Runs only after the branch head has been read and refused above, so the diff read cannot use up BOS-4503's retries.
+    if (ownRepo) {
+      const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId!, diff: await getApprovalDiff() });
+      if (siteProblem) throw new ReviewError(422, siteProblem);
     }
     await checkUnshown(input.summary, approvedHead, row);
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
@@ -747,13 +768,15 @@ export async function overrule(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const row = rows.find((r) => r.kind === input.kind && r.status === "changes_requested");
   if (!row) throw new ReviewError(409, `There's no ${input.kind} review asking for changes on that ticket.`);
   if (!input.reason.trim()) throw new ReviewError(422, "Give the reason you're overruling it.");
+  // BOS-4900: overruling a changes-requested review cannot move an unapproved plan-first ticket back into review.
+  if (t.systemState !== "review" && needsPlanApproval(t, "review", { by: input.byAgentId })) throw new ReviewError(409, PLAN_APPROVAL_REFUSAL);
   const before = activeRows(rows);
   await decide(db, row.id, { status: "overruled", overruledByAgentId: input.byAgentId, overruleReason: input.reason.trim() });
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "review_overruled", summary: `The CEO overruled the ${input.kind} review's changes requested: ${input.reason.trim()}` });
   await reviveSkipped(db, rows);
   const after = await latestRows(db, ticketId);
   // Reviews that never ran now have to: the ticket goes back into review for them.
-  if (evaluate(after) === "waiting" && t.systemState !== "review") await deps.work.updateTicket(ticketId, { state: "review", overLimit: true });
+  if (evaluate(after) === "waiting" && t.systemState !== "review") await deps.work.updateTicket(ticketId, { state: "review", overLimit: true, byAgentId: input.byAgentId });
   return this.settle(t, { verdict: "approved", reviewer: "the CEO", reviewerAgentId: input.byAgentId, background: input.background, causedByRunId: input.causedByRunId, before });
 }
 
