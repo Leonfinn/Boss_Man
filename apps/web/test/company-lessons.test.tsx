@@ -29,7 +29,7 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
     let rows = [...lessons];
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     stubFetchByUrl({
-      "/api/companies/11111111-1111-4111-8111-111111111111/company-lessons": (url, init) => {
+      "/api/companies/11111111-1111-4111-8111-111111111111/company-lessons": (url: string, init?: RequestInit) => {
         calls.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
         if (init?.method === "DELETE") {
           const b = JSON.parse(String(init.body)) as { text: string };
@@ -66,7 +66,7 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
   it("does nothing when the owner cancels the confirm", async () => {
     const calls: Array<{ method?: string }> = [];
     stubFetchByUrl({
-      "/api/companies/c1/company-lessons": (_url, init) => {
+      "/api/companies/c1/company-lessons": (_url: string, init?: RequestInit) => {
         calls.push({ method: init?.method });
         return reply({ lessons });
       },
@@ -82,7 +82,7 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
 
   it("keeps the row and shows the error when removing fails", async () => {
     stubFetchByUrl({
-      "/api/companies/c1/company-lessons": (_url, init) => (init?.method === "DELETE" ? reply({ error: "boom" }, 500) : reply({ lessons })),
+      "/api/companies/c1/company-lessons": (_url: string, init?: RequestInit) => (init?.method === "DELETE" ? reply({ error: "boom" }, 500) : reply({ lessons })),
     });
     vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<CompanyLessons companyId="c1" />);
