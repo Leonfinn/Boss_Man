@@ -1549,7 +1549,7 @@ export class SessionManager {
           reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
           return;
         }
-        const spec = { projectId: command.projectId, ticketId: command.ticketId };
+        const spec = { projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl };
         const ws = this.opts.workspaces;
         // A base diff with a default branch needs origin fetched: the merge secrets give that fetch its credential.
         // BOS-4656: a later page of a review diff carries the base and head page 1 used, so the runner diffs that exact pair.
@@ -1587,7 +1587,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.branchState({ projectId: command.projectId, ticketId: command.ticketId }, command.baseRef, secrets))
+          .then((secrets) => ws.branchState({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.baseRef, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1602,7 +1602,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.carried({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.branches, secrets))
+          .then((secrets) => ws.carried({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, command.branches, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1617,7 +1617,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.mergeLineConflicts({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.branches, secrets))
+          .then((secrets) => ws.mergeLineConflicts({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, command.branches, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1633,7 +1633,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.trialMerge(command.projectId, command.target, command.items, command.fetch, secrets))
+          .then((secrets) => ws.trialMerge(command.projectId, command.target, command.items, command.fetch, secrets, command.repoUrl))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1648,7 +1648,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.mainLog(command.projectId, command.target, command.max, command.filesFor ?? [], secrets))
+          .then((secrets) => ws.mainLog(command.projectId, command.target, command.max, command.filesFor ?? [], secrets, command.repoUrl))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1663,7 +1663,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.secretScan(command.projectId, command.target, secrets))
+          .then((secrets) => ws.secretScan(command.projectId, command.target, secrets, command.repoUrl))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1678,7 +1678,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.clash({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets))
+          .then((secrets) => ws.clash({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1693,7 +1693,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.signoffCovers({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.signed, secrets, command.head))
+          .then((secrets) => ws.signoffCovers({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, command.signed, secrets, command.head))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1719,14 +1719,14 @@ export class SessionManager {
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
                   : command.type === "workspace.push"
-                    ? ws.pushForReview({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets, command.pin)
+                    ? ws.pushForReview({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, secrets, command.pin)
                     : command.type === "workspace.adoptMerge"
-                      ? ws.adoptMerge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets)
+                      ? ws.adoptMerge({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, secrets)
                       : command.type === "workspace.migrations"
-                        ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
+                        ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, command.others, secrets)
                         : mergePhaseOf(command) === "invalid"
                           ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
-                          : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
+                          : ws.merge({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.target, command.message, secrets, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
               );
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),

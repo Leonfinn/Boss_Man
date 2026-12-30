@@ -492,7 +492,8 @@ describe("fetches and pushes go to the address the runner recorded (BOS-332)", (
     writeFileSync(path.join(f.w.path, "feature.txt"), "new\n");
     agent(f.w.path, "add", ".");
     agent(f.w.path, "commit", "-qm", "ticket work");
-    expect(await f.ws.merge(f.spec, "main", "Merge")).toMatchObject({ status: "merged" });
+    // BOS-4840: omit repoUrl (as an older server does) so the missing .url fallback is exercised instead of being refreshed.
+    expect(await f.ws.merge({ projectId: f.spec.projectId, ticketId: f.spec.ticketId }, "main", "Merge")).toMatchObject({ status: "merged" });
     expect(warn.mock.calls.flat().join("\n")).toContain("no recorded address");
   });
 });

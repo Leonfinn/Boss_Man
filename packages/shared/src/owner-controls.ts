@@ -233,7 +233,7 @@ export const OWNER_CONTROLS = {
   ],
   "Server and runner": [
     "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner", "Try again",
-    "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
+    "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners", "Update runners (finish runs first)",
     // BOS-4609: Settings → Server and runner → Updates → Outside heartbeat and alert addresses.
     "Remove heartbeat", "Remove ntfy alert", "Remove webhook", "Save addresses", "Saving",
     // The update wait (BOS-420): the same button reads by phase.
