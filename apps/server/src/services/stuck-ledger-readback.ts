@@ -166,7 +166,7 @@ export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {
       if (!ref.featureId) return "A feature's last ticket is closed but the feature is not marked Released.";
       const [f] = await db.select({ title: features.title }).from(features).where(eq(features.id, ref.featureId));
       const closed = new Date(ref.lastClosedAt);
-      return `Every ticket of the feature "${f?.title ?? "a feature"}" is done, the last closed at ${dayMonth(closed)} at ${hhmm(closed)}, and the feature is still not marked Released. Mark it released if it shipped, or say what is left.`;
+      return `Every ticket planned for the feature "${f?.title ?? "a feature"}" is done. The last one closed on ${dayMonth(closed)} at ${hhmm(closed)}, but the feature is still not marked Released. If it has shipped, mark it Released. If work is left, add a ticket for it to the feature.`;
     },
     clearWhen: (row) => ({ kind: "featureReleased", featureId: (row.subjectRef as FeatureRef).featureId }),
   },
