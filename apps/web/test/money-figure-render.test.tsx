@@ -54,7 +54,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const cov = (p: Partial<PricedCoverage>): PricedCoverage => ({ runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0, ...p });
 
 /** A small page: the figure in a table total cell and in a card, the two places a money total appears. */
-const page = (figure: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}
+const page = (figure: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
   body { margin: 0; padding: 16px; font: 14px system-ui, sans-serif; }
   .box { max-width: 320px; padding: 8px; border: 1px solid #ccc; }
   table { border-collapse: collapse; } td { padding: 4px 8px; }

@@ -419,14 +419,15 @@ export function registerDecisionTools(
           const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, scope.companyId)));
           if (!t) return fail("No such ticket in your company.");
           const job = await checkQueue(db).moveToFront(scope.companyId, input.ticketId, me.name, input.reason.trim());
-          // BOS-1516: a ticket still waiting for a merge train seat has no job yet: it moves on the train. BOS-3879: this now
+          // BOS-1516: a ticket still waiting for a merge slot has no job yet: it moves in the merge queue. BOS-3879: this now
           // also moves an urgent ticket (already tier 0), which the old tier-only raise left where it was.
           const seat = await checkQueue(db).moveSeatWaiter(scope.companyId, input.ticketId, me.name, input.reason.trim());
-          if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge line (it may be running, held, already first, or not queued yet), so there is nothing to move.");
+          if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge queue (it may be running, held, already first, or not queued yet), so there is nothing to move.");
           // BOS-4234: wake the CEO when this ticket's next check ends, pass or fail.
           await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: input.ticketId, trigger: "prioritise_merge" });
-          const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge line)";
-          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
+          const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge queue)";
+          const place = job && job.kind !== "merge" ? "next in line" : "next in the merge queue";
+          return text(`This ${what} is ${place}, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
         }
         if (input.action === "release_hold" || input.action === "cancel_hold") {
           const by = { name: me.name, agentId: scope.agentId, isCeo: me.role === "ceo" };

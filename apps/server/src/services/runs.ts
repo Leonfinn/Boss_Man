@@ -354,8 +354,9 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       const text = `Message from ${input.from}: ${input.text}`;
       if (run.endedAt) {
         if (!run.agentId || !wake) throw new RunError(409, "That run has ended and has no agent to wake.");
-        await wake({ agentId: run.agentId, ticketId: run.ticketId, reason: "message", priority: 3, note: text, causedByRunId: input.causedByRunId });
-        return { delivered: "woken" as const };
+        const told = await wake({ agentId: run.agentId, ticketId: run.ticketId, reason: "message", priority: 3, note: text, causedByRunId: input.causedByRunId });
+        // BOS-3538: the owner may have set messages that name no ticket to wait for the agent's next run.
+        return { delivered: (told as { outcome?: string } | null | undefined)?.outcome === "stepped_down" ? ("passed_on" as const) : ("woken" as const) };
       }
       if (!runnerId || !deps.runners.send(runnerId, { type: "run.message", runId, text, interrupt: input.interrupt ?? false })) {
         throw new RunError(409, "The company's runner is offline, so the message can't reach the agent. Try again when it's back.");

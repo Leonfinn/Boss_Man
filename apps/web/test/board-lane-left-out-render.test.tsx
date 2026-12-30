@@ -41,7 +41,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="board"><section class="lane"><header class="lane-head"><div class="lane-title"><h2>In progress</h2><span class="mono">4</span></div><span class="lane-hint" data-testid="lane-busy-left-out">1 left out of "in progress" above</span><span class="lane-hint mono lane-oldest">3d</span></header></section></div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="board"><section class="lane"><header class="lane-head"><div class="lane-title"><h2>In progress</h2><span class="mono">4</span></div><span class="lane-hint" data-testid="lane-busy-left-out">1 left out of "in progress" above</span><span class="lane-hint mono lane-oldest">3d</span></header></section></div></main></body></html>`;
 
 const read = () => {
   const lane = document.querySelector("section.lane") as HTMLElement;

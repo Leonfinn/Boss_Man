@@ -46,7 +46,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `shortcuts-touch-${name}.png`) : null);
 
-const htmlFor = (noMouse: boolean) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${css}</style></head><body><div class="app">${renderToStaticMarkup(
+const htmlFor = (noMouse: boolean) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">${renderToStaticMarkup(
   <Shortcuts go={() => {}} hasProjects initialOpen onTurnKeysOn={() => {}} noMouse={noMouse} />,
 )}</div></body></html>`;
 
