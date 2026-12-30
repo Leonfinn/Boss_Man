@@ -31,6 +31,7 @@ import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimi
 import { setupService } from "./services/setup.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "./services/run-time-limit.js";
 import { starterJobsService } from "./services/starter-jobs.js";
+import { addWriterCeoLine } from "./services/writer-ceo-line.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
 import { mergeToggles, purposeWrite } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
@@ -424,7 +425,11 @@ export async function buildApp(opts: AppOptions) {
     notify: (n) => notes.notify(n),
     catalog: (companyId) => models.forCompany(companyId),
     // BOS-3264: the role that does a starter regular job was hired; `starterJobs` is built below, before any hire can run.
-    onHired: (companyId) => starterJobs.ensure(companyId),
+    // BOS-5127: a Writer hired in a new Documents or Media company gives the CEO the copy-and-documents line.
+    onHired: async (companyId, hired) => {
+      await addWriterCeoLine(db, agentsSvc, companyId, hired).catch((e) => app.log.warn(`CEO Writer line for ${companyId}: ${e instanceof Error ? e.message : String(e)}`));
+      await starterJobs.ensure(companyId);
+    },
     // Tickets the CEO planned for a hire go to them once hired; one already taken or finished is left alone.
     assignPlanned: async (companyId, hired, ticketIds) => {
       for (const id of ticketIds) {

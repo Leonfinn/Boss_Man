@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AGENT_TEMPLATES } from "../src/agent-templates.js";
+import { AGENT_TEMPLATES, REVIEWS_FIRST } from "../src/agent-templates.js";
 import { effectiveToggles, effectiveValues, purposeChangesFrom, PURPOSE_TOGGLES } from "../src/purpose.js";
 import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, REVIEW_WORDING, reviewWording, starterRolesFor, toggleChanges } from "../src/purpose.js";
 
@@ -164,6 +164,14 @@ describe("starter team roles (BOS-3258)", () => {
     for (const id of ["documents", "homelab", "media"] as const) {
       const reader = starterRolesFor(id).find((r) => r.secondReader);
       expect(reader?.instructions, `${id}'s second reader`).toContain(REVIEW_WORDING[id].focus);
+    }
+  });
+
+  it("BOS-5127 (I3): gives the plain second reader the reviews-first line the other reviewers get", () => {
+    for (const id of ["documents", "homelab", "media"] as const) {
+      const reader = starterRolesFor(id).find((r) => r.secondReader);
+      expect(reader?.instructions, `${id}'s second reader`).toContain(REVIEWS_FIRST);
+      expect(reader?.instructions, `${id}'s second reader`).toMatch(/Reviews come first/);
     }
   });
 });
