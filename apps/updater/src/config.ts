@@ -187,6 +187,15 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     }
     return n;
   };
+  // "3g" must not read as 0, which means no cap.
+  const optBytes = (name: string, label: string, dflt: number): number => {
+    const raw = env[name]?.trim().toLowerCase();
+    if (!raw) return 0;
+    const m = /^(\d+(?:\.\d+)?)([kmg]?)b?$/.exec(raw);
+    if (m) return Math.floor(Number(m[1]) * 1024 ** ["", "k", "m", "g"].indexOf(m[2]!));
+    watchWarnings.push(`${label} must be a size such as 3g or a number of bytes, or 0 for no cap; using default (${dflt}).`);
+    return dflt;
+  };
   const optFlag = (name: string, label: string, dflt: boolean): boolean => {
     const raw = env[name]?.trim();
     if (!raw) return dflt;
@@ -290,7 +299,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       nameProject,
       composeProject: nameProject ?? networkProject,
       socketHostPath: env["UPDATER_DOCKER_SOCK_HOST"]?.trim() || "/var/run/docker.sock",
-      serverMemory: Number(env["UPDATER_SERVER_MEMORY"] || 0) || 0,
+      serverMemory: optBytes("UPDATER_SERVER_MEMORY", "BOSSMAN_SERVER_MEMORY_BYTES", 3 * 1024 ** 3),
       serverMemoryReserved: Number(env["UPDATER_SERVER_MEMORY_RESERVED"] || 0) || 0,
       layout: num("UPDATER_LAYOUT", 2),
       readySeconds: num("UPDATER_READY_SECONDS", 120),
