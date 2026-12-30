@@ -765,8 +765,15 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
   );
 }
 
-/** BOS-4811: the plain line under the release notice on an image install. */
-export function updatesImageLine(rw: Extract<ReleaseWatchView, { active: true }>): string {
+/** BOS-4811, BOS-5186: the plain line under the release notice on an image install. */
+export function updatesImageLine(
+  rw: Extract<ReleaseWatchView, { active: true }>,
+  opts: { runnerDrainKind?: "update" | "settings" | null; outdatedRunners?: number } = {},
+): string {
+  if (opts.runnerDrainKind === "settings") return `You run ${rw.current}. Restarting runners with your new settings now.`;
+  if (opts.runnerDrainKind === "update") return `You run ${rw.current}. Updating runners now.`;
+  const outdated = opts.outdatedRunners ?? 0;
+  if (outdated > 0) return `You run ${rw.current}, but ${outdated === 1 ? "1 runner is" : `${outdated} runners are`} still on an older version.`;
   return `You run ${rw.current}. New releases appear here; ${releaseNoticeAsks(rw) ? "see the notice above for what to do now." : "nothing to do now."}`;
 }
 
@@ -792,14 +799,36 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
     // BOS-2821 (F27): on an image install the updater delivers releases, so there is no deployer, no scripts/update-runner.sh
     // and nothing to press here. The release notice above already says what is new; one plain line says whether to act.
     if (rw?.active === true) {
-      // BOS-4180 and BOS-4811: never "nothing to do" right under a notice that asks for something (a newer release, an update
-      // running or failed, or a command to run).
+      // BOS-4180, BOS-4811, BOS-5186: never "nothing to do" right under a notice that asks for something (a newer release, an
+      // update running or failed, or a command to run), while a runner drain is running, or while any runner is still outdated.
+      const runnerDrainKind = maint.data?.on && maint.data.kind !== "wrapup" ? (maint.data.kind === "settings" ? "settings" : "update") : null;
+      const outdatedRunners = (report.data?.live ?? []).filter((r) => r.current === false).length;
       return (
         <Section id="deploy-h" title="Updates">
           <ReleaseNotice />
           <p className="muted" style={{ fontSize: 14 }} data-testid="updates-image-line">
-            {updatesImageLine(rw)}
+            {updatesImageLine(rw, { runnerDrainKind, outdatedRunners })}
           </p>
+          {!runnerDrainKind && outdatedRunners > 0 && (
+            <div style={{ margin: "8px 0" }}>
+              <button
+                type="button"
+                className="btn"
+                data-testid="image-update-runners"
+                disabled={act.busy}
+                onClick={() =>
+                  act.run(async () => {
+                    await api("/api/maintenance/start", { method: "POST", body: {} });
+                    maint.reload();
+                    report.reload();
+                  })
+                }
+              >
+                Update runners
+              </button>
+              {act.view}
+            </div>
+          )}
           <p style={{ fontSize: 14 }}>
             <GuideLink slug="how-updates-work">What happens in an update?</GuideLink>
           </p>
