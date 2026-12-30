@@ -1,6 +1,6 @@
 ---
 title: "Work outside tickets: turn routine work down"
-seoTitle: Work outside tickets: control routine AI agent work and alerts
+seoTitle: Work outside tickets: routine AI agent work and alerts
 description: See what routine work outside tickets costs, and choose for each kind whether an agent does it, Boss Man does a simpler version, or it is off.
 group: Everyday use
 order: 11

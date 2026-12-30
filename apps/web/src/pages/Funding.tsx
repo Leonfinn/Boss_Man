@@ -1863,6 +1863,10 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
           )}
           <KindTable id="work-kinds-outside" v={outside!} base={base} shareHead={shareHead} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
           {zeroLine(outside!, view(w.checksOnTickets, sel), !!sel)}
+          <p className="muted" style={{ fontSize: 14, margin: 0 }} data-testid="work-kinds-settings-link">
+            <a href={`#/settings/${company.id}/work-outside`}>Turn any of these down in Settings → Work outside tickets</a>{" "}
+            (chat with you is always on)
+          </p>
           {w.checksOnTickets.kinds.length > 0 && (
             <>
               <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>

@@ -176,6 +176,7 @@ for (const [engine, browser] of [
           expect(await dialog.innerText()).toContain("Turn messages between agents down to “Pass on at their next run”?");
           expect(await dialog.innerText()).toContain("You lose:");
           expect(await dialog.innerText()).toContain("Boss Man still:");
+          await page.waitForFunction(() => (document.activeElement?.textContent ?? "").trim() === "Keep as it is", undefined, { timeout: 10_000 });
           const focus = await page.evaluate(() => (document.activeElement?.textContent ?? "").trim());
           expect(focus, "warning: Keep as it is is focused").toBe("Keep as it is");
           const dialogBox = await dialog.boundingBox();

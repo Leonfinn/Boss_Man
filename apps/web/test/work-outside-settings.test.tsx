@@ -22,25 +22,25 @@ const kind = (k: WorkKind, position: string | null, extra: Record<string, unknow
 });
 
 const baseKinds = () => [
-  kind("chat", null),
-  kind("colleagues", "wake"),
-  kind("idle", "ceo_replans"),
-  kind("manager_cards", "ceo_first", { warning: "The CEO handled 3 cards in the last 14 days. With “Straight to me”, those would come to you instead.", ceoHandled14d: 3 }),
-  kind("workflow_report", "daily"),
-  kind("old_cards", null),
-  kind("stuck_watch", "boss_only"),
-  kind("merge_line", null),
-  kind("booked_checks", null),
-  kind("engagements", "ceo_first"),
-  kind("update_alerts", "ceo_first", { warning: "The CEO handled 1 card in the last 14 days. With “Straight to me”, it would come to you instead." }),
-  kind("plan_at_risk", "roadmap_only"),
-  kind("security", "ceo_first", { warning: "The CEO handled 0 cards in the last 14 days." }),
-  kind("feedback", null),
-  kind("restart", null),
-  kind("ticket_work", null),
-  kind("meaning_search", "words_only"),
-  kind("second_opinion", "rules_only"),
-  kind("wiki_upkeep", "after_work"),
+  kind("chat", null, { live: true }),
+  kind("colleagues", "wake", { live: true }),
+  kind("idle", "ceo_replans", { live: false }),
+  kind("manager_cards", "ceo_first", { live: true, warning: "The CEO handled 3 cards in the last 14 days. With “Straight to me”, those would come to you instead.", ceoHandled14d: 3 }),
+  kind("workflow_report", "daily", { live: true }),
+  kind("old_cards", null, { live: true }),
+  kind("stuck_watch", "boss_only", { live: true }),
+  kind("merge_line", null, { live: true }),
+  kind("booked_checks", null, { live: true }),
+  kind("engagements", "ceo_first", { live: true }),
+  kind("update_alerts", "ceo_first", { live: true, warning: "The CEO handled 1 card in the last 14 days. With “Straight to me”, it would come to you instead." }),
+  kind("plan_at_risk", "roadmap_only", { live: true }),
+  kind("security", "ceo_first", { live: true, warning: "The CEO handled 0 cards in the last 14 days." }),
+  kind("feedback", null, { live: true }),
+  kind("restart", null, { live: true }),
+  kind("ticket_work", null, { live: true }),
+  kind("meaning_search", "words_only", { live: true }),
+  kind("second_opinion", "rules_only", { live: true }),
+  kind("wiki_upkeep", "after_work", { live: true }),
 ];
 
 const to = new Date();
@@ -106,11 +106,14 @@ describe("Settings → Work outside tickets (BOS-5041)", () => {
       if (def.noOff) expect(row.textContent, k).toContain(def.noOff);
     }
     expect(screen.getByTestId("work-outside-row-chat").textContent).toContain("Chat with you");
-    expect(screen.getAllByTestId(/^work-outside-figures-/)).toHaveLength(12);
+    const expectedShown = baseKinds().filter((k) => k.live && (k.kind === "chat" || WORK_KIND_SWITCHES[k.kind].store !== "none"));
+    expect(screen.getAllByTestId(/^work-outside-figures-/).map((el) => el.dataset.testid).sort()).toEqual(
+      expectedShown.map((k) => `work-outside-figures-${k.kind}`).sort(),
+    );
   });
 
   it("shows only kinds whose step-down is live, and hides kinds with no switch", async () => {
-    setup();
+    setup(baseKinds().map((k) => (k.kind === "idle" ? { ...k, live: false } : k)));
     await screen.findByTestId("work-outside-row-colleagues");
     expect(screen.queryByTestId("work-outside-row-idle")).toBeNull();
     expect(screen.queryByTestId("work-outside-row-old_cards")).toBeNull();
