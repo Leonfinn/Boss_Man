@@ -6,7 +6,7 @@
 # shell-tests-for-changes: fixture-paths-only
 set -euo pipefail
 # The merge gate runs this with BOSSMAN_MERGE_CHECK set; the cases below set it themselves where they need it.
-unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS VITEST_RAN
+unset BOSSMAN_MERGE_CHECK BOSSMAN_PRE_REVIEW_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_SQUEEZE_MAX_SECONDS CHECK_QUICK_SQUEEZE_RUNS CHECK_QUICK_SQUEEZE_MIN_SECONDS VITEST_RAN VITEST_SKIPPED
 # Test this branch's slot wait, not the runner's shared check-slot.sh (BOS-614).
 unset BOSSMAN_CHECK_SLOT BOSSMAN_CHECK_SLOT_HELD CHECK_ALL_PRE_DONE
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -38,9 +38,18 @@ if [ -n "${SLOW_ON:-}" ] && [[ "$*" == *"$SLOW_ON"* ]]; then
   echo "no progress line while the step ran"; exit 1
 fi
 # BOS-5000: VITEST_RAN=<files> makes a vitest related run print vitest's per-file finished lines for those files. check-quick
-# reads "already ran" from these lines, so a case can say what the real run reported it ran.
+# reads "already ran" from these lines, so a case can say what the real run reported it ran. A file written |<project>|<path>
+# prints the project tag a server run with BOSSMAN_TEST_SHARE_PROCESS=1 has (e.g. |shared-1|test/x.test.ts). VITEST_SKIPPED
+# prints a skipped (↓) line, which means the file did not run.
 if [[ "$*" == *"vitest related"* ]] && [ -n "${VITEST_RAN:-}" ]; then
-  for f in $VITEST_RAN; do printf ' ✓ %s (1 test) 1ms\n' "$f"; done
+  for f in $VITEST_RAN; do
+    if [[ "$f" == \|*\|* ]]; then
+      rest=${f#|}; printf ' ✓ |%s| %s (1 test) 1ms\n' "${rest%%|*}" "${rest#*|}"
+    else printf ' ✓ %s (1 test) 1ms\n' "$f"; fi
+  done
+fi
+if [[ "$*" == *"vitest related"* ]] && [ -n "${VITEST_SKIPPED:-}" ]; then
+  for f in $VITEST_SKIPPED; do printf ' ↓ %s (0 tests)\n' "$f"; done
 fi
 S
 cat >"$t/bin/node" <<'S'
@@ -412,7 +421,7 @@ wr apps/web/test/zz-twice-browser.test.ts 'import { w } from "../src/lib/once-on
 g add -A; g commit -q -m "hub readers"; g update-ref refs/remotes/origin/main HEAD
 g checkout -q -B dedupe1 origin/main; commit apps/server/src/services/once-only.ts
 run 0 "a server change whose related run reaches a whole-repo test" env BOSSMAN_MERGE_CHECK=1 VITEST_RAN="test/zz-twice-reader.test.ts"
-logged "pnpm --filter @boss-man/server exec vitest related --run src/services/once-only.ts" "dedupe: related run"
+logged "pnpm --filter @boss-man/server exec vitest related --run src/services/once-only.ts --reporter=default" "dedupe: related run asks for per-file output"
 logged "exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts test/zz-type-only-reader.test.ts" "dedupe: the other whole-repo tests still run"
 notlogged "zz-twice-reader.test.ts" "dedupe: a whole-repo test the related run already ran"
 logged "test/zz-type-only-reader.test.ts" "dedupe: a test linked only through a type-only import still runs (BOS-5000)"
@@ -423,6 +432,16 @@ logged "test/writers.test.ts test/zz-twice-reader.test.ts" "CHECK_QUICK_DEDUPE=0
 # BOS-5000: an unknown report (the stub prints no per-file lines by default) means run the file again, never leave it out.
 run 0 "a related run whose output names no file" env BOSSMAN_MERGE_CHECK=1
 logged "test/writers.test.ts test/zz-twice-reader.test.ts" "empty report: the whole-repo step runs it again"
+# BOS-5000: real server runs with BOSSMAN_TEST_SHARE_PROCESS=1 print the project tag before the path; both shared and
+# isolated prefixed lines count as already run.
+run 0 "a related run whose lines carry vitest project tags" env BOSSMAN_MERGE_CHECK=1 VITEST_RAN="|shared-1|test/zz-twice-reader.test.ts |isolated|test/zz-type-only-reader.test.ts"
+logged "exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "project-prefixed report: the other whole-repo tests still run"
+notlogged "zz-twice-reader.test.ts" "project-prefixed report: shared-project test left out"
+notlogged "zz-type-only-reader.test.ts" "project-prefixed report: isolated-project test left out"
+wrt "INFO  2 test files left out of the whole-repo step (apps/server)" "project-prefixed report: both counted"
+# BOS-5000: a skipped file (↓) did not run, so the whole-repo step runs it again.
+run 0 "a related run that only skipped a test file" env BOSSMAN_MERGE_CHECK=1 VITEST_SKIPPED="test/zz-twice-reader.test.ts"
+logged "test/writers.test.ts test/zz-twice-reader.test.ts" "skipped report: the whole-repo step runs it again"
 g checkout -q -B dedupe2 origin/main; commit apps/web/src/lib/once-only-web.ts
 run 0 "a web change whose related run reaches a browser test" env BOSSMAN_MERGE_CHECK=1
 logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "dedupe: web related run"
@@ -944,6 +963,7 @@ printf '%s\n' 'import { readFileSync } from "node:fs"; readFileSync(new URL("../
 printf '%s\n' 'import { test } from "node:test"; test("x", () => {});' >"$repo/scripts/check-threads.test.mjs"
 printf '%s\n' 'import path from "node:path"; const guide = path.join(path.dirname("x"), "..", "docs", "21-move-to-new-host.md");' >"$repo/scripts/check-move-guide-port.test.mjs"
 printf '%s\n' 'import path from "node:path"; const f = path.join("scripts", "fixtures", "ticket-page-review.json");' >"$repo/scripts/screenshot.test.mjs"
+printf '%s\n' 'const f = new URL("../docs/promo/boss-man-promo.mp4", import.meta.url);' >"$repo/scripts/media-facts.test.mjs"
 # The stub belongs to the base, as the real script does: commit it on main and move origin/main with it.
 g checkout -q main; g add -A; g commit -q -m "stub check-compose and script tests"; g update-ref refs/remotes/origin/main HEAD
 g checkout -q -B compose origin/main; commit docker-compose.yml
@@ -964,7 +984,7 @@ run 0 "workflow in a queued check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_
 logged "node --test scripts/ci-no-bail.test.mjs" "a queued check runs the script test naming the changed workflow"
 g checkout -q -B scriptmjs origin/main; commit scripts/helper.mjs
 run 0 "script mjs change" env
-logged "node --test scripts/check-move-guide-port.test.mjs scripts/check-threads.test.mjs scripts/ci-no-bail.test.mjs scripts/comment-workflow.test.mjs scripts/reads-package.test.mjs scripts/screenshot.test.mjs" "a scripts/*.mjs change still runs every script test"
+logged "node --test scripts/check-move-guide-port.test.mjs scripts/check-threads.test.mjs scripts/ci-no-bail.test.mjs scripts/comment-workflow.test.mjs scripts/media-facts.test.mjs scripts/reads-package.test.mjs scripts/screenshot.test.mjs" "a scripts/*.mjs change still runs every script test"
 # BOS-5000 (BOS-4958): the script tests whose repo reads the full-path rule cannot name.
 g checkout -q -B moveguide origin/main; commit docs/21-move-to-new-host.md
 run 0 "a move guide change" env
@@ -983,6 +1003,9 @@ logged "node --test scripts/check-threads.test.mjs" "a packages package.json cha
 g checkout -q -B shotfix origin/main; commit scripts/fixtures/ticket-page-review.json
 run 0 "a screenshot fixture change" env
 logged "node --test scripts/screenshot.test.mjs" "a checked-in screenshot fixture change runs its test"
+g checkout -q -B promovideo origin/main; commit docs/promo/boss-man-promo.mp4
+run 0 "a promo video change" env
+logged "node --test scripts/media-facts.test.mjs" "a promo video change runs the media facts test"
 g checkout -q -B ordinary origin/main; commit apps/server/src/q3.ts
 run 0 "an ordinary source change under apps" env
 notlogged "node --test" "an ordinary source change runs no script tests"

@@ -142,8 +142,9 @@ step() { # step <label> <command...>
       took=$((SECONDS - began))
       [ "$took" -ge "$next" ] || continue
       next=$((next + every))
-      # vitest prints one " ✓ test/x.test.ts (n tests)" line per finished file (❯ or × when it failed, ↓ when skipped).
-      n=$(grep -cE '^ *(✓|×|❯|↓) [^ ]+\.(test|spec)\.' "$f" 2>/dev/null) || n=0
+      # vitest prints one " ✓ test/x.test.ts (n tests)" line per finished file (❯ or × when it failed, ↓ when skipped), with
+      # an optional "|project| " tag on server runs split into vitest projects (BOSSMAN_TEST_SHARE_PROCESS=1).
+      n=$(grep -cE '^ *(✓|×|❯|↓) (\|[^|]+\|[[:space:]]+)?[^ ]+\.(test|spec)\.' "$f" 2>/dev/null) || n=0
       echo "      $label: $([ "$took" -ge 60 ] && echo "$((took / 60))m" || echo "${took}s"), still running$([ "$n" -gt 0 ] && echo " ($n test files done)")"
     done
     wait "$pid" || rc=$?
@@ -569,7 +570,8 @@ fi
 # ci-no-bail.test.mjs (well under a second); all 26 script test files took 38 s on the company runner, so the rest stay out.
 # BOS-5000: also pick the script tests whose repo reads that rule cannot name: check-threads.test.mjs (any vitest.config.*
 # or apps/*/package.json / packages/*/package.json), check-move-guide-port.test.mjs (docs/21-move-to-new-host.md, also
-# written whole in that test) and screenshot.test.mjs (scripts/fixtures/*.json).
+# written whole in that test), media-facts.test.mjs (docs/promo/boss-man-promo.mp4, written whole in that test) and
+# screenshot.test.mjs (scripts/fixtures/*.json).
 script_tests_for_changes() { # prints the scripts/*.test.mjs files to run, one per line (repo paths)
   local t code outside picked="" extra
   outside="$(grep -vE '^(apps|packages)/' <<<"$changed" || true)"
@@ -850,8 +852,10 @@ note_ran() { # note_ran <package dir> <file relative to it>...: those files were
   related_ran="$related_ran$(printf '%s\n' "$@" | { grep . || true; } | sed "s#^#$d:#")"$'\n'
 }
 ran_tests() { # BOS-5000: the test files the last step's vitest output reports it ran, relative to the package
+  # BOS-5000: server runs split into vitest projects (BOSSMAN_TEST_SHARE_PROCESS=1, the default) print a "|project| " tag
+  # before the path: " ✓ |shared-11| test/x.test.ts (7 tests)". A skipped file (↓) did not run, so it is not noted.
   printf '%s\n' "$step_out" | sed 's/\x1b\[[0-9;]*m//g' \
-    | sed -nE 's/^ *(✓|×|❯|↓) ([^ ]+\.(test|spec)\.[cm]?[jt]sx?)([[:space:]].*)?$/\2/p' | sort -u
+    | sed -nE 's/^ (✓|×|❯) (\|[^|]+\|[[:space:]]+)?([A-Za-z0-9_.][A-Za-z0-9_./-]*\.(test|spec)\.[cm]?[jt]sx?)([[:space:]].*)?$/\3/p' | sort -u
 }
 without_ran() { # without_ran <package dir> <files>: sets kept (the files no earlier step ran) and left_out (how many it dropped)
   local d=$1 ran
@@ -931,15 +935,16 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       fi
       continue
     fi
-    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    listed="$(node scripts/related-tests-count.mjs --list "$d" $files 2>/dev/null || true)"
     if [ "$d" = apps/web ]; then
+      # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+      listed="$(node scripts/related-tests-count.mjs --list "$d" $files 2>/dev/null || true)"
       web_rel_tests="$({ printf '%s\n' "$listed"; grep -E "$test_file_re" <<<"$files" || true; } | { grep . || true; } | sort -u)"
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       [ -z "$web_rel_tests" ] || ! has_browser_file $web_rel_tests || build_web_for_browser
     fi
+    # BOS-5000: ask for the default reporter so per-file lines print even where vitest would pick its quiet agent reporter.
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    test_step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
+    test_step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files --reporter=default
     # BOS-5000: what vitest reports it ran, not --list (which counts type-only imports). Unknown/empty means run them again.
     # shellcheck disable=SC2046  # one argument per file; test paths have no spaces
     note_ran "$d" $(ran_tests)
