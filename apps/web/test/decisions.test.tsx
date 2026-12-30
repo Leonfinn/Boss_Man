@@ -389,14 +389,11 @@ describe("decision queue", () => {
   });
 
   it("says why an answer was refused", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        String(url).includes("/company-lessons")
-          ? new Response(JSON.stringify({ lessons: [] }), { status: 200, headers: { "content-type": "application/json" } })
-          : new Response(JSON.stringify({ error: "invalid_answer", message: "That ticket is already done." }), { status: 422 }),
-      ),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/company-lessons": { lessons: [] },
+      "/api/decisions/tally": { open: 1, waiting: 0 },
+      "/api/decisions/d1/answer": () => new Response(JSON.stringify({ error: "invalid_answer", message: "That ticket is already done." }), { status: 422 }),
+    });
     render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "Keep $60" }));
     expect((await screen.findByRole("alert")).textContent).toBe("Couldn't send your answer: That ticket is already done. Your note is kept; try again.");

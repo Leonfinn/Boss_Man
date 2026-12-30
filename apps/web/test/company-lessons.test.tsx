@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { approvedDate, CompanyLessons } from "../src/components/CompanyLessons";
 import { Wiki } from "../src/pages/Wiki";
+import { stubFetchByUrl } from "./stub-fetch";
 
 beforeEach(() => {
   vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }));
@@ -27,9 +28,8 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
   it("lists each lesson with the date it was approved and removes one after a confirm", async () => {
     let rows = [...lessons];
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
+    stubFetchByUrl({
+      "/api/companies/11111111-1111-4111-8111-111111111111/company-lessons": (url, init) => {
         calls.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
         if (init?.method === "DELETE") {
           const b = JSON.parse(String(init.body)) as { text: string };
@@ -37,8 +37,8 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
           return reply({ lessons: rows });
         }
         return reply({ lessons: rows });
-      }),
-    );
+      },
+    });
     const confirmed = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<CompanyLessons companyId="11111111-1111-4111-8111-111111111111" />);
     await screen.findByText("Run the migration check locally before approving.");
@@ -56,7 +56,7 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
   });
 
   it("shows a plain empty line when the company has no company-wide lessons", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => reply({ lessons: [] })));
+    stubFetchByUrl({ "/api/companies/c1/company-lessons": { lessons: [] } });
     render(<CompanyLessons companyId="c1" />);
     const empty = await screen.findByTestId("company-lessons-empty");
     expect(empty.textContent).toContain("No company-wide lessons yet.");
@@ -65,13 +65,12 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
 
   it("does nothing when the owner cancels the confirm", async () => {
     const calls: Array<{ method?: string }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: RequestInit) => {
+    stubFetchByUrl({
+      "/api/companies/c1/company-lessons": (_url, init) => {
         calls.push({ method: init?.method });
         return reply({ lessons });
-      }),
-    );
+      },
+    });
     vi.spyOn(window, "confirm").mockReturnValue(false);
     render(<CompanyLessons companyId="c1" />);
     await screen.findByText("Keep secrets out of logs.");
@@ -82,10 +81,9 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
   });
 
   it("keeps the row and shows the error when removing fails", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: RequestInit) => (init?.method === "DELETE" ? reply({ error: "boom" }, 500) : reply({ lessons }))),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/company-lessons": (_url, init) => (init?.method === "DELETE" ? reply({ error: "boom" }, 500) : reply({ lessons })),
+    });
     vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<CompanyLessons companyId="c1" />);
     await screen.findByText("Keep secrets out of logs.");
@@ -96,7 +94,7 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
   });
 
   it("shows a retryable error when the list cannot be read", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => reply({ error: "boom" }, 500)));
+    stubFetchByUrl({ "/api/companies/c1/company-lessons": () => reply({ error: "boom" }, 500) });
     render(<CompanyLessons companyId="c1" />);
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Couldn't load company-wide lessons");
@@ -104,14 +102,11 @@ describe("Company-wide lessons screen (BOS-3517)", () => {
   });
 
   it("drops the old company's lessons when the company changes, even if the new read fails", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.includes("/companies/c1/")) return reply({ lessons: [{ text: "Company one's lesson.", approvedAt: ago(3) }] });
-        if (url.includes("/companies/c2/")) return reply({ lessons: [{ text: "Company two's lesson.", approvedAt: ago(2) }] });
-        return reply({ error: "boom" }, 500);
-      }),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/company-lessons": { lessons: [{ text: "Company one's lesson.", approvedAt: ago(3) }] },
+      "/api/companies/c2/company-lessons": { lessons: [{ text: "Company two's lesson.", approvedAt: ago(2) }] },
+      "/api/companies/c3/company-lessons": () => reply({ error: "boom" }, 500),
+    });
     const r = render(<CompanyLessons companyId="c1" />);
     await screen.findByText("Company one's lesson.");
     r.rerender(<CompanyLessons companyId="c2" />);
@@ -130,16 +125,12 @@ describe("ordinary wiki pages (BOS-3517)", () => {
   const base = { id: "w1", slug: "guide", folder: "", title: "Guide", body: "Now follow these steps.", updatedAt: new Date().toISOString(), updatedBy: "Zippy", createdAt: ago(5), revisions: [], tickets: [] };
 
   const setup = (detail: object) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.includes("/wiki/guide")) return reply(detail);
-        if (url.includes("/wiki-semantic")) return reply({ enabled: false, baseUrl: "", model: "", dims: 768, secretId: null });
-        if (url.includes("/api/secrets")) return reply([]);
-        if (url.includes("/wiki")) return reply(pages);
-        return reply([]);
-      }),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/wiki/guide": detail,
+      "/api/companies/c1/wiki-semantic": { enabled: false, baseUrl: "", model: "", dims: 768, secretId: null },
+      "/api/secrets": [],
+      "/api/companies/c1/wiki": pages,
+    });
   };
 
   for (const [name, extra] of [
