@@ -683,6 +683,14 @@ table.wake-models-table { min-width: 0; }
   table.stack-table.wake-models-table td.wake-model-cell::before { display: block; margin-bottom: 4px; }
 }
 
+/* BOS-5171: Settings → Secrets variables table. On a phone each cell takes the whole row, so a label sits above
+   its value and long variable names, "(limit to some)" and the row's buttons are not squeezed into a narrow column. */
+@media (max-width: 640px) {
+  table.stack-table.credentials-table td { display: block; }
+  table.stack-table.credentials-table td::before { display: block; margin-bottom: 4px; }
+  table.stack-table.credentials-table summary { flex-wrap: wrap; }
+}
+
 /* On a phone the sidebar becomes a compact bar above the page. */
 @media (max-width: 640px) {
   .side ul { flex-direction: row; flex-wrap: wrap; gap: 4px; }
