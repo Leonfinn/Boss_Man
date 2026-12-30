@@ -1100,6 +1100,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         }
         if (!input.message) return fail("Give the message.");
         const r = await runs.message(input.runId, { text: input.message, interrupt: input.interrupt, from: `${me.name} (your CEO)`, companyId: scope.companyId, causedByRunId: scope.runId });
+        if (r.delivered === "passed_on") return text("That run had ended, and your message names no ticket, so the agent isn't woken for it: they read it at the start of their next run, or are woken for it after 24 hours. If it can't wait, nudge them about a ticket.");
         return text(r.delivered === "woken" ? "That run had ended; the agent is woken again with your message." : `Message ${r.delivered}.`);
       } catch (err) {
         if (err instanceof RunError) return fail(err.message);

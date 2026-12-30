@@ -343,8 +343,11 @@ export const wakeClass = (reason: string): WakeClass => WAKE_CLASS[reason] ?? "a
 
 export const reasonsOfClass = (c: WakeClass) => Object.keys(WAKE_CLASS).filter((r) => WAKE_CLASS[r] === c);
 
-/** What wake() and notify() say happened to the wake. */
-export type WakeOutcome = "queued" | "deferred" | "steered" | "merged" | "dropped";
+/**
+ * What wake() and notify() say happened to the wake. "stepped_down" (BOS-3538): the owner turned this kind of work down, so
+ * something else happened instead of a run, and there is no wake row. It is not a drop: nothing should try it again.
+ */
+export type WakeOutcome = "queued" | "deferred" | "steered" | "merged" | "dropped" | "stepped_down";
 
 /** Queue ageing for the scheduled and agent classes: +1 rank for every 15 minutes waited. */
 export const AGE_STEP_MS = 15 * 60_000;

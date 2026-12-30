@@ -15,7 +15,8 @@ import type { DetectedFault } from "./stuck-ledger-detectors.js";
 
 export const UNDELIVERED_MESSAGE_KIND = "undelivered_message";
 
-export type UndeliveredDropKind = "nudge_cap" | "chain_guard";
+/** `passed_on` (BOS-3538) is not a drop: the owner chose that a message with no ticket waits for the agent's next run. */
+export type UndeliveredDropKind = "nudge_cap" | "chain_guard" | "passed_on";
 
 /** Distinct texts kept per sender/recipient/ticket unread stretch; anything beyond is counted and reported. */
 export const MAX_UNDELIVERED_DISTINCT = 10;
@@ -44,7 +45,14 @@ export type UndeliveredDetail = {
   repeatCount?: number;
   entries?: UndeliveredEntry[];
   omittedCount?: number;
+  /** BOS-3538: when the first message here was passed on; it wakes the agent if it is still unread after PASSED_ON_MAX_MS. */
+  passedOnSince?: string;
+  /** BOS-3538: when the agent was last woken for messages that had waited that long. */
+  wokenAt?: string;
 };
+
+/** How long a passed-on message may wait unread before Boss Man wakes the agent for it (BOS-3538). */
+export const PASSED_ON_MAX_MS = 24 * 3_600_000;
 
 const normalizeText = (s: string) => s.replace(/\s+/g, " ").trim();
 
@@ -80,7 +88,8 @@ const snippet = (s: string, max = 180) => {
  * unread stretch (since `briefSeenAt`, or all history when the recipient has never run) are grouped in one row. Identical
  * normalised texts fold into one entry with a repeat count; distinct texts are kept in a bounded
  * list (MAX_UNDELIVERED_DISTINCT), with any beyond it counted as left out. Returns false when the
- * message was not kept because the bound was reached, so the sender can be told.
+ * message was not kept because the bound was reached, so the sender can be told. A `passed_on` message
+ * that finds the list full is not counted as left out: its caller wakes the agent with it instead.
  */
 export async function recordUndeliveredMessage(
   db: Db,
@@ -103,8 +112,10 @@ export async function recordUndeliveredMessage(
   const text = input.text.trim().slice(0, 2000);
   const normText = normalizeText(text);
   const fromCompanyName = input.fromCompanyName ?? null;
-  const what =
-    input.dropKind === "nudge_cap"
+  const passedOn = input.dropKind === "passed_on";
+  const what = passedOn
+    ? `message for ${input.toName}, kept for their next run`
+    : input.dropKind === "nudge_cap"
       ? `undelivered nudge${fromCompanyName ? ` from ${fromCompanyName}` : ""} to ${input.toName}`
       : `undelivered ${input.reason} wake${fromCompanyName ? ` from ${fromCompanyName}` : ""} to ${input.toName}`;
 
@@ -166,10 +177,13 @@ export async function recordUndeliveredMessage(
           ...(input.wakeId ? { wakeId: input.wakeId } : {}),
           repeatCount: 1,
         });
+      } else if (passedOn) {
+        return false;
       } else {
         omittedCount += 1;
         kept = false;
       }
+      const passedOnSince = prev.passedOnSince ?? (passedOn ? input.at.toISOString() : undefined);
       const repeatCount = entries.reduce((n, e) => n + e.repeatCount, 0) || 1;
       const latestEntry = same ?? entries[entries.length - 1];
       const detail: UndeliveredDetail = {
@@ -181,6 +195,8 @@ export async function recordUndeliveredMessage(
         repeatCount,
         entries,
         ...(omittedCount ? { omittedCount } : {}),
+        ...(passedOnSince ? { passedOnSince } : {}),
+        ...(prev.wokenAt ? { wokenAt: prev.wokenAt } : {}),
         ...(kept
           ? input.wakeId
             ? { wakeId: input.wakeId }
@@ -214,6 +230,7 @@ export async function recordUndeliveredMessage(
       text,
       repeatCount: 1,
       entries,
+      ...(passedOn ? { passedOnSince: input.at.toISOString() } : {}),
       ...(input.wakeId ? { wakeId: input.wakeId } : {}),
     };
     await record(tx as unknown as Db, {
@@ -274,8 +291,11 @@ export async function undeliveredPromptLines(
     .where(where)
     .orderBy(asc(activity.at));
   if (!rows.length) return [];
+  const anyPassedOn = rows.some((r) => entriesOf((r.detail ?? {}) as Partial<UndeliveredDetail>).some((e) => e.dropKind === "passed_on"));
   const lines = [
-    "Messages that did not wake you earlier (held by the hourly nudge cap or wake-chain guard):",
+    anyPassedOn
+      ? "Messages that did not wake you earlier (kept for this run because they name no ticket, or held by the hourly nudge cap or wake-chain guard):"
+      : "Messages that did not wake you earlier (held by the hourly nudge cap or wake-chain guard):",
   ];
   let omittedInRows = 0;
   for (const r of rows) {
@@ -301,6 +321,39 @@ export async function undeliveredPromptLines(
     lines.push(`- ${omittedInRows} more undelivered messages were not kept because the ${MAX_UNDELIVERED_DISTINCT}-message limit per conversation was reached.`);
   }
   return lines;
+}
+
+/**
+ * BOS-3538: agents with a passed-on message still unread after PASSED_ON_MAX_MS are woken for it, once per agent however
+ * many wait. A paused agent is left alone until it is resumed. When that wake didn't get through it is tried again in an hour.
+ */
+export async function wakeForPassedOnMessages(db: Db, now: Date, wake: (agentId: string, waiting: number) => Promise<{ outcome: string }>): Promise<number> {
+  const cutoff = new Date(now.getTime() - PASSED_ON_MAX_MS).toISOString();
+  const due = await db
+    .select({ id: activity.id, agentId: agents.id, detail: activity.detail })
+    .from(activity)
+    .innerJoin(agents, and(sql`${agents.id}::text = ${activity.detail}->>'toAgentId'`, eq(agents.companyId, activity.companyId)))
+    .innerJoin(companies, eq(companies.id, activity.companyId))
+    .where(
+      and(
+        eq(activity.kind, UNDELIVERED_MESSAGE_KIND),
+        // Both are ISO times in UTC, so text order is time order.
+        sql`coalesce(${activity.detail}->>'wokenAt', ${activity.detail}->>'passedOnSince') <= ${cutoff}`,
+        eq(companies.paused, false),
+        eq(agents.paused, false),
+        isNull(agents.retiredAt),
+        or(isNull(agents.briefSeenAt), lt(agents.briefSeenAt, activity.at)),
+      ),
+    );
+  const byAgent: Record<string, typeof due> = {};
+  for (const r of due) (byAgent[r.agentId] ??= []).push(r);
+  for (const [agentId, rows] of Object.entries(byAgent)) {
+    const waiting = rows.reduce((n, r) => n + entriesOf((r.detail ?? {}) as Partial<UndeliveredDetail>).length, 0);
+    const { outcome } = await wake(agentId, waiting);
+    const wokenAt = new Date(outcome === "dropped" ? now.getTime() - PASSED_ON_MAX_MS + 3_600_000 : now.getTime()).toISOString();
+    for (const r of rows) await db.update(activity).set({ detail: sql`${activity.detail} || ${JSON.stringify({ wokenAt })}::jsonb` }).where(eq(activity.id, r.id));
+  }
+  return Object.keys(byAgent).length;
 }
 
 /**

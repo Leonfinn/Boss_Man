@@ -24,6 +24,7 @@ import {
   leverApprover,
   readWatchdogSettings,
   normaliseMarked,
+  positionOf,
   ticketRef,
   untrusted,
   type ReviewPolicy,
@@ -44,6 +45,7 @@ import type { skillProposalsService } from "./skill-proposals.js";
 import type { agentsService } from "./agents.js";
 import type { watchdogService } from "./watchdog.js";
 import { backtest } from "./watchdog-backtest.js";
+import { readSavedPositions } from "./work-kind-settings.js";
 import { metricSample, metricValue, workflowService } from "./workflow.js";
 
 /** Why the retro agent is woken. */
@@ -171,7 +173,7 @@ export function retroService(
     skills: Pick<ReturnType<typeof skillsService>, "take">;
     skillProposals: Pick<ReturnType<typeof skillProposalsService>, "propose" | "cancel">;
     watchdog: Pick<ReturnType<typeof watchdogService>, "update">;
-    notify: (agentId: string, input: { reason: string; note: string; priority?: number }) => Promise<unknown>;
+    notify: (agentId: string, input: { reason: string; note: string; priority?: number; gate?: { step: null } }) => Promise<unknown>;
     now?: () => Date;
     log?: (msg: string) => void;
   },
@@ -331,14 +333,18 @@ export function retroService(
       const { last, since, done } = await period(companyId);
       if (done < 1) return { started: false, reason: "Nothing has been finished since the last retro." };
       if (!opts.force) {
+        // BOS-3538: how much of the workflow report the owner wants. The scorecard is worked out without an agent either way.
+        const position = positionOf("workflow_report", await readSavedPositions(db, companyId));
+        if (position === "scorecard") return { started: false, reason: "The workflow report is set to “Scorecard only”." };
         if (!last && done < RETRO_FIRST_DONE) return { started: false, reason: `The first retro waits for ${RETRO_FIRST_DONE} finished tickets.` };
-        const byCount = done >= RETRO_EVERY_DONE && (!last || t.getTime() - last.startedAt.getTime() >= RETRO_MIN_GAP_MS);
+        const byCount = position !== "weekly" && done >= RETRO_EVERY_DONE && (!last || t.getTime() - last.startedAt.getTime() >= RETRO_MIN_GAP_MS);
         if (!byCount && t.getTime() - since.getTime() < RETRO_EVERY_DAYS * DAY) return { started: false, reason: "Not due yet." };
       }
       const r = await runner(companyId);
       if (!r) return { started: false, reason: "The company has no agent to run it." };
       const [row] = await db.insert(retros).values({ companyId, agentId: r.agent.id, startedAt: t, since, until: t, doneCount: done }).returning({ id: retros.id });
-      await deps.notify(r.agent.id, { reason: RETRO_REASON, priority: 1, note: `${done} ticket${done === 1 ? " was" : "s were"} finished since ${since.toISOString().slice(0, 10)}. Run the workflow retro now.` });
+      // Already decided above, so a report the owner starts by hand runs at any position.
+      await deps.notify(r.agent.id, { gate: { step: null }, reason: RETRO_REASON, priority: 1, note: `${done} ticket${done === 1 ? " was" : "s were"} finished since ${since.toISOString().slice(0, 10)}. Run the workflow retro now.` });
       return { started: true, retroId: row!.id };
     },
 
