@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { startCanaryModel } from "../src/canary.js";
 import { probeModels } from "../src/models-probe.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager, withoutGitCredentials } from "../src/session-manager.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
@@ -110,7 +111,8 @@ describe("models.probe", () => {
       expect(model.requests()).toBe(0);
     } finally {
       await model.close();
-      rmSync(home, { recursive: true, force: true });
+      // Codex can still be unpacking bundled skills while the probe's process group stops.
+      await retryRemoveFolder(home);
     }
   }, 150_000);
 
