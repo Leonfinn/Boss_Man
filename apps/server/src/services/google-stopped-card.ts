@@ -53,24 +53,29 @@ export async function googleAgents(db: Db, companyId: string): Promise<Array<{ i
 
 /** The owner's steps, by the names on the Agents page. */
 const moveSteps = (name: string | null) =>
-  `on the Agents page, open the menu on ${name ? `${name}'s row and press Edit ${name}` : "the agent's row and press Edit"}, choose an Agent other than Antigravity (Google), a Model and a Paid from account, then press Save`;
+  `on the Agents page, open the menu on ${name ? `${name}'s row and press Edit ${name}` : "the agent's row and press Edit"}, choose an Agent other than Antigravity (Google), choose a Model, check the account shown under Paid from, then press Save`;
 
 /** The card's words, for the CEO (`stuck` null) or for the owner. */
 export function googleStoppedText(reason: string, waiting: string[], stuck: StuckCeo | null): string {
   const start = `${reason} Waiting here: ${waiting.join(", ")}. Signing in to Google again doesn't help.`;
   const end = "This card closes by itself once the runner starts Google's tool again";
-  if (!stuck) return `${start} If their work can't wait, move them to another model. ${end}, or once no agent here is on Google.`;
+  const endNoCeo = `${end}, or once no agent here is on Google.`;
+  if (!stuck) return `${start} If their work can't wait, move them to another model. ${endNoCeo}`;
   const ownerEnd = `${end}, once no agent here is on Google, or once the CEO can work.`;
   const { name } = stuck;
   if (stuck.google) {
     const both = stuck.paused ? ` Then, on the same page, press Start on ${name}'s row, since it is paused too.` : "";
     const others = waiting.length > 1 ? " The CEO can then move the others." : "";
-    return `${start} Your CEO, ${name}, is one of them${stuck.paused ? " and is paused too" : ""}, so it can't deal with this and you are told instead. To get work going again, move the CEO off Google: ${moveSteps(name)}.${both}${others} ${ownerEnd}`;
+    return `${start} Your CEO, ${name}, is ${waiting.length > 1 ? "one of them" : "the one waiting"}${stuck.paused ? " and is paused too" : ""}, so it can't deal with this and you are told instead. To get work going again, move the CEO off Google: ${moveSteps(name)}.${both}${others} ${ownerEnd}`;
   }
-  const cannotRun = "can't run right now either (its usage or sign-in)";
-  const why = name === null ? "This company has no CEO" : `Your CEO, ${name}, ${stuck.paused ? `is paused${stuck.cannotRun ? ` and ${cannotRun}` : ""}` : cannotRun}`;
-  const resume = stuck.paused && !stuck.cannotRun ? ` To let the CEO deal with it, press Start on ${name}'s row on the Agents page.` : "";
-  return `${start} ${why}, so you are told instead.${resume} If their work can't wait${resume ? " for that" : ""}, move each one to another model: ${moveSteps(null)}. ${ownerEnd}`;
+  const move = "move each waiting agent to another model";
+  const cantWait = `If the work can't wait, ${move}: ${moveSteps(null)}.`;
+  if (name === null) return `${start} This company has no CEO, so you are told instead. ${cantWait} ${endNoCeo}`;
+  if (stuck.cannotRun) {
+    const why = stuck.paused ? "is paused, and couldn't work if you started it" : "can't work right now";
+    return `${start} Your CEO, ${name}, ${why}: its account has reached a usage limit, or was refused because of its sign-in, key or credit. So you are told instead. ${cantWait} ${ownerEnd}`;
+  }
+  return `${start} Your CEO, ${name}, is paused, so you are told instead. To let the CEO deal with it, press Start on ${name}'s row on the Agents page. Or ${move} yourself: ${moveSteps(null)}. ${ownerEnd}`;
 }
 
 const reword = async (db: Db, id: string, was: string, question: string) => {

@@ -9,6 +9,7 @@ import { parseAgyUsageText, type RunnerCommand, type RunnerEvent } from "@boss-m
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, fundingSources, notifications, quotaSamples, runners, runs, wakes } from "../src/db/schema.js";
+import { googleStoppedText } from "../src/services/google-stopped-card.js";
 import { weeklyMeters } from "../src/services/plan-share.js";
 
 const CODE ="4/0-made-up-one-time-code";
@@ -372,7 +373,7 @@ describe("a runner that isn't starting agy", () => {
     expect(made).toHaveLength(1);
     expect(made[0]).toMatchObject({ tier: "owner", status: "open" });
     expect(made[0]!.question).toContain("Your CEO, Morgan, is one of them");
-    expect(made[0]!.question).toContain("open the menu on Morgan's row and press Edit Morgan, choose an Agent other than Antigravity (Google), a Model and a Paid from account, then press Save");
+    expect(made[0]!.question).toContain("open the menu on Morgan's row and press Edit Morgan, choose an Agent other than Antigravity (Google), choose a Model, check the account shown under Paid from, then press Save");
     expect(await told(c, made[0]!.id)).toBe(1);
 
     // The owner moves the CEO: their card closes, and the next reading gives the CEO its own, for the agents still waiting.
@@ -564,6 +565,32 @@ describe("a runner that isn't starting agy", () => {
     await ceoIs(c, { paused: true, agentKind: "claude_code", fundingSourceId: null, model: null });
     await c.alerts.sweep();
     expect((await ownerCards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+  });
+
+  // The Writer's words, in full, for every state the card can be in (wiki: BOS-4653 words for the card).
+  describe("the card's words", () => {
+    const steps = "choose an Agent other than Antigravity (Google), choose a Model, check the account shown under Paid from, then press Save.";
+    const moveRobin = `To get work going again, move the CEO off Google: on the Agents page, open the menu on Robin's row and press Edit Robin, ${steps}`;
+    const moveAny = `move each waiting agent to another model`;
+    const anySteps = `on the Agents page, open the menu on the agent's row and press Edit, ${steps}`;
+    const closes = "This card closes by itself once the runner starts Google's tool again";
+    const ownerEnd = `${closes}, once no agent here is on Google, or once the CEO can work.`;
+    const causes = "its account has reached a usage limit, or was refused because of its sign-in, key or credit. So you are told instead.";
+    const robin = { name: "Robin", google: false, paused: false, cannotRun: false };
+    const onGoogle = { ...robin, google: true, cannotRun: true };
+    it.each([
+      ["the CEO and others on Google", ["Ada", "Robin"], onGoogle, `Your CEO, Robin, is one of them, so it can't deal with this and you are told instead. ${moveRobin} The CEO can then move the others. ${ownerEnd}`],
+      ["only the CEO on Google", ["Robin"], onGoogle, `Your CEO, Robin, is the one waiting, so it can't deal with this and you are told instead. ${moveRobin} ${ownerEnd}`],
+      ["the CEO on Google and paused", ["Ada", "Robin"], { ...onGoogle, paused: true }, `Your CEO, Robin, is one of them and is paused too, so it can't deal with this and you are told instead. ${moveRobin} Then, on the same page, press Start on Robin's row, since it is paused too. The CEO can then move the others. ${ownerEnd}`],
+      ["only the CEO on Google, and paused", ["Robin"], { ...onGoogle, paused: true }, `Your CEO, Robin, is the one waiting and is paused too, so it can't deal with this and you are told instead. ${moveRobin} Then, on the same page, press Start on Robin's row, since it is paused too. ${ownerEnd}`],
+      ["the CEO paused", ["Ada"], { ...robin, paused: true }, `Your CEO, Robin, is paused, so you are told instead. To let the CEO deal with it, press Start on Robin's row on the Agents page. Or ${moveAny} yourself: ${anySteps} ${ownerEnd}`],
+      ["the CEO paused and unable to run", ["Ada"], { ...robin, paused: true, cannotRun: true }, `Your CEO, Robin, is paused, and couldn't work if you started it: ${causes} If the work can't wait, ${moveAny}: ${anySteps} ${ownerEnd}`],
+      ["the CEO unable to run", ["Ada"], { ...robin, cannotRun: true }, `Your CEO, Robin, can't work right now: ${causes} If the work can't wait, ${moveAny}: ${anySteps} ${ownerEnd}`],
+      ["no CEO", ["Ada"], { ...robin, name: null }, `This company has no CEO, so you are told instead. If the work can't wait, ${moveAny}: ${anySteps} ${closes}, or once no agent here is on Google.`],
+      ["the CEO's own card", ["Ada"], null, `If their work can't wait, move them to another model. ${closes}, or once no agent here is on Google.`],
+    ])("%s", (_case, waiting, stuck, words) => {
+      expect(googleStoppedText(OPEN, waiting, stuck)).toBe(`${OPEN} Waiting here: ${waiting.join(", ")}. Signing in to Google again doesn't help. ${words}`);
+    });
   });
 
   it("no card when nobody works on the Google source, or after the owner's own Sign out", async () => {
