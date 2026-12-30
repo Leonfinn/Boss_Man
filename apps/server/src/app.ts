@@ -221,6 +221,7 @@ import { ticketRecordRoutes } from "./routes/ticket-record.js";
 import { createMemorySampler, readRssAndPeak } from "./services/memory-sampler.js";
 import { readNativeDetail } from "./services/native-memory.js";
 import { createLeader, type Leader } from "./leader.js";
+import { attachStandbyConnectionClose } from "./standby-connections.js";
 import { diskService, type DiskLimits } from "./services/disk.js";
 import { opencodeVacuumAlerts } from "./services/opencode-vacuum.js";
 import { runnerOomAlerts } from "./services/runner-oom.js";
@@ -484,6 +485,8 @@ export async function buildApp(opts: AppOptions) {
   // The socket peer, not req.ip: the edge is the hop itself, and X-Forwarded-For is the client's to set.
   app.addHook("onRequest", async (req) => addonsSvc.noteRequest(req.socket.remoteAddress));
   const leader = opts.leader ?? createLeader();
+  // BOS-4808: close idle keep-alive sockets on step-down and send Connection: close while standby.
+  attachStandbyConnectionClose(app, leader);
   // A standby holds no runner: on demotion every runner socket is closed with 1013 ("try again later"), and they retry.
   leader.onDemote(() => {
     for (const c of app.websocketServer.clients) c.close(1013, "standby");
