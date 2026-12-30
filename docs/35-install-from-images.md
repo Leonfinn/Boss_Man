@@ -12,7 +12,7 @@ Allow about 5 minutes of your own time once Docker is installed. The first page 
 
 You need:
 
-- A **64-bit** machine (x86-64 or arm64) with **at least 4 GB of RAM**, running Linux. Docker Engine with Docker Compose v2; "Install Docker" below installs it.
+- A **64-bit** machine (x86-64 or arm64) with **at least 8 GB of memory**, running Linux. 8 GB is an estimate for 1 agent at once; plan on 16 GB for one company with the default settings. Docker Engine with Docker Compose v2; "Install Docker" below installs it.
 - Internet access from that machine.
 - An AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it.
 - A GitHub or Gitea account, only if your agents will work on code. A team that works on documents and research does not need one.
@@ -580,7 +580,7 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 ### Proxmox (a virtual machine or an LXC container)
 
-**A virtual machine (the better choice).** Give it at least 4 GB of RAM and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
+**A virtual machine (the better choice).** Give it at least 8 GB of memory (an estimate, for 1 agent at once; 16 GB for the default settings) and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
 
 **An LXC container (BOS-3691; not yet confirmed on a real Proxmox host, 5 Dec 2026).** The same command works inside a Debian or Ubuntu LXC container with Docker installed, if the container has these Proxmox settings (container selected → Options → Features, then stop and start it): **Nesting** and **keyctl**. Without them Docker cannot start a container. In an LXC container the command first tries one throwaway container (Docker's tiny `hello-world` image), before it asks or makes anything; if Docker refuses to start it, the command stops with one sentence naming the settings and has written nothing (the same sentence comes if the keys step or the start command is refused later). It says so only when Docker's own message is a refusal to start, not when a download fails. Run it again after the change. What it does differently in an LXC container:
 
