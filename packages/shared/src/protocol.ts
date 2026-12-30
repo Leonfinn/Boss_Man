@@ -215,7 +215,8 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     tickets: z.array(z.object({ ticketId: Uuid, projectId: Uuid, bytes: z.number().nonnegative() })),
     repos: z.array(z.object({ projectId: z.string(), bytes: z.number().nonnegative() })),
     /** Each ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592); absent from an older runner. */
-    scratch: z.array(z.object({ ticketId: Uuid, bytes: z.number().nonnegative() })).optional(),
+    // noCheckout (BOS-5007): the folder carries the no-checkout mark. Only a runner that sends it can release one with no repo.
+    scratch: z.array(z.object({ ticketId: Uuid, bytes: z.number().nonnegative(), noCheckout: z.boolean().optional() })).optional(),
     /** Free and total bytes on the workspace volume (BOS-2182); absent from an older runner. */
     freeBytes: z.number().nonnegative().optional(),
     totalBytes: z.number().nonnegative().optional(),
@@ -386,6 +387,12 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     boardToolsOnly: z.boolean().optional(),
     /** BOS-4870: an owner chat run whose closing text is its reply, so a silent normal end gets one more prompt. Not set for the PA, which answers through pa_reply. */
     ownerChat: z.boolean().optional(),
+    /**
+     * BOS-4253 (trim 2 from BOS-3708): whether this run loads the repository's developer hand-in / project
+     * instruction files (CLAUDE.md, AGENTS.md, CONTEXT.md). False for non-code roles and review wakes; omitted
+     * or true loads them as before, so older servers and runners stay compatible.
+     */
+    projectInstructions: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */
     mode: z.enum(["plan"]).optional(),
     /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */
