@@ -10,6 +10,7 @@ import { positionOf, positionRefusal, savedPositionsOf, straightWarning, WORK_KI
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, milestones, objectives, settings, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { findWikiKeeper } from "./project-brief.js";
 import type { SecondOpinionSettings } from "./second-opinion.js";
 import { serverCompany } from "./server-company.js";
@@ -94,6 +95,7 @@ export async function raiseStraightCard(
 ): Promise<string | null> {
   const options = input.options ?? ["Got it"];
   const recommendedOption = input.recommendedOption ?? options[0] ?? "Got it";
+  if (input.dedupeKey) await releaseAnsweredKey(db, input.dedupeKey, REPEAT_AFTER_MS, input.at ?? new Date());
   const [row] = await db
     .insert(decisions)
     .values({

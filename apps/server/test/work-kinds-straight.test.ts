@@ -19,6 +19,7 @@ import { wakeCeoIfLiveUnplaced } from "../src/services/missed-merges.js";
 import { releaseWatchService } from "../src/services/release-watch.js";
 import { raiseCheckStuck } from "../src/services/review-common.js";
 import { wakeCeoIfRunnerNeedUnknown } from "../src/services/runner-update-need.js";
+import { raiseStraightCard } from "../src/services/work-kind-settings.js";
 import { DAY, workKindServer, type WorkKindServer } from "./helpers/work-kinds.js";
 
 const COMMIT_A = "1111111111111111111111111111111111111111";
@@ -539,5 +540,37 @@ describe("AC 5: Defaults change nothing, and warning text carries the 14-day cou
     expect(pos.update_alerts!.warning).toContain("14 days");
     expect(pos.security).toMatchObject({ position: "ceo_first", ceoHandled14d: 0 });
     expect(pos.security!.warning).toContain("0 cards");
+  });
+
+  it("releases answered Straight-to-me alert keys after 24 hours and immediately when runner-need-unknown clears", async () => {
+    const t0 = s.at();
+    const first = await raiseStraightCard(s.db, { companyId: s.co.id, dedupeKey: "straight-repeat:test", question: "First alert", at: t0 });
+    expect(first).toBeTruthy();
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: t0 }).where(eq(decisions.id, first!));
+
+    // Inside 24 hours: still quiet
+    const inside = await raiseStraightCard(s.db, { companyId: s.co.id, dedupeKey: "straight-repeat:test", question: "Too soon", at: new Date(t0.getTime() + 23 * 3_600_000) });
+    expect(inside).toBeNull();
+
+    // Past 24 hours: key is freed and a new card is raised
+    const after = await raiseStraightCard(s.db, { companyId: s.co.id, dedupeKey: "straight-repeat:test", question: "Returned after 24h", at: new Date(t0.getTime() + DAY + 60_000) });
+    expect(after).toBeTruthy();
+    expect(after).not.toBe(first);
+
+    // runner-need-unknown: clearing releases the key immediately so a returning problem raises again
+    await s.choose(s.co.id, "update_alerts", "straight");
+    const unknownNeed = { state: "unknown" as const, image: null, live: COMMIT_A, key: "image-unrecorded", reason: "runners haven't reported", fix: "Press Build and update runners", words: "unknown" };
+    await wakeCeoIfRunnerNeedUnknown(s.db, s.co.id, unknownNeed, (agentId, input) => s.scheduler.notify(agentId, input));
+    const [card1] = await s.db.select().from(decisions).where(eq(decisions.dedupeKey, "runner-need-unknown:image-unrecorded"));
+    expect(card1).toBeTruthy();
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: t0 }).where(eq(decisions.id, card1!.id));
+
+    // Problem clears -> key is freed
+    await wakeCeoIfRunnerNeedUnknown(s.db, s.co.id, { state: "not_needed", image: COMMIT_A, live: COMMIT_A, tickets: [], words: "ok" }, (agentId, input) => s.scheduler.notify(agentId, input));
+    // Problem returns immediately -> raises a fresh owner card
+    await wakeCeoIfRunnerNeedUnknown(s.db, s.co.id, unknownNeed, (agentId, input) => s.scheduler.notify(agentId, input));
+    const [card2] = await s.db.select().from(decisions).where(eq(decisions.dedupeKey, "runner-need-unknown:image-unrecorded"));
+    expect(card2).toBeTruthy();
+    expect(card2!.id).not.toBe(card1!.id);
   });
 });

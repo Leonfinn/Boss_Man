@@ -11,6 +11,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runners, settings, tickets } from "../db/schema.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { liveServerCommit } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { companyMerges } from "./ticket-merges.js";
@@ -121,6 +122,7 @@ export async function wakeCeoIfRunnerNeedUnknown(db: Db, companyId: string, need
   const seen = (row?.value as { key?: string } | undefined)?.key ?? null;
   if (need?.state !== "unknown") {
     if (row) await db.delete(settings).where(eq(settings.key, UNKNOWN_KEY(companyId)));
+    if (seen) await releaseClearedKey(db, `runner-need-unknown:${seen}`);
     return false;
   }
   if (!wake || seen === need.key) return false;
