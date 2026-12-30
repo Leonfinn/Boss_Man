@@ -688,7 +688,8 @@ table.wake-models-table { min-width: 0; }
 @media (max-width: 640px) {
   table.stack-table.credentials-table td { display: block; }
   table.stack-table.credentials-table td::before { display: block; margin-bottom: 4px; }
-  table.stack-table.credentials-table summary { flex-wrap: wrap; }
+  table.stack-table.credentials-table summary { display: block; padding: 12px 0; }
+  table.stack-table.credentials-table tbody tr { padding: 8px 10px; }
 }
 
 /* On a phone the sidebar becomes a compact bar above the page. */

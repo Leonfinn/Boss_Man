@@ -86,6 +86,9 @@ type Breaks = {
   cardOverflow: number;
   brokenWords: { word: string; lines: number }[];
   summaryText: string;
+  summaryTextTop: number;
+  spanGap: number;
+  cellInset: number;
   stacked: boolean;
   controls: { name: string; left: number; right: number; top: number; bottom: number; width: number; height: number; inside: boolean; hit: boolean; hitTag: string }[];
 };
@@ -122,6 +125,44 @@ const read = (): Breaks => {
   }
   const summary = table.querySelector("tbody summary") as HTMLElement | null;
   const firstTd = table.querySelector("tbody td") as HTMLElement | null;
+  const wrap = table.closest(".table-wrap") as HTMLElement;
+  const wrapBox = wrap.getBoundingClientRect();
+  const wrapStyle = getComputedStyle(wrap);
+  const wrapInnerLeft = wrapBox.left + parseFloat(wrapStyle.borderLeftWidth);
+  const cellInset = Math.min(
+    ...[...table.querySelectorAll("tbody td")].map((td) => td.getBoundingClientRect().left - wrapInnerLeft),
+  );
+  // The fold's triangle (::marker) and its first text sit on one line: the text starts at the top of the summary's
+  // content box, not below an orphaned marker line. The text node ends with a space before the "(…)" span; in a
+  // block summary that space stays visible, while a flex summary drops it or wraps the span underneath.
+  let summaryTextTop = Number.NaN;
+  let spanGap = -1;
+  if (summary) {
+    const ss = getComputedStyle(summary);
+    const sb = summary.getBoundingClientRect();
+    const textNode = document.createTreeWalker(summary, NodeFilter.SHOW_TEXT).nextNode();
+    const text = textNode?.textContent ?? "";
+    const wordMatch = text.match(/\S/);
+    if (textNode && wordMatch) {
+      const wordEnd = text.trimEnd().length;
+      const firstChar = document.createRange();
+      firstChar.setStart(textNode, wordMatch.index ?? 0);
+      firstChar.setEnd(textNode, (wordMatch.index ?? 0) + 1);
+      const firstRect = firstChar.getClientRects()[0];
+      if (firstRect) summaryTextTop = firstRect.top - (sb.top + parseFloat(ss.paddingTop));
+      const span = summary.querySelector("span.muted");
+      const beforeSpan = document.createRange();
+      beforeSpan.setStart(textNode, 0);
+      beforeSpan.setEnd(textNode, wordEnd);
+      const rects = Array.from(beforeSpan.getClientRects()).filter((r) => r.width > 0);
+      if (span && rects.length) {
+        const spanRect = span.getBoundingClientRect();
+        const lastRect = rects[rects.length - 1]!;
+        const sameLine = Math.abs((spanRect.top + spanRect.bottom) / 2 - (lastRect.top + lastRect.bottom) / 2) < 6;
+        spanGap = sameLine ? spanRect.left - lastRect.right : -1;
+      }
+    }
+  }
   const controls = [...table.querySelectorAll("button, summary, input, select, a[href]")]
     .filter((el) => {
       const d = el.closest("details");
@@ -152,6 +193,9 @@ const read = (): Breaks => {
     cardOverflow: Math.max(contentRight - innerRight, innerLeft - contentLeft),
     brokenWords,
     summaryText: (summary?.textContent ?? "").replace(/\s+/g, " ").trim(),
+    summaryTextTop,
+    spanGap,
+    cellInset,
     stacked: !!firstTd && getComputedStyle(firstTd).display !== "table-cell",
     controls,
   };
@@ -182,6 +226,9 @@ describe.skipIf(!browser || !server)("Settings → Secrets variables table on a 
         expect(m.summaryText).toContain("(limit to some)");
         if (width <= 640) {
           expect(m.stacked, "on a phone the rows stack instead of squeezing into a table").toBe(true);
+          expect(m.cellInset, "labels and values are inset from the table wrap's left border").toBeGreaterThanOrEqual(8);
+          expect(m.summaryTextTop, "the fold triangle and its first text share one line").toBeLessThanOrEqual(8);
+          expect(m.spanGap, "a visible space separates the text from the (…) span").toBeGreaterThanOrEqual(2);
           expect(m.controls.length).toBeGreaterThan(0);
           for (const c of m.controls) {
             expect(c.width, `${c.name} has a width`).toBeGreaterThan(0);
@@ -193,6 +240,9 @@ describe.skipIf(!browser || !server)("Settings → Secrets variables table on a 
           await page.locator('section[aria-labelledby="creds-h"] table tbody tr').first().locator("summary").click();
           m = await page.evaluate(read);
           expect(m.brokenWords, "no word breaks with the agents fold open").toEqual([]);
+          expect(m.cellInset, "labels and values stay inset with the agents fold open").toBeGreaterThanOrEqual(8);
+          expect(m.summaryTextTop, "the fold triangle and its first text stay on one line when open").toBeLessThanOrEqual(8);
+          expect(m.spanGap, "the visible space before the (…) span stays when open").toBeGreaterThanOrEqual(2);
           expect(m.controls.some((c) => c.name.startsWith("Save")), "the open fold shows its Save").toBe(true);
           expect(m.controls.filter((c) => /^(Parsley|Bungle|Bramble)/.test(c.name)).length, "the open fold shows its checkboxes").toBeGreaterThanOrEqual(3);
           for (const c of m.controls) {
