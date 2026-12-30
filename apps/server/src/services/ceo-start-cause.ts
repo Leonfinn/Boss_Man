@@ -76,6 +76,7 @@ export function ceoStartCauseService(
           .from(runnerConnections)
           .where(eq(runnerConnections.runnerId, runner.id))
           .orderBy(desc(runnerConnections.connectedAt))
+          .limit(1)
       : [];
     const everConnected = !!runner?.lastSeenAt || connections.length > 0;
     // The owner pressed Stop: no container, Stop cleared lastSeenAt, but the earlier connection stays on record.

@@ -20,11 +20,11 @@ async function setup() {
   const { db, close } = await openPglite();
   const [company] = await db.insert(companies).values({ name: "App Co" }).returning({ id: companies.id, name: companies.name, createdAt: companies.createdAt });
   const [ceo] = await db.insert(agents).values({ companyId: company!.id, name: "CEO", role: "ceo", agentKind: "claude" }).returning({ id: agents.id });
+  let clock = new Date();
   const [runner] = await db
     .insert(runners)
-    .values({ companyId: company!.id, tokenHash: "x", createdAt: new Date("2026-12-30T11:00:00Z") })
+    .values({ companyId: company!.id, tokenHash: "x", createdAt: new Date(clock.getTime() - 60 * 60_000) })
     .returning({ id: runners.id });
-  let clock = new Date("2026-12-30T12:00:00Z");
   let holds: StartHold[] = [];
   let launcherOn = true;
   let container: { state: string; status: string; guardReason?: string } | null = null;
@@ -97,7 +97,7 @@ describe("BOS-5164: Claude Code and runner rows on the CEO-cannot-work card", ()
     for (const hold of [
       claude({ variant: "installing", installing: true, kind: "network", attempt: 2 }),
       claude({ variant: "waiting", kind: "network", attempt: 2 }),
-      claude({ variant: null, nextTryAt: "2026-12-30T12:05:00Z", kind: "network", attempt: 2 }),
+      claude({ variant: null, nextTryAt: new Date(ctx.now().getTime() + 5 * 60_000).toISOString(), kind: "network", attempt: 2 }),
     ]) {
       ctx.setHolds([hold]);
       expect(await ctx.service.forCompany(ctx.company.id)).toMatchObject({ code: "claude_code", retrying: true });
