@@ -31,6 +31,25 @@ function repo() {
 }
 
 describe("safe project notes loader (BOS-4716)", () => {
+  it("explains skipped notes in plain words for one, two and mixed reasons", () => {
+    const cases = [
+      { skipped: [{ file: "AGENTS.md", reason: "outside" }], expected: "AGENTS.md was not given to the agent because it links outside this project. The run continues without it. To let the agent read it, replace the link with a plain file in this project." },
+      { skipped: [{ file: "AGENTS.md", reason: "outside" }, { file: "CONTEXT.md", reason: "outside" }], expected: "AGENTS.md, CONTEXT.md were not given to the agent because they link outside this project. The run continues without them. To let the agent read them, replace the links with plain files in this project." },
+      { skipped: [{ file: "AGENTS.md", reason: "git" }], expected: "AGENTS.md was not given to the agent because it links into .git. The run continues without it. To let the agent read it, replace the link with a plain file outside .git." },
+      { skipped: [{ file: "AGENTS.md", reason: "git" }, { file: "CONTEXT.md", reason: "git" }], expected: "AGENTS.md, CONTEXT.md were not given to the agent because they link into .git. The run continues without them. To let the agent read them, replace the links with plain files outside .git." },
+      { skipped: [{ file: "AGENTS.md", reason: "outside" }, { file: "CONTEXT.md", reason: "git" }], expected: "AGENTS.md (links outside this project) and CONTEXT.md (links into .git) were not given to the agent. The run continues without them. To let the agent read them, replace the links with plain files in this project, outside .git." },
+    ] as const;
+    for (const { skipped, expected } of cases) {
+      const note = skippedNotesNote([...skipped]);
+      expect(note).toBe(expected);
+      expect(note).toContain("The run continues without");
+      expect(note).toContain("plain file");
+      expect(note).not.toContain("repository");
+      expect(note).not.toContain("sent to the model");
+      expect(note!.length).toBeLessThan(300);
+    }
+  });
+
   it("reads Codex notes from repository root down, preferring AGENTS.override.md and ignoring parent folders outside the repository", () => {
     const at = repo();
     const sub = path.join(at.cwd, "sub");
@@ -62,7 +81,7 @@ describe("safe project notes loader (BOS-4716)", () => {
       { file: "AGENTS.override.md", reason: "outside" },
       { file: "AGENTS.md", reason: "git" },
     ]);
-    expect(skippedNotesNote(rejected.skipped)).toMatch(/AGENTS\.override\.md.*outside the repository.*AGENTS\.md.*\.git/);
+    expect(skippedNotesNote(rejected.skipped)).toMatch(/AGENTS\.override\.md.*outside this project.*AGENTS\.md.*\.git.*run continues/i);
 
     // Broken symlink pointing outside the repository is also reported.
     rmSync(path.join(at.cwd, "AGENTS.override.md"));
@@ -241,6 +260,43 @@ describe("safe project notes loader (BOS-4716)", () => {
         { file: "sub/CONTEXT.md", reason: "git" },
       ]);
     } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it("removes lazy OpenCode notes on runs without project instructions while logging unsafe links", async () => {
+    const at = repo();
+    const outside = path.join(at.home, "outside.txt");
+    put(outside, "OUTSIDE-SECRET");
+    put(path.join(at.cwd, "sub", "plain.txt"), "PLAIN-BODY");
+    put(path.join(at.cwd, "sub", "AGENTS.md"), "SAFE-NOTE");
+    symlinkSync(outside, path.join(at.cwd, "sub", "CONTEXT.md"));
+    const file = path.join(at.cwd, "sub", "plain.txt");
+    const agents = path.join(at.cwd, "sub", "AGENTS.md");
+    const context = path.join(at.cwd, "sub", "CONTEXT.md");
+    const reminder = `<path>${file}</path>\n<type>file</type>\n<content>\n1: PLAIN-BODY\n</content>\n\n<system-reminder>\nInstructions from: ${agents}\nSAFE-NOTE\n\nInstructions from: ${context}\nOUTSIDE-SECRET\n</system-reminder>`;
+    const chunks: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      chunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    vi.stubEnv("BOSSMAN_SKIP_PROJECT_NOTES", "1");
+    try {
+      const hooks = await BossManNotesGuard({ directory: at.cwd });
+      const readOutput = { output: reminder, metadata: { loaded: [agents, context] } };
+      await hooks["tool.execute.after"]({ tool: "read" }, readOutput);
+      expect(readOutput.output).toContain("PLAIN-BODY");
+      expect(readOutput.output).not.toContain("SAFE-NOTE");
+      expect(readOutput.output).not.toContain("OUTSIDE-SECRET");
+      expect(readOutput.metadata.loaded).toEqual([]);
+      const parts = [{ type: "text", synthetic: true, text: reminder }];
+      await hooks["chat.message"]({}, { parts });
+      expect(parts[0]!.text).toContain("PLAIN-BODY");
+      expect(parts[0]!.text).not.toContain("SAFE-NOTE");
+      expect(parts[0]!.text).not.toContain("OUTSIDE-SECRET");
+      expect(opencodeSkippedNotes(chunks.join(""))).toEqual([{ file: "sub/CONTEXT.md", reason: "outside" }]);
+    } finally {
+      vi.unstubAllEnvs();
       stderrSpy.mockRestore();
     }
   });

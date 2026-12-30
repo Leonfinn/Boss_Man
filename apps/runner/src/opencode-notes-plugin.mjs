@@ -186,6 +186,7 @@ export const BossManNotesGuard = async (input) => {
   const realRoot = projectRoot(cwd);
   const boundary = realRoot ?? root;
   const reported = new Set();
+  const includeProjectNotes = process.env.BOSSMAN_SKIP_PROJECT_NOTES !== "1";
 
   const reportSkip = (file, reason) => {
     const key = `${reason}:${file}`;
@@ -226,7 +227,7 @@ export const BossManNotesGuard = async (input) => {
         continue;
       }
       const r = readSafeNote(realRoot, filepath);
-      if (r.kind === "accepted" && r.text) {
+      if (r.kind === "accepted" && r.text && includeProjectNotes) {
         safeItems.push({ filepath, content: `Instructions from: ${filepath}\n${r.text}` });
       } else if (r.kind === "skipped") {
         reportSkip(r.file, r.reason);

@@ -60,7 +60,7 @@ const pluginSource = (marker: string) => `import { writeFileSync } from "node:fs
 /** The project's files count as reviewed (merged on its main), or the run-start reset removes them first; `reviewed: null` leaves them unreviewed. */
 async function run(
   at: { home: string; cwd: string },
-  opts: { bin: string; settings: object; model?: string; mcpUrl?: string; mcpServers?: object[]; extraEnv?: Record<string, string>; fenced?: boolean; agentId?: string; reviewed?: null; resume?: string },
+  opts: { bin: string; settings: object; model?: string; mcpUrl?: string; mcpServers?: object[]; extraEnv?: Record<string, string>; fenced?: boolean; agentId?: string; reviewed?: null; resume?: string; projectInstructions?: boolean },
 ) {
   const events: Event[] = [];
   let finish!: () => void;
@@ -94,6 +94,7 @@ async function run(
     mcpServers: opts.mcpServers ?? [],
     ...(opts.fenced ? { fence: true } : {}),
     ...(opts.resume ? { resumeSessionId: opts.resume } : {}),
+    ...(opts.projectInstructions !== undefined ? { projectInstructions: opts.projectInstructions } : {}),
   } as never);
   await ended;
   manager.shutdown();
@@ -329,7 +330,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     modelSaw = "";
   });
 
-  const real = (at: { home: string; cwd: string }, opts: { extraEnv?: Record<string, string>; fenced?: boolean; agentId?: string; resume?: string } = {}) =>
+  const real = (at: { home: string; cwd: string }, opts: { extraEnv?: Record<string, string>; fenced?: boolean; agentId?: string; resume?: string; projectInstructions?: boolean } = {}) =>
     run(at, {
       bin: BIN,
       resume: opts.resume,
@@ -339,6 +340,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
       extraEnv: opts.extraEnv,
       fenced: opts.fenced,
       agentId: opts.agentId,
+      projectInstructions: opts.projectInstructions,
       settings: { provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: `${urls.model}/v1`, apiKey: "sk-opencode-dummy-secret-8844" }, models: { m1: { name: "M1", tool_call: true, limit: { context: 80000, output: 1000 } } } } } },
     });
 
@@ -424,7 +426,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(modelSaw).not.toContain("OUTSIDE-OPENCODE-SECRET-6622");
     expect(noteSkips.join("\n")).toMatch(/AGENTS\.md/);
     expect(noteSkips.join("\n")).toMatch(/CONTEXT\.md/);
-    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(noteSkips.join("\n")).toMatch(/outside this project/);
     expect(logs.join("\n")).toMatch(/AGENTS\.md/);
     expect(logs.join("\n")).toMatch(/CONTEXT\.md/);
   });
@@ -439,7 +441,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(error).toBeNull();
     expect(modelSaw).not.toContain("OUTSIDE-CONTEXT-SECRET-6623");
     expect(noteSkips.join("\n")).toMatch(/CONTEXT\.md/);
-    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(noteSkips.join("\n")).toMatch(/outside this project/);
   });
 
   it("still reads a linked AGENTS.md whose target stays inside the same repository", { timeout: RUN_MS }, async () => {
@@ -514,6 +516,27 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(logs.join("\n")).toMatch(/sub-git\/AGENTS\.md/);
   });
 
+  it("does not send lazy subfolder notes to the model when project instructions are disabled", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outside = path.join(at.home, "outside-review-note.txt");
+    put(outside, "OUTSIDE-REVIEW-SECRET-4716\n");
+    const linkedFile = path.join(at.cwd, "linked", "plain.txt");
+    const safeFile = path.join(at.cwd, "safe", "plain.txt");
+    put(linkedFile, "READ-LINKED-FILE-4716\n");
+    put(safeFile, "READ-SAFE-FILE-4716\n");
+    symlinkSync(outside, path.join(at.cwd, "linked", "AGENTS.md"));
+    put(path.join(at.cwd, "safe", "AGENTS.md"), "SAFE-REVIEW-NOTE-4716\n");
+    steps = [linkedFile, safeFile].map((filePath) => ({ name: "read", args: { filePath } }));
+    const { error, noteSkips, logs } = await real(at, { projectInstructions: false });
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("READ-LINKED-FILE-4716");
+    expect(modelSaw).toContain("READ-SAFE-FILE-4716");
+    expect(modelSaw).not.toContain("OUTSIDE-REVIEW-SECRET-4716");
+    expect(modelSaw).not.toContain("SAFE-REVIEW-NOTE-4716");
+    expect(noteSkips.join("\n")).toMatch(/linked\/AGENTS\.md/);
+    expect(logs.join("\n")).toMatch(/linked\/AGENTS\.md/);
+  });
+
   it.skipIf(probeLandlock().abi < 2)("blocks linked subfolder AGENTS.md pointing to the agent's home, /etc/os-release or .git/config inside the agent fence", { timeout: RUN_MS }, async () => {
     const at = place();
     const agentId = randomUUID();
@@ -566,7 +589,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(modelSaw).toContain("MID-RUN-FILE-OK");
     expect(modelSaw).not.toContain("MID-RUN-OUTSIDE-SECRET-8109");
     expect(noteSkips.join("\n")).toMatch(/mid\/AGENTS\.md/);
-    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(noteSkips.join("\n")).toMatch(/outside this project/);
     expect(logs.join("\n")).toMatch(/mid\/AGENTS\.md/);
   });
 
@@ -682,7 +705,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(modelSaw).toContain("TASK-MID-FILE-OK");
     expect(modelSaw).not.toContain("TASK-MID-RUN-SECRET-9109");
     expect(noteSkips.join("\n")).toMatch(/tmid\/AGENTS\.md/);
-    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(noteSkips.join("\n")).toMatch(/outside this project/);
     expect(logs.join("\n")).toMatch(/tmid\/AGENTS\.md/);
   });
 });

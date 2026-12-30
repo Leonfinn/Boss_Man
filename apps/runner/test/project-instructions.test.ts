@@ -148,7 +148,7 @@ describe("OpenCode runner handling of projectInstructions (BOS-4253)", () => {
     put(path.join(cwd, "AGENTS.md"), "Developer hand-in notes.\n");
     const bin = path.join(dir, "stand-in.mjs");
     const seen = path.join(dir, "seen.json");
-    writeFileSync(bin, `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(seen)}, process.env.OPENCODE_CONFIG_CONTENT);\n`);
+    writeFileSync(bin, `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(seen)}, JSON.stringify({ config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT), skipNotes: process.env.BOSSMAN_SKIP_PROJECT_NOTES }));\n`);
     chmodSync(bin, 0o755);
     let done!: () => void;
     const ended = new Promise<void>((r) => (done = r));
@@ -175,20 +175,24 @@ describe("OpenCode runner handling of projectInstructions (BOS-4253)", () => {
     } as never);
     await ended;
     manager.shutdown();
-    return { cwd, config: JSON.parse(readFileSync(seen, "utf8")) as { instructions?: string[] } };
+    const seenRun = JSON.parse(readFileSync(seen, "utf8")) as { config: { instructions?: string[]; plugin?: string[] }; skipNotes?: string };
+    return { cwd, ...seenRun };
   }
 
   it("omits repo AGENTS.md when projectInstructions is false, keeping owner instructions", async () => {
-    const { config } = await runOpenCode(false);
+    const { config, skipNotes } = await runOpenCode(false);
     expect(config.instructions).toEqual(["/owner/notes.md"]);
+    expect(config.plugin).toEqual([expect.stringContaining("opencode-notes-plugin.mjs")]);
+    expect(skipNotes).toBe("1");
   });
 
   it("includes repo AGENTS.md when projectInstructions is omitted or true", async () => {
     for (const flag of [undefined, true]) {
-      const { cwd, config } = await runOpenCode(flag);
+      const { cwd, config, skipNotes } = await runOpenCode(flag);
       expect(config.instructions?.[0]).toBe("/owner/notes.md");
       expect(config.instructions?.[1]).toMatch(/bossman-notes-/);
       expect(config.instructions?.[1]).not.toBe(path.join(cwd, "AGENTS.md"));
+      expect(skipNotes).toBe("0");
     }
   });
 });

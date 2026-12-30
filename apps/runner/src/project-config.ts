@@ -345,7 +345,7 @@ export function opencodeSkippedNotes(stderrChunk: string): SkippedNote[] {
  * runner-owned temp folder named in `instructions`, so swapping a project link after this check cannot reach OpenCode.
  * Also attaches the runner's `opencode-notes-plugin.mjs` so OpenCode's `read` tool never leaks linked subfolder notes.
  */
-export function prepareOpencodeInstructions(settings: string, cwd: string): { settings: string; notesDir: string | null; skipped: SkippedNote[] } {
+export function prepareOpencodeInstructions(settings: string, cwd: string, includeProjectNotes = true): { settings: string; notesDir: string | null; skipped: SkippedNote[] } {
   const parsed = JSON.parse(settings) as { instructions?: unknown; plugin?: unknown };
   const existingPlugins = Array.isArray(parsed.plugin) ? parsed.plugin : [];
   const plugin = existingPlugins.includes(OPENCODE_NOTES_PLUGIN) ? existingPlugins : [...existingPlugins, OPENCODE_NOTES_PLUGIN];
@@ -368,6 +368,7 @@ export function prepareOpencodeInstructions(settings: string, cwd: string): { se
     }
   }
   skipped.push(...scanUnsafeSubfolderNotes(proj.realRoot, proj.folders[0]!));
+  if (!includeProjectNotes) return { settings: withPlugin(), notesDir: null, skipped };
   if (!accepted.length) return { settings: withPlugin(), notesDir: null, skipped };
   const notesDir = mkdtempSync(path.join(tmpdir(), "bossman-notes-"));
   try {
@@ -397,24 +398,17 @@ export function prepareOpencodeInstructions(settings: string, cwd: string): { se
 /** One run-log line when project notes files were skipped because they point outside the repository or into `.git`. */
 export function skippedNotesNote(skipped: SkippedNote[]): string | null {
   if (!skipped.length) return null;
-  const parts: string[] = [];
   const outside = [...new Set(skipped.filter((s) => s.reason === "outside").map((s) => s.file))];
   const git = [...new Set(skipped.filter((s) => s.reason === "git").map((s) => s.file))];
-  if (outside.length) {
-    parts.push(
-      outside.length === 1
-        ? `Project notes file ${outside[0]} was skipped because it points outside the repository (only ordinary files inside the repository are sent to the model).`
-        : `Project notes files ${outside.join(", ")} were skipped because they point outside the repository (only ordinary files inside the repository are sent to the model).`,
-    );
+  if (outside.length && git.length) {
+    return `${outside.join(", ")} (${outside.length === 1 ? "links" : "link"} outside this project) and ${git.join(", ")} (${git.length === 1 ? "links" : "link"} into .git) were not given to the agent. The run continues without them. To let the agent read them, replace the links with plain files in this project, outside .git.`;
   }
-  if (git.length) {
-    parts.push(
-      git.length === 1
-        ? `Project notes file ${git[0]} was skipped because it points inside the repository's .git folder (only ordinary files outside .git are sent to the model).`
-        : `Project notes files ${git.join(", ")} were skipped because they point inside the repository's .git folder (only ordinary files outside .git are sent to the model).`,
-    );
-  }
-  return parts.join(" ");
+  const files = outside.length ? outside : git;
+  const where = outside.length ? "outside this project" : "into .git";
+  const replace = outside.length ? "in this project" : "outside .git";
+  return files.length === 1
+    ? `${files[0]} was not given to the agent because it links ${where}. The run continues without it. To let the agent read it, replace the link with a plain file ${replace}.`
+    : `${files.join(", ")} were not given to the agent because they link ${where}. The run continues without them. To let the agent read them, replace the links with plain files ${replace}.`;
 }
 
 /**

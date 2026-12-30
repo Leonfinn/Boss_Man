@@ -383,9 +383,9 @@ describe("Codex takes no tool settings from the project folder", () => {
     expect(modelSaw).not.toContain("OUTSIDE-CODEX-SECRET-9911");
     expect(noteSkips.join("\n")).toMatch(/AGENTS\.override\.md/);
     expect(noteSkips.join("\n")).toMatch(/AGENTS\.md/);
-    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(noteSkips.join("\n")).toMatch(/outside this project/);
     expect(logs.join("\n")).toMatch(/AGENTS\.override\.md/);
-    expect(logs.join("\n")).toMatch(/outside the repository/);
+    expect(logs.join("\n")).toMatch(/outside this project/);
   });
 
   it("still sends a linked AGENTS.md whose target stays inside the same repository", { timeout: RUN_MS }, async () => {

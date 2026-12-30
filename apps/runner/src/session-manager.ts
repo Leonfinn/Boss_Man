@@ -2632,17 +2632,17 @@ export class SessionManager {
       if (cmd.agentKind === "opencode") {
         const refusal = opencodeAddOnRefusal(cmd.cwd);
         if (refusal) throw new Error(refusal);
-        // BOS-4253: non-code roles and review wakes skip the repository's developer hand-in / instruction files.
-        if (cmd.projectInstructions !== false) {
-          const prepared = prepareOpencodeInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
-          env.OPENCODE_CONFIG_CONTENT = prepared.settings;
-          notesDir = prepared.notesDir;
-          if (fenced && outer && notesDir) {
-            outer = { ...outer, ro: [...outer.ro, path.resolve(notesDir)] };
-            launch = fencedCommand(outer, bin, launchArgs);
-          }
-          emitSkippedNotes(prepared.skipped);
+        // The guard must also run on review wakes and non-code roles: OpenCode can load subfolder notes on `read`.
+        const includeProjectNotes = cmd.projectInstructions !== false;
+        const prepared = prepareOpencodeInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd, includeProjectNotes);
+        env.OPENCODE_CONFIG_CONTENT = prepared.settings;
+        env.BOSSMAN_SKIP_PROJECT_NOTES = includeProjectNotes ? "0" : "1";
+        notesDir = prepared.notesDir;
+        if (fenced && outer && notesDir) {
+          outer = { ...outer, ro: [...outer.ro, path.resolve(notesDir)] };
+          launch = fencedCommand(outer, bin, launchArgs);
         }
+        emitSkippedNotes(prepared.skipped);
       }
       if (cmd.agentKind === "codex") {
         // The hook never injects notes as developer instructions. Give verified notes only to developer runs.
