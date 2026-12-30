@@ -1064,6 +1064,10 @@ export async function buildApp(opts: AppOptions) {
       record: (input) => (githubRateLimitLate ? githubRateLimitLate.record(input) : Promise.resolve(null)),
     },
     onLibraryChange: async (companyId, changeOpts) => skillsAttentionLate?.refresh(companyId, changeOpts),
+    upstreamCheckedAt: async (companyId) => (skillsAttentionLate ? skillsAttentionLate.upstreamCheckedAt(companyId) : null),
+    markUpstreamChecked: async (companyId) => {
+      await skillsAttentionLate?.markUpstreamChecked(companyId);
+    },
     log: (message) => app.log.warn(message),
     now: opts.now,
   });

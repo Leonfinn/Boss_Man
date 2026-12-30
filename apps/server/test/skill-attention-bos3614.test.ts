@@ -9,11 +9,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { CEO_SKILLS_GUIDANCE, CEO_TEMPLATE } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agentSkills, agents, decisions, runs, settings, skills, tickets, wakes } from "../src/db/schema.js";
+import { agentSkills, agents, companies, decisions, runs, settings, skills, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { SKILL_ADD } from "../src/services/decisions.js";
-import { SKILL_ATTENTION_SCAN_KEY } from "../src/services/skill-attention.js";
-import { UPSTREAM_TTL_MS } from "../src/services/skills.js";
+import { SKILL_ATTENTION_SCAN_KEY, skillAttentionService } from "../src/services/skill-attention.js";
+import { skillsService, UPSTREAM_TTL_MS } from "../src/services/skills.js";
 import { nameSecurityReviewer } from "./helpers.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -44,10 +44,27 @@ const batchFiles: Record<string, string> = Object.fromEntries(
 // A fake GitHub whose answers can be switched: moved and gone can be made current for a later check.
 let movedOk = false;
 let goneOk = false;
+const fetchUrls: string[] = [];
+// Rate-limit repo: serve `limitAfter` successful calls, then answer 429 until the test resets it.
+let limitAfter: number | null = null;
+let limitCalls = 0;
+let limitNewerPath: string | null = null;
 const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } });
 const commit = (sha: string, date = new Date().toISOString()) => json([{ sha, commit: { committer: { date } } }]);
 const fakeFetch = (async (input: string | URL) => {
   const url = String(input);
+  fetchUrls.push(url);
+  if (url.startsWith("https://api.github.com/repos/acme/limit/commits")) {
+    if (limitAfter !== null && limitCalls >= limitAfter) {
+      return new Response(JSON.stringify({ message: "API rate limit exceeded" }), { status: 429, headers: { "content-type": "application/json", "retry-after": "60" } });
+    }
+    limitCalls++;
+    const u = new URL(url);
+    const path = u.searchParams.get("path") ?? "";
+    const sha = u.searchParams.get("sha");
+    const pinned = sha !== null && sha !== "main";
+    return commit(!pinned && limitNewerPath && path === limitNewerPath ? B : A, new Date(Date.now() + 60_000).toISOString());
+  }
   if (url.startsWith("https://api.github.com/repos/acme/moved/commits")) {
     if (movedOk) return commit(A);
     return url.includes(`sha=${A}`) ? commit(A) : commit(B, new Date(Date.now() + 60_000).toISOString());
@@ -68,6 +85,10 @@ const fakeFetch = (async (input: string | URL) => {
 async function setup() {
   movedOk = false;
   goneOk = false;
+  fetchUrls.length = 0;
+  limitAfter = null;
+  limitCalls = 0;
+  limitNewerPath = null;
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fakeFetch });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
@@ -95,7 +116,8 @@ async function setup() {
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
 
 async function companyTickets(c: NonNullable<typeof ctx>, companyId: string) {
-  return c.db.select().from(tickets).where(eq(tickets.companyId, companyId));
+  const rows = await c.db.select().from(tickets).where(eq(tickets.companyId, companyId));
+  return rows.filter((t) => (t.title ?? "").startsWith("Skills need attention"));
 }
 async function ticketWakes(c: NonNullable<typeof ctx>, ticketId: string) {
   return c.db.select().from(wakes).where(eq(wakes.ticketId, ticketId));
@@ -325,6 +347,128 @@ describe("skills needs-attention ticket (BOS-3614)", () => {
     ts = await companyTickets(c, company.id);
     expect(ts[0]!.systemState).toBe("done");
   });
+
+  it("does not report GitHub rate limits as broken skills and retries the unreached skills after the limit ends", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = await c.company("Rate limit");
+    const rows = await c.db
+      .insert(skills)
+      .values(
+        Array.from({ length: 40 }, (_, i) => {
+          const name = `skill-${String(i + 1).padStart(2, "0")}`;
+          return { companyId: company.id, name, description: "Linked.", source: "link" as const, sourceUrl: `https://github.com/acme/limit/tree/main/${name}`, sourceRef: A, files: full(name), sizeBytes: 10 };
+        }),
+      )
+      .returning();
+    await c.db.insert(agentSkills).values(rows.map((r) => ({ agentId: ceo.id, skillId: r.id })));
+
+    limitAfter = 30;
+    expect(await c.skills.upstreamAll()).toMatchObject({ companies: 1, failed: 0 });
+    expect(limitCalls).toBe(30);
+    // A rate limit is not a fault in the skill: no ticket, no wake, and no 6-hour check clock started.
+    expect(await companyTickets(c, company.id)).toHaveLength(0);
+    expect(await c.skillsAttention.upstreamCheckedAt(company.id)).toBeNull();
+
+    // Once the limit ends, the skills past the 30th are checked and a real newer version is reported.
+    limitAfter = null;
+    limitNewerPath = "skill-35";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 2 * 60_000);
+    await c.skills.upstreamAll();
+    const ts = await companyTickets(c, company.id);
+    // Ten previously unreached skills were asked, plus one pinned-commit lookup for the newer skill.
+    expect(limitCalls).toBe(41);
+    expect(ts).toHaveLength(1);
+    const listed = ts[0]!.body.split("## What to do")[0] ?? "";
+    expect(ts[0]!.body).toContain("skill-35");
+    expect(ts[0]!.body).toMatch(/Newer version available/);
+    expect(listed).not.toMatch(/Last fetch failed/);
+    expect(ts[0]!.body).not.toContain("skill-31");
+    expect(await ticketWakes(c, ts[0]!.id)).toHaveLength(1);
+  }, 20_000);
+
+  it("skips paused companies and remembers the last upstream check across a restart", async () => {
+    const c = (ctx = await setup());
+    const active = await c.company("Active");
+    const paused = await c.company("Paused");
+    const [moved] = await c.db.insert(skills).values({ companyId: active.company.id, name: "moved", description: "Moved.", source: "link", sourceUrl: "https://github.com/acme/moved/tree/main", sourceRef: A, files: full("moved"), sizeBytes: 10 }).returning();
+    await c.db.insert(agentSkills).values({ agentId: active.ceo.id, skillId: moved!.id });
+    await c.db.insert(skills).values({ companyId: paused.company.id, name: "paused-skill", description: "Paused.", source: "link", sourceUrl: "https://github.com/acme/paused/tree/main", sourceRef: A, files: full("paused-skill"), sizeBytes: 10 });
+    await c.db.update(companies).set({ paused: true }).where(eq(companies.id, paused.company.id));
+    fetchUrls.length = 0;
+
+    expect(await c.skills.upstreamAll()).toMatchObject({ companies: 1, failed: 0 });
+    expect(fetchUrls.some((u) => u.includes("/acme/paused/"))).toBe(false);
+    expect(await companyTickets(c, paused.company.id)).toHaveLength(0);
+    expect(await companyTickets(c, active.company.id)).toHaveLength(1);
+    expect(await c.skillsAttention.upstreamCheckedAt(active.company.id)).toEqual(expect.any(Number));
+
+    // Fresh services with an empty in-memory cache simulate a restart: the stored timestamp prevents a rescan.
+    const callsBefore = fetchUrls.length;
+    const freshAttention = skillAttentionService(c.db, {
+      createTicket: (projectId, input) => c.work.createTicket(projectId, { ...input, createdBySystem: true }),
+      updateTicket: (ticketId, patch) => c.work.updateTicket(ticketId, patch),
+    });
+    const freshSkills = skillsService(c.db, {
+      fetch: fakeFetch,
+      upstreamCheckedAt: (id) => freshAttention.upstreamCheckedAt(id),
+      markUpstreamChecked: (id) => freshAttention.markUpstreamChecked(id),
+    });
+    expect(await freshSkills.upstreamAll()).toMatchObject({ companies: 0, failed: 0 });
+    expect(fetchUrls.length).toBe(callsBefore);
+  }, 20_000);
+
+  it("lists a settled skill again after it recovers and breaks the same way (Nobody has it)", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = await c.company("Relapse nobody");
+    const [s] = await c.db.insert(skills).values({ companyId: company.id, name: "orphan", description: "Orphan.", source: "upload", files: full("orphan"), sizeBytes: 10 }).returning();
+    await c.skillsAttention.refresh(company.id);
+    let ts = await companyTickets(c, company.id);
+    expect(ts).toHaveLength(1);
+    const first = ts[0]!;
+    expect(first.body).toMatch(/Nobody has it/);
+    await c.work.updateTicket(first.id, { state: "done", outcome: "completed" });
+    await c.skillsAttention.refresh(company.id);
+    expect(await companyTickets(c, company.id)).toHaveLength(1);
+
+    // Giving it to an agent clears the fault and removes the settled mark; taking it away again is a fresh fault.
+    expect((await c.req("PUT", `/api/companies/${company.id}/skills/${s!.id}/agents`, { agentIds: [ceo.id] })).statusCode).toBe(200);
+    expect((await c.req("PUT", `/api/companies/${company.id}/skills/${s!.id}/agents`, { agentIds: [] })).statusCode).toBe(200);
+    ts = await companyTickets(c, company.id);
+    expect(ts).toHaveLength(2);
+    const again = ts.find((t) => t.id !== first.id)!;
+    expect(again.systemState).not.toBe("done");
+    expect(again.body).toContain("orphan");
+    expect(await ticketWakes(c, again.id)).toHaveLength(1);
+  }, 20_000);
+
+  it("lists a settled skill again when its instructions are added and then emptied", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = await c.company("Relapse instructions");
+    const base = `/api/companies/${company.id}/skills`;
+    const skill = ((await c.req("POST", base, { from: "written", name: "blank", description: "Blank.", body: "" })).json() as Array<{ id: string }>)[0]!.id;
+    // Keep it held so only the empty instructions state is listed.
+    expect((await c.req("PUT", `${base}/${skill}/agents`, { agentIds: [ceo.id] })).statusCode).toBe(200);
+    let ts = await companyTickets(c, company.id);
+    expect(ts).toHaveLength(1);
+    const first = ts[0]!;
+    expect(first.body).toMatch(/No instructions/);
+    await c.work.updateTicket(first.id, { state: "done", outcome: "completed" });
+    await c.skillsAttention.refresh(company.id);
+    expect(await companyTickets(c, company.id)).toHaveLength(1);
+
+    expect((await c.req("PUT", `${base}/${skill}`, { name: "blank", description: "Blank.", body: "Do it properly." })).statusCode).toBe(200);
+    const [stored] = await c.db.select().from(settings).where(eq(settings.key, `skills_attention:${company.id}`));
+    expect((stored!.value as { settled: Record<string, true> }).settled).toEqual({});
+
+    expect((await c.req("PUT", `${base}/${skill}`, { name: "blank", description: "Blank.", body: "", confirmEmptyBody: true })).statusCode).toBe(200);
+    ts = await companyTickets(c, company.id);
+    expect(ts).toHaveLength(2);
+    const again = ts.find((t) => t.id !== first.id)!;
+    expect(again.systemState).not.toBe("done");
+    expect(again.body).toMatch(/No instructions/);
+    expect(await ticketWakes(c, again.id)).toHaveLength(1);
+  }, 20_000);
 
   it("sanitises outside source values and marks them untrusted in the CEO ticket", async () => {
     const c = (ctx = await setup());

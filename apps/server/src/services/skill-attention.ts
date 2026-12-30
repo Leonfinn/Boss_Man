@@ -10,7 +10,7 @@ import { untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agentSkills, agents, companies, projects, settings, skills, tickets } from "../db/schema.js";
 import { hashFiles } from "./skill-files.js";
-import { noInstructionsReason, oneLineText, safeSourceRef, safeSourceUrl, skillInstructions, skillNeeds, type SkillFile, type UpstreamResult } from "./skills.js";
+import { isUpstreamRateLimited, noInstructionsReason, oneLineText, safeSourceRef, safeSourceUrl, skillInstructions, skillNeeds, type SkillFile, type UpstreamResult } from "./skills.js";
 
 export type SkillAttentionKind = "no-instructions" | "newer" | "fetch-failed" | "nobody" | "outside-account";
 export type SkillAttentionState = { kind: SkillAttentionKind; detail: string; /** What has to change before a settled entry is listed again. */ mark?: string };
@@ -42,7 +42,7 @@ export type SkillAttentionDeps = {
 };
 
 type StoredUpstream = { sourceUrl: string; sourceRef: string; result: UpstreamResult };
-type Stored = { ticketId: string | null; signature: string; listed: string[]; listedKeys: string[]; settled: Record<string, true>; upstream: Record<string, StoredUpstream> };
+type Stored = { ticketId: string | null; signature: string; listed: string[]; listedKeys: string[]; settled: Record<string, true>; upstream: Record<string, StoredUpstream>; upstreamCheckedAt: number | null };
 const KEY = (companyId: string) => `skills_attention:${companyId}`;
 /** The one-time first-start scan is recorded once in settings, so restarts never repeat it. */
 export const SKILL_ATTENTION_SCAN_KEY = "skills_attention_scan:bos-3614";
@@ -66,7 +66,7 @@ export function skillAttentionStates(row: { name: string; files: SkillFile[]; so
     out.push({ kind: "no-instructions", detail: safeDetail(detail) });
   }
   if (upstream?.status === "newer") out.push({ kind: "newer", detail: safeDetail(`a newer commit at ${upstream.commit.slice(0, 12)}${upstream.date ? ` (${upstream.date.slice(0, 10)})` : ""}`), mark: upstream.commit });
-  if (upstream?.status === "error") out.push({ kind: "fetch-failed", detail: safeDetail(upstream.reason) });
+  if (upstream?.status === "error" && !isUpstreamRateLimited(upstream)) out.push({ kind: "fetch-failed", detail: safeDetail(upstream.reason), mark: upstream.code !== undefined ? `error:${upstream.code}` : "fetch-failed" });
   // Built-ins are Boss Man's own and cannot be removed or given to a role that doesn't take them, so a company
   // without every template role must never get a permanent "Nobody has it" ticket for them.
   if (row.source !== "builtin") {
@@ -112,7 +112,7 @@ export function attentionTicketBody(entries: SkillAttentionEntry[]): string {
   return lines.join("\n");
 }
 
-const upstreamState = (r: UpstreamResult | undefined) => (!r ? "none" : r.status === "newer" ? `newer:${r.commit}:${r.date ?? ""}` : r.status === "error" ? `error:${r.reason}` : r.status);
+const upstreamState = (r: UpstreamResult | undefined) => (!r ? "none" : r.status === "newer" ? `newer:${r.commit}:${r.date ?? ""}` : r.status === "error" ? (isUpstreamRateLimited(r) ? "rate-limited" : `error:${r.code ?? ""}:${r.reason}`) : r.status);
 /** Whether the newer-version/fetch check moved a skill into or out of a needs-attention state. */
 export const upstreamAttentionChanged = (prev: UpstreamResult | undefined, next: UpstreamResult | undefined) => upstreamState(prev) !== upstreamState(next);
 
@@ -160,6 +160,7 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
       listedKeys: Array.isArray(v?.listedKeys) ? v.listedKeys.filter((x): x is string => typeof x === "string") : [],
       settled,
       upstream: parseStoredUpstream(v?.upstream),
+      upstreamCheckedAt: typeof v?.upstreamCheckedAt === "number" && Number.isFinite(v.upstreamCheckedAt) ? v.upstreamCheckedAt : null,
     };
   }
 
@@ -191,14 +192,15 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
     for (const r of rows) {
       if (r.source !== "link" || !r.sourceUrl || !r.sourceRef) continue;
       const fresh = upstreamOpt && Object.hasOwn(upstreamOpt, r.id) ? upstreamOpt[r.id] : undefined;
-      if (fresh) {
+      // A temporary rate limit is not an answer about the skill: fall through and keep the last known answer.
+      if (fresh && !isUpstreamRateLimited(fresh)) {
         if (fresh.status === "newer" || fresh.status === "error") upstream[r.id] = { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef, result: fresh };
         continue;
       }
       const prev = stored.upstream[r.id];
       if (!prev || prev.sourceUrl !== r.sourceUrl || prev.sourceRef !== r.sourceRef) continue;
       if (prev.result.status === "newer" && prev.result.commit === r.sourceRef) continue;
-      if (prev.result.status === "newer" || prev.result.status === "error") upstream[r.id] = prev;
+      if ((prev.result.status === "newer" || prev.result.status === "error") && !isUpstreamRateLimited(prev.result)) upstream[r.id] = prev;
     }
     const entries: SkillAttentionEntry[] = [];
     for (const r of rows) {
@@ -222,6 +224,15 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
     }
     const base = await currentEntries(companyId, stored, opts.upstream);
     const upstream = base.upstream;
+    // Keep settled marks only while their state is still active: a recovered skill that breaks again is listed
+    // afresh, and old commits or deleted skills do not grow the stored bookkeeping forever.
+    const activeKeys = new Set(base.entries.flatMap((e) => e.states.map((s) => stateKey(e.id, s))));
+    for (const k of Object.keys(settled)) {
+      if (!activeKeys.has(k)) {
+        delete settled[k];
+        settledChanged = true;
+      }
+    }
     const entries = base.entries
       .map((e) => ({ ...e, states: e.states.filter((s) => !settled[stateKey(e.id, s)]) }))
       .filter((e) => e.states.length);
@@ -238,7 +249,7 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
         closed = true;
       }
       if (stored.ticketId !== null || stored.listed.length || stored.listedKeys.length || stored.signature || !sameUpstream || !sameSettled || settledChanged) {
-        await writeStored(companyId, { ticketId: null, signature: "", listed: [], listedKeys: [], settled, upstream });
+        await writeStored(companyId, { ticketId: null, signature: "", listed: [], listedKeys: [], settled, upstream, upstreamCheckedAt: stored.upstreamCheckedAt });
       }
       return { opened: false, updated: false, closed, entries: 0 };
     }
@@ -247,12 +258,12 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
     const body = attentionTicketBody(entries);
     if (open && stored.signature === signature && stored.listed.join(",") === listed.join(",")) {
       // Nothing about the list changed; keep any fresher upstream answers for a later refresh.
-      if (!sameUpstream || !sameSettled || stored.ticketId !== open.id) await writeStored(companyId, { ticketId: open.id, signature, listed, listedKeys, settled, upstream });
+      if (!sameUpstream || !sameSettled || stored.ticketId !== open.id) await writeStored(companyId, { ticketId: open.id, signature, listed, listedKeys, settled, upstream, upstreamCheckedAt: stored.upstreamCheckedAt });
       return { opened: false, updated: false, closed: false, entries: entries.length };
     }
     if (open) {
       await deps.updateTicket(open.id, { title, body });
-      await writeStored(companyId, { ticketId: open.id, signature, listed, listedKeys, settled, upstream });
+      await writeStored(companyId, { ticketId: open.id, signature, listed, listedKeys, settled, upstream, upstreamCheckedAt: stored.upstreamCheckedAt });
       return { opened: false, updated: true, closed: false, entries: entries.length };
     }
 
@@ -267,7 +278,7 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
       return { opened: false, updated: false, closed: false, entries: entries.length };
     }
     const made = await deps.createTicket(project.id, { title, body, assigneeAgentId: ceo.id, state: "ready", risk: "low", size: 1, noCode: true, overLimit: true });
-    await writeStored(companyId, { ticketId: made.id, signature, listed, listedKeys, settled, upstream });
+    await writeStored(companyId, { ticketId: made.id, signature, listed, listedKeys, settled, upstream, upstreamCheckedAt: stored.upstreamCheckedAt });
     return { opened: true, updated: false, closed: false, entries: entries.length, ticketId: made.id };
   }
 
@@ -275,6 +286,19 @@ export function skillAttentionService(db: Db, deps: SkillAttentionDeps) {
     /** Recomputes a company's needs-attention list and opens, updates or closes its one CEO ticket. */
     refresh(companyId: string, opts: { upstream?: Record<string, UpstreamResult> } = {}) {
       return withLock(companyId, () => refreshLocked(companyId, opts));
+    },
+
+    /** When this company's linked skills were last checked upstream (epoch ms), persisted across restarts. */
+    async upstreamCheckedAt(companyId: string): Promise<number | null> {
+      return (await readStored(companyId)).upstreamCheckedAt;
+    },
+
+    /** Records that a full upstream pass was attempted without hitting GitHub's rate limit. */
+    markUpstreamChecked(companyId: string) {
+      return withLock(companyId, async () => {
+        const stored = await readStored(companyId);
+        await writeStored(companyId, { ...stored, upstreamCheckedAt: now().getTime() });
+      });
     },
 
     /**

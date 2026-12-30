@@ -351,7 +351,9 @@ type Auth = { companyId?: string; token: string | null; had: boolean; refused: b
 
 /** How long a source's answer is kept before GitHub is asked again (BOS-2410). */
 export const UPSTREAM_TTL_MS = 6 * 60 * 60 * 1000;
-export type UpstreamResult = { status: "current" | "unchecked" } | { status: "newer"; commit: string; date: string | null } | { status: "error"; reason: string };
+export type UpstreamResult = { status: "current" | "unchecked" } | { status: "newer"; commit: string; date: string | null } | { status: "error"; reason: string; code?: number; rateLimited?: true };
+/** A temporary GitHub rate limit is not a fault in the skill: keep the last answer and try again after the limit. */
+export const isUpstreamRateLimited = (r: UpstreamResult | undefined): r is { status: "error"; reason: string; code?: number; rateLimited: true } => r?.status === "error" && r.rateLimited === true;
 
 const ADD_TOKEN ="add a git token that can read it: Settings → Secrets, a GIT_TOKEN granted to this company";
 
@@ -449,6 +451,9 @@ export function skillsService(
     rateLimit?: Pick<GithubRateLimitGate, "active" | "record">;
     /** BOS-3614: told when the library changed, so skills that need attention reach the CEO. Never breaks the owner's action. */
     onLibraryChange?: (companyId: string, opts?: { upstream?: Record<string, UpstreamResult> }) => unknown;
+    /** BOS-3614: persisted per-company last upstream check time, so a restart does not rescan every linked skill. */
+    upstreamCheckedAt?: (companyId: string) => Promise<number | null>;
+    markUpstreamChecked?: (companyId: string) => Promise<void>;
     log?: (message: string) => void;
     now?: () => Date;
   } = {},
@@ -812,9 +817,11 @@ export function skillsService(
       const pinned = latest.sha === s.sourceRef ? latest : await last(s.sourceRef);
       result = pinned && pinned.sha === latest.sha ? { status: "current" } : { status: "newer", commit: latest.sha, date: latest.commit?.committer?.date ?? latest.commit?.author?.date ?? null };
     } catch (e) {
-      result = { status: "error", reason: e instanceof SkillError ? e.message : "GitHub didn't answer." };
+      result = e instanceof SkillError ? { status: "error", reason: e.message, code: e.status, ...(e.status === 429 ? { rateLimited: true as const } : {}) } : { status: "error", reason: "GitHub didn't answer." };
     }
-    upstreamCache.set(key, { at: Date.now(), result });
+    // A rate limit is temporary and carries a clock time in its message: never cache it, so the skill is retried
+    // after the limit ends (and a real error keeps its stable code instead of a changing sentence).
+    if (!isUpstreamRateLimited(result)) upstreamCache.set(key, { at: Date.now(), result });
     return result;
   }
 
@@ -823,35 +830,56 @@ export function skillsService(
     async refreshAttention(companyId: string) {
       await libraryChanged(companyId);
     },
-    /** BOS-3614: the background check that reaches the CEO with the owner away: every company with linked skills. */
+    /** BOS-3614: the background check that reaches the CEO with the owner away: active companies with linked skills, at most once per 6 hours each. */
     async upstreamAll(): Promise<{ companies: number; failed: number }> {
-      const rows = await db.selectDistinct({ companyId: skills.companyId }).from(skills).where(eq(skills.source, "link"));
+      const rows = await db
+        .selectDistinct({ companyId: skills.companyId })
+        .from(skills)
+        .innerJoin(companies, eq(companies.id, skills.companyId))
+        .where(and(eq(skills.source, "link"), eq(companies.paused, false)));
       let failed = 0;
+      let checked = 0;
       for (const r of rows) {
         try {
+          const last = await deps.upstreamCheckedAt?.(r.companyId);
+          if (last !== null && last !== undefined && Date.now() - last < UPSTREAM_TTL_MS) continue;
+          checked++;
           await this.upstream(r.companyId);
         } catch (e) {
           failed++;
           deps.log?.(`skills upstream check failed for company ${r.companyId}: ${(e as Error).message}`);
         }
       }
-      return { companies: rows.length, failed };
+      return { companies: checked, failed };
     },
     /** For each skill added from a GitHub link: has its source moved on? Cached 6 hours per source; one bad source never fails the rest. */
     async upstream(companyId: string): Promise<Record<string, UpstreamResult>> {
       const rows = await db.select({ id: skills.id, sourceUrl: skills.sourceUrl, sourceRef: skills.sourceRef }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.source, "link")));
       const out: Record<string, UpstreamResult> = {};
-      const sig = (r: UpstreamResult | undefined) => (!r ? "none" : r.status === "newer" ? `newer:${r.commit}:${r.date ?? ""}` : r.status === "error" ? `error:${r.reason}` : r.status);
+      const sig = (r: UpstreamResult | undefined) => (!r ? "none" : r.status === "newer" ? `newer:${r.commit}:${r.date ?? ""}` : r.status === "error" ? `error:${r.code ?? ""}:${r.reason}` : r.status);
       let changed = false;
+      let rateLimitedAny = false;
       for (const r of rows) {
         if (!r.sourceUrl || !r.sourceRef || !/^[0-9a-f]{40}$/.test(r.sourceRef)) continue;
         const prev = upstreamCache.get(`${companyId}|${r.sourceUrl}|${r.sourceRef}`)?.result;
         const res = await checkUpstream(companyId, { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef });
         out[r.id] = res;
+        if (isUpstreamRateLimited(res)) {
+          rateLimitedAny = true;
+          continue;
+        }
         if (sig(prev) !== sig(res)) changed = true;
       }
       // Only on a real change, so the page's poll never re-wakes the CEO for a state it already reported.
       if (changed) await libraryChanged(companyId, { upstream: out });
+      // Do not start the 6-hour clock while GitHub is rate-limiting: the next pass retries the skills it did not reach.
+      if (!rateLimitedAny && deps.markUpstreamChecked) {
+        try {
+          await deps.markUpstreamChecked(companyId);
+        } catch (e) {
+          deps.log?.(`could not record the last skills upstream check for company ${companyId}: ${(e as Error).message}`);
+        }
+      }
       return out;
     },
     /** For the proposals flow: read a link, optionally at an exact commit (never re-resolving a branch). */
