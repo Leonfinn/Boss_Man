@@ -19,6 +19,7 @@ import { Loader } from "./Loader";
 import { startHoldFull, startHoldTone, type StartHold } from "@boss-man/shared";
 import { notStartedReason, useStartBlock } from "./StartBlock";
 import { StartHoldAction } from "./StartHoldAction";
+import { HoldWords } from "./HoldWords";
 import { LoadError } from "./LoadError";
 import { stopRun } from "../stop-run";
 import { copyText } from "../clipboard";
@@ -558,11 +559,12 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
       </div>
       {holdNotStarted && (
         <p className={`banner ${startHoldTone(holdNotStarted) === "act" ? "start-block" : "start-wait"} start-ticket`} role="status" data-testid="not-started">
-          <span>{startHoldFull(holdNotStarted)}</span>
+          <span><HoldWords text={startHoldFull(holdNotStarted)} /></span>
           <StartHoldAction
             hold={holdNotStarted}
             companyId={companyId ?? ""}
             className={`btn${startHoldTone(holdNotStarted) === "act" ? " primary" : ""}`}
+            briefNote
             onDone={() => (convo.reload(), runs.reload(), onReload?.())}
           />
         </p>

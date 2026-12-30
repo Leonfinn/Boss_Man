@@ -69,6 +69,7 @@ const states = [
   { name: "plan-open", open: "claude-plan" },
   { name: "chatgpt-plan-open", open: "chatgpt-plan" },
   { name: "signin-plan-open", open: "google-plan" },
+  { name: "ollama-plan-open", open: "ollama-plan" },
   { name: "key-open", open: "anthropic-key" },
   { name: "openai-key-open", open: "openai-key" },
   { name: "ollama-key-open", open: "ollama-key" },
@@ -127,9 +128,9 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
           );
           // Every option is drawn, and the rows are one size: equal height and width, so none stands out.
           expect(m.count).toBe(m.expectCount);
-          // BOS-4794 / BOS-4886: ChatGPT plan is now enabled; only Ollama Cloud plan remains unavailable until its build lands.
-          expect(m.unavailable).toEqual(["setup-connect-row-ollama-plan"]);
-          expect(m.unavailableText.every((t) => t.startsWith("Not available yet"))).toBe(true);
+          // BOS-4886 / BOS-4796: both the ChatGPT plan and the Ollama Cloud plan are switched on, so no row is unavailable.
+          expect(m.unavailable).toEqual([]);
+          expect(m.unavailableText).toEqual([]);
           expect(m.heights.length, `rows differ in height at ${d.width} (${state.name})`).toBe(1);
           expect(m.widths.length, `rows differ in width at ${d.width} (${state.name})`).toBe(1);
           // A row is a 44 px tap target on a touch screen.
