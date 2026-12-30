@@ -79,7 +79,7 @@ const views: Record<string, InstructionReviewView> = {
 };
 
 const panel = (name: string, v: InstructionReviewView | null, failed = false) => `<section data-state="${name}" style="margin-bottom:16px">${renderToStaticMarkup(<InstructionFilesPanel v={v} failed={failed} />)}</section>`;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${Object.entries(views).map(([n, v]) => panel(n, v)).join("")}${panel("loading", null)}${panel("failed", null, true)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${Object.entries(views).map(([n, v]) => panel(n, v)).join("")}${panel("loading", null)}${panel("failed", null, true)}</main></body></html>`;
 
 const read = () =>
   [...document.querySelectorAll("section[data-state]")].map((s) => {
