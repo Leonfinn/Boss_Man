@@ -8,6 +8,7 @@ import { type StartHold } from "@boss-man/shared";
 import { record } from "./activity.js";
 import { usableFundingSources } from "./company-funding.js";
 import { companyGateHolds } from "./start-holds.js";
+import { claudePackGaveUp, claudePackMissing, type ClaudePackSnap } from "./claude-pack-state.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -57,7 +58,7 @@ export const NEW_COMPANY_TOKEN_CHECKS: StoredTokenChecks = { grandfathered: { cr
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date; /** BOS-5077: the launcher's failed Claude Code install reason and retry state, if any. */ packFault?: (companyId: string) => Promise<ClaudePackSnap>; /** BOS-5077 (review): plain compose installs have no launcher retry route, so the hold gives the owner the compose action. */ launcherOn?: () => boolean; /** BOS-5077 (review): whether this runner image picks up a newly installed pack without a restart. */ runnerSupportsPackWatch?: (runnerId: string) => boolean }) {
   /**
    * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
@@ -195,7 +196,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const [c] = await db.select({ id: companies.id, name: companies.name }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
       const [[runner], [runnerSignins], grants, usable] = await Promise.all([
-        db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ id: runners.id, harnessVersions: runners.harnessVersions }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
         usableFundingSources(db, companyId),
@@ -229,6 +230,35 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // BOS-5074 review: a paused agent is a reason the wizard and Board's new-task form must not promise a start.
       for (const a of team.filter((x) => x.paused)) holds.push({ code: "agent_paused", agentId: a.id, agentName: displayName(a), companyName: c.name });
       holds.push(...gate.holds);
+      // BOS-5077: a connected runner that reports no Claude Code pack holds only Claude agents, with the specific reason
+      // and retry state from the launcher. Agents on Codex or OpenCode still start.
+      if (!runnerMissing && runner && claudePackMissing(runner.harnessVersions)) {
+        const snap = await deps.packFault?.(companyId).catch(() => null);
+        const fault = snap?.fault ?? null;
+        const installing = snap?.installing === true;
+        const installed = snap?.installed === true;
+        const gaveUp = claudePackGaveUp(fault);
+        const launcherOn = deps.launcherOn?.() ?? true;
+        const watchesPack = deps.runnerSupportsPackWatch?.(runner.id) ?? true;
+        const otherPrograms = active.some((a) => a.agentKind !== "claude");
+        const claudeAgents = active.filter((a) => a.agentKind === "claude");
+        for (const a of claudeAgents) {
+          holds.push({
+            code: "claude_code",
+            agentId: a.id,
+            agentName: displayName(a),
+            companyName: c.name,
+            kind: fault?.kind ?? null,
+            reason: fault?.reason ?? null,
+            attempt: fault?.attempt ?? null,
+            nextTryAt: fault?.nextTryAt ?? null,
+            installing,
+            otherPrograms,
+            variant: installing ? "installing" : gaveUp ? "gaveUp" : !launcherOn ? (watchesPack ? "manual" : "manualRestart") : installed && !fault && !watchesPack ? "restartRunner" : fault?.nextTryAt ? null : "waiting",
+          });
+        }
+        if (claudeAgents.length && active.every((a) => a.agentKind === "claude")) someCanStart = false;
+      }
       // BOS-5074: a company-wide hold (fence, guard, safety check, pause, update) stops every agent, so no agent can start.
       if (gate.holds.some((h) => !h.agentId)) someCanStart = false;
       return {
