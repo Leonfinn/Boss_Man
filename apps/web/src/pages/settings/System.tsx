@@ -29,6 +29,17 @@ import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyT
  * deployer never reported or is late. Then the button is disabled with this one line, and nothing on the panel says "press".
  * Kept here, not in updates.tsx, because App.tsx loads updates.tsx on first load and this belongs to the lazy Settings page.
  */
+/** BOS-3850: Settings -> Updates' waiting block (what is waiting, why, when Boss Man asks again). */
+export function DeployWaiting({ w }: { w: NonNullable<UpdateStatus["deployWaiting"]> }) {
+  return (
+    <div className="upd-deploy-waiting" data-testid="deploy-waiting">
+      <p className="upd-waiting-say" data-testid="deploy-waiting-say">{w.say}</p>
+      <p className="upd-waiting-why" data-testid="deploy-waiting-why">{w.why}</p>
+      {w.asksAgain && <p className="upd-waiting-again" data-testid="deploy-waiting-again">{w.asksAgain}</p>}
+    </div>
+  );
+}
+
 export function runnerPressBlocked(v: SelfDeployView): string | null {
   const d = v.deployer;
   if (v.available || (d?.reportedAt && !d.late)) return null;
@@ -920,6 +931,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
             </div>
           )}
           {st.more && <p className="muted" style={{ fontSize: 14 }}>{st.more}</p>}
+          {st.deployWaiting && <DeployWaiting w={st.deployWaiting} />}
           {st.next && <p style={{ fontSize: 14 }} data-testid="update-next">{st.next}</p>}
           {v && <TrialLines trial={v.trial ?? null} wait={v.deployWait ?? null} now={now} queue={v.runnerQueue ?? null} cancelled={v.queueCancelled ?? null} held={v.heldDeploy ?? null} failureHolds={v.failureHolds ?? []} wrapNamesRunner={!!wrap?.wrapTie?.runner} pressBlocked={!!runnersBlocked} runnerUpdate={v.runnerUpdate ?? null} />}
           {st.raw && (
@@ -1389,65 +1401,82 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
 }
 
 /**
- * Hold new starts while the merge line or the quick-check queue is long (BOS-1489), per company. Empty = off. Only the
+ * Hold new starts while the quick-check queue is long or cards wait for the owner (BOS-1489), per company. Empty = off. (The
+ * merges-waiting hold was replaced by the work-in-hand limit, BOS-4466.) Only the
  * fields: WipLimits saves them together with the in-progress limits (BOS-1944), one Save for the section.
  */
-function HoldStarts({ v, onChange }: { v: { merges: string; checks: string; owner: string }; onChange: (next: { merges: string; checks: string; owner: string }) => void }) {
+function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onChange: (next: { checks: string; owner: string }) => void }) {
   const setEdit = onChange;
   return (
     <>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-        <label htmlFor="hold-merges">Hold new starts while this many merges are waiting (leave empty for off)</label>
-        <input id="hold-merges" type="number" min={1} max={1000} placeholder="Off" value={v.merges} onChange={(e) => setEdit({ ...v, merges: e.target.value })} style={{ width: 100 }} />
-        <p className="muted" style={{ fontSize: 14 }}>
-          Off by default. While at least this many approved tickets wait in the merge line (the figure on the Merge queue page), a Ready ticket is not started: it shows "Held: 31 merges waiting (limit 20)" and starts by itself when the line is shorter. Work already in progress, reviews, sent-back work, merges, after-merge checks, urgent and live-fix tickets, and the CEO's own tickets carry on.
-        </p>
-      </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hold-checks">Hold new starts while this many quick checks are queued (leave empty for off)</label>
         <input id="hold-checks" type="number" min={1} max={1000} placeholder="Off" value={v.checks} onChange={(e) => setEdit({ ...v, checks: e.target.value })} style={{ width: 100 }} />
-        <p className="muted" style={{ fontSize: 14 }}>Off by default. The same hold, for quick checks waiting in the check queue. If both limits are set, either one holds new starts.</p>
+        <p className="muted" style={{ fontSize: 14 }}>Off by default. While at least this many quick checks are waiting in the check queue, a Ready ticket is not started: it shows "Held: 12 quick checks queued (limit 10)" and starts by itself when the queue is shorter. If this limit and the one below are both set, either one holds new starts. Work already started, tickets that need no code, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.</p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hold-owner">Hold new starts when this many need you (leave empty for off)</label>
         <input id="hold-owner" type="number" min={1} max={1000} placeholder="Off" value={v.owner} onChange={(e) => setEdit({ ...v, owner: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          Off by default. Counts what Needs you counts on the Dashboard: reviews, sign-offs and other cards waiting for your answer. While at least this many need you, a Ready ticket is not started: it shows "Held: 6 need you (limit 5)" and starts by itself when fewer need you. Work already started, urgent and live-fix tickets, and the CEO's own tickets carry on.
+          Off by default. Counts what Needs you counts on the Dashboard: reviews, sign-offs and other cards waiting for your answer. While at least this many need you, a Ready ticket is not started: it shows "Held: 6 need you (limit 5)" and starts by itself when fewer need you. Work already started, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.
         </p>
       </div>
     </>
   );
 }
 
+type InHandView = { agent: number; company: number; kept: number; defaults: { agent: number; company: number; kept: number } };
+
 /**
- * Tickets in progress per agent (BOS-1029): an agent finishes before it starts more. Only in-progress tickets
- * count (review, blocked and done don't). Empty box = No limit.
+ * Work in hand (BOS-4466) and tickets in progress (BOS-1029). A ticket is work in hand from its first start until it is merged,
+ * done or cancelled, whatever column it sits in; at the limit nothing new starts. The in-progress limits stay beside it. Empty box
+ * = No limit for the in-progress ones; the work-in-hand ones always have a number.
  */
 export function WipLimits({ company, onChanged }: { company?: Company; onChanged?: () => void } = {}) {
   const view = usePoll((signal) => api<{ agent: number | null; company: number | null; defaultAgent: number }>("/api/wip-limits", { signal }), 30_000, "wip-limits");
+  const inHand = usePoll((signal) => api<InHandView>("/api/work-in-hand-limits", { signal }), 30_000, "work-in-hand-limits");
   const act = useAction();
-  const [edit, setEdit] = useState<{ agent: string; company: string; merges: string; checks: string; owner: string } | null>(null);
+  const [edit, setEdit] = useState<{ handAgent: string; handCompany: string; agent: string; company: string; checks: string; owner: string } | null>(null);
   const [saved, setSaved] = useState(false);
   // Right after a save, show what was just saved until the refetch brings the same values back (no stale numbers in between).
-  const [last, setLast] = useState<{ agent: string; company: string; merges: string; checks: string; owner: string } | null>(null);
+  const [last, setLast] = useState<{ handAgent: string; handCompany: string; agent: string; company: string; checks: string; owner: string } | null>(null);
   const d = view.data;
-  useEffect(() => setLast(null), [d, company?.holdStartsMergesWaiting, company?.holdStartsQuickChecksQueued, company?.holdStartsOwnerWaiting]);
-  if (!d) return null;
+  const h = inHand.data;
+  useEffect(() => setLast(null), [d, h, company?.holdStartsQuickChecksQueued, company?.holdStartsOwnerWaiting]);
+  if (!d || !h) return null;
   const text = (n: number | null | undefined) => (n == null ? "" : String(n));
-  const base = last ?? { agent: text(d.agent), company: text(d.company), merges: text(company?.holdStartsMergesWaiting), checks: text(company?.holdStartsQuickChecksQueued), owner: text(company?.holdStartsOwnerWaiting) };
+  const base = last ?? { handAgent: text(h.agent), handCompany: text(h.company), agent: text(d.agent), company: text(d.company), checks: text(company?.holdStartsQuickChecksQueued), owner: text(company?.holdStartsOwnerWaiting) };
   const v = edit ?? base;
   const parse = (s: string) => (s.trim() === "" ? null : Number(s));
-  const [a, c, m, q, o] = [parse(v.agent), parse(v.company), parse(v.merges), parse(v.checks), parse(v.owner)];
+  const [ha, hc, a, c, q, o] = [parse(v.handAgent), parse(v.handCompany), parse(v.agent), parse(v.company), parse(v.checks), parse(v.owner)];
   const okHold = (n: number | null) => n === null || (Number.isInteger(n) && n >= 1 && n <= 1000);
-  const valid = (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(m) && okHold(q) && okHold(o)));
-  const dirty = !!edit && (v.agent !== base.agent || v.company !== base.company || (!!company && (v.merges !== base.merges || v.checks !== base.checks || v.owner !== base.owner)));
+  const okHand = (n: number | null, max: number) => n !== null && Number.isInteger(n) && n >= 1 && n <= max;
+  // The server refuses this pair; say so before Save writes the first half of the form.
+  const handBelowProgress = a !== null && ha !== null && ha < a;
+  const companyWithinKept = hc !== null && h.kept > 0 && hc <= h.kept;
+  const valid = !handBelowProgress && okHand(ha, 50) && okHand(hc, 1000) && !companyWithinKept && (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(q) && okHold(o)));
+  const dirty = !!edit && (v.handAgent !== base.handAgent || v.handCompany !== base.handCompany || v.agent !== base.agent || v.company !== base.company || (!!company && (v.checks !== base.checks || v.owner !== base.owner)));
   return (
-    <Section id="wip-limits-h" title="Tickets in progress">
+    <Section id="wip-limits-h" title="Work in hand and in progress">
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <label htmlFor="hand-agent">Work in hand per agent</label>
+        <input id="hand-agent" type="number" min={1} max={50} value={v.handAgent} onChange={(e) => setEdit({ ...v, handAgent: e.target.value })} style={{ width: 100 }} />
+        <p className="muted" style={{ fontSize: 14 }}>
+          A ticket is work in hand from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At this many, a new ticket for that agent waits in Ready with the reason on it, and starts by itself when enough of theirs are merged, done or cancelled. Parking a ticket in Blocked or Review does not free a place. Default {h.defaults.agent}. Work already started is never held, and an agent already over the limit is not interrupted.
+        </p>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <label htmlFor="hand-company">Work in hand, whole company</label>
+        <input id="hand-company" type="number" min={1} max={1000} value={v.handCompany} onChange={(e) => setEdit({ ...v, handCompany: e.target.value })} style={{ width: 100 }} />
+        <p className="muted" style={{ fontSize: 14 }} data-testid="kept-places">
+          Default {h.defaults.company}. The last {h.kept} places are kept, so at most {h.kept} tickets hold one at a time. They stay open even when the company is already over its number. A ticket may take one if you or the CEO marked it urgent or as fixing a live fault, or if it is the first ticket of a chain that started work is waiting on. So may an urgent ticket Boss Man opens itself when a check on the main branch fails, a server or runner update fails, or a secret leaks. An agent already at its limit may go one over this way, one ticket at a time. An agent's own urgent or live-fix mark does not take one. Only you can change these limits; each change is written in the company's history.
+        </p>
+      </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="wip-agent">Tickets in progress per agent (leave empty for no limit)</label>
         <input id="wip-agent" type="number" min={1} max={50} placeholder="No limit" value={v.agent} onChange={(e) => setEdit({ ...v, agent: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          How many tickets one agent may have in progress at once (default {d.defaultAgent}: one being worked, one waiting on its check). At the limit, a new ticket for that agent waits in Ready and starts by itself when one of their tickets goes to review, done or blocked. Only in-progress tickets count. Work already started is never held (changes requested, a failed merge check), and an urgent ticket may start one over. Agents already over the limit are not interrupted; they just start nothing new until they are back under.
+          How many of those an agent may have in progress at once (default {d.defaultAgent}: one being worked, one waiting on its check), inside the work-in-hand limit above. At the limit, a new ticket for that agent waits in Ready and starts by itself when one of their tickets goes to review, done or blocked. Only in-progress tickets count here. Work already started is never held (changes requested, a failed merge check). Agents already over the limit are not interrupted; they just start nothing new until they are back under.
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1457,6 +1486,16 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
       </div>
       {company ? <HoldStarts v={v} onChange={(next) => setEdit({ ...v, ...next })} /> : null}
       <div>
+        {handBelowProgress ? (
+          <p role="alert" style={{ fontSize: 14 }}>
+            Work in hand per agent ({ha}) can't be below the tickets in progress per agent ({a}). Change one of them to save.
+          </p>
+        ) : null}
+        {companyWithinKept ? (
+          <p role="alert" style={{ fontSize: 14 }}>
+            The company's limit must be more than its {h.kept === 1 ? "one kept place" : `${h.kept} kept places`}, or no ordinary ticket could start.
+          </p>
+        ) : null}
         <SaveButton
           dirty={dirty}
           saved={saved}
@@ -1465,10 +1504,12 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
           onClick={() =>
             void act.run(async () => {
               await api("/api/wip-limits", { method: "PUT", body: { agent: a, company: c } });
+              await api("/api/work-in-hand-limits", { method: "PUT", body: { agent: ha, company: hc, kept: h.kept } });
               if (company) {
-                await api(`/api/companies/${company.id}`, { method: "PATCH", body: { holdStartsMergesWaiting: m, holdStartsQuickChecksQueued: q, holdStartsOwnerWaiting: o } });
+                await api(`/api/companies/${company.id}`, { method: "PATCH", body: { holdStartsQuickChecksQueued: q, holdStartsOwnerWaiting: o } });
                 onChanged?.();
               }
+              inHand.reload();
               setLast(v);
               setEdit(null);
               setSaved(true);
@@ -1483,7 +1524,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; hasMemoryLimit?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -1617,11 +1658,17 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         )}
         {d.runner && (
           <p style={{ fontSize: 14 }} data-testid="check-runner-limit">
-            Limit in force on the runners: <strong>{d.runner.slots} at once</strong>
-            {/* BOS-4032: a launcher that shares the machine gives each company its own size, listed in the memory line below. */}
-            {d.runner.shared ? <> (each company's runner has its own memory limit, shared by its agents and every check).</> : <> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).</>}
+            {/* BOS-4032 + BOS-5070: with the machine shared between runners, each runner has its own check count. */}
+            {d.runner.shared ? (
+              <>Each runner can run up to <strong>{d.runner.slots} {d.runner.slots === 1 ? "check" : "checks"}</strong> at once.</>
+            ) : (
+              <>
+                Limit in force on the runners: <strong>{d.runner.slots} at once</strong> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).
+              </>
+            )}
             {/* BOS-1498: what the runner is given and why, from Agents at once and Checks at once. */}
-            {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null} That runner limit is a cap, not memory set aside: a runner only uses what its agents and checks need, and the machine's own free memory is never reserved.
+            {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null}
+            {d.runner.hasMemoryLimit ? <> A limit is the most a runner can use, not memory set aside for it.</> : null}
             {d.runner.perCheckBytes ? <> Separately, Boss Man's own check script stops a single check with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others. A check command you choose for your own project is not stopped at that figure: it can use memory until the runner's whole limit is reached. Keep <strong>Checks at once</strong> low enough for the checks your project runs; on a check worker, <strong>Memory limit per check</strong> sets the most memory one check may use on that machine.</> : null}
             {d.runner.reason && <> <span className="tag red">Lower than the setting</span> {d.runner.reason}</>}
             {d.runner.applying || d.runner.pending > 0 ? <> <span className="tag">Applying</span> {d.runner.pending} runner{d.runner.pending === 1 ? "" : "s"} still on the old limit. Each is restarted when its company has no run going, and agents are woken afterwards.</> : null}

@@ -203,7 +203,7 @@ export function secretScanService(db: Db, deps: SecretScanDeps) {
       const t = await ticketState(g.open.ticketId);
       if (!t || t.state === "done") continue;
       await say(p.companyId, g.open.ticketId, `The nightly secrets pass no longer finds ${g.open.kind} at ${where(g.open)} on ${p.defaultBranch} (commit ${r.scanned}).`);
-      await systemMoveTicket(db, { ticketId: g.open.ticketId, from: ["backlog", "ready", "blocked"], to: "done", reason: "the secrets pass no longer finds this match on main", now: now(), stateNote: "Closed by Boss Man: the nightly secrets pass no longer finds this match on main." });
+      await systemMoveTicket(db, { ticketId: g.open.ticketId, from: ["backlog", "ready", "blocked"], to: "done", outcome: "cancelled", reason: "the secrets pass no longer finds this match on main", now: now(), stateNote: "Closed by Boss Man: the nightly secrets pass no longer finds this match on main." });
     }
     // New matches: one ticket each, for the security reviewer. Saved after each, so a failure later in the pass can't
     // make the next pass open the same ticket again.

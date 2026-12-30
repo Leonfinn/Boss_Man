@@ -291,9 +291,44 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
     expect((await agentWipHold(ctx.db, plain)).hold?.scope).toBe("next_up");
     const marked = (await ctx.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, plain.id)).returning())[0]!;
     expect((await agentWipHold(ctx.db, marked)).hold).toBeNull();
-    expect(jumpsLimits({ urgent: false, fixesMergeCheck: true })).toBe(true);
-    expect(jumpsLimits({ urgent: true })).toBe(true);
-    expect(jumpsLimits({ urgent: false })).toBe(false);
+    const none = { urgent: false, fixesLive: null, keptMarkBy: null };
+    expect(jumpsLimits({ ...none, fixesMergeCheck: true })).toBe(true);
+    expect(jumpsLimits({ ...none, urgent: true, keptMarkBy: "ceo" })).toBe(true);
+    // BOS-4466: an urgent mark that neither the owner nor the CEO made jumps nothing.
+    expect(jumpsLimits({ ...none, urgent: true })).toBe(false);
+    expect(jumpsLimits(none)).toBe(false);
+  });
+
+  describe("with the assignee's work in hand full (BOS-4466)", () => {
+    beforeEach(async () => {
+      for (const n of [1, 2, 3, 4]) await ctx.ticket({ number: 6000 + n, title: `In hand ${n}`, systemState: "review" });
+    });
+    const markAs = async (agentId: string, ticketId: string, fixesMergeCheck = true) =>
+      textOf(await (await agentFor(agentId)).callTool({ name: "update_ticket", arguments: { ticketId, fixesMergeCheck, reason: "Main is red: this is the fix." } }));
+
+    it("the CEO's mark takes a kept place, so the fix starts; clearing it gives the place back", async () => {
+      const t = await ctx.ticket();
+      expect(await markAs(ctx.co.ceo.id, t.id)).toMatch(/Kit was woken to start it now/);
+      expect((await row(t.id)).keptMarkBy).toBe("ceo");
+      expect((await agentWipHold(ctx.db, await row(t.id))).hold).toBeNull();
+      await markAs(ctx.co.ceo.id, t.id, false);
+      expect((await row(t.id)).keptMarkBy).toBeNull();
+      expect((await agentWipHold(ctx.db, await row(t.id))).hold?.scope).toBe("in_hand");
+    });
+
+    it("a manager's mark takes no kept place: nobody is woken and the CEO is told why", async () => {
+      const lead = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/agents`, { name: "Rex" })).json() as { id: string };
+      await ctx.db.update(agents).set({ role: "manager" }).where(eq(agents.id, lead.id));
+      const t = await ctx.ticket();
+      expect(await markAs(lead.id, t.id)).toMatch(/Kit was not woken\. Waiting: Kit has 4 tickets in hand \(limit 4\)/);
+      expect((await row(t.id)).keptMarkBy).toBeNull();
+      expect((await wakesFor(ctx.dev.id)).filter((w) => w.ticketId === t.id)).toHaveLength(0);
+      const ceo = (await wakesFor(ctx.co.ceo.id)).filter((w) => w.ticketId === t.id);
+      expect(ceo).toHaveLength(1);
+      expect(ceo[0]!.note).toMatch(/work-in-hand limit holds it.*If you mark it urgent yourself, it may take a kept place\./s);
+      // The CEO's own mark then starts it.
+      expect(await markAs(ctx.co.ceo.id, t.id)).toMatch(/Kit was woken to start it now/);
+    });
   });
 });
 

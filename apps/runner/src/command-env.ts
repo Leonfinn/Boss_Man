@@ -8,20 +8,29 @@
 //      session set-up message (or, for Claude, a 0600 file dropped once the session has opened);
 //   2. the model login names of Codex and OpenCode stay in the program's environment (it calls its model with them) but are
 //      taken out of the environment of every command it starts (Codex: its own shell environment policy; OpenCode: the
-//      shell wrapper in fence/strip-env-shell.sh).
+//      shell wrapper in fence/strip-env-shell.sh);
+//   3. Claude's four paid API-key logins (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, AWS_BEARER_TOKEN_BEDROCK,
+//      ANTHROPIC_FOUNDRY_API_KEY) are kept out of Claude's start-up environment altogether (BOS-4627, claude-auth.ts), and
+//      never reach its commands, hooks, snapshots, tool servers or git. For ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN, the
+//      per-run relay token also stays out of commands and hooks; for Bedrock and Foundry, the per-run relay URL path secret
+//      in settings.env is still inherited by commands and hooks (known limitation, BOS-5009). A Claude subscription token
+//      (CLAUDE_CODE_OAUTH_TOKEN) stays in Claude's protected start-up environment because Claude itself keeps it out of
+//      commands and hooks.
 // Names only: nothing here ever sees or prints a value.
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDaemonOnlySecret } from "@boss-man/shared";
+import { CHATGPT_PLAN_ENV_NAME, isDaemonOnlySecret } from "@boss-man/shared";
 
 /** The run can't start safely: the tool-server list has a shape the strip can't be sure of. Never worded as "pass the login on". */
 export class CommandEnvError extends Error {}
 
 // The model login names each harness reads from its start-up environment. The server's KIND_CREDENTIALS (services/model-probe.ts)
 // lists the same names for its probes; command-env.test.ts reads that file and fails when a name is missing here.
-const CLAUDE_LOGINS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"];
-const CODEX_LOGINS = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+/** Paid Claude API-key logins kept out of Claude's start-up environment altogether (BOS-4627); never includes CLAUDE_CODE_OAUTH_TOKEN. */
+export const CLAUDE_API_KEY_LOGINS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"] as const;
+const CLAUDE_LOGINS = ["CLAUDE_CODE_OAUTH_TOKEN", ...CLAUDE_API_KEY_LOGINS];
+const CODEX_LOGINS = ["OPENAI_API_KEY", "CODEX_API_KEY", CHATGPT_PLAN_ENV_NAME];
 const OPENCODE_LOGINS = ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"];
 
 /** The names the harness itself needs in its start-up environment as its model login. A tool server may not take one of these out of it. */
@@ -33,12 +42,12 @@ export function modelLoginNames(agentKind: string): string[] {
 }
 
 /**
- * The names to keep out of the commands the harness runs. Claude Code keeps a subscription token (CLAUDE_CODE_OAUTH_TOKEN)
- * out of its commands, but passes an API key (ANTHROPIC_API_KEY) on to its commands and hooks (Freddy, BOS-4449 round 1), and
- * the runner has no way yet to take it out: that is BOS-4627 (the canary reports Claude's names in the command's own
- * environment but does not fail on them). agy has no command shell of its own that the runner can set. Those two have none here.
+ * The names to keep out of the commands the harness runs. Claude's four paid API-key logins are withheld from Claude's
+ * start-up environment altogether (BOS-4627, claude-auth.ts) and never include CLAUDE_CODE_OAUTH_TOKEN (which Claude itself
+ * keeps out of commands and hooks). agy has no command shell of its own that the runner can set.
  */
 export function commandStripNames(agentKind: string): string[] {
+  if (agentKind === "claude") return [...CLAUDE_API_KEY_LOGINS];
   return agentKind === "codex" || agentKind === "opencode" ? modelLoginNames(agentKind) : [];
 }
 

@@ -24,14 +24,14 @@ const RESTART_EVERY_MS = 2 * 3_600_000;
 const SWEEP_EVERY_MS = 5 * 60_000;
 const EDGES = ["approved", "attempt", "left"];
 
-async function replay(slots: number) {
+async function replay(slots: number, opts?: { dropCancelOnStop?: boolean }) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
   await db.insert(settings).values([{ key: CHECK_QUEUE_MODE_KEY, value: "server" }, { key: "check_slots", value: slots }]);
-  const [co] = await db.insert(companies).values({ name: `Dec10 Replay ${slots}` }).returning();
+  const [co] = await db.insert(companies).values({ name: `Dec10 Replay ${slots}${opts?.dropCancelOnStop ? " disconnect" : ""}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
-  const [runner] = await db.insert(runners).values({ companyId: co!.id, tokenHash: `dec10-${slots}` } as never).returning();
+  const [runner] = await db.insert(runners).values({ companyId: co!.id, tokenHash: `dec10-${slots}-${Math.random()}` } as never).returning();
   const q = checkQueue(db);
 
   // Each job gets its own ticket, which gets its letter's rows: a letter's rebuilds then can't replace each other when a
@@ -71,18 +71,22 @@ async function replay(slots: number) {
   let lastStartedKind: Job["kind"] | null = null;
 
   const sent: Array<{ type: string; jobId: string }> = [];
+  const runnerRunning = new Set<string>();
+  const reconnectCancels: string[] = [];
+  const unexpectedCancels: string[] = [];
+  let connected = true;
   const fresh = () =>
     checkDispatcher(db, {
       drainPending: async () => false,
-      send: (_id, command) => (sent.push(command as never), true),
-      isConnected: () => true,
+      send: (_id, command) => (connected ? (sent.push(command as never), true) : false),
+      isConnected: () => connected,
       can: () => true,
       wake: async () => undefined,
     });
   let d = fresh();
 
   /** What the dispatcher did at `now`: the cancels, checked against the recorded rows, then the starts, checked for order. */
-  const settle = async (now: number) => {
+  const settle = async (now: number, fromReconnect = false) => {
     const open = [...waiting.keys(), ...running.keys()];
     const gone = open.length ? (await db.select({ id: checkJobs.id, state: checkJobs.state }).from(checkJobs).where(inArray(checkJobs.id, open))).filter((r) => r.state !== "queued" && r.state !== "running") : [];
     for (const { id, state } of gone) {
@@ -95,6 +99,15 @@ async function replay(slots: number) {
     const lateMerge = [...waiting.values()].some((w) => w.kind === "merge" && now - w.queuedAt >= MERGE_STARVE_MS);
     const kindBefore = lastStartedKind;
     for (const m of sent.splice(0)) {
+      if (m.type === "check.cancel") {
+        runnerRunning.delete(m.jobId);
+        if (fromReconnect) {
+          const s = stopped.get(m.jobId);
+          if (s) reconnectCancels.push(s.job.who);
+          else unexpectedCancels.push(`${m.jobId} at ${new Date(now).toISOString()}`);
+        }
+        continue;
+      }
       if (m.type !== "check.run") continue;
       const job = waiting.get(m.jobId);
       if (!job) continue; // started and cancelled within one sweep
@@ -108,6 +121,7 @@ async function replay(slots: number) {
       }
       waiting.delete(m.jobId);
       running.set(m.jobId, { ...job, finishAt: now + job.durMs });
+      runnerRunning.add(m.jobId);
       started.add(m.jobId);
       lastStartedKind = job.kind;
     }
@@ -129,25 +143,31 @@ async function replay(slots: number) {
       nextRestart += RESTART_EVERY_MS;
       restarts++;
       d = fresh();
-      await d.onHello(runner!.id, [...running.keys()], slots);
+      await d.onHello(runner!.id, [...runnerRunning], slots, new Date(now));
+      await settle(now, true);
       if (running.size) await db.update(checkJobs).set({ lastOutputAt: new Date(now) }).where(eq(checkJobs.state, "running"));
       await d.sweep(new Date(now));
       await settle(now);
     }
     if (finish && finish[1].finishAt === now && running.has(finish[0])) {
       running.delete(finish[0]);
+      runnerRunning.delete(finish[0]);
       await d.onDone(runner!.id, { jobId: finish[0], commit: `c-${finish[1].idx}`, exitCode: 0, timedOut: false, tail: "" });
       await settle(now);
     }
     // Only a row of a ticket with an open merge check, or a new merge check, can change what the sweep decides.
     let sweep = false;
     let arrived = false;
+    let stopWhileDisconnected = false;
     for (; l < DEC10_LINE.length && Date.parse(DEC10_LINE[l]![1]) === now; l++) {
       const row = DEC10_LINE[l]!;
       const [who, at, event, to] = row;
       if (EDGES.includes(event)) lastEdge.set(who, row);
       const ids = mergeTickets.get(who);
       if (!ids) continue;
+      if (opts?.dropCancelOnStop && event === "left" && [...running.values()].some((o) => o.kind === "merge" && o.who === who)) {
+        stopWhileDisconnected = true;
+      }
       sweep ||= (EDGES.includes(event) || now - lastSweep >= SWEEP_EVERY_MS) && [...waiting.values(), ...running.values()].some((o) => o.kind === "merge" && o.who === who);
       await db.insert(activity).values(ids.map((ticketId) => ({ companyId: co!.id, ticketId, kind: "merge_line", summary: event, detail: { event, ...(to ? { to } : {}) }, at: new Date(at) })));
       // A stopped merge's ticket stays in review; one that left review comes back with its next approval or attempt.
@@ -165,13 +185,22 @@ async function replay(slots: number) {
       lastSweep = now;
       // The running checks print as they go, so the no-output rule has nothing to say.
       if (running.size) await db.update(checkJobs).set({ lastOutputAt: new Date(now) }).where(eq(checkJobs.state, "running"));
+      if (stopWhileDisconnected) connected = false;
       await d.sweep(new Date(now));
-    } else if (arrived) await d.pump();
-    if (sweep || arrived) await settle(now);
+      await settle(now);
+      if (stopWhileDisconnected) {
+        connected = true;
+        await d.onHello(runner!.id, [...runnerRunning], slots, new Date(now));
+        await settle(now, true);
+      }
+    } else if (arrived) {
+      await d.pump();
+      await settle(now);
+    }
   }
   vi.useRealTimers();
   const neverStarted = [...waiting.values()].map((w) => w.who);
-  return { total: jobs.length, started, stopped: [...stopped.entries()].map(([id, s]) => ({ id, who: s.job.who, at: s.at, was: s.was })), neverStarted, wrongCancels, missedCancels, mergeWaits, maxWaiting, restarts };
+  return { total: jobs.length, started, stopped: [...stopped.entries()].map(([id, s]) => ({ id, who: s.job.who, at: s.at, was: s.was })), neverStarted, wrongCancels, missedCancels, mergeWaits, maxWaiting, restarts, reconnectCancels, unexpectedCancels, runnerStillRunning: [...runnerRunning] };
 }
 
 describe("26h live merge-queue replay of 10 Dec through the orphan sweep (BOS-4110 / BOS-3955)", () => {
@@ -180,8 +209,10 @@ describe("26h live merge-queue replay of 10 Dec through the orphan sweep (BOS-41
       const r = await replay(slots);
       expect(r.wrongCancels).toEqual([]);
       expect(r.missedCancels).toEqual([]);
+      expect(r.unexpectedCancels).toEqual([]);
       expect(r.mergeWaits).toEqual([]);
       expect(r.neverStarted).toEqual([]);
+      expect(r.runnerStillRunning).toEqual([]);
       const stoppedWaiting = r.stopped.filter((s) => s.was === "queued" && !r.started.has(s.id)).length;
       expect(r.started.size + stoppedWaiting).toBe(r.total);
       expect(r.maxWaiting).toBeGreaterThanOrEqual(5);
@@ -197,4 +228,18 @@ describe("26h live merge-queue replay of 10 Dec through the orphan sweep (BOS-41
       // About 1,300 events through a real database: 15 to 40 s each on the busy runner, and GitHub is up to 5 times slower.
     }, 300_000);
   }
+
+  it("at 5 slots, when the runner is disconnected during the 16:42 stop, onHello sends check.cancel on reconnect without disturbing running checks (BOS-4839 / BOS-3955)", async () => {
+    const r = await replay(5, { dropCancelOnStop: true });
+    expect(r.wrongCancels).toEqual([]);
+    expect(r.missedCancels).toEqual([]);
+    expect(r.unexpectedCancels).toEqual([]);
+    expect(r.mergeWaits).toEqual([]);
+    expect(r.neverStarted).toEqual([]);
+    expect(r.reconnectCancels).toEqual(["T"]);
+    expect(r.runnerStillRunning).toEqual([]);
+    const stoppedWaiting = r.stopped.filter((s) => s.was === "queued" && !r.started.has(s.id)).length;
+    expect(r.started.size + stoppedWaiting).toBe(r.total);
+    expect(r.restarts).toBeGreaterThanOrEqual(12);
+  }, 300_000);
 });

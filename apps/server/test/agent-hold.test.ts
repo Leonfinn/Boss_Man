@@ -20,8 +20,8 @@ const report = (o: { level?: SandboxReport["level"]; guard?: "on" | "absent" | n
   ...(o.guard === null ? {} : { guard: { state: o.guard ?? "on", reason: o.guard === "absent" ? "connected to the gateway" : "refused at once", errno: null, ms: 3 } }),
   ...(o.platform === null ? {} : { platform: o.platform ?? PLATFORM }),
 });
-type TestCompany = { fenceMode: string; fenceModeChosenAt: Date | null; fenceOffFingerprint: string | null; guardOffChosenAt: Date | null; guardOffFingerprint: string | null };
-const company: TestCompany = { fenceMode: "watch", fenceModeChosenAt: null, fenceOffFingerprint: null, guardOffChosenAt: null, guardOffFingerprint: null };
+type TestCompany = { fenceMode: string; fenceModeChosenAt: Date | null; fenceOffWhileWorking?: boolean; fenceOffHostId?: string | null; fenceOffFingerprint: string | null; guardOffChosenAt: Date | null; guardOffHostId?: string | null; guardOffFingerprint: string | null };
+const company: TestCompany = { fenceMode: "watch", fenceModeChosenAt: null, fenceOffWhileWorking: false, fenceOffHostId: null, fenceOffFingerprint: null, guardOffChosenAt: null, guardOffHostId: null, guardOffFingerprint: null };
 const now = new Date("2026-11-13T12:00:00Z");
 
 describe("agentHold, the pure rule", () => {
@@ -59,10 +59,13 @@ describe("agentHold, the pure rule", () => {
     expect(hold(fenceChosen, report({ level: "unavailable", platform: { ...PLATFORM, osType: "windows" } }))).toBe(FENCE_HELD);
   });
 
-  it("a fence Off chosen in Settings (no fingerprint) never expires, but the guard is still asked", () => {
-    const off = { fenceMode: "off", fenceModeChosenAt: now };
-    expect(hold(off, report({ level: "unavailable", guard: "on" }))).toBeNull();
-    expect(hold(off, report({ level: "unavailable", guard: "absent" }))).toBe(GUARD_HELD);
+  it("a fence Off chosen while working stays unpinned, while an empty pin never matches", () => {
+    const offWhileWorking = { fenceMode: "off", fenceModeChosenAt: now, fenceOffWhileWorking: true };
+    expect(hold(offWhileWorking, report({ level: "unavailable", guard: "on" }))).toBeNull();
+    expect(hold(offWhileWorking, report({ level: "unavailable", guard: "absent" }))).toBe(GUARD_HELD);
+    // BOS-5083 (Change 2): an empty pin with fenceOffWhileWorking=false must never match.
+    const emptyPin = { fenceMode: "off", fenceModeChosenAt: now, fenceOffWhileWorking: false };
+    expect(hold(emptyPin, report({ level: "unavailable", guard: "on" }))).toBe(FENCE_HELD);
   });
 
   it("without requireProof only the fence is looked at (tests that connect a stand-in runner)", () => {
@@ -151,8 +154,9 @@ describe("the gate in the scheduler", () => {
     await c.send(report({ guard: "absent" }));
     await guardHoldSweep(c.db, new Date());
     await c.send(report({ guard: "on" }));
-    expect(await guardHoldSweep(c.db, new Date())).toEqual({ raised: 0, released: 1 });
+    // BOS-5083: recordSandbox withdraws the open card immediately upon recovery, leaving nothing for the sweep.
     expect((await cards(c, "guard_unavailable"))[0]).toMatchObject({ status: "withdrawn" });
+    expect(await guardHoldSweep(c.db, new Date())).toEqual({ raised: 0, released: 0 });
   });
 
   it("Settings' two buttons: run without the guard, then keep agents stopped again", async () => {
@@ -184,10 +188,10 @@ describe("the gate in the scheduler", () => {
     expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ heldCards: 1 });
   });
 
-  it("a runner row that never reported is shown as not proven in Settings", async () => {
+  it("a runner row that never reported offers no safety choice in Settings", async () => {
     const c = (ctx = await setup());
     const [r] = await c.db.select().from(runners);
     expect(r!.sandbox).toBeNull();
-    expect((await c.req("GET", `/api/companies/${c.co.id}/runner`)).json().safety).toMatchObject({ fingerprint: null, guard: { proven: false }, fence: { proven: false } });
+    expect((await c.req("GET", `/api/companies/${c.co.id}/runner`)).json().safety).toBeNull();
   });
 });

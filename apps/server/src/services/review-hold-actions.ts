@@ -13,6 +13,7 @@ import { goLiveWaitOf, serverIsGoLive } from "./go-live-wait.js";
 import { ReviewError, type HoldActor } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
+import type { BranchLaterCheck } from "./merge-status.js";
 
 /** Who may end a hold: the reviewer who set it, the CEO, or the owner (no agent). */
 export async function holdActorCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, by: HoldActor) {
@@ -76,12 +77,21 @@ export async function releaseGoLiveWaiters(this: ReviewSelf, ctx: ReviewCtx, com
   const waiting = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), isNotNull(tickets.goLiveWait)));
   let woken = 0;
   for (const t of waiting) {
-    const now = await goLiveWaitOf(db, t);
+    let now = await goLiveWaitOf(db, t);
+    // BOS-3681: a recorded merge that is live may still have later unmerged commits on the branch (a reopened ticket,
+    // BOS-3415): keep the wait ("later") until the branch head is inside the default branch. A runner that can't be
+    // asked (offline, timeout, error, failed fetch) is "can't tell": keep the wait and try again next pass.
+    if (!now) {
+      const check = await this.branchLaterCheck(t.id, companyId).catch((): BranchLaterCheck => ({ kind: "cant-tell" }));
+      if (check.kind === "cant-tell") continue;
+      if (check.kind === "answer" && check.later.later) now = await goLiveWaitOf(db, { ...t, laterCommits: check.later });
+    }
     if (now) {
       if (now !== t.goLiveWait) await db.update(tickets).set({ goLiveWait: now }).where(eq(tickets.id, t.id));
       continue;
     }
-    if (await releaseGoLive(t, null)) woken++;
+    // A company that puts its own work live carries the CEO's evidence when the later commits are merged too.
+    if (await releaseGoLive(t, t.liveMarkedAt ? (t.liveEvidence ?? "marked live") : null)) woken++;
   }
   return woken;
 }
@@ -106,8 +116,20 @@ export async function markLive(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   await db.insert(ticketMessages).values({ companyId, ticketId: t.id, author: "system", text: `${input.by} marked this ticket's merge live. Evidence: ${evidence}` });
   // BOS-2686: a ticket going live is one of the events the feature's release rule answers to.
   await ctx.deps.onLive?.(t.id).catch(() => undefined);
+  // BOS-3681: a marked merge whose branch has later unmerged commits is only partly live: keep the wait ("later"), so
+  // the assignee is not woken to report after-merge checks while the later commits aren't live yet. A runner that can't
+  // be asked keeps the wait too and the next pass tries again.
+  if (t.goLiveWait) {
+    const check = await this.branchLaterCheck(t.id, companyId).catch((): BranchLaterCheck => ({ kind: "cant-tell" }));
+    if (check.kind === "cant-tell") return { woken: false, wasWaiting: true, waitingFor: t.goLiveWait, unchecked: true };
+    if (check.kind === "answer" && check.later.later) {
+      const waitNow = (await goLiveWaitOf(db, { ...t, liveMarkedAt: at, laterCommits: check.later })) ?? "later";
+      if (waitNow !== t.goLiveWait) await db.update(tickets).set({ goLiveWait: waitNow }).where(eq(tickets.id, t.id));
+      return { woken: false, wasWaiting: true, waitingFor: waitNow };
+    }
+  }
   const woken = t.goLiveWait ? await releaseGoLive({ ...t, liveMarkedAt: at }, evidence) : false;
-  return { woken, wasWaiting: !!t.goLiveWait };
+  return { woken, wasWaiting: !!t.goLiveWait, waitingFor: null };
 }
 
 /**

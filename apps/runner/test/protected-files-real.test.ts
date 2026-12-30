@@ -2,12 +2,12 @@
 // and Claude Code where this checkout has it. A stand-in model on 127.0.0.1 tells them what to do; nothing goes to a real one.
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startCanaryModel } from "../src/canary.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 import { there, ticketProject, write } from "./ticket-project.js";
 
@@ -24,7 +24,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const close of closers.splice(0)) await close();
-  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  await retryRemoveFolder(root).catch(() => {});
 }, 60_000);
 
 type Project = Awaited<ReturnType<typeof ticketProject>>;

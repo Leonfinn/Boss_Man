@@ -21,7 +21,7 @@
 // BOSSMAN_TEST_SLOW_FIRST_LAUNCH_MS (a test of this file, never set in CI) delays the first launch in the process by
 // that many ms, and BOSSMAN_TEST_NO_WARM_UP skips the warm-up, to show a slow cold start fails the old way and passes
 // with the warm-up.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { beforeAll, expect, vi } from "vitest";
@@ -37,17 +37,131 @@ const SLOW_LOG_MS = 8_000;
 export const CLOSE_LIMIT_MS = 45_000;
 export const CLOSE_HOOK_LIMIT_MS = 90_000;
 const SLOW_CLOSE_LOG_MS = 10_000;
+// Intervals inside CLOSE_LIMIT_MS to check for a detached `chrome_crashpad` helper holding our browser's private
+// stdout/stderr socketpair open AFTER every Chromium process in `rootPid`'s process group has already exited:
+// 10 s and 20 s catch a crashpad stall after a normal Chromium exit; 35 s and 40 s catch one after Playwright's
+// 30 s `process.kill(-rootPid, "SIGKILL")` (BOS-5048).
+export const DETACHED_REAP_DELAYS_MS = [10_000, 20_000, 35_000, 40_000] as const;
 
 export type ClosableBrowser = { close: () => Promise<void> };
 type Launch = (opts?: { executablePath?: string; args?: string[]; timeout?: number }) => Promise<ClosableBrowser>;
-type BrowserLauncher = { launch: Launch; __bossmanPatched?: boolean; __bossmanLaunches?: number };
+type BrowserLauncher = { launch: Launch; __bossmanPatched?: boolean; __bossmanLaunches?: number; __bossmanWarmed?: boolean };
 export type PlaywrightLike = {
   chromium?: BrowserLauncher;
   webkit?: BrowserLauncher;
   firefox?: BrowserLauncher;
 };
+export type ChromiumProcHandle = { rootPid: number; stdioInodes: Set<string> };
+export type DetachedCheckResult = { rootAlive: boolean; killed: number; detachedComms: string[] };
 
 const say = (msg: string) => process.stderr.write(`browser-setup: ${msg}\n`);
+
+function readProcStat(pid: number): { comm: string; state: string; ppid: number; pgrp: number } | null {
+  try {
+    const m = readFileSync(`/proc/${pid}/stat`, "utf8").match(/^\d+ \(([^)]+)\) (\S) (\d+) (\d+)/);
+    return m ? { comm: m[1]!, state: m[2]!, ppid: Number(m[3]), pgrp: Number(m[4]) } : null;
+  } catch {
+    return null;
+  }
+}
+
+function listDirectChromiumChildren(parentPid: number): Set<number> {
+  const pids = new Set<number>();
+  if (process.platform !== "linux") return pids;
+  try {
+    for (const d of readdirSync("/proc")) {
+      if (!/^\d+$/.test(d)) continue;
+      const pid = Number(d);
+      const st = readProcStat(pid);
+      if (st && st.ppid === parentPid && /chrom/i.test(st.comm)) pids.add(pid);
+    }
+  } catch {
+    /* /proc unavailable */
+  }
+  return pids;
+}
+
+function captureChromiumHandle(beforePids: Set<number>, parentPid = process.pid): ChromiumProcHandle | null {
+  if (process.platform !== "linux") return null;
+  const added = [...listDirectChromiumChildren(parentPid)].filter((pid) => !beforePids.has(pid));
+  // Never guess if concurrent launches spawned more than one direct Chromium child at once.
+  if (added.length !== 1) return null;
+  const rootPid = added[0]!;
+  const stdioInodes = new Set<string>();
+  for (const fd of ["1", "2"]) {
+    try {
+      const target = readlinkSync(`/proc/${rootPid}/fd/${fd}`);
+      if (target.startsWith("socket:") || target.startsWith("pipe:")) stdioInodes.add(target);
+    } catch {
+      /* fd closed or unreadable */
+    }
+  }
+  return stdioInodes.size > 0 ? { rootPid, stdioInodes } : null;
+}
+
+/**
+ * Linux defense-in-depth (BOS-5048): Playwright's `launchProcess` awaits `spawnedProcess.once("close")` (EOF on all
+ * stdio FDs), while its 30 s force-kill sends `SIGKILL` to `-rootPid` (Chromium's process group). Any detached
+ * `chrome_crashpad_handler` (ppid=1, separate PGID/SID) that inherited our browser's private stdout/stderr socketpair
+ * survives `-rootPid` SIGKILL and wedges `browser.close()` forever even after Chromium is dead and reaped.
+ *
+ * Strictly scoped: matches ONLY processes holding `handle.stdioInodes` (kernel-unique socket/pipe inodes created for
+ * this child), never reads any command line, and kills ONLY `crashpad` helpers outside `rootPid`'s PGID after
+ * `rootPid` itself is confirmed gone (dead or zombie).
+ */
+export function reapDetachedCrashpad(handle: ChromiumProcHandle, allowKill = true): DetachedCheckResult {
+  if (process.platform !== "linux" || handle.stdioInodes.size === 0) {
+    return { rootAlive: false, killed: 0, detachedComms: [] };
+  }
+  const rootStat = readProcStat(handle.rootPid);
+  let rootAlive = !!rootStat && rootStat.state !== "Z";
+  const detached: Array<{ pid: number; comm: string }> = [];
+  try {
+    for (const d of readdirSync("/proc")) {
+      if (!/^\d+$/.test(d)) continue;
+      const pid = Number(d);
+      if (pid === process.pid || pid === handle.rootPid) continue;
+      const st = readProcStat(pid);
+      if (!st) continue;
+      // Treat any live Chromium child still inside rootPid's process group as the browser still shutting down.
+      if (st.pgrp === handle.rootPid) {
+        if (st.state !== "Z") rootAlive = true;
+        continue;
+      }
+      let sharesStdio = false;
+      try {
+        for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+          try {
+            if (handle.stdioInodes.has(readlinkSync(`/proc/${pid}/fd/${fd}`))) {
+              sharesStdio = true;
+              break;
+            }
+          } catch {
+            /* fd gone */
+          }
+        }
+      } catch {
+        continue;
+      }
+      if (sharesStdio) detached.push({ pid, comm: st.comm });
+    }
+  } catch {
+    /* /proc unreadable */
+  }
+  let killed = 0;
+  if (allowKill && !rootAlive) {
+    for (const proc of detached) {
+      if (!/crashpad/i.test(proc.comm)) continue;
+      try {
+        process.kill(proc.pid, "SIGKILL");
+        killed++;
+      } catch {
+        /* already exited */
+      }
+    }
+  }
+  return { rootAlive, killed, detachedComms: detached.map((p) => p.comm) };
+}
 
 /** Wraps `browser.close()` so a browser that never closes fails naming the engine and close before hookTimeout fires. */
 export function wrapBrowserClose<B extends ClosableBrowser>(
@@ -55,6 +169,8 @@ export function wrapBrowserClose<B extends ClosableBrowser>(
   engineLabel = "Browser",
   limitMs = CLOSE_LIMIT_MS,
   slowLogMs = SLOW_CLOSE_LOG_MS,
+  checkDetached?: (allowKill: boolean) => DetachedCheckResult,
+  reapDelaysMs: readonly number[] = DETACHED_REAP_DELAYS_MS,
 ): B {
   const b = browser as B & { __bossmanClosePatched?: boolean };
   if (b.__bossmanClosePatched) return browser;
@@ -63,12 +179,29 @@ export function wrapBrowserClose<B extends ClosableBrowser>(
   browser.close = async () => {
     const from = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const reapTimers: ReturnType<typeof setTimeout>[] = [];
     const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`${engineLabel} browser close did not finish within ${limitMs / 1000} s`)),
-        limitMs,
-      );
+      timer = setTimeout(() => {
+        if (checkDetached) {
+          const d = checkDetached(false);
+          say(`${engineLabel} close timed out after ${limitMs / 1000} s (rootAlive=${d.rootAlive}, detachedStdio=${d.detachedComms.length ? d.detachedComms.join(",") : "none"})`);
+        }
+        reject(new Error(`${engineLabel} browser close did not finish within ${limitMs / 1000} s`));
+      }, limitMs);
     });
+    if (checkDetached) {
+      for (const delay of reapDelaysMs) {
+        if (delay <= 0 || delay >= limitMs) continue;
+        reapTimers.push(
+          setTimeout(() => {
+            const d = checkDetached(true);
+            if (d.killed > 0) {
+              say(`${engineLabel} process group had already exited; killed ${d.killed} detached crashpad helper(s) holding stdio open`);
+            }
+          }, delay),
+        );
+      }
+    }
     const closing = originalClose();
     // If `late` wins the race, keep a later rejection from `originalClose()` from becoming an unhandled rejection.
     closing.catch(() => {});
@@ -76,6 +209,7 @@ export function wrapBrowserClose<B extends ClosableBrowser>(
       await Promise.race([closing, late]);
     } finally {
       clearTimeout(timer);
+      for (const t of reapTimers) clearTimeout(t);
     }
     const took = Date.now() - from;
     // Not console.warn: Vitest drops it from a file's afterAll.
@@ -88,19 +222,32 @@ function patchChromiumLauncher(chromium: BrowserLauncher, closeLimitMs = CLOSE_L
   if (chromium.__bossmanPatched) return chromium;
   chromium.__bossmanPatched = true;
   chromium.__bossmanLaunches = 0;
+  chromium.__bossmanWarmed = false;
   const original = chromium.launch.bind(chromium);
   chromium.launch = async (opts = {}) => {
     const slowFirst = Number(process.env.BOSSMAN_TEST_SLOW_FIRST_LAUNCH_MS ?? 0);
     const first = (chromium.__bossmanLaunches = (chromium.__bossmanLaunches ?? 0) + 1) === 1;
+    // Note: `--disable-crashpad-for-testing` is intentionally NOT passed here because on Chromium 156+ Linux it breaks
+    // the NetworkService utility process (`page.goto` fails with `net::ERR_ABORTED`). Instead, `reapDetachedCrashpad`
+    // reaps any detached `chrome_crashpad` daemon holding our browser's private stdio sockets after Chromium exits.
     const args = [...new Set(["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, ...(opts.args ?? [])])];
     for (let attempt = 1; ; attempt++) {
       const t0 = Date.now();
       try {
         if (first && attempt === 1 && slowFirst > 0) await new Promise((r) => setTimeout(r, slowFirst));
+        const beforePids = listDirectChromiumChildren(process.pid);
         const browser = await original({ ...opts, args, timeout: opts.timeout ?? LAUNCH_DEADLINE_MS });
+        chromium.__bossmanWarmed = true;
         const took = Date.now() - t0;
         if (took >= SLOW_LOG_MS) say(`chromium launch took ${(took / 1000).toFixed(1)} s (try ${attempt}, launch ${chromium.__bossmanLaunches})`);
-        return wrapBrowserClose(browser, "Chromium", closeLimitMs);
+        const handle = captureChromiumHandle(beforePids);
+        return wrapBrowserClose(
+          browser,
+          "Chromium",
+          closeLimitMs,
+          SLOW_CLOSE_LOG_MS,
+          handle ? (allowKill) => reapDetachedCrashpad(handle, allowKill) : undefined,
+        );
       } catch (e) {
         // A path that is not there never works later: let the caller try the next candidate.
         if (attempt >= LAUNCH_ATTEMPTS || /doesn't exist|Executable/i.test(String((e as Error)?.message))) throw e;
@@ -192,14 +339,23 @@ beforeAll(async () => {
   if (!chromium) return;
   // Test knob for the slow-start proof only: the old behaviour (the cold start lands inside the first test).
   if (process.env.BOSSMAN_TEST_NO_WARM_UP) return;
+  // BOS-5048: most web browser test files (234 of 258) already launch Chromium at module top level before beforeAll
+  // runs. Skip the redundant throwaway launch+close when a browser has already launched in this process.
+  if (chromium.__bossmanWarmed) return;
   // Same candidates the tests try, first one that starts wins; none starting is the tests' own business (skip or fail there).
   for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    let browser: ClosableBrowser | undefined;
     try {
-      const browser = await chromium.launch(executablePath ? { executablePath } : {});
-      await browser.close();
-      return;
+      browser = await chromium.launch(executablePath ? { executablePath } : {});
     } catch {
       /* next candidate */
+      continue;
     }
+    try {
+      await browser.close();
+    } catch {
+      /* warm-up already started the binary; don't retry other candidates on a close fault */
+    }
+    return;
   }
 }, WARM_UP_HOOK_MS);

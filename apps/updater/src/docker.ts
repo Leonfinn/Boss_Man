@@ -6,7 +6,7 @@
 // test (test/docker.test.ts) fails until the new line is added to it too.
 import http from "node:http";
 import { UpdaterError } from "./config.js";
-import { UPDATER_TMPFS } from "./spec.js";
+import { updaterComposeLabels, UPDATER_TMPFS } from "./spec.js";
 
 export type Allowed = { method: "GET" | "POST" | "DELETE"; pattern: RegExp; what: string };
 
@@ -117,7 +117,7 @@ export function assertSafeCreate(spec: unknown, allow: { volume: string; network
 }
 
 export type ServerKind = "colour" | "migrate" | "updater" | "launcher";
-export type ServerAllow = { labelKey: string; labelValue: string; networks: string[]; volumes: string[]; kind: ServerKind; /** The one bind an updater may have: the Docker socket, `<host path>:/var/run/docker.sock`. */ socketBind?: string };
+export type ServerAllow = { labelKey: string; labelValue: string; networks: string[]; volumes: string[]; kind: ServerKind; /** The one bind an updater may have: the Docker socket, `<host path>:/var/run/docker.sock`. */ socketBind?: string; /** The one Compose project an updater may name itself a service of. */ composeProject?: string | null };
 
 /**
  * What a server colour, the migrate one-shot or the next updater may ask for. Everything is built from the colour spec (src/spec.ts),
@@ -133,6 +133,12 @@ export function assertSafeServerCreate(spec: unknown, allow: ServerAllow): void 
   const s = spec as { Image?: unknown; Labels?: Record<string, string>; HostConfig?: Record<string, unknown>; User?: unknown; Env?: unknown };
   if (typeof s.Image !== "string" || !/^[a-z0-9.:/_-]+@sha256:[0-9a-f]{64}$/.test(s.Image)) refuse("the image is not named by digest");
   if (s.Labels?.[allow.labelKey] !== allow.labelValue) refuse("it does not carry this install's label");
+  // BOS-4820: Compose acts on whatever carries its labels, so only the updater may, with exactly the ones it is made with.
+  const compose = Object.entries(s.Labels ?? {}).filter(([k]) => k.startsWith("com.docker.compose."));
+  if (compose.length > 0) {
+    const own = allow.kind === "updater" && allow.composeProject ? Object.entries(updaterComposeLabels(allow.composeProject)) : [];
+    if (compose.length !== own.length || !own.every(([k, v]) => s.Labels?.[k] === v)) refuse("it claims to be a Compose service it is not");
+  }
   if (s.Env !== undefined && (!Array.isArray(s.Env) || !s.Env.every((e) => typeof e === "string"))) refuse("its environment is not a list of KEY=value text");
   // BOS-1227: the launcher is the second thing that may hold the Docker socket (one exact bind) and start as root with the same two capabilities.
   const socketKind = allow.kind === "updater" || allow.kind === "launcher";
@@ -185,7 +191,7 @@ export type ContainerStats = {
   };
 };
 
-export type DockerOptions = { installLabel: string; volume: string; network: string; /** Networks the swap may attach containers to. */ networks?: string[]; /** Named volumes a colour may mount. */ volumes?: string[]; socketBind?: string; /** Named volumes only the launcher may mount (BOS-1227): its data, key folder and the updater's state folder. */ launcherVolumes?: string[] };
+export type DockerOptions = { installLabel: string; volume: string; network: string; /** Networks the swap may attach containers to. */ networks?: string[]; /** Named volumes a colour may mount. */ volumes?: string[]; socketBind?: string; composeProject?: string | null; /** Named volumes only the launcher may mount (BOS-1227): its data, key folder and the updater's state folder. */ launcherVolumes?: string[] };
 
 export function dockerClient(transport: Transport, opts: DockerOptions) {
   const [labelKey = "", labelValue = ""] = opts.installLabel.split("=", 2);
@@ -240,7 +246,7 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
     },
     /** A server colour, the migrate one-shot or the next updater, from the colour spec (checked by assertSafeServerCreate). */
     async createServer(name: string, spec: { Labels?: Record<string, string> } & Record<string, unknown>, kind: ServerKind): Promise<string> {
-      assertSafeServerCreate(spec, { labelKey, labelValue, networks: opts.networks ?? [opts.network], volumes: kind === "launcher" ? (opts.launcherVolumes ?? []) : (opts.volumes ?? []), kind, socketBind: opts.socketBind });
+      assertSafeServerCreate(spec, { labelKey, labelValue, networks: opts.networks ?? [opts.network], volumes: kind === "launcher" ? (opts.launcherVolumes ?? []) : (opts.volumes ?? []), kind, socketBind: opts.socketBind, composeProject: opts.composeProject });
       const r = await call("POST", `/containers/create?name=${encodeURIComponent(name)}`, spec);
       const j = r.status === 201 ? json<{ Id: string }>(r) : null;
       return j?.Id ?? fail(r, "Creating the container failed");

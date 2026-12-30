@@ -120,6 +120,30 @@ docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker s
 docker start ix-boss-man-backup-1
 ```
 
+## Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run:
+
+```sh Run in the TrueNAS shell
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, work, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real TrueNAS machine.
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You then need to install a newer release and restore your backup onto it.
+
+**This takes you back to your newest daily backup.** Anything done in Boss Man after that backup is lost, and so are files in agents' working folders that were never merged.
+
+1. Look in [What's new](/whats-new) for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. [Copy the keys and the daily backups off this machine](#after-the-install-copy-the-keys-off-this-machine). Check that both copies are on another machine or disk before you go on.
+3. If you are using the same machine, [remove Boss Man completely](#remove-boss-man-completely). This deletes everything you did not copy.
+4. Install the newer release and [restore onto it](#restore-onto-a-fresh-install).
+5. Run the reset command again.
+
 ## Remove Boss Man completely
 
 **This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough, because Boss Man's server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed), remove the containers:
@@ -147,7 +171,11 @@ docker volume ls -q --filter name=ix-boss-man
 
 Update Boss Man from its own screen, **Settings → Server and runner → Updates → Install**, as on any other machine: see [How updates work](/guides/how-updates-work#on-an-image-install). That does not use the Apps screen.
 
-**Do not press Stop, Start, Redeploy, Edit or Delete on Boss Man's app card.** After its first update, Boss Man's updater is a container that Compose does not own, so TrueNAS's Start would try to make it again and Docker would refuse, and Stop would stop the database but leave the server running. This comes from reading TrueNAS's code and Boss Man's, not from a run on a real machine, and it is a known gap that the Boss Man team has on its list to fix. To remove Boss Man, use "Remove Boss Man completely" above.
+**Do not press Stop or Delete on Boss Man's app card.** Boss Man's server and launcher are not part of the card, so they would keep running without their database. To remove Boss Man, use "Remove Boss Man completely" above.
+
+**Start**, **Redeploy** and **Edit** stop the app's containers and make them again. Boss Man is away for a short while, and your data and keys stay. Do not press them while an update or its 15-minute watch is running. The commands behind these buttons were tried after an update, with the TrueNAS file and app name on plain Docker (x86 Debian 12, 29 December 2026). They are not yet confirmed on a real TrueNAS machine.
+
+**If one of them fails** and the app's log says the name `/ix-boss-man-updater` is `already in use`, open **System → Shell** and run `docker rm -f ix-boss-man-updater` (type `sudo -i` first if Docker answers "permission denied"). This removes only the updater, the helper that installs new versions, and no data. Then press **Start**. Not yet confirmed on a real TrueNAS machine.
 
 Boss Man's data lives in Docker's own storage on your apps pool, so copy the keys and the daily database backups off the machine (see above). It is not yet confirmed how TrueNAS's own app backups treat that storage.
 

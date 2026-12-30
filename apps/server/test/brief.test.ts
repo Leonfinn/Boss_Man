@@ -180,6 +180,19 @@ describe("ticket agent brief (R84)", () => {
     expect(b).not.toContain("Someone else's");
   });
 
+  it("says an open card may be out of date and why, for the agent who raised it and for the CEO (BOS-5038)", async () => {
+    const card = { companyId: cid(), kind: "question" as const, options: ["Red", "Blue"], recommendedOption: "Red", staleReason: '"Fix the footer" is now in review.', staleAt: new Date() };
+    await ctx.db.insert(decisions).values([
+      { ...card, question: "Which footer?", raisedByAgentId: ctx.dev.id },
+      { ...card, question: "Which header?", tier: "ceo" },
+      { ...card, question: "Which menu?", tier: "ceo", staleReason: null, staleAt: null },
+    ]);
+    expect(await brief(ctx.dev.id, "worker")).toContain('"Which footer?" (recommended: Red) (may be out of date: "Fix the footer" is now in review.)');
+    const ceoBrief = await brief(ctx.co.ceo.id, "ceo");
+    expect(ceoBrief).toContain('Decision: "Which header?" (recommended: Red) (may be out of date: "Fix the footer" is now in review.)');
+    expect(ceoBrief).toMatch(/Decision: "Which menu\?" \(recommended: Red\)$/m);
+  });
+
   it("adds a card's Why line after its recommended answer, and none on a card with one button or no reason (BOS-3849)", async () => {
     await ctx.db.insert(decisions).values({ companyId: cid(), kind: "question", question: "Which session store?", options: ["Redis", "Postgres"], recommendedOption: "Postgres", recommendedWhy: "It is already running.", raisedByAgentId: ctx.dev.id });
     const devBrief = await brief(ctx.dev.id, "worker");

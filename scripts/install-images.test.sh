@@ -207,6 +207,14 @@ else
   fi
 fi
 
+# BOS-5082: the images job tags a local boss-man-runner:current, which hid a launcher asking for that name (a real image install has
+# none). The workflow takes the tag away before the real half: this script can't, test-shell.sh scrubs GITHUB_ACTIONS.
+if awk '/^ *docker rmi boss-man-runner:current/ { gone = 1 } /INSTALL_RELEASE_JSON=.* scripts\/install-images\.test\.sh/ { ran = gone } END { exit !ran }' .github/workflows/ci.yml; then
+  ok "CI takes the local boss-man-runner:current tag away before the real install"
+else
+  bad ".github/workflows/ci.yml runs the real install with a local boss-man-runner:current tag in place, which hides an installer that uses it"
+fi
+
 # BOS-2921: the compose file's UPDATER_SPEC_ENV block is a contract with the updater, which refuses some keys there because it sets
 # them for each colour from the release. BOS-2817 added BOSSMAN_IMAGE_INSTALL to the block; the updater then refused to start, and
 # only the real-install half (a Docker daemon) noticed, so GitHub run 46003749123 was the first to see it. Checked here, with no
@@ -231,15 +239,28 @@ if [ -x "$(command -v node)" ]; then
   else bad "the UPDATER_SPEC_ENV check missed BOSSMAN_IMAGE_INSTALL on a copy with it set (exit $rrc): $rout"; fi
 else bad "no node to check docker-compose.images.yml's UPDATER_SPEC_ENV block against the updater"; fi
 
-# BOS-3838: the guide's backup and restore commands, read out of its own code blocks. The merge check runs this part (no Docker needed), so a
-# guide edit that adds, drops or rewords one of the seven commands fails here and not only in the real half's restore drill at the end.
+# BOS-3838 / BOS-4858: the guide's backup and restore commands, read out of its own code blocks. The merge check runs this part (no Docker needed), so a
+# guide edit that adds, drops or rewords one of the eight commands (including the pg_isready -h 127.0.0.1 wait between steps 3 and 4) fails here and not only in the real half's restore drill at the end.
 guide=docs/35-install-from-images.md
 drill_cmds="$(awk '/^### Daily database backup, copy-off and restore/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
 pick() { local n; n="$(printf '%s\n' "$drill_cmds" | grep -cE -- "$1")"; [ "$n" = 1 ] || { echo "FAIL restore drill: the guide has $n commands matching '$1', this test expects exactly 1 (the guide's backup and restore steps changed: update the drill)" >&2; return 1; }; printf '%s\n' "$drill_cmds" | grep -E -- "$1"; }
 c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backups')" && c_setup="$(pick 'run --rm setup$')" \
-  && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
-  || { bad "restore drill: could not find all seven backup and restore commands in the guide"; exit 1; }
-[ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 7 ] && ok "the guide's backup and restore section has the 7 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 7 (a new command needs a place in the restore drill)"; exit 1; }
+  && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_wait="$(pick 'pg_isready -h 127\.0\.0\.1')" \
+  && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
+  || { bad "restore drill: could not find all eight backup and restore commands in the guide"; exit 1; }
+[ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 8 ] && ok "the guide's backup and restore section has the 8 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 8 (a new command needs a place in the restore drill)"; exit 1; }
+
+# BOS-4858: "Going back after an update" stops updater, launcher, the install-labelled containers, and boss-man-backup-1 (which had no install label on beta.7 or earlier).
+goback_cmds="$(awk '/^\*\*Going back after an update\.\*\*/{s=1;next} /^\*\*The updater updates itself/{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+goback_order=('^docker stop boss-man-updater$' '^docker stop boss-man-launcher$' '--filter label=com[.]bossman[.]install=boss-man .*docker stop' '^docker stop boss-man-backup-1$')
+gb_prev=0; gb_ok=1
+for pat in "${goback_order[@]}"; do
+  gb_n="$(awk -v p="$pat" '$0 ~ p { print NR; exit }' <<<"$goback_cmds")"
+  { [ -n "$gb_n" ] && [ "$gb_n" -gt "$gb_prev" ]; } && gb_prev="$gb_n" || { gb_ok=0; echo "$guide: going-back stop command missing or out of order: $pat"; }
+done
+[ "$gb_ok" = 1 ] && [ "$(printf '%s\n' "$goback_cmds" | grep -c .)" = 4 ] \
+  && ok "the guide's going-back section stops updater, launcher, install-labelled containers, and boss-man-backup-1 in order" \
+  || bad "the guide's going-back section stop commands are missing, extra or out of order"
 
 # BOS-4100: the guide's one-off command for an install made before the container log limit, read out of its own code block. It is part of
 # the no-Docker half too, so a guide edit that drops or rewords it fails the merge check and not only the real half below. It must be the
@@ -248,6 +269,32 @@ log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:
 [ "$(printf '%s\n' "$log_cmds" | grep -c .)" = 1 ] && grep -qE '^docker compose --env-file images\.env -f docker-compose\.images\.yml up -d db backup proxy$' <<<"$log_cmds" \
   && ok "the guide's container log limit section has one command: up -d db backup proxy" \
   || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
+
+# BOS-4985: the guide's forgotten-password reset commands (default and TrueNAS), read out of their code blocks.
+reset_cmd="$(awk '/^### Reset a forgotten owner password/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+truenas_reset_cmd="$(awk '/^#### TrueNAS: reset a forgotten owner password/{s=1;next} /^#### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+[ "$(printf '%s\n' "$reset_cmd" | grep -c .)" = 1 ] \
+  && grep -qF 'label=com.bossman.install=boss-man' <<<"$reset_cmd" \
+  && grep -qF 'label=com.bossman.colour' <<<"$reset_cmd" \
+  && grep -qF 'node dist/reset-password.js' <<<"$reset_cmd" \
+  && ok "the guide's password-reset section has one label-filtered command for boss-man" \
+  || { bad "the guide's password-reset section is missing or invalid: $reset_cmd"; exit 1; }
+[ "$(printf '%s\n' "$truenas_reset_cmd" | grep -c .)" = 1 ] \
+  && grep -qF 'label=com.bossman.install=ix-boss-man' <<<"$truenas_reset_cmd" \
+  && grep -qF 'label=com.bossman.colour' <<<"$truenas_reset_cmd" \
+  && grep -qF 'node dist/reset-password.js' <<<"$truenas_reset_cmd" \
+  && ok "the guide's TrueNAS password-reset section has one label-filtered command for ix-boss-man" \
+  || { bad "the guide's TrueNAS password-reset section is missing or invalid: $truenas_reset_cmd"; exit 1; }
+# BOS-4985: a release made before the host password-reset tool has no dist/reset-password.js. install-test.yml sets
+# INSTALL_BEFORE_RESET_PASSWORD=1 only when the release's tag lacks apps/server/src/reset-password.ts. Skip only when
+# BOTH the live container lacks dist/reset-password.js AND INSTALL_BEFORE_RESET_PASSWORD=1, so a later release that loses
+# dist/reset-password.js still fails.
+reset_password_verdict() { # <1 when live container has dist/reset-password.js, 0 otherwise> <1 when release predates the tool>: run, skip or fail
+  if [ "$1" = 1 ]; then echo run; elif [ "$2" = 1 ]; then echo skip; else echo fail; fi
+}
+[ "$(reset_password_verdict 1 "") $(reset_password_verdict 1 1) $(reset_password_verdict 0 "") $(reset_password_verdict 0 1)" = "run run fail skip" ] \
+  && ok "the password-reset check skips only when the container lacks dist/reset-password.js and the release predates the tool" \
+  || bad "unexpected reset_password_verdict table: $(reset_password_verdict 1 "") $(reset_password_verdict 1 1) $(reset_password_verdict 0 "") $(reset_password_verdict 0 1)"
 
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
@@ -450,6 +497,20 @@ find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "lab
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
+# BOS-5082: the launcher installs Claude Code with a one-shot container before the runner starts, and a failed install still starts
+# the runner. So run Claude Code inside the runner, from the folder its own lockfile names (the runner's rule for "ready"), and read
+# the launcher's list. Releases made before the Update fix (BOS-4805) all have this fault too, so for them it is only a note.
+# shellcheck disable=SC2016 # expanded inside the runner
+pack_probe='d="/opt/bossman-claude/$(sha256sum /opt/bossman-claude-pack/package-lock.json | cut -c1-24)"; [ -f "$d/READY" ] || { echo "no ready Claude Code folder at $d"; exit 1; }; "$d/node_modules/.bin/claude" --version'
+pack_there=1
+claude="$(docker exec --user 1000:1000 "$(find_name "$P" boss-man.launcher=1)" sh -c "$pack_probe" 2>&1)" || pack_there=0
+runners="$(call GET /runners 2>&1)"
+case "$runners" in *'"packFault"'*) pack_there=0 ;; *'"slug":"smoke"'*) ;; *) pack_there=0 ;; esac
+if [ "$pack_there" = 1 ]; then ok "Claude Code is on the runner and runs: $claude"
+else
+  why="Claude Code isn't on the runner: $claude | launcher's list: $runners | $(docker logs "$NL" 2>&1 | grep -i 'claude pack' | tail -1 | cut -c1-400)"
+  if [ "${INSTALL_BEFORE_UPDATER_FIX:-}" = 1 ]; then echo "NOTE $why. This release was made before the fix (BOS-5082)"; else bad "$why"; fi
+fi # BOS-5082
 # BOS-2528 (BOS-1227 criterion 4): with INSTALL_HELPER_MOVE=1 the live stack is used once more, before the runner is removed: the updater's
 # helper move recreates the launcher while this runner lives, then a move whose guard fails its check changes nothing. Needs a registry
 # that takes pushes (CI's local one); see scripts/helper-move-live.sh.
@@ -620,16 +681,17 @@ done
 ok "log limit: the server answers /api/health after the command"
 echo "::notice title=container log limit (BOS-4100)::the guide's command, as written, took db, backup and proxy from 50m x 5 to json-file 10m x 3 in ${logcap_secs}s; updater untouched; /api/health answers; $(uname -m)"
 
-# BOS-3838: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
+# BOS-3838 / BOS-4858: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
 # commands; this runs each one AS WRITTEN (read out of the guide's own code blocks, so a change to the guide changes what is run), with
-# made-up data only. Two changes to the text, both named: the volume prefix "boss-man_" becomes this test's project, and the example
-# backup file name becomes the real one. The steps are the guide's, in its order:
+# made-up data only. Three changes to the text, all named: the volume prefix "boss-man_" becomes this test's project, the database
+# container name "boss-man-db-1" becomes "${P3}-db-1", and the example backup file name becomes the real one. The steps are the guide's,
+# in its order:
 #   backup side, on the first install (made-up rows, a fresh backup of them by the real backup service): keys archive, copy backups;
-#   restore side, on a fresh third install in its own folder: run --rm setup, tar xzpf over the keys, up -d db, gunzip | exec -T db psql,
-#   up -d. Then the made-up rows must be back, the keys must be the saved ones and the restored server must answer /api/health.
+#   restore side, on a fresh third install in its own folder: run --rm setup, tar xzpf over the keys, up -d db, the guide's own
+#   pg_isready -h 127.0.0.1 wait (no hidden test-only wait), gunzip | exec -T db psql, up -d. Then the made-up rows must be back,
+#   the keys must be the saved ones and the restored server must answer /api/health.
 # Each step prints works or fails and its seconds, the last line is one ::notice annotation with all of them (read it on the run's summary
-# page), and a failure fails this test. The wait for the database between steps 3 and 4 stands in for the owner reading the guide: the
-# guide gives no wait, and a fresh database takes seconds to be ready (the seconds are printed, so a guide that needs a wait can be told).
+# page), and a failure fails this test.
 echo "--- restore drill: the guide's backup and restore commands, as written (BOS-3838)"
 drill_steps=""
 # drill_run <name> <folder> <project> <command>: runs one guide command in its folder under its project, logs it, prints works or fails.
@@ -693,14 +755,13 @@ drill_run "restore 2 put the saved keys back" "$T/restore" "$P3" "$(printf '%s' 
 saved_sum="$(sums3)"
 { [ "$saved_sum" = "$sum1" ] && [ "$new_sum" != "$saved_sum" ]; } && ok "restore drill: the new key was replaced by the saved one (the key files match the first install's)" || bad "restore drill: key files after step 2 do not match the first install's (or setup made no new key)"
 drill_run "restore 3 start the database" "$T/restore" "$P3" "$c_dbup" || exit 1
-# The wait the guide does not give: a fresh database runs its first-start setup (the init process, then a restart) before it takes the restore.
-db_t0=$SECONDS; deadline=$((SECONDS + 120))
-while [ "$(dc3 logs db 2>&1 | grep -c 'database system is ready to accept connections')" -lt 2 ] || ! dc3 exec -T db pg_isready -U bossman -d bossman > "$T/drill-ready.log" 2>&1; do
-  [ "$SECONDS" -lt "$deadline" ] || { dc3 logs --tail 20 db; bad "restore drill: the restored database did not become ready within 2 minutes"; exit 1; }
-  sleep 1
-done
+# BOS-4858: run the guide's own database wait command as written (no hidden test-only wait, which previously masked a missing wait in docs/35).
+db_t0=$SECONDS
+drill_run "restore 3b wait for the database" "$T/restore" "$P3" "$(printf '%s' "$c_wait" | sed "s/boss-man-db-1/${P3}-db-1/g")" || exit 1
+grep -q 'accepting connections' "$T/drill-restore-3b-wait-for-the-database.log" \
+  || { dc3 logs --tail 20 db; bad "restore drill: the guide's database wait finished without printing 'accepting connections'"; exit 1; }
 db_wait=$((SECONDS - db_t0))
-ok "restore drill: the new database was ready to take the restore ${db_wait}s after step 3 returned (the guide gives no wait)"
+ok "restore drill: the guide's database wait printed 'accepting connections' after ${db_wait}s"
 load_t0=$SECONDS
 drill_run "restore 4 load the backup" "$T/restore" "$P3" "$c_load" || exit 1
 load_s=$((SECONDS - load_t0))
@@ -726,6 +787,76 @@ remove_third
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
 
+# BOS-4985: end-to-end host-only password reset on the live image install (blue live before update, then green live after swap).
+# Uses the exact guide command extracted from docs/35-install-from-images.md, with only the test project name ($P) and --stdin (no PTY in CI).
+# Releases predating the tool (INSTALL_BEFORE_RESET_PASSWORD=1 from install-test.yml) that lack dist/reset-password.js skip both blocks;
+# any newer release that loses dist/reset-password.js fails here.
+reset_live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
+reset_has_tool=0
+if [ -n "$reset_live_cid" ] && docker exec "$reset_live_cid" test -f dist/reset-password.js; then reset_has_tool=1; fi
+run_reset_check=0
+case "$(reset_password_verdict "$reset_has_tool" "${INSTALL_BEFORE_RESET_PASSWORD:-}")" in
+  run) run_reset_check=1 ;;
+  skip) echo "skip: BOS-4985 password-reset check (live container has no dist/reset-password.js and this release predates the reset tool)" ;;
+  *) bad "BOS-4985: live server container (${reset_live_cid:-none}) is missing dist/reset-password.js" ;;
+esac
+if [ "$run_reset_check" = 1 ]; then
+  echo "--- forgotten owner password reset on live install (BOS-4985, blue before swap)"
+  base_url="http://127.0.0.1:${base_port}"
+  extract_cookie() { awk 'tolower($0) ~ /^set-cookie:[[:space:]]*bm_session=/{sub(/^[^=]+=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "$1"; }
+  setup_code="$(grep -oE 'One-time setup code: [A-Z0-9-]+' "$T/inst1.log" | tail -n 1 | awk '{print $4}')"
+  reset_pw1="initial-ci-password-123"
+  reset_pw2="reset-on-blue-password-456"
+  reset_pw3="reset-on-green-password-789"
+  # shellcheck disable=SC2016 # $C is literal text in the guide command being rewritten for --stdin
+  reset_cmd_ci="$(printf '%s' "$reset_cmd" | sed -e "s/label=com\.bossman\.install=boss-man/label=com.bossman.install=${P}/" -e 's#docker exec -it "\$C" node dist/reset-password\.js#docker exec -i "$C" node dist/reset-password.js --stdin#')"
+
+  setup_rc="$(curl -sS -D "$T/reset-s1.hdr" -o "$T/reset-s1.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\",\"setupCode\":\"$setup_code\"}" "$base_url/api/setup")"
+  s1_tok="$(extract_cookie "$T/reset-s1.hdr")"
+  [ "$setup_rc" = 201 ] && [ -n "$s1_tok" ] && ok "BOS-4985: created owner account with setup code" || { bad "BOS-4985: setup failed ($setup_rc): $(cat "$T/reset-s1.body")"; exit 1; }
+
+  login2_rc="$(curl -sS -D "$T/reset-s2.hdr" -o "$T/reset-s2.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")"
+  s2_tok="$(extract_cookie "$T/reset-s2.hdr")"
+  [ "$login2_rc" = 200 ] && [ -n "$s2_tok" ] && ok "BOS-4985: opened second browser session before reset" || { bad "BOS-4985: second login failed ($login2_rc)"; exit 1; }
+
+  co_rc="$(curl -sS -o "$T/reset-co.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"name":"Reset Keep Co","mission":"Keep work across password reset"}' "$base_url/api/companies")"
+  co_id="$(jq -r '.company.id // ""' "$T/reset-co.body")"
+  [ "$co_rc" = 201 ] && [ -n "$co_id" ] && ok "BOS-4985: created company before reset" || { bad "BOS-4985: create company failed ($co_rc): $(cat "$T/reset-co.body")"; exit 1; }
+
+  proj_rc="$(curl -sS -o "$T/reset-proj.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"name":"Keep Repo"}' "$base_url/api/companies/$co_id/projects")"
+  proj_id="$(jq -r '.id // ""' "$T/reset-proj.body")"
+  [ "$proj_rc" = 201 ] && [ -n "$proj_id" ] && ok "BOS-4985: created project before reset" || { bad "BOS-4985: create project failed ($proj_rc): $(cat "$T/reset-proj.body")"; exit 1; }
+
+  tkt_rc="$(curl -sS -o "$T/reset-tkt.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"title":"Keep Me","body":"Must stay intact after password reset."}' "$base_url/api/projects/$proj_id/tickets")"
+  tkt_id="$(jq -r '.id // ""' "$T/reset-tkt.body")"
+  [ "$tkt_rc" = 201 ] && [ -n "$tkt_id" ] && ok "BOS-4985: created ticket before reset" || { bad "BOS-4985: create ticket failed ($tkt_rc): $(cat "$T/reset-tkt.body")"; exit 1; }
+
+  reset_blue_out="$(printf '%s\n' "$reset_pw2" | bash -c "$reset_cmd_ci" 2>&1)" && reset_blue_rc=0 || reset_blue_rc=$?
+  echo "--- reset on blue output:"; echo "$reset_blue_out"
+  if [ "$reset_blue_rc" = 0 ] && grep -qF 'Password updated for owner "ci-owner".' <<<"$reset_blue_out" && grep -qF 'Ended 2 existing sign-in sessions.' <<<"$reset_blue_out"; then
+    ok "BOS-4985: guide reset command updated password on blue and ended both sessions"
+  else
+    bad "BOS-4985: guide reset command on blue failed (rc=$reset_blue_rc): $reset_blue_out"
+  fi
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s1_tok" "$base_url/api/me")" = 401 ] \
+    && [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s2_tok" "$base_url/api/me")" = 401 ] \
+    && ok "BOS-4985: both old sessions immediately return 401 after reset on blue" \
+    || bad "BOS-4985: an old session stayed valid after reset on blue"
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")" = 401 ] \
+    && ok "BOS-4985: old password refused (401) after reset on blue" \
+    || bad "BOS-4985: old password still accepted after reset on blue"
+  login3_rc="$(curl -sS -D "$T/reset-s3.hdr" -o "$T/reset-s3.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")"
+  s3_tok="$(extract_cookie "$T/reset-s3.hdr")"
+  [ "$login3_rc" = 200 ] && [ -n "$s3_tok" ] && ok "BOS-4985: new password signs in (200) after reset on blue" || bad "BOS-4985: new password login failed ($login3_rc)"
+  if curl -fsS -H "cookie: bm_session=$s3_tok" "$base_url/api/companies" | jq -e --arg id "$co_id" 'any(.[]; .id == $id and .name == "Reset Keep Co")' >/dev/null \
+    && curl -fsS -H "cookie: bm_session=$s3_tok" "$base_url/api/projects/$proj_id/board" | jq -e --arg tid "$tkt_id" '[.columns[].tickets[]] | any(.[]; .id == $tid and .title == "Keep Me")' >/dev/null; then
+    ok "BOS-4985: company and ticket intact after reset on blue"
+  else
+    bad "BOS-4985: company or ticket missing after reset on blue"
+  fi
+  call DELETE /runners/reset-keep-co >"$T/reset-co-del.log" 2>&1 || true
+fi
+
 # BOS-4285 (BOS-1225 criterion 7, BOS-1226 criteria 15-17): real blue/green swap under a request loop, blue/green spec parity
 # with compose, and real updater self-update against the local registry. Same opt-in rule as INSTALL_HELPER_MOVE above: on by
 # default for a local registry (so GitHub's pre-review run exercises it on both amd64 and arm64), INSTALL_UPDATER_LIVE=0 opts out,
@@ -740,6 +871,43 @@ esac
 if [ "$run_updater_live" = 1 ]; then
   echo "--- updater live swap and self-update (BOS-4285: BOS-1225#7, BOS-1226#15-17)"
   scripts/updater-live.sh "$P" "$T/run.env" || bad "updater live swap and self-update"
+
+  # BOS-4985 post-update check: green (standby) is now in charge and blue is stopped. Run the exact same guide command again.
+  if [ "$run_reset_check" = 1 ]; then
+    echo "--- forgotten owner password reset after in-app update swap (BOS-4985, green in charge)"
+    live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
+    live_name=""
+    if [ -n "$live_cid" ]; then
+      live_name="$(docker inspect --format '{{.Name}}' "$live_cid" | sed 's#^/##')"
+    fi
+    [ "$live_name" = "${P}-server-green" ] \
+      && ok "BOS-4985: label filter resolves to standby server ${P}-server-green after swap" \
+      || bad "BOS-4985: expected ${P}-server-green after swap, got '${live_name:-none}'"
+    reset_green_out="$(printf '%s\n' "$reset_pw3" | bash -c "$reset_cmd_ci" 2>&1)" && reset_green_rc=0 || reset_green_rc=$?
+    echo "--- reset on green output:"; echo "$reset_green_out"
+    if [ "$reset_green_rc" = 0 ] && grep -qF 'Password updated for owner "ci-owner".' <<<"$reset_green_out" && grep -qF 'Ended 1 existing sign-in session.' <<<"$reset_green_out"; then
+      ok "BOS-4985: guide reset command updated password on green after swap and ended previous session"
+    else
+      bad "BOS-4985: guide reset command on green failed (rc=$reset_green_rc): $reset_green_out"
+    fi
+    [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s3_tok" "$base_url/api/me")" = 401 ] \
+      && ok "BOS-4985: previous session returns 401 after reset on green" \
+      || bad "BOS-4985: previous session stayed valid after reset on green"
+    [ "$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")" = 401 ] \
+      && ok "BOS-4985: previous password refused (401) after reset on green" \
+      || bad "BOS-4985: previous password still accepted after reset on green"
+    login4_rc="$(curl -sS -D "$T/reset-s4.hdr" -o "$T/reset-s4.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw3\"}" "$base_url/api/login")"
+    s4_tok="$(extract_cookie "$T/reset-s4.hdr")"
+    [ "$login4_rc" = 200 ] && [ -n "$s4_tok" ] && ok "BOS-4985: new password signs in (200) after reset on green" || bad "BOS-4985: new password login failed on green ($login4_rc)"
+    if curl -fsS -H "cookie: bm_session=$s4_tok" "$base_url/api/companies" | jq -e --arg id "$co_id" 'any(.[]; .id == $id and .name == "Reset Keep Co")' >/dev/null \
+      && curl -fsS -H "cookie: bm_session=$s4_tok" "$base_url/api/projects/$proj_id/board" | jq -e --arg tid "$tkt_id" '[.columns[].tickets[]] | any(.[]; .id == $tid and .title == "Keep Me")' >/dev/null; then
+      ok "BOS-4985: company and ticket intact after post-update reset on green"
+    else
+      bad "BOS-4985: company or ticket missing after post-update reset on green"
+    fi
+  else
+    echo "skip: BOS-4985 post-update password-reset check (release predates the reset tool or dist/reset-password.js missing)"
+  fi
 fi
 
 exit "$fail"
