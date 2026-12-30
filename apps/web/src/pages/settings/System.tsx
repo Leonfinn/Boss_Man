@@ -1410,6 +1410,7 @@ function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onC
   return (
     <>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+
         <label htmlFor="hold-checks">Hold new starts while this many quick checks are queued (leave empty for off)</label>
         <input id="hold-checks" type="number" min={1} max={1000} placeholder="Off" value={v.checks} onChange={(e) => setEdit({ ...v, checks: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>Off by default. While at least this many quick checks are waiting in the check queue, a Ready ticket is not started: it shows "Held: 12 quick checks queued (limit 10)" and starts by itself when the queue is shorter. If this limit and the one below are both set, either one holds new starts. Work already started, tickets that need no code, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.</p>
@@ -1688,7 +1689,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
       <label style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
         <input type="checkbox" data-testid="merge-train" checked={v.train} onChange={(e) => setEdit({ ...v, train: e.target.checked })} />
         <span>
-          <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge train</code>{" "}
+          <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge queue</code>{" "}
           <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. For a project whose "GitHub CI" is "Every merge", each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Turning it off takes effect for the next merge.</span>
         </span>
       </label>

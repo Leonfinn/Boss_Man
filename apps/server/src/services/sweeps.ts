@@ -1404,9 +1404,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const others = holders.length - named.length;
     const otherWords = others ? `${named.length ? " and " : ""}${others} ${others === 1 ? "merge" : "merges"} in other companies` : "";
     const who = holders.length
-      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge-train seat and has no passed check since its restart.`
+      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge slot and has no passed check since its restart.`
       : "No restarted merge was holding a place at that moment.";
-    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge line (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
+    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge queue (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
     await opts.lineFault?.("restart-cap-held", { companyId: ticket.companyId, subject: ticket.id, ticketId: ticket.id, ref: { words }, once: true }).catch(() => null);
   }
   // shortcut: lost on restart, harmless because a restarted server retrying a merge once more is safe: a merge already done is found and closes the ticket.

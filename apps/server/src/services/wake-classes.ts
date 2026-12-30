@@ -37,7 +37,7 @@ const WAKE_TABLE = {
   "failed update": "waiting",
   // Priority watch (BOS-1514): the CEO is told an urgent ticket has no next step under way. Never dropped.
   "priority watch": "waiting",
-  // Merge stall (BOS-1515): the CEO is told the merge train has an empty seat or no landing while tickets wait. Never dropped.
+  // Merge stall (BOS-1515): the CEO is told the merge queue has an empty slot or no landing while tickets wait. Never dropped.
   "merge line stalled": "waiting",
   // BOS-3667: report-only note that a live run repeats itself or spends with nothing to show; once per run. Never dropped.
   "run repeating": "waiting",

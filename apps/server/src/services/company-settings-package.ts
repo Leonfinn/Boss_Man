@@ -56,7 +56,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "unblocked-catchup": "a card marker",
   "recommended-setup": "what the owner applied from the recommended setup, with the ids an undo needs on this server (BOS-3265)",
   queue_readings: "this server's check-queue length readings for the stuck-work ledger (BOS-3247)",
-  line_pause_floor: "the last moment this server's merge line was paused, per project (BOS-3247)",
+  line_pause_floor: "the last moment this server's merge queue was paused, per project (BOS-3247)",
   merge_estimates: "this server's merge-time estimates and the real landings they are measured against (BOS-3477)",
   "starter-job": "a once-only marker naming the standing ticket this company's server made for a starter job (BOS-3264)",
   "setup-token-checks": "this server's results of testing the company's saved Claude and git tokens, and the grandfather marker for installs set up before testing existed (BOS-5087); a new server tests the imported tokens afresh",
