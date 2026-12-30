@@ -45,6 +45,33 @@ describe("Runs page: Waiting to start (BOS-2320)", () => {
     expect(screen.queryByText("No agents are waiting to start.")).toBeNull();
   });
 
+  it("shows why a queued wake with a reason is held, including before an AI account is connected (BOS-5187)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/api/companies/co-1/wakes/waiting"
+          ? json([
+              {
+                id: "w1",
+                agentId: "a1",
+                agent: "CEO",
+                ticketId: null,
+                ticket: null,
+                ticketRef: null,
+                reason: "host warning",
+                status: "queued",
+                statusReason: "waiting for an AI account to be connected",
+                notBefore: null,
+                createdAt: ago(3),
+              },
+            ])
+          : json([]),
+      ),
+    );
+    render(<Runs companies={companies} />);
+    expect(await screen.findByText("Held: waiting for an AI account to be connected")).toBeTruthy();
+  });
+
   const wake = { id: "w1", agentId: "a1", agent: "Ada", ticketId: null, ticket: null, ticketRef: null, reason: "chat", status: "queued", statusReason: null, notBefore: null, createdAt: ago(3) };
 
   it("Cancel asks for a reason, posts it, and the row goes", async () => {

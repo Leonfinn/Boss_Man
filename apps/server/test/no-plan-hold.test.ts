@@ -152,6 +152,26 @@ describe("a new install with no AI plan connected (BOS-5187)", () => {
     expect(signedOut!.statusReason).not.toBe(NO_PLAN_REASON);
   });
 
+  it("holds an owner chat wake the same way, shows its reason in the chat and waiting list, and releases it once a plan is connected", async () => {
+    const c = (ctx = await setup());
+    expect((await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Are you there?" })).statusCode).toBe(201);
+    expect((await c.scheduler.tick()).launched).toBe(0);
+    expect(c.commands).toHaveLength(0);
+    expect(await c.db.select().from(runs)).toEqual([]);
+    const [held] = await c.db.select().from(wakes).where(eq(wakes.reason, "owner_chat"));
+    expect(held).toMatchObject({ status: "queued", statusReason: NO_PLAN_REASON, runId: null });
+    expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().state).toBe(`waiting: ${NO_PLAN_REASON}`);
+    const waiting = (await c.req("GET", `/api/companies/${c.company.id}/wakes/waiting`)).json() as Array<{ status: string; statusReason: string | null }>;
+    expect(waiting.find((w) => w.status === "queued" && w.statusReason === NO_PLAN_REASON)).toBeTruthy();
+
+    await c.connectPlan();
+    expect((await c.scheduler.tick()).launched).toBeGreaterThanOrEqual(1);
+    expect(c.commands.length).toBeGreaterThanOrEqual(1);
+    const [started] = await c.db.select().from(wakes).where(eq(wakes.reason, "owner_chat"));
+    expect(started).toMatchObject({ status: "launched" });
+    await c.endRun(c.commands[0]!.runId);
+  });
+
   it("does not hold an agent that can already run on an API key or a funding source", async () => {
     // API key granted to the company, no funding source linked to the CEO yet.
     const apiKey = (ctx = await setup());

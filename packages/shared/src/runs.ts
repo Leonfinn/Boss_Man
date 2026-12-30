@@ -162,5 +162,6 @@ export const RUN_HELD_REASONS: readonly string[] = Object.keys(HELD_MEANING);
 
 export function runHeldWords(statusReason: string): string {
   const held = HELD_MEANING[statusReason];
-  return held ? `waiting for a slot: ${held}` : statusReason;
+  if (held) return `waiting for a slot: ${held}`;
+  return statusReason.replace(/^held:\s*/i, "");
 }

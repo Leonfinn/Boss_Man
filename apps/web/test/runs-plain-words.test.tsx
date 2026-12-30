@@ -23,6 +23,8 @@ describe("Runs page: held runs in plain words (BOS-3649)", () => {
     expect(RUN_HELD_REASONS).toHaveLength(6);
     expect(RUN_HELD_REASONS).toContain("at a concurrency limit: all companies");
     for (const reason of RUN_HELD_REASONS) expect(runHeldWords(reason).toLowerCase()).not.toContain("concurrency");
+    // A server reason that already starts with "held:" is not shown as "Held: held: ...".
+    expect(runHeldWords("held: Claude Code isn't installed on this runner yet")).toBe("Claude Code isn't installed on this runner yet");
 
     const companies = [{ id: "co-1", name: "App Co", agents: [] }] as unknown as Company[];
     vi.stubGlobal(

@@ -3753,6 +3753,12 @@ export function schedulerService(
           else chosenStep = null;
         }
         if (canStart && agent && !chosenStep) {
+          // BOS-5187: a step-model wake whose step account is held falls back to the agent's own account, so apply the same
+          // no-account hold here instead of letting it start with no working account.
+          if (noAccountAgents.has(w.agentId)) {
+            await wait(NO_PLAN_REASON);
+            continue;
+          }
           const attempt = await chooseFunding(w, agent, agent.model ?? "", { kind: "own" }, holdApplies, !!urgentTicket?.urgent, ownerBypass, isChat);
           if (attempt.kind === "defer") {
             await defer(attempt.reason, attempt.notBefore);

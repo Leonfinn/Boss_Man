@@ -14,6 +14,7 @@ import { isWorkingRun, queueStartHold, ticketIsBlocked } from "./agent-wip.js";
 import { USED_UP_LIKE } from "./account-used-up.js";
 import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, openFault, type DetectedFault } from "./stuck-ledger-detectors.js";
+import { NO_PLAN_REASON } from "./wake-reasons.js";
 
 export const NOTHING_RUNNING_AFTER_MS = 15 * 60_000;
 /** How long the CEO card has stood before the owner gets a notice. */
@@ -52,12 +53,18 @@ export async function nothingRunningFacts(db: Db, companyId: string, now: Date):
   return { workRuns, waiting };
 }
 
-/** Agents of the company with a wake held for a used-up account (BOS-3714) or for the company's share (DR-099): both name their own end. */
+/** Agents of the company with a wake held for a used-up account (BOS-3714), the company's share (DR-099) or a missing AI account (BOS-5187). */
 async function accountHeldAgentIds(db: Db, companyId: string): Promise<Set<string>> {
   const rows = await db
     .selectDistinct({ agentId: wakes.agentId })
     .from(wakes)
-    .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), or(like(wakes.statusReason, USED_UP_LIKE), like(wakes.statusReason, SHARE_HELD_LIKE))));
+    .where(
+      and(
+        eq(wakes.companyId, companyId),
+        inArray(wakes.status, ["queued", "deferred"]),
+        or(eq(wakes.statusReason, NO_PLAN_REASON), like(wakes.statusReason, USED_UP_LIKE), like(wakes.statusReason, SHARE_HELD_LIKE)),
+      ),
+    );
   return new Set(rows.map((r) => r.agentId));
 }
 
@@ -74,7 +81,7 @@ async function whyNotRunning(db: Db, t: typeof tickets.$inferSelect, now: Date):
     const until = wake.notBefore && wake.notBefore.getTime() > now.getTime() ? `deferred until ${hhmm(wake.notBefore)}` : "deferred and due now";
     return `wake ${until}${wake.why ? ` (${wake.why})` : ` (${wake.reason})`}`;
   }
-  if (wake?.status === "queued") return `wake queued (${wake.reason}), not started yet`;
+  if (wake?.status === "queued") return `wake queued (${wake.why ?? wake.reason}), not started yet`;
   if (t.monitorAt && t.monitorAt.getTime() > now.getTime()) return `check booked for ${hhmm(t.monitorAt)}`;
   const [last] = await db.select({ outcome: runs.outcome, endedAt: runs.endedAt }).from(runs).where(eq(runs.ticketId, t.id)).orderBy(desc(runs.startedAt)).limit(1);
   if (last?.endedAt && last.outcome?.startsWith("error")) return `last run errored at ${hhmm(last.endedAt)} (${last.outcome.slice(0, 120)})`;

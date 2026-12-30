@@ -326,7 +326,7 @@ function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; com
               </td>
               <td>
                 {waitingFor(w.createdAt)}
-                {w.status === "deferred" && (
+                {(w.status === "deferred" || w.statusReason) && (
                   <div className="muted" style={{ fontSize: 13 }}>
                     Held{w.statusReason ? `: ${runHeldWords(w.statusReason)}` : ""}
                     {w.notBefore ? ` until ${when(w.notBefore)}` : ""}
