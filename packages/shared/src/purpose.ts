@@ -37,10 +37,6 @@ export const PURPOSE_TOGGLES = [
   "codeLessonSkills",
   /** Section 10: change control, inventory, monitoring (a later ticket). */
   "homelabSkills",
-  /** T6: infra and adversarial reviews on high and critical work (BOS-3261). */
-  "infraReviewOffered",
-  /** I16: decision records in the wiki (a later ticket). */
-  "decisionRecords",
   /** S12, S14 (S12/S14 already work; the preset is the flag). */
   "mergeTrain",
 ] as const;
@@ -61,10 +57,6 @@ export type PurposeToggles = {
   codeLessonSkills: boolean;
   /** Starter skills for running a homelab: change control, inventory, monitoring. */
   homelabSkills: boolean;
-  /** Infra and adversarial reviews are offered on high and critical work (off until a reviewer is hired). */
-  infraReviewOffered: boolean;
-  /** Decision records are kept in the wiki. */
-  decisionRecords: boolean;
   /** Approved work joins a merge train, waiting for GitHub CI. */
   mergeTrain: boolean;
 };
@@ -78,8 +70,6 @@ export const DEFAULT_TOGGLES: PurposeToggles = {
   codeRules: false,
   codeLessonSkills: false,
   homelabSkills: false,
-  infraReviewOffered: false,
-  decisionRecords: false,
   mergeTrain: false,
 };
 
@@ -95,8 +85,6 @@ export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
     codeRules: true,
     codeLessonSkills: true,
     homelabSkills: false,
-    infraReviewOffered: false,
-    decisionRecords: true,
     mergeTrain: false,
   }),
   documents: onlyToggles({
@@ -107,8 +95,6 @@ export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
     codeRules: false,
     codeLessonSkills: false,
     homelabSkills: false,
-    infraReviewOffered: false,
-    decisionRecords: false,
     mergeTrain: false,
   }),
   homelab: onlyToggles({
@@ -119,8 +105,6 @@ export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
     codeRules: false,
     codeLessonSkills: false,
     homelabSkills: true,
-    infraReviewOffered: false,
-    decisionRecords: true,
     mergeTrain: false,
   }),
   media: onlyToggles({
@@ -131,8 +115,6 @@ export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
     codeRules: false,
     codeLessonSkills: false,
     homelabSkills: false,
-    infraReviewOffered: false,
-    decisionRecords: false,
     mergeTrain: false,
   }),
 };
@@ -149,8 +131,6 @@ export const TOGGLE_INFO: Record<PurposeToggle, { label: string; help: string }>
   codeRules: { label: "Starter rules: the code rules", help: "Starter rules cover scratch copies, branches, gate faults and checks." },
   codeLessonSkills: { label: "Starter lesson skills for code", help: "Starter skills that teach code habits." },
   homelabSkills: { label: "Homelab starter skills", help: "Starter skills for change control, inventory and monitoring." },
-  infraReviewOffered: { label: "Infra and adversarial reviews on high-risk work", help: "These reviews are offered once a reviewer is hired." },
-  decisionRecords: { label: "Decision records in the wiki", help: "Keeps company decisions as wiki pages." },
   mergeTrain: { label: "Merge approved work in order and wait for GitHub CI", help: "Approved work merges in the order it was approved and waits for GitHub CI." },
 };
 
@@ -183,9 +163,8 @@ export function toggleChanges(from: Partial<PurposeToggles>, to: Partial<Purpose
  * - "stored": the company's own toggle value is what the behaviour reads.
  * - "built-in": no purpose is set, so the behaviour uses its built-in setting (the stored table is not read).
  * - "merge-train-setting": the behaviour is the server-wide merge train switch (Settings → Server and runner → Limits and checks).
- * - "not-read": nothing in Boss Man reads this toggle yet; it is a recorded flag and changing it does nothing today.
  */
-export type ToggleSource = "stored" | "built-in" | "merge-train-setting" | "not-read";
+export type ToggleSource = "stored" | "built-in" | "merge-train-setting";
 export type ToggleState = { value: boolean | string[]; source: ToggleSource; where: string; editable: boolean };
 
 /** Toggles whose behaviour reads the stored value only once a purpose is set, and the built-in value used before that. */
@@ -195,9 +174,6 @@ const READ_ONLY_WITH_PURPOSE: Partial<Record<PurposeToggle, boolean | string[]>>
   documentsCloseWithoutRepo: false,
   usabilityGateNoCode: false,
 };
-/** Toggles no part of Boss Man reads yet (checked in the server: nothing acts on them). */
-const NOT_READ_YET: readonly PurposeToggle[] = ["decisionRecords", "infraReviewOffered"];
-
 /**
  * The state each toggle really has now. `mergeTrainOn` is the server-wide merge train switch, which is what the merge line reads;
  * pass it when the server knows it. A toggle that is not editable here says where it is changed instead.
@@ -214,8 +190,6 @@ export function effectiveToggles(input: { purpose: PurposeSetting | undefined; s
         where: "This is one switch for the whole server, not a purpose setting. Change it under Settings → Server and runner → Limits and checks.",
         editable: false,
       };
-    } else if (NOT_READ_YET.includes(k)) {
-      out[k] = { value: own, source: "not-read", where: "Nothing in Boss Man acts on this yet, so changing it does nothing today.", editable: !!purpose };
     } else if (k in READ_ONLY_WITH_PURPOSE && !purpose) {
       out[k] = { value: READ_ONLY_WITH_PURPOSE[k]!, source: "built-in", where: "Purpose is not set, so Boss Man uses its built-in behaviour. Pick a purpose to change it.", editable: false };
     } else {

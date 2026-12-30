@@ -87,8 +87,6 @@ describe("Settings → Company → Purpose and toggles", () => {
     expect(train.checked).toBe(true);
     expect(train.disabled).toBe(true);
     expect(screen.getByTestId("toggle-source-mergeTrain").textContent).toContain("Settings → Server and runner → Limits and checks");
-    // The decision-records box is a recorded flag nothing reads yet, and says so.
-    expect(screen.getByTestId("toggle-source-decisionRecords").textContent).toContain("does nothing today");
     // The usability gate really is off for a company with no purpose, so its box is not ticked.
     expect((screen.getByRole("checkbox", { name: /Usability gate on tickets with no code/ }) as HTMLInputElement).checked).toBe(false);
     expect((screen.getByRole("checkbox", { name: /Setup guide: the git, repo and checks steps/ }) as HTMLInputElement).checked).toBe(true);
@@ -104,6 +102,16 @@ describe("Settings → Company → Purpose and toggles", () => {
     expect(list.textContent).not.toContain("Merge approved work");
     expect(screen.getByText(/Merge approved work in order and wait for GitHub CI stays On/)).toBeTruthy();
     expect(patchBodies(bodies)).toHaveLength(0);
+  });
+
+  it("BOS-5137: shows no boxes for the removed toggles, even when a company still has them stored", () => {
+    stub();
+    const legacy: Company = { ...base, purpose: "code", purposeToggles: { setupCodeSteps: true, codeRules: true, decisionRecords: true, infraReviewOffered: true } };
+    render(<PurposeSetting company={legacy} onChanged={() => {}} />);
+    expect(screen.queryByRole("checkbox", { name: /Decision records in the wiki/ })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /Infra and adversarial reviews/ })).toBeNull();
+    expect(screen.queryByTestId("toggle-source-decisionRecords")).toBeNull();
+    expect(screen.queryByTestId("toggle-source-infraReviewOffered")).toBeNull();
   });
 
   it("returns the purpose's hire roles only for a company that has one", () => {
