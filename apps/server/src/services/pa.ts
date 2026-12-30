@@ -2,7 +2,7 @@
 // model's own confidence can't be trusted, so every guard lives here, in code: what it may cite,
 // which questions it may answer at all, and what happens when it shouldn't. Anything it can't
 // stand behind goes to the CEO, and the owner is told so.
-import { formatDate } from "@boss-man/shared";
+import { formatDate, isRunnerNotice } from "@boss-man/shared";
 import { and, asc, desc, eq, gt, inArray, isNull, like, lte, ne } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, decisions, ownerChatMessages, paAnswers, runs, tickets } from "../db/schema.js";
@@ -178,6 +178,7 @@ export function paService(
 
     /** The CEO's chat answer to an escalated question is shown in the owner's chat with the PA. */
     async onAgentMessage(runId: string, text: string) {
+      if (isRunnerNotice(text)) return;
       const copies = await db.select({ id: ownerChatMessages.id }).from(ownerChatMessages).where(eq(ownerChatMessages.runId, runId));
       if (!copies.length) return;
       const open = await db

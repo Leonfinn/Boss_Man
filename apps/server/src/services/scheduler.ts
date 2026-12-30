@@ -1842,6 +1842,8 @@ export function schedulerService(
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
+      // BOS-4870: an owner chat run whose closing text is the reply; a PA answers through pa_reply instead.
+      ...(chat && agent.duty !== "assistant" ? { ownerChat: true } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
       // and neither is the approver woken to answer the plan card, or any other run that is not the planner's (BOS-4425).
