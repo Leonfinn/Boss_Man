@@ -107,7 +107,7 @@ import { CompanyDeleteError, companyDeleteService } from "./services/company-del
 import { recoveryService } from "./services/recovery.js";
 import { holdView, openMergeFixRefs } from "./services/review-holds.js";
 import type { HoldStamp } from "./services/overlap-hold.js";
-import { cleanVerdictOf, oneAtATime, returnHeldToReview, type CleanVerdict } from "./services/overlap-return.js";
+import { cleanVerdictOf, oneAtATime, returnHeldToReviewOutcome, type CleanVerdict, type ReturnHeldOutcome } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { activeDeferredFor, ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
@@ -745,13 +745,13 @@ export async function buildApp(opts: AppOptions) {
   // state and moving the ticket to Ready after the first already returned it to review.
   // BOS-4573: only releases of the same hold join. One for a newer hold must not take the older one's answer.
   // shortcut: in-process in-flight release dedupe; lost on restart harmlessly because a fresh release re-reads the ticket.
-  const releaseInFlight = new Map<string, Promise<boolean>>();
-  const releaseHeldOnce = (ticketId: string, under: HoldStamp | undefined, run: () => Promise<boolean>): Promise<boolean> => {
+  const releaseInFlight = new Map<string, Promise<ReturnHeldOutcome>>();
+  const releaseHeldOnce = (ticketId: string, under: HoldStamp | undefined, run: () => Promise<ReturnHeldOutcome>): Promise<ReturnHeldOutcome> => {
     const key = under ? `${ticketId}:${under.heldAt}:${under.holds}` : ticketId;
     const existing = releaseInFlight.get(key);
     if (existing) return existing;
     const p = run()
-      .catch(() => false)
+      .catch(() => ({ returned: false }))
       .finally(() => {
         if (releaseInFlight.get(key) === p) releaseInFlight.delete(key);
       });
@@ -778,7 +778,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
     returnHeldToReview: (ticketId, under) =>
       releaseHeldOnce(ticketId, under, () =>
-        returnHeldToReview(db, ticketId, {
+        returnHeldToReviewOutcome(db, ticketId, {
           head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
           cleanWithMain: async (id) => {
             const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
@@ -1837,6 +1837,8 @@ export async function buildApp(opts: AppOptions) {
   });
   runners.setBranchHead(opts.branchHead ?? ((ticketId) => review.head(ticketId)));
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
+  // BOS-4580: unblocked wakes compare a change request's head with the branch's current head.
+  decisionsSvc.setHeadHook((ticketId) => (opts.branchHead ? opts.branchHead(ticketId) : review.head(ticketId)));
   // BOS-4499: the merge phase words for a running slot's fault (the same holderPhase wording server_status and the Merges tab use).
   liveMergePhases = async () =>
     new Map(
