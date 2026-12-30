@@ -366,6 +366,26 @@ Nobody should have to repeat the step: an updater with the fix gives the next on
 
 Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is needed for 0.1.0-beta.8 and older releases: their updater keeps its name after it has replaced itself, and compose then refuses to start another (BOS-4820).
 
+#### Updating the proxy on an existing install (BOS-4808)
+
+An in-app update replaces the server, launcher, runners and updater, not `docker-compose.images.yml` or the `proxy` container. On an install whose `docker-compose.images.yml` was downloaded before this fix, the proxy keeps open connections to the old server during the 15-minute watch. To see whether your install file already has the fix, run `grep -c 'keepalive off' docker-compose.images.yml` in the folder with `images.env`: `2` means it has the fix, `0` means it does not.
+
+If you run the one-paste block in [Updating and backups](../apps/site/src/guides/updates-and-backups.md#updating-when-the-install-button-fails), you already get the new `docker-compose.images.yml` and recreate `proxy` as part of `up -d`.
+
+If your Install button already works and you only want to update the proxy, wait until no update or 15-minute watch is running, download the new release's `docker-compose.images.yml` into the folder with `images.env` (keeping your `images.env`), and recreate only the proxy (Boss Man cannot be reached for a few seconds; no data, volume or backup is touched):
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml up -d --no-deps proxy
+```
+
+Check that the proxy accepted the new configuration (look for `Valid configuration`):
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml exec proxy caddy validate --config /tmp/Caddyfile --adapter caddyfile
+```
+
+Not yet confirmed on a real host (proxy config syntax and DNS-flip behaviour were checked locally against Caddy 2.11.7; live host confirmation is pending on x86, arm64, Proxmox and TrueNAS).
+
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 
 Until this change compose itself started the server and the launcher. An install like that is moved once, by hand: not confirmed on a real host yet, so follow it on a quiet day and keep the volumes.
