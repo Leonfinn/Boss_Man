@@ -335,7 +335,7 @@ export function retroService(
       if (!opts.force) {
         // BOS-3538: how much of the workflow report the owner wants. The scorecard is worked out without an agent either way.
         const position = positionOf("workflow_report", await readSavedPositions(db, companyId));
-        if (position === "scorecard") return { started: false, reason: "The workflow report is set to “Scorecard only”." };
+        if (position === "scorecard") return { started: false, reason: "The workflow report is set to “Scorecard only”, so no review starts by itself." };
         if (!last && done < RETRO_FIRST_DONE) return { started: false, reason: `The first retro waits for ${RETRO_FIRST_DONE} finished tickets.` };
         const byCount = position !== "weekly" && done >= RETRO_EVERY_DONE && (!last || t.getTime() - last.startedAt.getTime() >= RETRO_MIN_GAP_MS);
         if (!byCount && t.getTime() - since.getTime() < RETRO_EVERY_DAYS * DAY) return { started: false, reason: "Not due yet." };

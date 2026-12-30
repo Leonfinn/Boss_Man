@@ -63,7 +63,7 @@ import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
-import { engagementCards, type IdleEngagement } from "./engagement-cards.js";
+import { engagementCards, STATUS_WORDS, type IdleEngagement } from "./engagement-cards.js";
 import { OPEN_ENGAGEMENT, WAITING_ON } from "./engagements.js";
 import { shareHeldAgentIds } from "./share-holds.js";
 
@@ -2613,7 +2613,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           const moveWord = ourMove ? "your move" : `${other}'s move`;
           idle.push({
             id: e.id,
-            line: `- “${e.title}” with ${other}: ${e.status.replace("_", " ")}, quiet for ${ago(idleMs)}. ${ourMove ? "The next step is your company's" : `The next step is ${other}'s`}.`,
+            line: `- “${e.title}” with ${other}: ${STATUS_WORDS[e.status] ?? e.status.replace("_", " ")}, quiet for ${ago(idleMs)}. ${ourMove ? "The next step is your company's" : `The next step is ${other}'s`}.`,
             ceoLine: `- ${title} (${e.id}; ${e.status.replace("_", " ")}, ${ago(idleMs)} idle, ${moveWord}): ${suggestedEngagementStep(e.status, ourMove, other)}`,
           });
           nextFlagged[e.id] = t.toISOString();

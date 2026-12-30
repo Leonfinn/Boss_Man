@@ -111,13 +111,13 @@ export const WORK_KIND_SWITCHES: Readonly<Record<WorkKind, KindSwitch>> = {
   },
   workflow_report: {
     positions: [
-      { id: "daily", label: "Daily", lose: FULLEST, still: "An agent writes a review of how the team worked each day, with the changes it proposes." },
-      { id: "weekly", label: "Weekly", lose: "You get the written review and its proposals once a week, not every day.", still: "The same review, covering the whole week; the Workflow page's scorecard still updates every day." },
+      { id: "daily", label: "Up to once a day", lose: FULLEST, still: "An agent writes a review of how the team worked, with the changes it proposes, after every 20 finished tickets (at most once a day), or after 7 days if fewer were finished." },
+      { id: "weekly", label: "Weekly", lose: "You get the written review and its proposals at most once a week, however much was finished.", still: "The same review, covering everything since the last one. The scorecard on the Workflow report page carries on as before." },
       {
         id: "scorecard",
         label: "Scorecard only",
         lose: "No written review of why things went wrong, and no proposed changes.",
-        still: "The Workflow page's scorecard (counts, times and bounced work) is worked out by Boss Man with no agent. You can still start a review yourself.",
+        still: "Boss Man works out the scorecard on the Workflow report page (counts, times and work sent back) with no agent. You can still start a review yourself: Settings → Team and CEO → Workflow retros → Run a retro now.",
       },
     ],
     default: "daily",
@@ -140,7 +140,7 @@ export const WORK_KIND_SWITCHES: Readonly<Record<WorkKind, KindSwitch>> = {
     live: true,
     noOff: "No off here: Boss Man's own checks cost nothing. Record only and Switch off stay on the Watchdog page.",
   },
-  merge_line: none("These wakes keep finished work moving to main, so they can't be turned down."),
+  merge_line: none("These alerts keep finished work moving through the merge queue, so they can't be turned down."),
   booked_checks: none("An agent booked these checks for its own ticket, so they can't be turned down."),
   engagements: {
     positions: [
@@ -149,7 +149,7 @@ export const WORK_KIND_SWITCHES: Readonly<Record<WorkKind, KindSwitch>> = {
         id: "straight",
         label: "Straight to me",
         lose: "The CEO no longer answers requests from other companies for you.",
-        still: "Every request reaches you as a card. The CEO is woken only to plan work both sides have agreed, and when you take a step yourself.",
+        still: "Every request and reply reaches you as a card, with buttons to answer it. The CEO is woken only to plan work both sides have agreed, after you take a step yourself, or when you hand a card over.",
       },
     ],
     default: "ceo_first",
@@ -170,8 +170,8 @@ export const WORK_KIND_SWITCHES: Readonly<Record<WorkKind, KindSwitch>> = {
   },
   security: ALERTS,
   feedback: none("Feedback is set where it is today: who sorts it on the Feedback page, and the GitHub watch in each project's settings."),
-  restart: none("These wakes pick up work a restart cut off, so they can't be turned down."),
-  ticket_work: none("This is work on tickets, so it can't be turned down here."),
+  restart: none("This picks up work that a restart cut off, so it can't be turned down."),
+  ticket_work: none("Reviews, releases and regular jobs are the team's main work, so they can't be turned down here."),
   meaning_search: {
     positions: [
       { id: "on", label: "On", lose: FULLEST, still: "Search finds pages, tickets and past answers that mean the same as your words, even when they say it differently." },

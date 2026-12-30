@@ -107,6 +107,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/companies/:id/second-opinion": "The second opinion setting",
   "/api/companies/:id/second-opinion/stats": "Second opinion figures",
   "/api/companies/:id/retro-settings": "The lessons setting",
+  "/api/companies/:id/work-kind-positions": "The settings for work outside tickets",
   "/api/companies/:id/retros/latest": "The latest lessons",
   "/api/companies/:id/workflow": "The board's columns",
   "/api/companies/:id/deploy-targets": "Deploy targets",

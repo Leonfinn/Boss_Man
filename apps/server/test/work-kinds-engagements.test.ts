@@ -110,9 +110,51 @@ describe("a request", () => {
     expect(card.question).toContain("One page about bees");
     expect(card.options).toEqual(["Approve", "Reject", "Let the CEO handle it"]);
   });
+
+  it("keeps every message the owner hasn't answered, and the CEO gets them all with the request", async () => {
+    const e = await ask();
+    await act(e.id, asker, { action: "message", message: "It is rather soon" });
+    await act(e.id, asker, { action: "message", message: "Friday would do" });
+    const card = await oneCard(s.co.id);
+    for (const part of ["One page about bees", "It is rather soon", "Friday would do"]) expect(card.question).toContain(part);
+    await s.answer(card.id, "Let the CEO handle it");
+    const [w] = await ceoWakes(s.co);
+    for (const part of ["One page about bees", "It is rather soon", "Friday would do"]) expect(w!.note).toContain(part);
+  });
 });
 
 describe("later steps", () => {
+  it("messages on a card with no step to answer stay on it, and a newer step doesn't push them off", async () => {
+    const e = await ask();
+    await act(e.id, doer, { action: "accept" });
+    await s.answer((await oneCard(s.other.id)).id, "Got it");
+    await act(e.id, doer, { action: "message", message: "Which bees?" });
+    await act(e.id, doer, { action: "message", message: "And which colour?" });
+    const both = await oneCard(s.other.id);
+    for (const part of ["Which bees?", "And which colour?"]) expect(both.question).toContain(part);
+    await act(e.id, doer, { action: "deliver", summary: "The page is up" });
+    const card = await oneCard(s.other.id);
+    for (const part of ["The page is up", "Which bees?", "And which colour?"]) expect(card.question).toContain(part);
+    expect(card.options).toEqual(["Sign off", "Let the CEO handle it"]);
+  });
+
+  it("setting work aside says until when, and never that nothing is needed while an earlier step is on the card", async () => {
+    const e = await ask();
+    await act(e.id, doer, { action: "accept" });
+    await s.answer((await oneCard(s.other.id)).id, "Got it");
+    const quietUntil = new Date(s.at().getTime() + 5 * DAY);
+    await act(e.id, doer, { action: "quiet", quietUntil: quietUntil.toISOString() });
+    const alone = await oneCard(s.other.id);
+    expect(alone.question).toContain(`aside until ${quietUntil.getUTCDate()} `);
+    expect(alone.question).toContain("Nothing is needed from you.");
+    await s.answer(alone.id, "Got it");
+    await act(e.id, doer, { action: "message", message: "Which bees?" });
+    await act(e.id, doer, { action: "quiet", quietUntil: quietUntil.toISOString() });
+    const after = await oneCard(s.other.id);
+    expect(after.question).toContain("Which bees?");
+    expect(after.question).not.toContain("Nothing is needed from you.");
+  });
+
   it("new terms: Accept their changes, or withdraw", async () => {
     const e = await ask();
     await act(e.id, doer, { action: "counter", message: "Two pages is better", scope: "Two pages" });

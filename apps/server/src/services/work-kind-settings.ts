@@ -106,7 +106,7 @@ export function workKindSettingsService(db: Db, deps: Deps) {
       case "stuck_watch": {
         const { scrumMaster } = await deps.watchdog.status(companyId);
         if (!scrumMaster) return { position: "boss_only" };
-        return { position: "scrum_master", note: scrumMaster.paused ? `${scrumMaster.name} is the Scrum Master but is paused, so nobody is woken until you resume them.` : `${scrumMaster.name} is the Scrum Master.` };
+        return { position: "scrum_master", note: scrumMaster.paused ? `${scrumMaster.name} is the Scrum Master but is paused, so nobody is woken until you press Start next to their name on the Agents page.` : `${scrumMaster.name} is the Scrum Master.` };
       }
       case "plan_at_risk": {
         const { all, managed } = await managedMilestones(companyId);
@@ -125,7 +125,7 @@ export function workKindSettingsService(db: Db, deps: Deps) {
       case "stuck_watch": {
         if (position === "boss_only") return void (await deps.watchdog.update(companyId, { scrumMasterAgentId: null }));
         const current = (await deps.watchdog.status(companyId)).scrumMaster;
-        if (!agentId && !current) throw new WorkKindError("Choose which agent is the Scrum Master first.");
+        if (!agentId && !current) throw new WorkKindError("First choose which agent is the Scrum Master, under Settings → Watchdog.");
         if (agentId && agentId !== current?.id) await deps.watchdog.update(companyId, { scrumMasterAgentId: agentId });
         return;
       }
@@ -138,7 +138,7 @@ export function workKindSettingsService(db: Db, deps: Deps) {
       case "meaning_search": {
         const s = await deps.semantic.settings(companyId);
         // The address filled in from the start is a paid service's: with no key it would look on and find nothing.
-        if (position === "on" && (!s.baseUrl || !s.model || (!s.secretId && s.baseUrl === SEMANTIC_DEFAULTS.baseUrl))) throw new WorkKindError("Set the provider address, the model and the key for search by meaning first, on the wiki's search settings.");
+        if (position === "on" && (!s.baseUrl || !s.model || (!s.secretId && s.baseUrl === SEMANTIC_DEFAULTS.baseUrl))) throw new WorkKindError("First fill in the provider address, the model and the API key under “Semantic search” on the Wiki page. Your own server may not need a key.");
         await deps.semantic.setSettings(companyId, { enabled: position === "on" });
         // As the wiki's own settings do: pages written while it was off are read in now.
         if (position === "on" && !s.enabled) await deps.semantic.reindexAll(companyId);
@@ -146,7 +146,7 @@ export function workKindSettingsService(db: Db, deps: Deps) {
       }
       default: {
         const s = await deps.secondOpinion.settings(companyId);
-        if (position === "on" && (!s.baseUrl || !s.model)) throw new WorkKindError("Set the provider address and the model for the second opinion first, under Settings → Permissions.");
+        if (position === "on" && (!s.baseUrl || !s.model)) throw new WorkKindError("First fill in the provider address and the model under Settings → Permissions → Second opinion.");
         await deps.secondOpinion.setSettings(companyId, { ...s, enabled: position === "on" });
       }
     }
@@ -169,8 +169,8 @@ export function workKindSettingsService(db: Db, deps: Deps) {
     if (kind === "wiki_upkeep") {
       // Pausing the wiki keeper was the only switch before this one, and it still turns upkeep off.
       const keeper = await wikiKeeper(companyId);
-      if (!keeper) return { position: positionOf(kind, saved), note: "No agent looks after the wiki, so nothing is filed at any position." };
-      if (keeper.paused) return { position: "off", note: `${keeper.name}, the wiki keeper, is paused.` };
+      if (!keeper) return { position: positionOf(kind, saved), note: "No agent looks after the wiki, so nothing is filed whichever you choose." };
+      if (keeper.paused) return { position: "off", note: `${keeper.name}, the wiki keeper, is paused, so nothing is filed until you start them again.` };
     }
     return { position: positionOf(kind, saved) };
   }
@@ -206,7 +206,7 @@ export function workKindSettingsService(db: Db, deps: Deps) {
       } else {
         if (kind === "wiki_upkeep") {
           const keeper = await wikiKeeper(companyId);
-          if (keeper?.paused && input.position !== "off") throw new WorkKindError(`${keeper.name}, the wiki keeper, is paused, so upkeep is off. Resume them first.`);
+          if (keeper?.paused && input.position !== "off") throw new WorkKindError(`${keeper.name}, the wiki keeper, is paused, so wiki upkeep is off. Press Start next to their name on the Agents page first.`);
         }
         await writeSavedPosition(db, companyId, kind, input.position);
         if (kind === "wiki_upkeep" && input.position !== "after_work") await turnDownWaitingWiki(companyId, input.position);

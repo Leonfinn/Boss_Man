@@ -24,6 +24,18 @@ export const STEP_GOT_IT = "Got it";
 /** One idle engagement: the owner's line and the CEO's. */
 export type IdleEngagement = { id: string; line: string; ceoLine: string };
 
+/** One thing the card says: a step, or a message or later date beside it (`aside`), and what the CEO would be told of it. */
+type CardStep = { said: string; ceoNote: string; aside: boolean };
+
+/** Where an engagement stands, as the owner reads it. */
+export const STATUS_WORDS: Readonly<Partial<Record<Engagement["status"], string>>> = {
+  requested: "asked for, not answered yet",
+  countered: "changes proposed, not answered yet",
+  accepted: "accepted, not started yet",
+  in_progress: "in progress",
+  delivered: "delivered, not signed off yet",
+};
+
 export type EngagementStepContext = {
   type: "engagement_step";
   /** What the card is about and for which side: one open card each. */
@@ -32,8 +44,8 @@ export type EngagementStepContext = {
   engagementId: string | null;
   /** What the CEO would have been told; the CEO gets it when the owner passes the card on. */
   ceoNote: string;
-  /** The step the buttons answer, kept so a message that arrives before the owner answers doesn't push it off the card. */
-  stepSaid?: string;
+  /** Everything on the card, oldest first, kept so news that arrives before the owner answers pushes nothing off it. */
+  steps?: CardStep[];
   /** On the idle list: what it names, so a later look adds to a card the owner hasn't answered yet. */
   idle?: IdleEngagement[];
   ownerOnly: "owner_choice";
@@ -51,12 +63,12 @@ export function theyWrote(text: string, max = 600): string {
 /** What the owner can press, from where the engagement stands now, and the line that says what pressing it does. */
 function choices(status: Engagement["status"], side: Side, act: boolean): { options: string[]; recommended: string; ask: string } {
   if (status === "requested" && side === "provider")
-    return { options: [STEP_APPROVE, STEP_REJECT, STEP_CEO], recommended: STEP_CEO, ask: "Approve to start the work, or reject it. To change the terms, write what you want here and the CEO passes it on." };
+    return { options: [STEP_APPROVE, STEP_REJECT, STEP_CEO], recommended: STEP_CEO, ask: "Approve to start the work on these terms, or reject it. To ask for different terms, press “Write my own answer” instead: the CEO passes it on, and nothing starts yet." };
   if (status === "countered" && side === "requester")
-    return { options: [STEP_ACCEPT_CHANGES, STEP_WITHDRAW, STEP_CEO], recommended: STEP_CEO, ask: "Accept their changes or withdraw the request. To answer them, write it here and the CEO passes it on." };
+    return { options: [STEP_ACCEPT_CHANGES, STEP_WITHDRAW, STEP_CEO], recommended: STEP_CEO, ask: "Accept their changes, or withdraw the request. To answer them instead, press “Write my own answer” and the CEO passes it on." };
   if (status === "delivered" && side === "requester")
-    return { options: [STEP_SIGN_OFF, STEP_CEO], recommended: STEP_CEO, ask: "Sign it off if it is what you asked for. To ask for changes, write what is missing here and the CEO passes it on." };
-  if (act) return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO, ask: "Press “Got it” to leave it there. To have something done about it, let the CEO handle it, or write what you want here and the CEO passes it on." };
+    return { options: [STEP_SIGN_OFF, STEP_CEO], recommended: STEP_CEO, ask: "Sign it off if it is what you asked for. If something is missing, press “Write my own answer”, say what, and the CEO asks them for it." };
+  if (act) return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO, ask: "Press “Got it” if you don't want anything done. Otherwise let the CEO handle it, or press “Write my own answer” to say what you want." };
   return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_GOT_IT, ask: "Nothing is needed from you." };
 }
 
@@ -67,7 +79,7 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
       .from(decisions)
       .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'engagement_step'`, sql`${decisions.context}->>'stepDownKey' = ${key}`));
 
-  async function put(companyId: string, key: string, question: string, about: Pick<EngagementStepContext, "engagementId" | "ceoNote" | "stepSaid" | "idle">, c: { options: string[]; recommended: string }): Promise<boolean> {
+  async function put(companyId: string, key: string, question: string, about: Pick<EngagementStepContext, "engagementId" | "ceoNote" | "steps" | "idle">, c: { options: string[]; recommended: string }): Promise<boolean> {
     const context: EngagementStepContext = { type: "engagement_step", stepDownKey: key, ...about, ownerOnly: "owner_choice", ownerOnlyWhy: "you chose to get requests from other companies yourself" };
     const card = { question, options: c.options, recommendedOption: c.recommended, context };
     const [open] = await openWith(companyId, key);
@@ -91,17 +103,21 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
   return {
     /**
      * The card for one step on an engagement. `act`: the step leaves something for this company to do. `aside`: a message
-     * or a later date, which changes nothing about what the open card asks, so that stays on it below the news.
+     * or a later date, which changes nothing about what the open card asks. The newest is on top; the step the buttons
+     * answer and every message the owner hasn't answered stay below it. Only a newer step replaces an older one.
      */
     async raise(companyId: string, e: Engagement, step: { said: string; act: boolean; aside?: boolean; ceoNote: string }): Promise<boolean> {
       const side: Side = companyId === e.requesterCompanyId ? "requester" : "provider";
       const key = keyOf(e.id, side);
-      const c = choices(e.status, side, step.act);
       const [open] = await openWith(companyId, key);
-      const before = step.aside ? (open?.context as EngagementStepContext | undefined)?.stepSaid : undefined;
-      const question = [step.said, ...(before ? [`**Still on this card:**\n\n${before}`] : []), c.ask, NO_AGENT_CHECKED].join("\n\n");
-      const stepSaid = step.aside ? before : step.said;
-      return put(companyId, key, question, { engagementId: e.id, ceoNote: step.ceoNote, ...(stepSaid ? { stepSaid } : {}) }, c);
+      const before = ((open?.context as EngagementStepContext | undefined)?.steps ?? []).filter((x) => step.aside || x.aside);
+      // The step first, then messages from the newest back, so what a very long card cuts is the oldest message.
+      const still = [...before.filter((x) => !x.aside), ...before.filter((x) => x.aside).reverse()].map((x) => x.said);
+      // With an earlier step or message on the card, "nothing is needed" would not be true of it.
+      const c = choices(e.status, side, step.act || before.length > 0);
+      const question = [step.said, ...(still.length ? [`**Still on this card:**\n\n${theyWrote(still.join("\n\n"), 6000)}`] : []), c.ask, NO_AGENT_CHECKED].join("\n\n");
+      const steps = [...before, { said: step.said, ceoNote: step.ceoNote, aside: !!step.aside }];
+      return put(companyId, key, question, { engagementId: e.id, ceoNote: steps.map((x) => x.ceoNote).join("\n\n"), steps }, c);
     },
 
     /** One card per company listing the engagements nothing has happened on for days. */
@@ -110,8 +126,8 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
       const [open] = await openWith(companyId, key);
       const earlier = ((open?.context as EngagementStepContext | undefined)?.idle ?? []).filter((x) => !found.some((f) => f.id === x.id));
       const idle = [...earlier, ...found];
-      const head = idle.length === 1 ? "Nothing has happened on this engagement for days:" : `Nothing has happened on these ${idle.length} engagements for days:`;
-      const ask = "Press “Got it” to leave things as they are, or let the CEO chase the other company. You won't be told about the same one again for 7 days unless it moves.";
+      const head = idle.length === 1 ? "Nothing has happened for 3 days or more on this work with another company:" : `Nothing has happened for 3 days or more on these ${idle.length} pieces of work with other companies:`;
+      const ask = "Press “Got it” to leave things as they are, or let the CEO take the next step or chase the other company. You won't be told about the same one again for 7 days unless something changes on it.";
       return put(companyId, key, [head, idle.map((x) => x.line).join("\n"), ask, NO_AGENT_CHECKED].join("\n\n"), { engagementId: null, ceoNote: ceoNote(idle.map((x) => x.ceoLine)), idle }, { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO });
     },
 

@@ -134,7 +134,7 @@ export function createWorkKindGate(db: Db, deps: { now: () => Date; log?: (m: st
           }
           case "once_a_day":
             if (await markDailyWiki(db, agent.companyId, deps.now()))
-              await record(db, { companyId: agent.companyId, agentId: agent.id, kind: "wiki_daily", summary: `Wiki upkeep is set to “Once a day”: ${agent.name} files what was finished today in the next daily run.`, at: deps.now() });
+              await record(db, { companyId: agent.companyId, agentId: agent.id, kind: "wiki_daily", summary: `Wiki upkeep is set to “Once a day”: ${agent.name} will file the newly finished work in the next daily run.`, at: deps.now() });
             return done;
           case "off":
             await notDone(agent.companyId, agent.id, "wiki_upkeep", "Wiki upkeep is off, so documents from finished tickets were not filed.");
