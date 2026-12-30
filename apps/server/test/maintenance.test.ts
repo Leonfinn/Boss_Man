@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { checkLimitReconciler } from "../src/services/check-limit.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
-import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_IMAGE_AUTO_KEY, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
+import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
 import { activeWaits, AUTO_WRAPUP_TELL_LEAD_MIN, WAIT_RULES } from "../src/services/update-waits.js";
@@ -2487,7 +2487,7 @@ describe("image install automatic runner update (BOS-5186)", () => {
     else process.env.BOSSMAN_VERSION = prevVersion;
   });
 
-  it("recreates an idle outdated runner by itself on an image install", async () => {
+  it("recreates an idle outdated runner by itself on an image install without starting a hold", async () => {
     process.env.BOSSMAN_IMAGE_INSTALL = "1";
     process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
     const c = (ctx = await setup({ reconnectMs: 1000 }));
@@ -2497,55 +2497,93 @@ describe("image install automatic runner update (BOS-5186)", () => {
     await c.maintenance.step();
     expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
     expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
-    // Runner is connected and current, so the hold lifts in the same pass.
     expect(await getHold(c.db)).toBeNull();
-    const [marker] = await c.db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_IMAGE_AUTO_KEY));
-    expect(marker?.value).toMatchObject({ version: "0.1.0-beta.8" });
+    expect(c.messages).toHaveLength(0);
   });
 
-  it("waits for a busy runner to finish its run before recreating it", async () => {
+  it("leaves a busy runner untouched past 60 minutes (no hold, no WRAP_UP, no stop) and swaps it once idle", async () => {
     process.env.BOSSMAN_IMAGE_INSTALL = "1";
     process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
     const c = (ctx = await setup({ reconnectMs: 1000 }));
     const a = await c.company("App Co", "app-co");
+    const b = await c.company("Idle Co", "idle-co");
     await c.wake(a);
     await c.scheduler.tick();
 
+    // First pass: idle-co moves straight away; busy app-co is left alone with no hold and no WRAP_UP.
     await c.maintenance.step();
-    expect(await getHold(c.db)).toMatchObject({ kind: "update" });
-    const [holdRow] = await c.db.select().from(updateHolds);
-    expect(holdRow?.events.map((e) => e.text)).toContain("Why: Boss Man updated to 0.1.0-beta.8, so 1 runner on an older version is moving to it.");
-    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
+    expect(c.fake.calls.filter((x) => x === "POST /runners/idle-co/recreate")).toHaveLength(1);
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(0);
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.messages).toHaveLength(0);
 
+    // Advance past the 60-minute drain cap (75 minutes): app-co's run is still not told to stop or cancelled.
+    c.advance(75 * MIN);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(0);
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.messages).toHaveLength(0);
+    expect(c.cancels).toHaveLength(0);
+    // New runs are NOT held: idle-co can still start work while app-co is outdated.
+    await c.wake(b);
+    await c.scheduler.tick();
+    expect(c.commands).toHaveLength(2);
+
+    // Once app-co finishes its run, the next pass swaps it cleanly.
     await c.finish(a);
+    c.advance(MIN);
     await c.maintenance.step();
     expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
     expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
     expect(await getHold(c.db)).toBeNull();
   });
 
-  it("does not loop after cancel for the same release, but triggers again on a newer release", async () => {
+  it("backs off per slug when recreating an idle runner fails, then retries after backoff", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    c.fake.failTimes.set("app-co", 2);
+
+    // Try 1 fails -> 30 s backoff.
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(false);
+
+    // Try 2 fails at +35 s -> 60 s backoff.
+    c.advance(35_000);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(2);
+
+    // +35 s later (past the 30 s check interval, still inside the 60 s backoff): does not hammer recreate.
+    c.advance(35_000);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(2);
+
+    // After backoff expires, try 3 succeeds.
+    c.advance(35_000);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(3);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+  });
+
+  it("skips a runner while a runner check is going and swaps it once the check ends", async () => {
     process.env.BOSSMAN_IMAGE_INSTALL = "1";
     process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
     const c = (ctx = await setup({ reconnectMs: 1000 }));
     const a = await c.company("App Co", "app-co");
-    await c.wake(a);
-    await c.scheduler.tick();
+    const [proj] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: a.id, projectId: proj!.id, title: "T", number: 1 }).returning();
+    const [job] = await c.db
+      .insert(checkJobs)
+      .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "quick", commit: "c1", tree: "t1", state: "running", startedAt: c.now(), lastOutputAt: c.now() })
+      .returning();
 
     await c.maintenance.step();
-    expect(await getHold(c.db)).toMatchObject({ kind: "update" });
-    await c.maintenance.cancel();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(0);
     expect(await getHold(c.db)).toBeNull();
 
-    // Even after the run finishes and time advances past the check interval, it does not auto-drain again for beta.8.
-    await c.finish(a);
-    c.advance(MIN);
-    await c.maintenance.step();
-    expect(await getHold(c.db)).toBeNull();
-    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
-
-    // A newer server release triggers the automatic swap again.
-    process.env.BOSSMAN_VERSION = "0.1.0-beta.9";
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: c.now() }).where(eq(checkJobs.id, job!.id));
     c.advance(MIN);
     await c.maintenance.step();
     expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
@@ -2562,14 +2600,12 @@ describe("image install automatic runner update (BOS-5186)", () => {
     expect(await getHold(c.db)).toBeNull();
     expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
 
-    // On an image install where every runner is already current, no hold starts and no marker is written.
     process.env.BOSSMAN_IMAGE_INSTALL = "1";
     process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
     c.fake.runnersBySlug.get("app-co")!.current = true;
     c.advance(MIN);
     await c.maintenance.step();
     expect(await getHold(c.db)).toBeNull();
-    const [marker] = await c.db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_IMAGE_AUTO_KEY));
-    expect(marker).toBeUndefined();
+    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
   });
 });

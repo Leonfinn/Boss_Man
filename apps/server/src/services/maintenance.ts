@@ -14,7 +14,7 @@ import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { expectRestart } from "./runner-restarts.js";
 import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
-import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
+import { chatRunsByCompany, checkJobsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
 import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
@@ -56,8 +56,6 @@ const WRAP_UP_TEXTS = [WRAP_UP_ASKED, WRAP_UP_AUTO];
 export const AUTO_WRAP_OFF_KEY = "maintenance:auto_wrap_off";
 /** BOS-2786: how often a drain pass with no hold on reads the update chain for a runner update queued behind a trial. */
 export const AUTO_WRAP_EVERY_MS = 30_000;
-/** BOS-5186: the release version for which an image install already started an automatic runner swap, so a cancel or rollback does not loop. */
-export const MAINTENANCE_IMAGE_AUTO_KEY = "maintenance:image_auto_drain";
 /** BOS-5186: how often a drain pass with no hold on checks the launcher for outdated runners on an image install. */
 export const IMAGE_RUNNER_CHECK_EVERY_MS = 30_000;
 /** What a drain is for. "update": swap each runner not on the current image. "settings": recreate every runner once,
@@ -811,34 +809,71 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   let autoCheckedAt = 0;
   // lost on restart, harmless because it only spaces out image-install outdated-runner checks (a restart checks at once).
   let imageCheckedAt = 0;
+  // lost on restart, harmless: per-slug backoff when an automatic idle-runner recreate fails (so a broken runner is not hammered every 30 s).
+  const imageRetry = new Map<string, { n: number; next: number }>();
   const imageCheckEveryMs = deps.imageCheckEveryMs ?? IMAGE_RUNNER_CHECK_EVERY_MS;
   /**
    * BOS-5186: on an image install, once the updater finishes its 15-minute watch and moves release-current.json to the new
-   * release, the launcher reports `current: false` for runners still on the previous image. Start a normal runner update
-   * drain once per server release so idle runners move straight away and busy runners move cleanly once their runs finish.
-   * Recorded in settings before starting so cancelling or rolling back never loops for the same release.
+   * release, the launcher reports `current: false` for runners still on the previous image. Recreate ONLY idle runners
+   * (no maintenance hold, no WRAP_UP, no new-run blocking, never cutting off a busy run even past 60 minutes). Busy
+   * runners are skipped and picked up on a later pass once they go idle (or if the owner presses Update runners).
    */
-  async function autoImageRunnerUpdate(): Promise<boolean> {
+  async function autoImageRunnerUpdate(): Promise<void> {
     const version = deps.imageInstallVersion?.()?.trim() || null;
-    if (!version) return false;
+    if (!version) return;
     const t = now().getTime();
-    if (t - imageCheckedAt < imageCheckEveryMs) return false;
+    if (t - imageCheckedAt < imageCheckEveryMs) return;
     imageCheckedAt = t;
     const fleet = await deps.fleet().catch(() => null);
-    if (!fleet?.length) return false;
+    if (!fleet?.length) return;
     const outdated = fleet.filter((r) => r.current === false);
-    if (!outdated.length) return false;
-    const [seen] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_IMAGE_AUTO_KEY));
-    if ((seen?.value as { version?: string } | undefined)?.version === version) return false;
-    const value = { version, at: now().toISOString() };
-    await db.insert(settings).values({ key: MAINTENANCE_IMAGE_AUTO_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-    const count = outdated.length;
-    deps.log?.(`drain: image install on ${version} found ${count} runner${count === 1 ? "" : "s"} on an older image (${outdated.map((r) => r.slug).join(", ")}); starting a runner update`);
-    await self.start({
-      kind: "update",
-      why: `Boss Man updated to ${version}, so ${count === 1 ? "1 runner on an older version is" : `${count} runners on an older version are`} moving to it.`,
-    });
-    return true;
+    const outdatedSlugs = new Set(outdated.map((r) => r.slug));
+    for (const slug of imageRetry.keys()) if (!outdatedSlugs.has(slug)) imageRetry.delete(slug);
+    if (!outdated.length) return;
+
+    const isCompanyBusy = async (companyId: string): Promise<boolean> => {
+      const [liveRuns, liveChecks, landings] = await Promise.all([
+        runsByCompany(db, false),
+        checkJobsByCompany(db, true, now()),
+        landing(),
+      ]);
+      return (liveRuns.get(companyId) ?? 0) > 0 || (liveChecks.get(companyId) ?? 0) > 0 || (landings.get(companyId) ?? 0) > 0;
+    };
+
+    for (const r of outdated) {
+      if (await getHold(db)) return;
+      const retry = imageRetry.get(r.slug);
+      if (retry && now().getTime() < retry.next) continue;
+      if (r.companyId && (await isCompanyBusy(r.companyId))) continue;
+
+      let timer: NodeJS.Timeout | undefined;
+      const settledInTime = await Promise.race([
+        deps.settled().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), deps.settleWaitMs ?? SETTLE_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!settledInTime) continue;
+
+      // Re-check after settled() so a run, check, chat or merge launching mid-pass is never cut off.
+      if (await getHold(db)) return;
+      if (r.companyId && (await isCompanyBusy(r.companyId))) continue;
+
+      try {
+        if (r.companyId) await expectRestart(db, r.companyId, "update", now());
+        deps.log?.(`image-update: runner ${r.slug} is idle on an older image (server ${version}); recreating on the new image`);
+        await deps.recreate(r.slug); // leader-only
+        imageRetry.delete(r.slug);
+      } catch (err) {
+        const why = (err as Error).message;
+        const n = (imageRetry.get(r.slug)?.n ?? 0) + 1;
+        const delayMs = swapRetryMs * 2 ** Math.min(n - 1, 5);
+        imageRetry.set(r.slug, { n, next: now().getTime() + delayMs });
+        deps.log?.(`image-update: could not recreate idle runner ${r.slug} (try ${n}): ${why}`);
+      }
+    }
   }
   /**
    * BOS-2786: starts Boss Man's own wrap-up when a runner update is queued behind a trial (update-chain.ts autoWrapDue),
@@ -1224,11 +1259,9 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         // BOS-2786: a runner update queued behind a trial gets Boss Man's own wrap-up, so the host is quiet when the trial
         // ends without the owner pressing anything. The same wrap-up as the owner's button: same hold, tie and ends.
         await autoWrap();
-        // BOS-5186: on an image install, move runners still on the previous release's image once the launcher knows the new one.
-        if (!(await getHold(db)) && (await autoImageRunnerUpdate())) {
-          h = await getHold(db);
-        }
-        if (!h) return;
+        // BOS-5186: on an image install, swap idle runners still on the previous release's image without starting a drain hold.
+        if (!(await getHold(db))) await autoImageRunnerUpdate();
+        return;
       }
       // BOS-1955: the early hold ends by itself when the build never reached a drain (the script was killed, a host reboot).
       if (h.kind === "building") {
