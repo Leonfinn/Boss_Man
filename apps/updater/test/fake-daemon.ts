@@ -1,6 +1,6 @@
 // A small stateful fake of the Docker daemon, for the swap tests: containers with labels, networks and aliases, signals that
 // change a colour's role, exec, and a recording of every call. It also answers the updater's /api/ready probe from the same state.
-import { dockerClient, type Raw, type Transport } from "../src/docker.js";
+import { dockerClient, type ContainerStats, type Raw, type Transport } from "../src/docker.js";
 import type { Probe, Clock } from "../src/swap.js";
 import { framed, testConfig, tmpDir, type Call } from "./helpers.js";
 import { stateStore } from "../src/state.js";
@@ -28,6 +28,8 @@ export type Fc = {
   restartCount?: number;
   startedAt?: string;
   logConfig?: { Type?: string; Config?: Record<string, string> | null } | null;
+  memoryLimit?: number;
+  memoryStats?: ContainerStats;
 };
 
 export const PACK_HASH = "0123456789abcdef01234567";
@@ -154,7 +156,9 @@ export class FakeDaemon {
       Image: c.image,
       RestartCount: c.restartCount ?? 0,
       Config: { Labels: c.labels, Image: c.image, Env: c.env },
-      ...(c.logConfig !== undefined ? { HostConfig: { LogConfig: c.logConfig } } : {}),
+      ...(c.logConfig !== undefined || c.memoryLimit !== undefined
+        ? { HostConfig: { ...(c.memoryLimit !== undefined ? { Memory: c.memoryLimit } : {}), ...(c.logConfig !== undefined ? { LogConfig: c.logConfig } : {}) } }
+        : {}),
       State: {
         Running: c.running,
         Status: c.running ? "running" : "exited",
@@ -195,6 +199,10 @@ export class FakeDaemon {
     if (method === "GET" && (m = /^\/containers\/([^/]+)\/json$/.exec(path))) {
       const c = this.find(m[1]!);
       return c ? j(200, this.info(c)) : j(404, { message: "no such container" });
+    }
+    if (method === "GET" && (m = /^\/containers\/([^/]+)\/stats\?stream=false&one-shot=true$/.exec(path))) {
+      const c = this.find(m[1]!);
+      return c ? j(200, c.memoryStats ?? {}) : j(404, { message: "no such container" });
     }
     if (method === "POST" && (m = /^\/containers\/create\?name=(.+)$/.exec(path))) {
       const name = decodeURIComponent(m[1]!);

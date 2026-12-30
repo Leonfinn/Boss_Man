@@ -310,10 +310,14 @@ old_rp="$(docker inspect --format '{{.Id}} {{.HostConfig.RestartPolicy.Name}}' "
   && ok "7: old updater was renamed to ${UNAME}-old with restart policy 'no'" \
   || bad "7: ${UNAME}-old state before stop: '$old_rp' (expected '$u0_id no')"
 docker stop -t 5 "${UNAME}-old" >/dev/null 2>&1 || true
-old_stopped="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "${UNAME}-old" 2>/dev/null)"
-[ "$old_stopped" = "false 0" ] \
-  && ok "7: ${UNAME}-old exited cleanly with code 0 and stayed stopped" \
-  || bad "7: ${UNAME}-old after stop: '$old_stopped' (expected 'false 0')"
+# The new updater removes it once it has stopped (BOS-4820), which may be before this look.
+if ! old_stopped="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "${UNAME}-old" 2>"$T/old.err")" && grep -qi 'no such' "$T/old.err"; then
+  ok "7: ${UNAME}-old stopped, and the new updater has already removed it"
+elif [ "$old_stopped" = "false 0" ]; then
+  ok "7: ${UNAME}-old exited cleanly with code 0 and stayed stopped"
+else
+  bad "7: ${UNAME}-old after stop: '$old_stopped' $(cut -c1-200 "$T/old.err") (expected 'false 0', or removed)"
+fi
 
 # Wait for the new updater container (now named $UNAME) to finish starting and listen on SELF_PORT.
 deadline=$((SECONDS + 30))
@@ -344,10 +348,13 @@ else
 fi
 
 # Criterion 17 bonus: check new self-updated updater container matches compose's updater security & mount spec.
-u2_parity_err="$(jq -rn --argjson spec "$SPEC_JSON" --argjson u "$u2_inspect" '
+u2_parity_err="$(jq -rn --argjson spec "$SPEC_JSON" --argjson u "$u2_inspect" --argjson cfg "$COMPOSE_JSON" '
   $u[0] as $u0 | $spec.updater as $s |
   [
     (if $u0.HostConfig.ReadonlyRootfs == true and ($u0.HostConfig.CapDrop // []) == ["ALL"] and (($u0.HostConfig.CapAdd // []) | sort) == ["SETGID","SETUID"] and $u0.HostConfig.Privileged == false and ($u0.HostConfig.SecurityOpt // []) == ["no-new-privileges:true"] then empty else "updater security HostConfig differs" end),
+    # BOS-4805: the same one temporary folder with the same size limit as compose gives the first updater ("/tmp:size=16m,mode=1777").
+    (([$cfg.services.updater.tmpfs[]? | capture("^(?<k>[^:]+):(?<v>.*)$") | {key: .k, value: .v}] | from_entries) as $wt |
+      if ($wt | length) == 1 and ($u0.HostConfig.Tmpfs // {}) == $wt then empty else "updater temporary folder differs: have=\($u0.HostConfig.Tmpfs // {}) want=\($wt)" end),
     (if $u0.HostConfig.Memory == $s.HostConfig.Memory and $u0.HostConfig.PidsLimit == $s.HostConfig.PidsLimit and $u0.HostConfig.Binds == $s.HostConfig.Binds then empty else "updater memory/pids/binds differ" end),
     (
       ([$s.HostConfig.Mounts[] | {Type, Source, Target, ReadOnly}] | sort_by(.Target)) as $wm |
@@ -391,6 +398,34 @@ if [[ "$st_restart" == 200\ * ]] && ! docker inspect "${UNAME}-old" >/dev/null 2
 else
   bad "7: after restart, $UNAME status='$st_restart' old_exists=$(docker inspect "${UNAME}-old" >/dev/null 2>&1 && echo yes || echo no)"
 fi
+
+# BOS-4820: the updater made by the hand-over carries Compose's labels, so the plain start command adopts it: no name clash, one
+# updater, made again from the install file. Twice, then once more after a restart.
+jq -e --arg p "$P" '.[0].Config.Labels
+  | .["com.docker.compose.project"] == $p and .["com.docker.compose.service"] == "updater" and .["com.docker.compose.oneoff"] == "False"
+    and .["com.docker.compose.container-number"] == "1" and (.["com.docker.compose.config-hash"] // "") != ""' <<<"$u2_inspect" >/dev/null \
+  && ok "BOS-4820: the self-updated $UNAME carries Compose's five labels" \
+  || bad "BOS-4820: labels on $UNAME: $(jq -c '.[0].Config.Labels' <<<"$u2_inspect")"
+
+start_again() { # <which time>
+  docker compose -p "$P" --env-file "$ENVF" -f docker-compose.images.yml up -d >"$T/up.log" 2>&1 \
+    || { bad "BOS-4820: the start command ($1) failed: $(tail -n 1 "$T/up.log" | cut -c1-300)"; return; }
+  local deadline=$((SECONDS + 90)) found=""
+  while :; do
+    found="$(docker ps -a --format '{{.Names}} {{.Image}}' --filter "name=^$UNAME" | tr '\n' ';')"
+    [ "$(docker inspect -f '{{.State.Running}} {{.Config.Image}}' "$UNAME" 2>"$T/up.err")" = "true $UPDATER_IMG" ] \
+      && [ "$(docker ps -a --format '{{.Names}}' --filter "name=^$UNAME")" = "$UNAME" ] \
+      && docker logs "$UNAME" 2>&1 | grep -q 'listening on' \
+      && curl -fsS -o /dev/null --max-time 5 "http://${BIND}:${PORT}/api/health" 2>"$T/up.err" && break
+    [ "$SECONDS" -lt "$deadline" ] || { bad "BOS-4820: after the start command ($1) there is not one updater from the install file with the page answering: $found $(cut -c1-200 "$T/up.err")"; return; }
+    sleep 2
+  done
+  ok "BOS-4820: the start command works ($1): one updater, from the install file, and the page answers"
+}
+start_again "first time"
+start_again "second time"
+docker restart "$UNAME" >"$T/restart.log" 2>&1 || bad "BOS-4820: $UNAME could not be restarted: $(cut -c1-200 "$T/restart.log")"
+start_again "after a restart of the updater"
 
 summary="arch=$ARCH; BOS-1225#7 self-update: bad rejected, v2 handed over (RestartCount=0, /status 200 via updater alias, restart cleaned -old); BOS-1226#15 swap: backup=$backup_file, green leader ci-swap-v2, blue stopped standby; BOS-1226#16 flip loop: $req_ok/$req_total ok, $req_fail failed ($req_blue blue -> $req_green green); BOS-1226#17 parity: blue, green and updater match compose$(cat "$T/diag" 2>/dev/null)"
 noticed=1

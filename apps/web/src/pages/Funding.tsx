@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
+import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
+import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -624,7 +625,8 @@ function holdSummary(
   disabledWindows: string[],
   fallbackRank: number | null,
 ): string {
-  const held = `Held at ${holdAtPct}%`;
+  // BOS-4715: with no key to read the quota with, the hold can't act, so the closed line must not say it does.
+  const held = !s.providerQuota?.noKey ? `Held at ${holdAtPct}%` : overage === "all" ? "Nothing is held" : `Off until a key is picked, then held at ${holdAtPct}%`;
   // A Google subscription always holds, so it has no extra-usage choice (BOS-3379).
   if (google) return `${held} · everything held at the limit`;
   const extra = overage === "pause" ? "everything held at the limit" : overage === "urgent" ? (s.source.provider === "synthetic" ? "urgent work keeps running on top-up credit" : "urgent work keeps running") : s.source.provider === "synthetic" ? "all work keeps running on top-up credit" : "all work keeps running";
@@ -642,7 +644,24 @@ function holdSummary(
  * BOS-4144 (design BOS-4131 4.3): the figure, bar, renewal and checked warning stay in view; the
  * explanations, trend and top-up note live in the card's one bottom "How these figures are counted" fold.
  */
-function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
+function ProviderQuotaBlock({ q, source }: { q: NonNullable<FundingStatus["providerQuota"]>; source: FundingSource }) {
+  // BOS-4715: with no single key to read it with, nobody asked Synthetic. The missing hold is what the owner needs to know.
+  if (q.noKey) {
+    const holds = source.kind === "subscription" && source.quotaOverage !== "all";
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }} data-testid="quota-no-key">
+        <span className="card-warning" role="status">
+          <span>
+            {holds ? `The ${Math.round((source.quotaHoldAt ?? 0.95) * 100)}% hold and the usage warnings are off until you pick a key.` : "The usage warnings are off until you pick a key."}
+          </span>
+        </span>
+        <span className="muted">Quota unknown: {q.noKey}.</span>
+        <span className="muted">
+          To pick one: Settings → Funding → Funding sources, press Edit beside {source.name}, choose a key under "Synthetic account key" and press Save.
+        </span>
+      </div>
+    );
+  }
   if (q.used === null || q.limit === null)
     return <span className="muted">Quota unknown: Synthetic's quota service couldn't be reached and there's no earlier reading yet.</span>;
   const fraction = q.limit > 0 ? q.used / q.limit : 0;
@@ -1541,8 +1560,31 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
   );
 }
 
+/** BOS-3590: the agents set to be paid from this account, named with a link even before any run has been charged. */
+function AssignedAgents({ s }: { s: FundingStatus }) {
+  const list = s.assignedAgents ?? [];
+  const manyCompanies = new Set(list.map((a) => a.companyId)).size > 1;
+  return (
+    <div className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }} data-testid={`funding-agents-${s.source.id}`}>
+      {list.length ? (
+        <>
+          Agents set to this account:{" "}
+          {list.map((a, i) => (
+            <span key={a.id}>
+              {i > 0 ? ", " : ""}
+              <a href={`#/agents/${a.id}`}>{a.name}</a>
+              {manyCompanies ? ` (${a.companyName})` : ""}
+            </span>
+          ))}
+        </>
+      ) : (
+        "No agents are set to be paid from this account yet."
+      )}
+    </div>
+  );
+}
+
 export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
-  const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
       <div className="source-head">
@@ -1552,10 +1594,12 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           {s.claudeActive ? <span className="pill" style={{ marginLeft: 8, fontSize: 12 }}>In use now</span> : null}
         </h2>
         <span className="muted">
-          {kind} · {s.source.provider}
+          {fundingKindLabel(s.source.kind)} · {providerLabel(s.source.provider)}
         </span>
       </div>
+      <AssignedAgents s={s} />
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
+      {s.source.provider === "openai" && s.source.kind === "subscription" && <ChatgptAccount source={s.source} />}
       <CardTokens s={s} />
       {allowanceUnknown(s) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
@@ -1567,7 +1611,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       ) : s.credit ? (
         <CreditHeadline credit={s.credit} />
       ) : s.providerQuota ? (
-        <ProviderQuotaBlock q={s.providerQuota} />
+        <ProviderQuotaBlock q={s.providerQuota} source={s.source} />
       ) : s.quota.length ? (
         (s.source.provider === "google" ? [...s.quota].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : s.quota).map((q, _i, all) => {
           const isGoogle = s.source.provider === "google";
@@ -1660,11 +1704,18 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             )}
             {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
               <span className="muted" style={{ fontSize: 12 }}>
-                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
-                <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
-                  Console cost page
-                </a>
-                .
+                Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included
+                {s.source.provider === "anthropic" ? (
+                  <>
+                    : see the{" "}
+                    <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
+                      Console cost page
+                    </a>
+                    .
+                  </>
+                ) : (
+                  "."
+                )}
               </span>
             )}
             {s.providerUsage && (

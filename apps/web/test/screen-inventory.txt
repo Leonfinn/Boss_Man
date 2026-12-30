@@ -62,9 +62,11 @@ reads:
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/projects/:id/board
   - /api/projects/:id/brief
   - /api/projects/:id/spend
@@ -248,6 +250,14 @@ sections:
 reads: 
   - /api/companies/:id/recommended-setup
 
+## #/settings/<company>/delete
+sections: 
+  - Delete a company
+  - Deleting … didn't finish
+  - Deleting ……
+reads: 
+  - /api/company-deletes
+
 ## #/settings/<company>/devices
 sections: 
   - Private details to block
@@ -278,6 +288,7 @@ reads:
   - /api/budgets
   - /api/companies/:id/projects
   - /api/funding-sources
+  - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status
   - /api/projects/:id/spend
   - /api/secrets
@@ -287,7 +298,7 @@ sections:
   - Agents at once
   - Check workers
   - Checks
-  - Tickets in progress
+  - Work in hand and in progress
 reads: 
   - /api/companies
   - /api/host-facts
@@ -297,6 +308,7 @@ reads:
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
   - /api/wip-limits
+  - /api/work-in-hand-limits
 
 ## #/settings/<company>/notifications
 sections: 
@@ -467,6 +479,7 @@ reads:
   - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/secrets
   - /api/setup-progress
 

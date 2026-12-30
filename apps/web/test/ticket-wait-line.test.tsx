@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
 import { readFileSync } from "node:fs";
@@ -12,7 +12,16 @@ import { stubFetchByUrl } from "./stub-fetch";
 // BOS-3077: the ticket page says at the top what the ticket waits for, as the Board card does.
 
 Element.prototype.scrollIntoView = () => {};
-afterEach(cleanup);
+// Pin Date so fixed 2026 dates stay in the current year and same-year wording ("1 Dec", "2 Dec, …") does not drift on 1 Jan (BOS-4942).
+const NOW = new Date(2026, 11, 1, 8, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 
@@ -42,7 +51,7 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(line.textContent).toMatch(/Merged and live\. Watching for: No spam message reaches the inbox for three days · until /);
     expect(line.textContent).toMatch(/not blocked/);
     // BOS-3138: the day is in words, so "1 Dec" can't be read as 12 January.
-    expect(line.textContent).toMatch(/· until 1 Dec\b/);
+    expect(line.textContent).toMatch(/· until 1 Dec\./);
     expect(line.textContent).not.toMatch(/\d{1,2}[./]\d{1,2}[./]\d{2,4}/);
   });
 
@@ -71,9 +80,9 @@ describe("ticket page wait line (BOS-3077)", () => {
   });
 
   it("a held ticket whose quick check passed says it is held for GitHub CI and what it waits on (BOS-4231)", async () => {
-    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [] } });
+    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [], hostWords: "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server" } });
     const line = await screen.findByTestId("ticket-wait-line");
-    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached/);
+    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached \(Failed to connect to github\.com port 443 after 75001 ms: Couldn't connect to server\)/);
     expect(line.textContent).toMatch(/tries it again by itself/);
     expect(line.textContent).not.toContain("queued or running");
     expect(line.textContent).toMatch(/Nothing for you to do/);
@@ -85,6 +94,17 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(w.text).toContain("waits on BOS-4230");
     expect(w.text).toContain("starts by itself");
     expect(w.text).not.toContain("queued or running");
+  });
+
+  // BOS-3681: a later wait means later commits still need merging; no server update or update card is involved.
+  it("waitLine gives a 'later' go-live wait its own words, with no update card", () => {
+    const w = waitLine({ systemState: "watching", goLiveWait: "later" }, false)!;
+    expect(w.kind).toBe("go-live");
+    expect(w.text).toContain("later commits on its branch still need merging");
+    expect(w.text).toContain("recorded merge is already live");
+    expect(w.ownerAction).toContain("Its agent still has to merge the later commits");
+    expect(w.ownerAction).toContain("no server update or update card");
+    expect(w.ownerAction).not.toContain("The update card, if one is open, is the only step");
   });
 
   it("an ordinary in-progress ticket has no wait line", async () => {
@@ -110,6 +130,50 @@ describe("ticket page wait line (BOS-3077)", () => {
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toContain("asks anything of you");
     expect(within(line).queryByTestId("ticket-wait-line-card-link")).toBeNull();
+  });
+
+  it("a page link in the open card's question shows as words, never raw Markdown or the page address (BOS-4167)", async () => {
+    const slug = "engineering/bos-3455-where-the-253-gb-goes";
+    show(
+      { systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [
+        {
+          dependencyId: "d1",
+          kind: "decision",
+          id: "card-1",
+          title: `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/c1/${slug}).`,
+          state: "open",
+          open: true,
+          link: "#/decisions/card-1",
+        },
+      ],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain('One question needs your answer: BOS-3455 "Where the 253 GB goes" is done. The report: Where the 253 GB goes.');
+    expect(line.textContent).not.toContain("#/wiki");
+    expect(line.textContent).not.toContain("[Where");
+    expect(line.textContent).not.toContain("](http");
+  });
+
+  it("a [[]] page name in the open card's question shows as its slug words, never the brackets (BOS-4167)", async () => {
+    show(
+      { systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [
+        {
+          dependencyId: "d1",
+          kind: "decision",
+          id: "card-1",
+          title: "Plan written up on [[engineering/architecture/plans]]. Shall I go ahead?",
+          state: "open",
+          open: true,
+          link: "#/decisions/card-1",
+        },
+      ],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain("One question needs your answer: Plan written up on engineering/architecture/plans. Shall I go ahead?.");
+    expect(line.textContent).not.toContain("[[");
+    expect(line.textContent).not.toContain("]]");
   });
 });
 

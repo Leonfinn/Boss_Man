@@ -77,10 +77,20 @@ describe("a failed quick check sends the ticket back (BOS-4062)", () => {
     const s = await setup();
     await s.ticket("in_progress");
     await s.ticket("in_progress");
-    const { t, job } = await s.failedHeld({ urgent: true });
+    // BOS-4466: the owner's or the CEO's mark (stamped) passes the limit; the agent's own does not (next test).
+    const { t, job } = await s.failedHeld({ urgent: true, keptMarkBy: "ceo", keptMarkAt: new Date() });
     await s.hold.onEnded(job);
     expect((await s.row(t.id)).systemState).toBe("in_progress");
     expect(s.woken).toHaveLength(1);
+  });
+
+  it("an urgent mark nobody stamped (an agent's own) does not go over the limit", async () => {
+    const s = await setup();
+    await s.ticket("in_progress");
+    await s.ticket("in_progress");
+    const { t, job } = await s.failedHeld({ urgent: true });
+    await s.hold.onEnded(job);
+    expect((await s.row(t.id)).systemState).toBe("ready");
   });
 
   it("with the owner's limit set to No limit, nothing is held", async () => {
@@ -143,8 +153,8 @@ describe("a held bounce keeps waiting for room (BOS-4062)", () => {
     const s = await setup();
     const a = await s.ticket("in_progress");
     await s.ticket("in_progress");
-    const held = await s.ticket("ready", { wipHeldAt: new Date() });
-    await s.db.insert(activity).values({ companyId: s.co, ticketId: held.id, kind: "state", summary: "ready -> in_progress" } as never);
+    // BOS-4466: "started" is the first-start time (a ticket put back in Ready keeps it), not a history line.
+    const held = await s.ticket("ready", { wipHeldAt: new Date(), firstStartedAt: new Date() });
     expect((await agentWipHold(s.db, await s.row(held.id))).hold).toMatchObject({ scope: "agent", limit: 2 });
     await s.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
     expect((await agentWipHold(s.db, await s.row(held.id))).hold).toBeNull();
@@ -180,8 +190,7 @@ describe("a held bounce keeps waiting for room (BOS-4062)", () => {
     const running = await s.ticket("in_progress");
     await s.ticket("in_progress");
     await s.db.insert(runs).values({ id: randomUUID(), companyId: s.co, agentId: s.agent, ticketId: running.id, model: "m", startedAt: new Date() });
-    const held = await s.ticket("ready", { wipHeldAt: new Date() });
-    await s.db.insert(activity).values({ companyId: s.co, ticketId: held.id, kind: "state", summary: "ready -> in_progress" } as never);
+    const held = await s.ticket("ready", { wipHeldAt: new Date(), firstStartedAt: new Date() });
     expect((await agentWipHold(s.db, await s.row(held.id))).hold).toMatchObject({ scope: "agent", limit: 2 });
     // The run ends and one of the two moves to review: now there is room.
     await s.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, running.id));
@@ -192,8 +201,7 @@ describe("a held bounce keeps waiting for room (BOS-4062)", () => {
     const s = await setup();
     await s.ticket("in_progress");
     await s.ticket("in_progress");
-    const t = await s.ticket("ready");
-    await s.db.insert(activity).values({ companyId: s.co, ticketId: t.id, kind: "state", summary: "ready -> in_progress" } as never);
+    const t = await s.ticket("ready", { firstStartedAt: new Date() });
     expect((await agentWipHold(s.db, await s.row(t.id))).hold).toBeNull();
   });
 });
@@ -229,7 +237,7 @@ describe("the idle-slot sweep wakes the agent when there is room (BOS-4062)", ()
     const c = (app = await appSetup());
     const one = await c.ticket("in_progress");
     await c.ticket("in_progress");
-    const t = await c.ticket("ready", { wipHeldAt: new Date(Date.now() - 5 * 60_000), stateNote: "The quick check of headcomm failed: tests failed in apps/server It is waiting in Ready because Engineer is at the limit of 2" });
+    const t = await c.ticket("ready", { firstStartedAt: new Date(Date.now() - 60 * 60_000), wipHeldAt: new Date(Date.now() - 5 * 60_000), stateNote: "The quick check of headcomm failed: tests failed in apps/server It is waiting in Ready because Engineer is at the limit of 2" });
     await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "state", summary: "in_progress -> review" } as never);
     await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "state", summary: "ready -> in_progress" } as never);
     const wakesFor = () => c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id)));

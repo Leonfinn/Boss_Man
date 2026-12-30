@@ -90,7 +90,8 @@ permissions: {}
 # It picks the commit and the version, runs the docs and label gates, checks every image's signature, SBOM and provenance in
 # every registry, signs release.json and the install files and checks the signatures, builds the install files (install-images.sh
 # too), writes the release notes and, in place of the public release, makes a throwaway DRAFT release with all the files and
-# deletes it again (scripts/release-publish.sh). It adds no tag, no image tag and no public release. The steps are one list for
+# deletes it again (scripts/release-publish.sh). It adds no release tag and no public release; the one image it pushes is the
+# candidate's signed files for QA, tagged candidate-<version>-<sha> (BOS-5090). The steps are one list for
 # both: a step is skipped in a rehearsal only where this file says so (REHEARSAL), and a test (apps/server/test/release-rehearsal.test.ts)
 # fails when a step is skipped there that is not on its short list. The one thing it cannot do is a real publish, which the
 # first press proves. A run is a rehearsal unless it is a weekly line or a Run workflow press without the tick, so a
@@ -323,6 +324,10 @@ jobs:
             input="$held"
             echo "::notice title=Resuming $VERSION::Its images were already tagged from commit $held, so this run finishes that release (the commit box was blank)."
           fi
+          # BOS-5090: QA's record lands on main after the commit QA walked, so a blank box takes the walked commit.
+          if [ -z "$input" ] && [ "$REHEARSAL" != 1 ] && input="$(scripts/release-qa-gate.sh commit "$VERSION")"; then
+            echo "::notice title=Releasing ${input:0:12}::The commit box was blank, so this run releases ${input:0:12}, the commit QA passed for $VERSION."
+          fi
           # BOS-3203: run #8 released main's newest commit for a blank box, and the docs gate refused it: code merges after
           # every docs check, so main's newest commit is almost never covered. A blank box now takes the newest commit whose
           # docs were checked, as the weekly run does (release-pick.sh). None: refuse here, saying who acts and what to press.
@@ -407,6 +412,25 @@ jobs:
             exit 1
           fi
           echo "What's new entries of $VERSION carry their image label at ${SHA:0:12}."
+      # BOS-5090: a real release needs QA's recorded walk of this exact version and commit. A rehearsal goes on, without NOT_READY:
+      # QA walks a rehearsed candidate, so it has to be able to pass before the pass exists.
+      - name: QA gate (BOS-5090; QA's recorded walk of this exact version and commit, before any tag or release)
+        if: ${{ env.RELEASE_SKIP == '' }}
+        env:
+          SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          if ! out="$(scripts/release-qa-gate.sh check "$VERSION" "$SHA" 2>&1)"; then
+            echo "$out"
+            why="$(printf '%s\n' "$out" | tail -n 1 | tr -d '\r' | cut -c1-800)"
+            if [ "$REHEARSAL" = 1 ]; then
+              echo "::notice title=A real release of $VERSION still needs QA's pass::$why"
+              exit 0
+            fi
+            echo "::error title=Release blocked: no QA pass::$why"
+            exit 1
+          fi
+          echo "$out"
       - name: One-command install script gate (BOS-4145; required from 0.1.0-beta.5 on, manual beta.4 and older keep the legacy path)
         if: ${{ env.RELEASE_SKIP == '' }}
         env:
@@ -579,7 +603,7 @@ jobs:
           # BOS-3203 (RCA-012 L2): `resolve` checked this, but the add-ons build can take an hour, and a workflow change that
           # merges meanwhile makes GitHub refuse the release (HTTP 403) after the version tags are on the images (BOS-2602).
           if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
-            echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: once the Release Manager has recorded its docs check, run Release again with the same version and the commit box blank."; exit 1
+            echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: the Release Manager records its docs check and QA walks it and records the pass, then run Release again with the same version and the commit box blank."; exit 1
           fi
       - name: Say plainly when the release has no add-ons runner image
         if: ${{ needs.addons.result != 'success' && needs.resolve.outputs.rehearsal != '1' }}
@@ -721,6 +745,10 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: scripts/release-publish.sh rehearse
+      # BOS-5090: before the PASSED line, so a version is never offered to QA without the files to install it.
+      - name: Keep the candidate's signed files where QA can fetch them (an image tagged candidate-, never a release tag)
+        if: ${{ env.RELEASE_SKIP == '' && env.REHEARSAL == '1' }}
+        run: scripts/release-publish.sh candidate
       - name: Say what the rehearsal proved
         if: ${{ env.REHEARSAL == '1' }}
         env:

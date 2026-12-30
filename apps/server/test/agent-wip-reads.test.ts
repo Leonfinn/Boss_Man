@@ -52,61 +52,72 @@ describe("countWip", () => {
 });
 
 describe("wasStarted", () => {
-  it("is true for a state row whose summary contains ' -> in_progress'", async () => {
-    const { db, ticket, note } = ctx;
-    const t = await ticket("ready");
-    await note(t.id, "state", "ready -> in_progress: Boss Man: started on the wake");
+  // BOS-4466: "started" is the first-start time a database trigger sets, not a line in the history, and no column move undoes it.
+  it("is true for a ticket that reached In progress and was then put back in Ready", async () => {
+    const { db, ticket } = ctx;
+    const t = await ticket("in_progress");
+    await db.update(tickets).set({ systemState: "ready" }).where(eq(tickets.id, t.id));
     expect(await wasStarted(db, t.id)).toBe(true);
   });
 
-  it("is false with only ready or review state rows", async () => {
+  it("is true for a ticket that went straight to Review, and for a merged one", async () => {
+    const { db, ticket } = ctx;
+    expect(await wasStarted(db, (await ticket("review")).id)).toBe(true);
+    const merged = await ticket("ready", { mergedAt: new Date() });
+    expect(await wasStarted(db, merged.id)).toBe(true);
+  });
+
+  it("is false for a ticket that only sat in Backlog, Ready or Blocked, whatever the history says", async () => {
     const { db, ticket, note } = ctx;
     const t = await ticket("backlog");
     await note(t.id, "state", "backlog -> ready: assigned");
-    await note(t.id, "state", "ready -> review: handed in");
+    await note(t.id, "state", "ready -> in_progress: a history line alone starts nothing");
+    await db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
     expect(await wasStarted(db, t.id)).toBe(false);
   });
 
-  it("ignores a matching summary under another activity kind", async () => {
-    const { db, ticket, note } = ctx;
-    const t = await ticket("ready");
-    await note(t.id, "message", "ready -> in_progress: said so in a message");
-    expect(await wasStarted(db, t.id)).toBe(false);
-  });
-
-  it("ignores a matching row on another ticket", async () => {
-    const { db, ticket, note } = ctx;
-    const other = await ticket("ready");
-    const t = await ticket("ready");
-    await note(other.id, "state", "ready -> in_progress: started");
+  it("starts again after done: a reopened ticket is new work", async () => {
+    const { db, ticket } = ctx;
+    const t = await ticket("in_progress");
+    await db.update(tickets).set({ systemState: "done", outcome: "cancelled" }).where(eq(tickets.id, t.id));
+    expect((await db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.firstStartedAt).toBeNull();
+    await db.update(tickets).set({ systemState: "ready", outcome: null }).where(eq(tickets.id, t.id));
     expect(await wasStarted(db, t.id)).toBe(false);
   });
 });
 
 describe("startHoldExempt", () => {
-  it("passes an urgent ticket and one that fixes a live problem", async () => {
+  it("passes an urgent ticket and one that fixes a live problem when the owner or the CEO marked it", async () => {
     const { db, worker } = ctx;
-    expect(await startHoldExempt(db, { urgent: true, fixesLive: null, assigneeAgentId: worker.id })).toBe(true);
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: "server freezes", assigneeAgentId: worker.id })).toBe(true);
+    expect(await startHoldExempt(db, { urgent: true, fixesLive: null, assigneeAgentId: worker.id, keptMarkBy: "owner" })).toBe(true);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: "server freezes", assigneeAgentId: worker.id, keptMarkBy: "ceo" })).toBe(true);
+  });
+
+  it("does not pass an urgent or live-fix mark an agent wrote (BOS-4466)", async () => {
+    const { db, worker } = ctx;
+    expect(await startHoldExempt(db, { urgent: true, fixesLive: null, assigneeAgentId: worker.id, keptMarkBy: null })).toBe(false);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: "server freezes", assigneeAgentId: worker.id, keptMarkBy: null })).toBe(false);
+    // A kept mark with no urgent or live-fix mark left rests on nothing.
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: worker.id, keptMarkBy: "owner" })).toBe(false);
   });
 
   it("does not pass blank fixesLive text, and needs no assignee", async () => {
     const { db } = ctx;
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: "   ", assigneeAgentId: null })).toBe(false);
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: null })).toBe(false);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: "   ", assigneeAgentId: null, keptMarkBy: "owner" })).toBe(false);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: null, keptMarkBy: null })).toBe(false);
   });
 
   it("passes a ticket assigned to the CEO and not one assigned to anyone else", async () => {
     const { db, worker, agent } = ctx;
     const ceo = await agent("ceo", "The CEO");
     const manager = await agent("manager", "A manager");
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: ceo.id })).toBe(true);
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: worker.id })).toBe(false);
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: manager.id })).toBe(false);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: ceo.id, keptMarkBy: null })).toBe(true);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: worker.id, keptMarkBy: null })).toBe(false);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: manager.id, keptMarkBy: null })).toBe(false);
   });
 
   it("does not pass an assignee id with no agent row", async () => {
     const { db } = ctx;
-    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: "00000000-0000-0000-0000-000000000000" })).toBe(false);
+    expect(await startHoldExempt(db, { urgent: false, fixesLive: null, assigneeAgentId: "00000000-0000-0000-0000-000000000000", keptMarkBy: null })).toBe(false);
   });
 });

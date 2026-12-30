@@ -2,6 +2,7 @@
 // setup; the updater makes the first server colour and the launcher itself, from the release the install file pins, with no backup and no
 // soak (nothing is serving yet). Reconcile runs at every start and after that: it finishes a half-done launcher replacement, retries a
 // helper move that was deferred, and moves this updater to the release the state records when compose started an older one.
+import { causeCode } from "./cause.js";
 import { UpdaterError } from "./config.js";
 import { findLaunchers, healthy, moveHelpers, recreateLauncher } from "./helpers.js";
 import { imageRef, pullByDigest } from "./pull.js";
@@ -249,7 +250,11 @@ export async function converge(d: MoveDeps): Promise<void> {
   const behind = compareVersions(current, cfg.currentVersion) > 0 && cfg.rawEnv["UPDATER_IS_NEXT"] !== "1";
   const helpersPending = !!cfg.swap.helpers && s.helpers.status === "pending";
   if (!behind && !helpersPending) return;
-  const release = await getVerifiedRelease(cfg, current, d.release).catch(() => null);
+  const release = await getVerifiedRelease(cfg, current, d.release).catch((e: unknown) => {
+    // BOS-4805: nobody is waiting for this one, so the log is the only place it can be seen. It is tried again every 5 minutes.
+    console.error(`[updater] release ${current} could not be checked, so work that waits for it was not done: ${e instanceof UpdaterError ? e.message : (causeCode(e) ?? "unexpected problem")}`);
+    return null;
+  });
   if (!release || release.missing.length > 0) return;
   if (helpersPending) {
     try {
@@ -260,5 +265,15 @@ export async function converge(d: MoveDeps): Promise<void> {
     // Re-read after the pulls: another tick may have finished the move meanwhile.
     if (state.get().helpers.status === "pending") await moveHelpers(d, release);
   }
-  if (behind) await selfUpdate(d, release, null);
+  if (!behind) return;
+  // Compose may have recreated an older updater after the recorded release's image was pruned.
+  const updater = release.images["boss-man-updater"];
+  if (!updater) return;
+  try {
+    await ensureImage(d, "boss-man-updater", updater.digest);
+  } catch (e) {
+    console.error(`[updater] the updater of release ${current} could not be downloaded, so this older one keeps running: ${e instanceof UpdaterError ? e.message : (causeCode(e) ?? "unexpected problem")}`);
+    return;
+  }
+  await selfUpdate(d, release, null);
 }

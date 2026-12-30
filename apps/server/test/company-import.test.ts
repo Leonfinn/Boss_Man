@@ -343,6 +343,23 @@ describe("deploy targets and permission rules in a package (BOS-2169)", () => {
     expect(((await req("GET", `/api/companies/${companyId}/deploy-targets`)).json() as unknown[]).length).toBe(0);
     expect((await req("GET", `/api/policy-rules?companyId=${companyId}`)).json().company).toEqual([]);
   });
+
+  it("BOS-5087 review: an imported company's token needs a real test before it ticks", async () => {
+    const { req } = await setup();
+    const zip = Buffer.from(
+      zipSync({
+        "manifest.json": strToU8('{"format":"bossman-company/1"}'),
+        "company.json": strToU8('{"name":"Imported Token Co"}'),
+      }),
+    ).toString("base64");
+    const res = await req("POST", "/api/companies/import", { zip });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const { secret } = (await req("POST", "/api/secrets", { name: "Imported Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const checklist = (await req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean; label: string }>;
+    expect(checklist.find((i) => i.id === "credential")).toMatchObject({ done: false, label: "Test your Claude setup token" });
+  });
 });
 
 // BOS-198: lists of reviewers survive the trip, and an older package's "marked" cells name its marked agent.

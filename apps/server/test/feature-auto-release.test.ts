@@ -14,7 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, features, runners, settings, tickets } from "../src/db/schema.js";
+import { companies, features, notifications, runners, runs, settings, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { feedbackService, isDeliveryTicket, liveBaselineOf } from "../src/services/feedback.js";
 
@@ -53,7 +53,10 @@ async function setup(opts: { own?: boolean } = {}) {
   const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   const feat = async (id: string) => (await db.select().from(features).where(eq(features.id, id)))[0]!;
   const agent = async (agentId: string) => {
-    const token = await issueRunToken(db, { companyId: co.company.id, agentId, runId: randomUUID() });
+    // BOS-513: a run token works only while its own run row is live, so book the run the token belongs to.
+    const runId = randomUUID();
+    await db.insert(runs).values({ id: runId, companyId: co.company.id, agentId, purpose: "work" });
+    const token = await issueRunToken(db, { companyId: co.company.id, agentId, runId });
     const c = new Client({ name: "test", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     clients.push(c);
@@ -103,7 +106,9 @@ describe("the rule table's helpers", () => {
     expect(isDeliveryTicket({ ...root, parentTicketId: randomUUID() })).toBe(false);
     expect(isDeliveryTicket({ ...root, title: "Plan (dark mode)" })).toBe(false);
     expect(isDeliveryTicket({ ...root, title: "Design: the toggle" })).toBe(false);
-    expect(isDeliveryTicket({ ...root, planFirst: true })).toBe(false);
+    // BOS-3632: a plan-first ticket is ordinary work that had its plan approved first, so it delivers like any other.
+    expect(isDeliveryTicket({ ...root, planFirst: true })).toBe(true);
+    expect(isDeliveryTicket({ ...root, planFirst: true, title: "Tidy the copy" })).toBe(true);
     // The baseline is the earliest go-live among delivery tickets, and plan tickets don't count.
     const early = { ...root, liveAt: new Date("2026-11-05T00:00:00Z"), liveMarkedAt: null };
     const late = { ...root, title: "Tidy the copy", liveAt: new Date("2026-11-15T00:00:00Z"), liveMarkedAt: null };
@@ -208,6 +213,17 @@ describe("syncFeature: the ordered rule table", () => {
     // A real delivery ticket in progress does move it.
     await ctx.ticket({ featureId: f.id, systemState: "in_progress" });
     expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("in_progress");
+  });
+
+  it("BOS-3632 cause 1: a plan-first ticket is delivery, so on its own it starts the feature and releases it", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    // BOS-3494's shape: the only ticket had its plan approved first (planFirst true) and a plain title, so it counted as
+    // delivery work, not a plan-only ticket.
+    const t = await merged({ featureId: f.id, systemState: "in_progress", planFirst: true, touchesRunner: false, goLiveWait: null, noCode: false });
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("in_progress");
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t.id));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
   });
 
   it("rule 4: delivery work in review or blocked moves a considering feature to in progress; rule 5 leaves it alone otherwise", async () => {
@@ -354,6 +370,142 @@ describe("the merge/ticket events keep the table up to date", () => {
     await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
     expect((await ctx.feat(f.id)).status).toBe("released");
   });
+
+  it("BOS-3632: a status set by hand holds across the sweep until a delivery ticket is added or changes state after it", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    // The sweep releases a feature that was merely left behind, with its one note.
+    await ctx.built.sweeps.run();
+    expect((await ctx.feat(f.id)).status).toBe("released");
+    const notes = () => ctx.db.select().from(notifications).where(eq(notifications.title, `Released: ${f.title}`));
+    expect(await notes()).toHaveLength(1);
+    // Reopening it by hand stands: neither a direct sync nor the next sweep releases it again or sends another note.
+    const reopened = (await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json();
+    expect(reopened.status).toBe("in_progress");
+    expect(reopened.releasedAt).toBeNull();
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect(await notes()).toHaveLength(1);
+    // A delivery ticket added after the hand change, done and live, lets the rule release it again.
+    const laterAt = new Date(Date.now() + 60_000);
+    const t2 = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, laterAt);
+    await ctx.db.update(tickets).set({ createdAt: laterAt, stateChangedAt: laterAt }).where(eq(tickets.id, t2.id));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+  });
+
+  it("BOS-3632: a feature set to Planned by hand stays Planned while its delivery ticket is blocked, until the ticket changes state", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    const old = new Date(Date.now() - 60 * 60_000);
+    const t = await ctx.ticket({ featureId: f.id, systemState: "blocked" });
+    await ctx.db.update(tickets).set({ createdAt: old, stateChangedAt: old }).where(eq(tickets.id, t.id));
+    await ctx.req("PATCH", `/api/features/${f.id}`, { status: "planned" });
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(f.id)).status).toBe("planned");
+    // Once the ticket changes state after the hand change, the rule works again.
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "review" });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
+
+  it("BOS-3632: a ticket going live lifts a hand-set hold, so a finished feature is still released", async () => {
+    await serverRuns(OLD);
+    const f = await ctx.feature({ status: "planned" });
+    const oldAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: "server", noCode: false }, oldAt);
+    await ctx.db.update(tickets).set({ createdAt: oldAt, stateChangedAt: oldAt }).where(eq(tickets.id, t.id));
+    // Someone sets the feature In progress by hand after the ticket's last change; the hold keeps it In progress.
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    // Place the hand change in the past, still after the ticket's last change, so the go-live that follows is later.
+    await ctx.db.update(features).set({ statusSetAt: new Date(Date.now() - 10_000) }).where(eq(features.id, f.id));
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    // The merge goes live: the go-live is after the hand change, so the hold lifts and the rule releases the feature.
+    await serverRuns(NEW);
+    await server.built.review.releaseGoLiveWaiters(ctx.co.company.id);
+    expect((await ctx.row(t.id)).liveAt).not.toBeNull();
+    expect((await ctx.feat(f.id)).status).toBe("released");
+  });
+
+  it("BOS-3632: linking an existing ticket lifts a hand-set hold", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    const oldAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await ctx.ticket({ systemState: "review" }, oldAt);
+    await ctx.db.update(tickets).set({ createdAt: oldAt, stateChangedAt: oldAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "planned" })).json().status).toBe("planned");
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    // Linking an existing ticket changes neither its createdAt nor stateChangedAt: the link itself lifts the hold.
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { featureId: f.id });
+    expect((await ctx.feat(f.id)).statusSetAt).toBeNull();
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
+
+  it("BOS-3632: a Plan ticket created on a feature reopened by hand does not lift the hold", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    const res = await ctx.req("POST", `/api/features/${f.id}/tickets`, { projectId: ctx.project.id, title: "Plan (dark mode, round two)" });
+    expect(res.statusCode).toBe(201);
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+  });
+
+  it("BOS-3632: linking a Plan ticket to a feature reopened by hand does not lift the hold", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    const plan = await ctx.ticket({ title: "Plan (dark mode, round two)", systemState: "ready", noCode: true });
+    await ctx.req("PATCH", `/api/tickets/${plan.id}`, { featureId: f.id });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect((await ctx.feat(f.id)).statusSetAt).not.toBeNull();
+  });
+
+  it("BOS-3632: linking and retitling a ticket to a Plan title in one write does not lift the hold", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    const other = await ctx.ticket({ title: "Backfill features", systemState: "ready", noCode: true });
+    await ctx.req("PATCH", `/api/tickets/${other.id}`, { featureId: f.id, title: "Plan (dark mode, round two)" });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect((await ctx.feat(f.id)).statusSetAt).not.toBeNull();
+  });
+
+  it("BOS-3632: Create task on an idea feature moves it to Planned without a hand-set hold", async () => {
+    const f = await ctx.feature({ status: "idea" });
+    const res = await ctx.req("POST", `/api/features/${f.id}/tickets`, { projectId: ctx.project.id });
+    expect(res.statusCode).toBe(201);
+    const t = res.json();
+    expect((await ctx.feat(f.id)).status).toBe("planned");
+    expect((await ctx.feat(f.id)).statusSetAt).toBeNull();
+    // The rule still moves it when its ticket starts, so nothing holds it.
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "in_progress" });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
+
+  it("BOS-3632: the sweep works out every open feature again, so one left behind is corrected without a one-off script", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    // The state a go-live event can leave behind: the delivery ticket is done and live, but nothing re-checked the feature.
+    await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null, noCode: false });
+    expect((await ctx.feat(f.id)).status).toBe("planned");
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(f.id)).status).toBe("released");
+    // And a Planned feature with a delivery ticket in review is set In progress by the same pass.
+    const g = await ctx.feature({ status: "planned" });
+    await ctx.ticket({ featureId: g.id, systemState: "review", noCode: false });
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(g.id)).status).toBe("in_progress");
+  });
 });
 
 // BOS-4193: a ticket with no after-merge checks closes as done at merge, before its code runs, so the move that would
@@ -416,5 +568,34 @@ describe("the go-live hook (this company puts its own work live)", () => {
     // Once the ticket is done, the feature's release rule sees it live without another go-live event.
     await ctx.db.update(tickets).set({ systemState: "done", goLiveWait: null }).where(eq(tickets.id, t.id));
     expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+  });
+});
+
+describe("BOS-3632 cause 5: the sweep puts a feature left behind right", () => {
+  it("a pass of the sweep releases a feature whose done, live ticket no event ever re-checked", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    // BOS-3513's shape: the ticket was auto-done at merge with no after-merge checks, and its merge went live before
+    // anything re-checked the feature. Nothing moves the ticket now, so only the sweep's own pass can put it right.
+    await ctx.ticket({ featureId: f.id, systemState: "done", mergeCommit: NEW, mergedAt: new Date(), touchesRunner: false, goLiveWait: null, noCode: false });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    await ctx.built.sweeps.run();
+    expect((await ctx.feat(f.id)).status).toBe("released");
+  });
+});
+
+describe("BOS-3632 cause 2: a done ticket going live still re-checks its feature", () => {
+  it("releaseGoLiveWaiters releases the go-live wait of a ticket already done and re-checks its feature", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    // BOS-3513's shape: the ticket was already done when its merge went live (closed before go-live). The feature is
+    // still unreleased because nothing re-checked it. releaseGoLive used to return early for a done ticket, skipping onLive.
+    // The home company keeps no go-live record here, so the wait is satisfiable at once.
+    const t = await ctx.ticket({ featureId: f.id, systemState: "done", mergeCommit: NEW, mergedAt: new Date(), touchesRunner: false, goLiveWait: "server", noCode: false });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    // The go-live pass the server update and runner hello run.
+    await server.built.review.releaseGoLiveWaiters(ctx.co.company.id);
+    // The ticket stayed done (no wake for after-merge checks), but its feature was re-checked and released.
+    expect((await ctx.row(t.id)).systemState).toBe("done");
+    expect((await ctx.row(t.id)).goLiveWait).toBeNull();
+    expect((await ctx.feat(f.id)).status).toBe("released");
   });
 });

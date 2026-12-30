@@ -33,7 +33,7 @@ From: [Install Boss Man](/guides/install-boss-man).
 
 Run `ss -tlnp | grep -E ':3100\b'`. If it prints nothing, the port is free. If it prints a line, pick a free port, such as 3200, and use it in your browser from then on.
 
-- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. Not yet confirmed on a real image install.
+- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If it says the updater's name is already in use, see "The start command says the updater's name is already in use" further down this page. Confirmed on an x86 Debian 12 host (Docker 29.10.2), 29 December 2026, on a test install that had already taken an update and had the fix for that fault.
 - **Build-from-source install:** change `BOSSMAN_HOST_PORT` in `$B/src/.env` to the free port and run `docker compose up -d`.
 
 From: [Install Boss Man](/guides/install-boss-man).
@@ -67,6 +67,34 @@ A new install needs a one-time setup code to create the owner account. To see th
 - **Image install:** in the folder with `images.env`, run `docker compose --env-file images.env -f docker-compose.images.yml run --rm setup`. It prints the same code again and replaces nothing.
 - **TrueNAS app:** on the Apps screen, open the `boss-man` app, press **View Logs** on the `setup` row of its **Workloads** card, then **Connect**. The code is on the line that starts `One-time setup code:`. Not yet confirmed on a real TrueNAS screen.
 - **Build-from-source install:** in `$B/src`, run `docker compose logs server | grep "One-time setup code"`. If it prints nothing, see [Make the owner account](/guides/install-boss-man#6-make-the-owner-account).
+
+From: [Install Boss Man](/guides/install-boss-man).
+
+### I forgot my owner password.
+
+There is no reset email. You can set a new password from a terminal on the machine Boss Man runs on. Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked.
+
+The command shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+- **Image install (Linux or Proxmox):** run this on the machine, from any folder. On Proxmox, that means inside the VM. If you set your own `COMPOSE_PROJECT_NAME`, change `boss-man` to that name. Not yet confirmed on a real host:
+
+  ```sh Run on the machine Boss Man runs on
+  C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+  ```
+
+- **TrueNAS app:** open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run this. Not yet confirmed on a real TrueNAS machine:
+
+  ```sh Run in the TrueNAS shell
+  C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+  ```
+
+- **Build-from-source install:** run this in `$B/src`. Not yet confirmed on a real host:
+
+  ```sh Run in the boss-man source folder
+  S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+  ```
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You can update without signing in. Follow the steps under "Reset a forgotten owner password" in the guide for your machine: [Linux](/guides/install-on-linux#reset-a-forgotten-owner-password), [Proxmox](/guides/install-on-proxmox#reset-a-forgotten-owner-password), [TrueNAS](/guides/install-on-truenas#reset-a-forgotten-owner-password) or [build from source](/guides/install-boss-man#reset-a-forgotten-owner-password). On TrueNAS this means restoring a backup, so read the warning there first.
 
 From: [Install Boss Man](/guides/install-boss-man).
 
@@ -257,7 +285,25 @@ From: [Phone notifications](/guides/phone-notifications).
 
 ### An update on an image install did not go in.
 
-The line at the top of **Settings → Server and runner → Updates** says what happened: updated, or went back and why. A failed update goes back to the version you had by itself, and your data stays as it was. The entries below that name `scripts/` or the host deployer are for a build-from-source install. See [How updates work](/guides/how-updates-work#if-an-update-fails).
+The line at the top of **Settings → Server and runner → Updates** says what happened: updated, or went back and why. A failed update goes back to the version you had by itself, and your data stays as it was.
+
+If **Install** stops within a minute or so, before anything changed, and your install was made from 0.1.0-beta.5 or any later release made before the updater was fixed, its updater needs one step by hand first. The line then says "no answer in time", that the updater can't reach GitHub, that its list of trusted signers is out of date, or that it couldn't write a temporary file. Follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). You do it once.
+
+The entries below that name `scripts/` or the host deployer are for a build-from-source install. See [How updates work](/guides/how-updates-work#if-an-update-fails).
+
+From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
+
+### The start command says the updater's name is already in use.
+
+On an image install, the start command stops with a message that contains `The container name "/boss-man-updater" is already in use`. Your data is not affected. It happens when the updater, the helper that installs new versions, has updated itself: 0.1.0-beta.8 and older releases have this fault.
+
+1. Check that no update is running: **Settings → Server and runner → Updates** shows no steps and no 15-minute watch.
+2. Run `docker rm -f boss-man-updater`. On an older install the message may say `/updater` instead: then run `docker rm -f updater`. This removes only that helper, no data. If the message names any other container, do not remove it.
+3. Run the start command again: `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If you added a file called `update-fix.yml`, run `docker compose --env-file images.env -f docker-compose.images.yml -f update-fix.yml up -d` instead.
+
+**Success:** the command finishes without that message, and Boss Man opens in your browser as before.
+
+The start command makes the updater named in your `images.env`, which can be older than the Boss Man you run. It moves itself forward to your version within a few minutes, once it can reach GitHub. On these releases the message can come back after that: do the same steps again. If **Install** stops later, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
 
 From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
@@ -287,7 +333,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update damaged my data.
 
-On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version); going back to an older release that way is not yet confirmed.
+On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version); going back was confirmed on 28 December 2026 inside a throwaway Debian 12 container (not yet confirmed on a second real machine, or with the old owner password or a browser sign-in).
 
 On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Updating and backups](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
 

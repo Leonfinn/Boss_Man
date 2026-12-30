@@ -253,8 +253,10 @@ export function showsEnvironment(
   cmd: Stage,
   at: { inProc: boolean; runsAnother: boolean; builtins: boolean; bare: boolean; system: boolean; code: () => string; own: (name: string) => boolean },
 ): boolean {
-  const options = args.filter((a) => /^[-+]./.test(a.text)).map((a) => a.text);
-  const names = args.filter((a) => !/^[-+]./.test(a.text));
+  // Only the programs whose verdict reads them: this is asked at every link of a chain of package runners (BOS-4917).
+  const sorted = /^(?:printenv|cat|export|readonly|declare|typeset)$/.test(prog) ? args : [];
+  const options = sorted.filter((a) => /^[-+]./.test(a.text)).map((a) => a.text);
+  const names = sorted.filter((a) => !/^[-+]./.test(a.text));
   if (at.system) {
     if (prog === "printenv") {
       if (options.some((o) => /^--(?:help|version)$/.test(o))) return false;
@@ -299,3 +301,6 @@ export function envPrints(own: Word[], cmd: Stage): boolean {
   if (own.some((a) => /^(?:-|--ignore-environment|--help|--version|-[0v]*i[0iv]*)$/.test(a.text))) return false;
   return !valuesHidden(cmd, false);
 }
+
+/** `yarn run env` prints the environment as JSON, so a filter that keeps names in `env`'s own output doesn't hide the values (BOS-4843). */
+export const jsonEnvPrints = (cmd: Stage): boolean => !valuesHidden(cmd, true);

@@ -43,6 +43,8 @@ const WAKE_TABLE = {
   "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
+  // A ticket three or more finished ones wait on is marked urgent and the CEO is told once (BOS-3715). Never dropped.
+  "blocker marked urgent": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
   "idle check slot": "waiting",
   // Line holder sent back (BOS-1669): a ticket others wait on to merge failed the gate; the CEO may have promised the owner word.
@@ -147,6 +149,8 @@ const WAKE_TABLE = {
   // BOS-2356: Boss Man tells an agent its nudge was dropped, and why. Ticketless; scheduled so it never takes the
   // agent's hourly allowance of ticketless wakes or is itself dropped as stale (it would be silent again).
   "nudge dropped": "scheduled",
+  // BOS-4900: Boss Man's automatic move into review was refused because the plan-first ticket has no approved plan; assignee told once.
+  "plan approval needed": "scheduled",
   // Started by agents.
   nudge: "agent",
   chased: "agent",
@@ -251,6 +255,7 @@ const CEO_TREATMENT = {
   // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
   "run repeating": "immediate",
   "milestone at risk": "immediate",
+  "blocker marked urgent": "immediate",
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
@@ -318,6 +323,7 @@ const CEO_TREATMENT = {
   "deploy left the server unchanged": "clock",
   "secret scan": "clock",
   "nudge dropped": "clock",
+  "plan approval needed": "clock",
   "wiki upkeep": "clock",
 } satisfies Record<WakeReason, CeoTreatment>;
 export const CEO_WAKE_TREATMENT: Record<string, CeoTreatment> = CEO_TREATMENT;
@@ -359,4 +365,33 @@ export function agedRank(priority: number, cls: WakeClass, waitedMs: number): nu
   if (cls === "waiting") return priority;
   const steps = Math.max(0, Math.floor(waitedMs / AGE_STEP_MS));
   return Math.max(priority, Math.min(priority + steps, AGE_RANK_CAP));
+}
+
+/**
+ * BOS-4706: an agent who also reviews gets a fair turn at its own queued work. A new "review requested"
+ * wake is class waiting, so it always sorts ahead of the agent's own work wakes (assigned, nudge, review
+ * sent back, unblocked, check result, and a resume of the agent's own cut-off run). After an own-work wake
+ * has waited this long, or after this many work runs in a row were reviews, that agent's own-work wakes go
+ * ahead of its ordinary review requests, within the queue positions that agent already holds. Reviews still
+ * go first otherwise; urgent and fixes-live tickets keep their place.
+ *
+ * Rollback: set OWN_WORK_FAIR_TURN to false to switch the fair turn off and restore the old order.
+ */
+export const OWN_WORK_FAIR_TURN = true;
+/** How long an own-work wake may wait before it gets the next run ahead of a review request. */
+export const FAIR_TURN_WAIT_MS = 60 * 60_000;
+/** How many review runs in a row give the agent's oldest own-work wake the next run. */
+export const FAIR_TURN_REVIEWS_IN_A_ROW = 3;
+
+/** Whether an own-work wake is owed the next run (BOS-4706). */
+export function fairTurnDue(waitedMs: number, reviewsInARow: number): boolean {
+  return waitedMs >= FAIR_TURN_WAIT_MS || reviewsInARow >= FAIR_TURN_REVIEWS_IN_A_ROW;
+}
+
+/**
+ * A wake for work on the agent's own ticket: not a review request or a watch report. A resume of the agent's
+ * own cut-off run counts as its own work (BOS-4706 round 2); BOS-3133 still keeps it ahead of fresh work.
+ */
+export function isOwnWorkWake(w: { agentId: string; ticketId: string | null; reason: string }, assignee: string | null | undefined): boolean {
+  return !!w.ticketId && assignee === w.agentId && w.reason !== "review requested" && w.reason !== "ticket watch";
 }

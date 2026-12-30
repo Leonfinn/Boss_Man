@@ -9,9 +9,9 @@
 // protected adapter and would pass for it (Freddy and Rod, round 1). Anything else the program starts before it gets work (a
 // project's local tool server, a hook, a slow `git`) is not the program: a readable one holding a login name is reported to
 // the runner's log, never a reason to stop the run, because this ticket does not take logins out of those processes. Each
-// such case has its open ticket (DR-098 section 10; the image canary's KNOWN_LOGIN_HELPERS): Claude's commands and hooks on
-// an API key, BOS-4627; Claude's local tool servers and own git, BOS-4634; Codex's own git and shell snapshot, BOS-4631;
-// OpenCode's own git and local tool servers, BOS-4633.
+// remaining case has its open ticket (DR-098 section 10; the image canary's KNOWN_LOGIN_HELPERS): Claude's own git on a
+// subscription token, BOS-4634; Codex's own git and shell snapshot, BOS-4631; OpenCode's own git and local tool servers,
+// BOS-4633 (Claude's commands, hooks, local tool servers and git on paid API keys were closed in BOS-4627).
 //
 // What makes a read work: a program file the user can read (an image or pack from before this change, a pin that unpacks
 // itself to a readable file), a runner started as root (root reads every process's /proc), or a host with

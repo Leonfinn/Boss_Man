@@ -3,7 +3,7 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCiNotUsedLine, ticketRef, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCiNotUsedLine, ticketRef, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
@@ -15,6 +15,7 @@ import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { classifyGitPushError } from "./github-calls.js";
 import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { CHECK_AGAIN } from "./decisions.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { ensureCiIdentityCard } from "./ci-identity-card.js";
 import { activeCiPause, ciPauseGate, raiseCiPauseCard } from "./ci-token-pause.js";
 import { ensurePauseHold } from "./review-holds.js";
@@ -22,7 +23,7 @@ import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeHolds, touchesScope } from "./review-holds.js";
 import { knownRedOnly, mainCiFailures, namedFiles, type BranchFailure, type OpenFailure } from "./main-ci.js";
-import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, checkWaitedForLock, ciBounceRecord, FLAKE_RERUN_MAX_MS, HANDED_OVER_WHY, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_WAIT_MS, ReviewError, type InfraCause, type LandOnceResult } from "./review-common.js";
+import { CHECK_JOB_POLL_MS, checkCommands, checkNeverFinished, checkVerdict, checkWaitedForLock, ciBounceRecord, FLAKE_RERUN_MAX_MS, HANDED_OVER_WHY, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_WAIT_MS, ReviewError, type InfraCause, type LandOnceResult } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
@@ -48,7 +49,7 @@ export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, runnerBack, ask, sendBack, keepBounce, whileActive, readDiff, changed, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the project's GitHub CI setting on "Every merge", a GitHub project's merge also waits for GitHub CI on the
   // exact merge commit. The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only
   // on green. BOS-4370: the project setting is the only input (the company switch "Wait for GitHub CI before merging" is gone).
@@ -325,7 +326,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   };
   // One owner card per project for what only the owner can fix (the token, the GitHub bill); other tickets wait on it.
   const ciCard = async (why: "access" | "billing" | "error", message: string): Promise<LandOnceResult> => {
-    const switchOff = `To stop waiting for GitHub CI instead, set "GitHub CI" to "Before a release only" or "Off" for this project on the Projects page: the waiting tickets then start again by themselves.`;
+    // Only the first company on the server has a GitHub run before review to keep.
+    const keepsRun = (await serverIsGoLive(db, t.companyId)) ? `"Only before review of CI and image changes", ` : "";
+    const switchOff = `To stop waiting for GitHub CI instead, set "GitHub CI" to ${keepsRun}"Before a release only" or "Off" for this project on the Projects page: the waiting tickets then start again by themselves.`;
     const question =
       why === "access"
         ? `GitHub CI: the company's git token can't read GitHub Actions runs (${message}), so Boss Man can't tell whether CI passed. Nothing in this project merges until it can. To fix it on GitHub: Settings → Developer settings → Personal access tokens → Fine-grained tokens → open the token Boss Man uses → Repository permissions → Actions: Read-only (Metadata: Read-only is set with it) → Update token. Then choose "${CHECK_AGAIN}". ${switchOff}`
@@ -544,6 +547,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         overLimit: true,
         assigneeAgentId: ceo?.id ?? null,
         createdByAgentId: null,
+        createdBySystem: true,
       });
       await tellCeo(made, "flaky test on GitHub", `${line} Boss Man opened "${made.title}" for it. Assign it to whoever should fix the test.`).catch(() => undefined);
     }
@@ -879,9 +883,14 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
 
   // The project's checks on the branch, through the in-process gate, for a merge the check queue doesn't take: a pull-request
   // landing (BOS-1503 retired legacy check mode, so every other merge with checks is a queued job). Without CI they run here,
-  // before the merge; with CI they run inside the split merge, beside the CI wait.
+  // before the merge; with CI they run inside the split merge, beside the CI wait. BOS-4700: the runner checks a.checkCommit in a
+  // fresh clone, fenced where it can fence, as a queued job. A runner without "verify-commit" would run the check in the
+  // ticket's own copy, which the agent writes, so it is never asked: the merge waits for the runner update.
+  // Each ask is a clone of its own, so the project check and the deeper one go as one command, as in a queued job.
   const unqueuedChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
-  for (const command of serverChecks ? [] : checks) {
+  let tooOld = false;
+  for (const command of serverChecks ? [] : checkCommands(a)) {
+    const both = command === a.combinedCommand; // two checks in one ask: each keeps the time it had by itself
     await touch();
     // Through the gate: at most N checks run at once. A runner that doesn't answer counts as an infra failure too.
     const runCheck = (alone: boolean) =>
@@ -891,7 +900,10 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           phases.set(ticketId, "checking");
           return (async () => {
             const scanList = await scanListWarning.forScan();
-            return ask<VerifyResult>((requestId) => ({ type: "workspace.verify", requestId, projectId: t.projectId, ticketId, command, ...(scanList ? { scanList } : {}) }), VERIFY_ASK_TIMEOUT_MS);
+            await runnerBack(); // what it can do is only known once it is connected
+            tooOld = !deps.runners.can(runner.id, "verify-commit");
+            if (tooOld) throw new Error("the runner is too old to run this check safely");
+            return ask<VerifyResult>((requestId) => ({ type: "workspace.verify", requestId, projectId: t.projectId, ticketId, command, ...(a.checkCommit ? { commit: a.checkCommit } : {}), ...(both ? { timeoutMs: 2 * VERIFY_TIMEOUT_MS } : {}), ...(scanList ? { scanList } : {}) }), VERIFY_ASK_TIMEOUT_MS + (both ? VERIFY_TIMEOUT_MS : 0));
           })().catch((err: Error): VerifyResult & { noAnswer: true } => {
             // The runner went away mid-check: land() runs the merge again once it is back, without using the check retries.
             if (err instanceof RunnerGone) throw err;
@@ -904,7 +916,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (stop.stopped) return null;
     // Killed, out of memory, timed out or no answer: the host was cut off, not the work. Run it again by itself,
     // keeping the ticket's place, before any card appears (BOS-446). The lock wait has its own retries in land().
-    for (let retry = 1; !v.ok && !checkWaitedForLock(v); retry++) {
+    for (let retry = 1; !v.ok && !tooOld && !checkWaitedForLock(v); retry++) {
       const why: InfraCause | null = (v as { noAnswer?: boolean }).noAnswer ? "no_answer" : checkNeverFinished(v);
       if (!why || retry > INFRA_RETRY_ATTEMPTS) break;
       const pause = INFRA_RETRY_BASE_MS * 2 ** (retry - 1);
@@ -915,7 +927,15 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       v = await runCheck(retry === INFRA_RETRY_ATTEMPTS);
       if (stop.stopped) return null;
     }
-    await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: t.pullRequestHead, kind: kindOf(command), passed: v.ok, detail: v.ok ? null : v.output.slice(-500) });
+    if (tooOld) {
+      const update = "Settings → Server and runner → Updates → Build and update runners";
+      await checkStuck(t, named(command), `was not started: the runner is older than the safe way to check a pull request. Update it (${update}), then run the check again`, "", {
+        question: `"${t.title}": its pull request waits for a runner update. The runner in use is too old to check a pull request's code in a clean copy, so the check \`${named(command)}\` was not started and nothing was merged. Update the runner (${update}), then choose "${CHECK_AGAIN}". The agent's work is not at fault.`,
+      });
+      return { outcome: "check_stuck", delivered: null, detail: { note: "The runner is too old to check a pull request's code in a clean copy, so the check was not started. Update the runner, then run the check again." } };
+    }
+    a.checkCommit = v.commit ?? a.checkCommit;
+    await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: a.checkCommit, kind: kindOf(command), passed: v.ok, detail: v.ok ? null : v.output.slice(-500) });
     if (!v.ok) return checkFailed(named(command), v);
   }
   return null;

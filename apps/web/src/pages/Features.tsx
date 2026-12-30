@@ -1116,6 +1116,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
   const hasChildren = d.subfeatures.length > 0;
   const scored = d.drivers.filter((x) => f.driverScores[x.id] != null && x.weight > 0);
   const autoColumn = featureHorizon(f);
+  const building = f.status === "in_progress";
   return (
     <>
       <header className="page-head">
@@ -1285,7 +1286,13 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
           </div>
           <div className="field">
             <label htmlFor="f-column">Roadmap column</label>
-            <select id="f-column" value={f.horizon ?? "auto"} onChange={(e) => patch({ horizon: e.target.value === "auto" ? null : e.target.value })}>
+            <select
+              id="f-column"
+              value={building ? "now" : f.horizon ?? "auto"}
+              disabled={building}
+              aria-describedby={building ? "f-column-note" : undefined}
+              onChange={(e) => patch({ horizon: e.target.value === "auto" ? null : e.target.value })}
+            >
               <option value="auto">Automatic ({autoColumn === "released" ? "Released" : HORIZON_LABEL[autoColumn]})</option>
               {HORIZONS.map((h) => (
                 <option key={h} value={h}>
@@ -1293,6 +1300,11 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
                 </option>
               ))}
             </select>
+            {building && (
+              <p id="f-column-note" className="muted" style={{ fontSize: 12, margin: 0 }}>
+                This feature's status is In progress, so it stays in Now. To use another column, change its status first.
+              </p>
+            )}
           </div>
           <div className="field">
             <label htmlFor="f-rank">Rank</label>

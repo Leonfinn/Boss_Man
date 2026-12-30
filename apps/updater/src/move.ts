@@ -13,6 +13,7 @@ import { healSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./s
 import { checkLayout, LAYOUT, LIVE_ALIAS, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
 import { type Colours, colourRef, colourRefOf, digestOf, ensureLeader, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, updatedMessage, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import type { UpdaterContainerReadings } from "./container-readings.js";
 import type { ComposeLogCaps } from "./log-caps.js";
 import type { Watchman } from "./watch.js";
 
@@ -35,6 +36,10 @@ export type MoveDeps = {
   logCaps?: () => ComposeLogCaps | null;
   /** BOS-4126: refreshes the cached compose log-cap snapshot after moves. */
   refreshLogCaps?: () => Promise<void>;
+  /** BOS-4655: read-only cached per-container memory and log-limit snapshot for GET /status. */
+  containerReadings?: () => UpdaterContainerReadings | null;
+  /** BOS-4655: refreshes the cached per-container readings snapshot after moves. */
+  refreshContainerReadings?: () => Promise<void>;
 };
 
 /** The release the install runs now: the live colour's label once a swap has run, else what was last recorded, else the setting. */
@@ -135,6 +140,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
     state.fail(err);
   } finally {
     await deps.refreshLogCaps?.().catch(() => undefined);
+    void deps.refreshContainerReadings?.().catch(() => undefined);
   }
 }
 
@@ -254,7 +260,8 @@ export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean 
     state.finish("done", updatedMessage(s.version ?? "the new version", stopped), "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
     return null;
   }
-  if (s.stage === "updating-updater" && !cfg.rawEnv["UPDATER_IS_NEXT"]) {
+  // The replacement that took over has already left this stage, so this is the updater that was waiting for one.
+  if (s.stage === "updating-updater") {
     await docker.remove(`${d.cfg.swap.selfName}${NEXT_SUFFIX}`).catch(() => undefined);
     state.finish("done", "Updater update failed: the updater was restarted while the new one was being started, so the new one was removed and this updater keeps running. Nothing live is affected.", "problem", { nextUpdater: null });
   }
