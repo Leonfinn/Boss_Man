@@ -314,7 +314,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .actions.stacked .answer .rec-why, .decision .actions.stacked .answer .rec-again { order: 1; } .decision .actions.stacked .answer .effect { order: 2; } .decision .body { padding: 14px 16px 16px; } .decision .rec-why { font-size: 12px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .actions.stacked .answer .rec-why, .decision .actions.stacked .answer .rec-again { order: 1; } .decision .actions.stacked .answer .effect { order: 2; } .decision .body { padding: 14px 16px 16px; } .decision .rec-why { font-size: 10.5px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is
@@ -657,7 +657,7 @@ table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 600p
 th, td { padding: 12px 16px; text-align: left; }
 thead th { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 500; color: var(--muted); text-transform: uppercase; }
 /* BOS-5213: the updates and held starts table keeps all five headings to two lines on a phone, even with the wider fallback font. */
-@media (max-width: 520px) { .update-impact thead th { font-size: 10px; letter-spacing: 0; } }
+@media (max-width: 520px) { .update-impact thead th { font-size: 10px; letter-spacing: 0; overflow-wrap: normal; } }
 tbody tr { border-top: 1px solid var(--line); }
 /* A table that, on a phone, stacks each row as label/value lines instead of scrolling sideways past the screen
    edge with nothing to say so (BOS-3137: the ticket page's Checks and State history). Each td carries data-label;
