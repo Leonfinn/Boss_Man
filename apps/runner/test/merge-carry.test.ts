@@ -2,11 +2,12 @@
 // prepare when main's new commits touch none of the ticket's files (and nothing that re-tests the whole repo). Anything else
 // stays "main_moved", today's answer, and main is untouched.
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { alwaysRetest, carryVerdict, nameList, retestFiles } from "../src/merge-carry.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -18,8 +19,8 @@ const tmp = (prefix: string) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 function origin() {

@@ -1,11 +1,12 @@
 // BOS-617 / BOS-565: a server-queued check job's HOME/TMPDIR folder goes when the job ends, and folders left by a
 // restart (no running job owns them) are swept at start-up.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const level = levelFor(probeLandlock().abi).level;
@@ -19,8 +20,8 @@ const tmp = (prefix: string) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) // retries: git's detached auto-maintenance can still be writing (ENOTEMPTY);
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 function setup() {

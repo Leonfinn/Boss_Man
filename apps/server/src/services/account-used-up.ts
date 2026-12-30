@@ -156,7 +156,8 @@ function zonedTime(y: number, mo: number, d: number, h: number, mi: number, time
 /**
  * The reset time a limit refusal states, or null when it states none we can trust. Read forms, from the agent tools'
  * own wording: "limit reached|1733500000" (epoch seconds), "resets in 3h 20m" / "try again in 45 minutes", and
- * "resets Dec 6, 2pm (Europe/London)" / "resets 3pm" / "resets Oct 9 at 10:30am" / "resets 14:00 (UTC)". A time with
+ * "resets Dec 6, 2pm (Europe/London)" / "resets 3pm" / "resets Oct 9 at 10:30am" / "resets 14:00 (UTC)" /
+ * "Try again at 7:09 PM" / "Try again at Dec 29th, 2026 8:19 PM" (Codex usage_limit_reached). A time with
  * no zone is read as UTC (the runner's clock). The result must lie after `at` and within 8 days of it.
  */
 export function parseLimitReset(text: string, at: Date): Date | null {
@@ -166,9 +167,12 @@ export function parseLimitReset(text: string, at: Date): Date | null {
   if (epoch) return sane(Number(epoch[1]) * 1000);
   const rel = text.match(/(?:resets?|try again)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)\b)?\s*(?:(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
   if (rel && (rel[1] || rel[2])) return sane(now + Number(rel[1] ?? 0) * 3_600_000 + Number(rel[2] ?? 0) * 60_000);
-  const abs = text.match(/resets?\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i);
+  const abs = text.match(/(?:resets?|try again)\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+on\s+([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?)?(?:\s*\(([^)]+)\))?/i);
   if (!abs) return null;
-  const [, mon, day, year, hourText, minText, ampm, zoneText] = abs;
+  const [, mon1, day1, year1, hourText, minText, ampm, mon2, day2, year2, zoneText] = abs;
+  const mon = mon1 ?? mon2;
+  const day = day1 ?? day2;
+  const year = year1 ?? year2;
   // "resets 14" says nothing: a bare number is a time only with am/pm or minutes.
   if (!ampm && minText === undefined) return null;
   let hour = Number(hourText);
@@ -231,9 +235,12 @@ export function resetWords(d: Date): string {
   return `${day} ${d.toISOString().slice(11, 16)} UTC`;
 }
 
+/** Marks a used-up wake reason whose stored time is Boss Man's next try, not a reset the provider gave (BOS-5074). */
+export const USED_UP_NO_RESET = "no reset time given";
+
 /** The held wake's reason, shown on its ticket: "subscription used up: waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC". */
 export function usedUpReason(account: string, resetAt: Date, known: boolean): string {
-  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (no reset time given; Boss Man tries one run on it at ${resetWords(resetAt)})`;
+  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (${USED_UP_NO_RESET}; Boss Man tries one run on it at ${resetWords(resetAt)})`;
 }
 
 /**

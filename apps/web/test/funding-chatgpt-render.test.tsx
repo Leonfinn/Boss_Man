@@ -17,6 +17,7 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
   evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
   close: () => Promise<void>;
 };
 type Browser = {
@@ -45,6 +46,7 @@ const browser = await launch();
 afterAll(async () => {
   await browser?.close();
 });
+const scratch = process.env.BOSSMAN_SCRATCH;
 
 /** Names and emails are the owner's to choose: one with no place to break, at 60 characters. */
 const UNBROKEN = "x".repeat(60);
@@ -114,7 +116,7 @@ describe.skipIf(!browser)("the ChatGPT sign-in on a funding card in a real brows
         for (const c of cards) {
           expect(c.strays, c.state).toEqual([]);
           expect(c.overflow, c.state).toBeLessThanOrEqual(1);
-          expect(c.text, c.state).toContain("Agents can't use this plan yet.");
+          expect(c.text, c.state).not.toContain("Agents can't use this plan yet.");
         }
         expect(card("first").buttons).toEqual(["Continue with ChatGPT"]);
         expect(card("first").inputWidth).toBeNull();
@@ -130,6 +132,7 @@ describe.skipIf(!browser)("the ChatGPT sign-in on a funding card in a real brows
         }
         for (const [why, words] of Object.entries(CHATGPT_BLOCKED_WORDS)) expect(card(`signed_out-${why}`).text).toContain(words);
         expect(card("companies").text).toContain("A company with a rather long name");
+        if (scratch) await page.screenshot({ path: (await import("node:path")).join(scratch, `funding-chatgpt-${name}.png`), fullPage: true });
       } finally {
         await page.close();
       }

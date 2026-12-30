@@ -272,6 +272,22 @@ describe("BOS-4495: a queued wake is work in hand; one fault per release", () =>
     expect(await blockerCards()).toHaveLength(1);
   });
 
+  it("a Ready ticket held by the work-in-hand limit counts as in hand too", async () => {
+    await ctx.merge();
+    const [busy] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.project, title: "Other work", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    await ctx.db.update(tickets).set({ wipHeldAt: clock }).where(eq(tickets.id, ctx.waiting.id));
+    await ctx.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 1, company: 40, kept: 3 } });
+    for (let i = 0; i < 5; i++) {
+      ctx.advance(i === 0 ? 30 : 5);
+      await ctx.built.ledger.pass();
+    }
+    expect(await blockerCards()).toHaveLength(0);
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, busy!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await blockerCards()).toHaveLength(1);
+  });
+
   it("many queued wakes with no live runs do not look like busy slots: the fault still raises past the ceiling", async () => {
     await ctx.merge({ wakeStays: true });
     const [dev] = await ctx.db.select().from(agents).where(eq(agents.id, ctx.dev.id));

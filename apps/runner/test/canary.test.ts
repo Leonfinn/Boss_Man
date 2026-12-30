@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CANARY_HOOK_COMM, CANARY_STDIO_TOOL, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, setUpClaudeCanaryHooks, standingFilesReviewed, startCanaryModel } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { realProc } from "../src/program-check.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
@@ -419,7 +420,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
         await model.close();
         try {
-          rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+          await retryRemoveFolder(dir, { timeoutMs: 2000, delayMs: 100 });
         } catch {
           // ignore late child flush
         }

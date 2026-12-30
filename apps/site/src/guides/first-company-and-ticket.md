@@ -113,12 +113,16 @@ If you saved a token or key at the connect step, this step is already done, and 
 
 A task is one piece of work for an agent. For how to write a good one, with examples, see [Tasks and the board](/guides/tasks-and-the-board). To see how tasks differ from features, see [Features, tasks and sub-tasks](/guides/how-boss-man-works#features-tasks-and-sub-tasks).
 
-Type a **Title** and, under **Description**, say what you want back. For example:
+Type a **Title** and, under **Description**, say what you want back. The task goes on the Board, in the project named at the top of the step. For example:
 
 - Documents: "Compare the three biggest garden centres near us and write a one-page summary".
 - Code: "Read the repo and propose a roadmap".
 
-Tick **Give it to** your CEO **now (it starts straight away)**. The box shows your CEO's name, which is "CEO" unless you changed it. Choose **Add the task to** your project.
+Tick **Give it to the CEO now**. If you renamed your CEO, the box shows that name. They start within a minute or so, if they are free. If something is stopping them, the words beside the box say so instead. If you leave the box unticked, the task waits on the Board until you give it to someone.
+
+Choose **Add this task**, then **Next: Before you go**. If you don't want a first task yet, leave the form empty and choose **Skip for now**.
+
+In older releases the button is called **Add the task to**, followed by your project's name. Press it before **Next**, or the task isn't added.
 
 The last step, **Before you go**, lists what is ready and what still stops agents starting, with **Fix this** beside each gap. Choose **Leave setup for now** to close the wizard.
 

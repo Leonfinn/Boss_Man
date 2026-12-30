@@ -3,11 +3,12 @@
 // BOS-655: the job's HOME is removed when it ends, and a runner that can't fence still gives the job its own
 // HOME/TMPDIR and the pnpm store on the workspaces volume, so an install doesn't fill the root disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { levelFor, probeLandlock, shortTmpName, SOCKET_SUFFIX_ROOM, SUN_PATH_MAX, type FenceLevel } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const level = levelFor(probeLandlock().abi).level;
@@ -21,8 +22,8 @@ const tmp = (prefix: string, base = tmpdir()) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) // retries: git's detached auto-maintenance can still be writing (ENOTEMPTY);
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 /** A workspaces root with a bare copy of a one-commit repo, and that commit. */

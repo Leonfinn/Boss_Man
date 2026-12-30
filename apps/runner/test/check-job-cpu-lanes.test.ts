@@ -2,11 +2,12 @@
 // inside (nproc, the CPUs its processes may use, the thread cap the check scripts read) is its lane, and together the two never
 // use more than slots x threads CPUs. This runs the real job path (Workspaces.runCommitCheck), not a model of it.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CpuLanes, allowedCpus, parseCpuList, reservedCpus } from "../src/cpu-lanes.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -19,8 +20,8 @@ const tmp = (prefix: string) => {
   dirs.push(d);
   return d;
 };
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+afterEach(async () => {
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 function repo() {

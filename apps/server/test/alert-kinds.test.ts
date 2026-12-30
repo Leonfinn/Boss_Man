@@ -19,6 +19,7 @@ function files(dir: string): string[] {
  * Each entry is the file and the text its `kind:` must be set to.
  */
 const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
+  { file: "services/alert-ladder.ts", kind: "ceo_blocked_owner", why: "a failure card would park with a CEO that can't run for a cause only the owner can fix (BOS-5088)" },
   { file: "services/sweeps.ts", kind: "stalled_run", why: "a stalled run" },
   { file: "services/sweeps.ts", kind: "ticketless_run", why: "a run with no ticket" },
   { file: "app.ts", kind: "watchdog_trip", why: "the Scrum Master watchdog pausing itself (BOS-1015)" },

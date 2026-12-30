@@ -819,6 +819,7 @@ export async function followUpFailedChecks(this: ReviewSelf, ctx: ReviewCtx, tic
     "Opened by Boss Man when the merged ticket closed with this check at fail.",
   ].join("\n");
   const made = await deps.work.createTicket(t.projectId, {
+    createdBySystem: true,
     title,
     body,
     risk: t.risk ?? "medium",

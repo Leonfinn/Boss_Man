@@ -427,7 +427,7 @@ describe("features page", () => {
     expect(within(list).getByText("Build the toggle")).toBeTruthy();
     expect(within(list).getByText("Dev")).toBeTruthy();
     expect(within(list).getByText("unassigned")).toBeTruthy();
-    expect(within(list).getByText("in progress")).toBeTruthy();
+    expect(within(list).getByText("In progress")).toBeTruthy();
     expect(screen.getByText("1 of 2 done")).toBeTruthy();
   });
 

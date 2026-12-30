@@ -99,7 +99,7 @@ describe("circular failures (R50)", () => {
 });
 
 describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-3395)", () => {
-  type Account = { name: string; provider: "anthropic" | "openai" };
+  type Account = { name: string; provider: "anthropic" | "openai" | "openrouter" | "ollama" | "synthetic"; kind?: "subscription" | "api_payg" };
   // The guards alone, with a stub that records what would reach the alert ladder and who it names as the account. Each
   // failure is a real run stored on `served` (or with no account of its own when `served` is null); `moveTo` then sets the
   // agent's own account to another one before the failures are recorded, as an owner does after a run has failed.
@@ -111,7 +111,7 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     const cookie = `bm_session=${s.cookies.find((x) => x.name === "bm_session")!.value}`;
     const { company } = (await c.inject({ method: "POST", url: "/api/companies", headers: { cookie }, payload: { name: "App Co" } })).json();
     const agentId = (await c.inject({ method: "POST", url: `/api/companies/${company.id}/agents`, headers: { cookie }, payload: { name: "Engineer" } })).json().id;
-    const account = async (a: Account) => (await db.insert(fundingSources).values({ name: a.name, kind: "subscription", provider: a.provider }).returning({ id: fundingSources.id }))[0]!.id;
+    const account = async (a: Account) => (await db.insert(fundingSources).values({ name: a.name, kind: a.kind ?? "subscription", provider: a.provider }).returning({ id: fundingSources.id }))[0]!.id;
     const servedId = served ? await account(served) : null;
     const movedId = moveTo ? await account(moveTo) : null;
     const runIds: string[] = [];
@@ -146,9 +146,10 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     const { raised, servedId } = await guardRuns(["App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed"], CLAUDE);
     expect(raised).toHaveLength(1);
     const q = String(raised[0]!.question);
-    expect(q).toContain("Claude refused the account's token: make a new one and paste it in Settings → Secrets → Add, choose Claude setup-token");
-    expect(q).toContain("isn't a usage limit and waiting won't clear it");
+    expect(q).toContain("Engineer can't work: Claude refused its token");
+    expect(q).toContain("waiting won't fix it");
     expect(q).not.toContain("usage limit or auth error");
+    expect(q).not.toContain("Last output:");
     expect(raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: servedId } });
   });
 
@@ -161,17 +162,64 @@ describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-
     expect((raised[0]!.cause as { account: { auth?: boolean } }).account.auth).toBeUndefined();
   });
 
-  it("keeps the plain auth wording for an account that isn't Claude's", async () => {
-    const { raised } = await guardRuns(["OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key"], { name: "OpenAI Pro", provider: "openai" });
-    expect(String(raised[0]!.question)).not.toContain("Claude refused the account's token");
+  it("a refused API key at OpenAI (not a ChatGPT plan), OpenRouter, Ollama or Synthetic has its own words (BOS-5088)", async () => {
+    for (const [provider, label] of [["openai", "OpenAI"], ["openrouter", "OpenRouter"], ["ollama", "Ollama"], ["synthetic", "Synthetic"]] as const) {
+      const { raised } = await guardRuns([`${label} Pro: invalid api key`, `${label} Pro: invalid api key`, `${label} Pro: invalid api key`], { name: `${label} Pro`, provider, kind: "api_payg" });
+      const q = String(raised[0]!.question);
+      expect(q).toContain(`Engineer can't work: ${label} refused its API key.`);
+      expect(q).toContain(`Open the old ${label} key`);
+      expect(q).not.toContain("Claude refused the account's token");
+      expect(q).not.toContain("Last output:");
+    }
   });
 
-  it("the alert's heading says the token was refused, not that it failed on a limit", async () => {
+  it("no credit left at those four providers has its own words, while a ChatGPT plan keeps the general card (BOS-5088)", async () => {
+    const { raised } = await guardRuns(["OpenAI Pro: Your credit balance is too low", "OpenAI Pro: Your credit balance is too low", "OpenAI Pro: Your credit balance is too low"], { name: "OpenAI Pro", provider: "openai", kind: "api_payg" });
+    const q = String(raised[0]!.question);
+    expect(q).toContain("Engineer can't work: its OpenAI account has no credit left.");
+    expect(q).toContain("You don't need a new key.");
+    expect(q).not.toContain("Last output:");
+
+    const plan = await guardRuns(["ChatGPT Plus: Your credit balance is too low", "ChatGPT Plus: Your credit balance is too low", "ChatGPT Plus: Your credit balance is too low"], { name: "ChatGPT Plus", provider: "openai", kind: "subscription" });
+    const planQ = String(plan.raised[0]!.question);
+    expect(planQ).toContain("Engineer can't work: there is a problem with its AI account.");
+    expect(planQ).toContain("The error was:");
+    expect(planQ).not.toContain("no credit left");
+  });
+
+  it("an Anthropic API key refusal and an empty credit balance have their own words (BOS-5088)", async () => {
+    const api = { name: "API Co Anthropic", provider: "anthropic" as const, kind: "api_payg" as const };
+    const key = await guardRuns(["API Co Anthropic: invalid api key: authentication failed", "API Co Anthropic: invalid api key: authentication failed", "API Co Anthropic: invalid api key: authentication failed"], api);
+    const keyText = String(key.raised[0]!.question);
+    expect(keyText).toContain("Engineer can't work: Anthropic refused its API key.");
+    expect(keyText).toContain("Create key");
+    expect(keyText).toContain("Rotate: new value");
+    expect(key.raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: key.servedId } });
+
+    const credit = await guardRuns(["API Co Anthropic: Your credit balance is too low", "API Co Anthropic: Your credit balance is too low", "API Co Anthropic: Your credit balance is too low"], api);
+    const creditText = String(credit.raised[0]!.question);
+    expect(creditText).toContain("Engineer can't work: its Anthropic account has no credit left.");
+    expect(creditText).toContain("You don't need a new key.");
+    expect(credit.raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: credit.servedId } });
+  });
+
+  it("a credit-balance error on a Claude plan gets the general refused-login card, not the API account no-credit card (BOS-5088)", async () => {
+    const plan = { name: "Claude Max", provider: "anthropic" as const, kind: "subscription" as const };
+    const { raised } = await guardRuns(["Claude Max: Your credit balance is too low", "Claude Max: Your credit balance is too low", "Claude Max: Your credit balance is too low"], plan);
+    const q = String(raised[0]!.question);
+    expect(q).toContain("Engineer can't work: there is a problem with its AI account.");
+    expect(q).toContain('The error was: "Claude Max: Your credit balance is too low"');
+    expect(q).not.toContain("no credit left");
+    expect(q).not.toContain("platform.claude.com");
+  });
+
+  it("the alert's heading keeps the full card for an auth or credit failure, and counts a real limit", async () => {
     const claude = kindRow("account_limit", "owner");
     const title = claude.title!;
-    const line = title({ account: { fundingSourceId: "fs-claude", name: "App Co Claude", auth: true }, agents: ["a"] }, 3);
-    expect(line).toBe("App Co Claude: 3 runs Claude refused its token (make a new one) (1 agent)");
-    const limit = title({ account: { fundingSourceId: "fs-claude", name: "App Co Claude", window: "the weekly limit" } }, 1);    expect(limit).toBe("App Co Claude: 1 run failed on the weekly limit");
+    expect(title({ account: { fundingSourceId: "fs-claude", name: "App Co Claude", auth: true }, agents: ["a"] }, 3)).toBeUndefined();
+    expect(title({ account: { fundingSourceId: "fs-claude", name: "App Co Claude", auth: true, window: "the weekly limit" }, agents: ["a"] }, 3)).toBeUndefined();
+    const limit = title({ account: { fundingSourceId: "fs-claude", name: "App Co Claude", window: "the weekly limit" } }, 1);
+    expect(limit).toBe("App Co Claude: 1 run failed on the weekly limit");
   });
 });
 

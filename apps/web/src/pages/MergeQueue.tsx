@@ -13,7 +13,7 @@ import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
 import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
 import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
-import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
+import { boardLane, figureText, lineEstimateText, stateWords, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
 import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTotalText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
@@ -21,8 +21,10 @@ type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_
 export type CiRestart = { at: string; reason: string };
 /** BOS-3945: a seat's GitHub CI wait. Restarts and the total seat wait are absent when it never restarted. */
 export type CiWaitInfo = { minutes: number; waiting: string[]; /** BOS-4239: it pushed nothing itself; it rides on this ticket's run (BOS-n). */ rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null };
-type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: CiWaitInfo; ciBudget?: { since: string; nextSlotAt: string }; ranOn?: string | null; statusLine?: StatusLine };
+type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; stall?: { why: keyof typeof STALL_TAG }; ci?: CiWaitInfo; ciBudget?: { since: string; nextSlotAt: string }; ranOn?: string | null; statusLine?: StatusLine };
 export type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
+/** BOS-4671: what the tag of a running row that looks stuck says, by the server's reason. */
+const STALL_TAG = { silent: "no output", too_long: "taking too long", push: "push not finishing" } as const;
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
 /** The card a waiting merge is held by (BOS-1078): named, with who raised it and a link straight to it. */
@@ -33,9 +35,7 @@ type MergeQueueData = { companyId: string; slots: number; serverHost?: string | 
 /** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). `closes` is its own closing sentence. */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 /** BOS-3715: an open ticket three finished or more are waiting on, shown at the top of the Merge queue. */
-export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
-
-const BLOCKER_STATE: Record<string, string> = { backlog: "in Backlog", ready: "Ready to start", in_progress: "in progress", blocked: "Blocked", watching: "Watching", review: "in review", done: "Done" };
+export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; /** BOS-3711: the ticket's lane facts, so an owner-waiting crowded blocker reads "waiting for you" here too. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 function listWords(xs: string[]): string {
   if (xs.length <= 1) return xs[0] ?? "";
@@ -57,8 +57,8 @@ export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
             </div>
             <p className="mq-line">
               {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}
-              {BLOCKER_STATE[r.state] ?? r.state.replace(/_/g, " ")}
-              {r.assignee ? ` with ${r.assignee}` : ", with nobody assigned"}.
+              {boardLane({ systemState: r.state, reviewStage: r.reviewStage ?? null, waitingOnOwner: r.waitingOnOwner ?? null }).words || stateWords(r.state).toLowerCase()}.{" "}
+              {r.assignee ? `Assigned to ${r.assignee}.` : "Nobody is assigned."}
             </p>
           </article>
         ))}
@@ -330,7 +330,7 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
   const countText = filtered && total !== undefined ? `${shownCountText(rows.length, total)} merge ${total === 1 ? "check" : "checks"} running` : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running`;
   return (
     <section>
-      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${countText}${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
+      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${countText}${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged when one looks stuck`} />
       {!rows.length ? (
         filtered ? <NothingMatches onClear={onClearFilter ?? (() => {})} /> : <p className="muted">Nothing is checking or merging right now.</p>
       ) : (
@@ -339,7 +339,7 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
             <article key={r.ticketId} className={`card mq-item${r.overLimit ? " stuck" : ""}`}>
               <div className="mq-head">
                 <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
-                <span className={`tag ${r.overLimit ? "red" : "blue"}`}>{r.overLimit ? "over an hour" : "in progress"}</span>
+                <span className={`tag ${r.overLimit ? "red" : "blue"}`}>{r.overLimit ? (r.stall ? STALL_TAG[r.stall.why] : "looks stuck") : "in progress"}</span>
               </div>
               {r.statusLine ? (
                 <StatusLineView line={r.statusLine} />

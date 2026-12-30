@@ -15,8 +15,8 @@ import { WAIT_RULES, type WaitKind } from "./update-waits.js";
 export type ChainServer = { decisionId: string | null; approvedAt: string | null; stage: WrapServerStage; trialEndsAt: string | null };
 /** The runner step as the records show it now: queued by the owner's press, or with the host (sent or building). */
 export type ChainRunner = { queuedAt: string | null; stage: "queued" | "building"; startsAt: string | null; why: string | null; blocker: string | null };
-/** The host's last report (outbox/status.json). */
-export type ChainReport = { id: string; target: string; result: string; ended: string };
+/** The host's last report (outbox/status.json). alreadyLive: a "nothing new" whose commit the server already runs (BOS-5101). */
+export type ChainReport = { id: string; target: string; result: string; ended: string; alreadyLive?: boolean };
 
 export type UpdateChain = {
   server: ChainServer | null;
@@ -91,6 +91,9 @@ export type WrapTie = { server?: TieServer; runner?: TieRunner };
 export const RUNNER_GONE_GRACE_MS = 60_000;
 const BROKE = new Set(["failed", "partial", "rolled_back", "rejected", "nothing_new"]);
 const after = (iso: string, since: string) => Date.parse(iso) >= Date.parse(since);
+/** BOS-5101: "nothing new" because the live server already has the commit means the step went in, not broke. */
+const wentIn = (r: ChainReport) => r.result === "deployed" || (r.result === "nothing_new" && !!r.alreadyLive);
+const brokeReport = (r: ChainReport) => BROKE.has(r.result) && !(r.result === "nothing_new" && !!r.alreadyLive);
 
 /** Which update the tie is for, in the old three words (update-waits.ts and the chat screen read them). */
 export const forUpdateOf = (tie: WrapTie | undefined): "server" | "runner" | "none" => (tie?.runner ? "runner" : tie?.server ? "server" : "none");
@@ -123,11 +126,11 @@ export function stepTie(tie: WrapTie, chain: UpdateChain, now: Date, opts: { bui
   if (server && !server.doneAt) {
     // The host reported this request broke (failed, switched back in its trial, refused, nothing new).
     const ours = report && server.decisionId && report.id === server.decisionId ? report : null;
-    if (ours && BROKE.has(ours.result)) return done({ how: "failed", step: "server", switchedBack: ours.result === "rolled_back" });
+    if (ours && brokeReport(ours)) return done({ how: "failed", step: "server", switchedBack: ours.result === "rolled_back" });
     if (!cs) {
       // The server step is over: it went in, or it ended without going live.
       if (!server.decisionId && report?.target === "server" && report.result === "rolled_back" && after(report.ended, server.joinedAt)) return done({ how: "failed", step: "server", switchedBack: true });
-      if (ours?.result === "deployed" || server.liveAt || !server.decisionId) server = { ...server, doneAt: t };
+      if ((ours && wentIn(ours)) || server.liveAt || !server.decisionId) server = { ...server, doneAt: t };
       else if (chain.tiedServerEnd === "cancelled") return done({ how: "cancelled", step: "server" });
       else if (chain.tiedServerEnd === "not_sent") return done({ how: "gave-up", step: "server", didNot: "go in: the machine stayed short of memory" });
       else return done({ how: "gave-up", step: "server", didNot: "go in" });
@@ -150,8 +153,8 @@ export function stepTie(tie: WrapTie, chain: UpdateChain, now: Date, opts: { bui
   }
   if (runner) {
     if (report?.target === "runner" && after(report.ended, runner.joinedAt)) {
-      if (BROKE.has(report.result)) return done({ how: "failed", step: "runner", switchedBack: report.result === "rolled_back" });
-      if (report.result === "deployed") return done({ how: "in", server: !!server, runner: true });
+      if (brokeReport(report)) return done({ how: "failed", step: "runner", switchedBack: report.result === "rolled_back" });
+      if (wentIn(report)) return done({ how: "in", server: !!server, runner: true });
     }
     if (runner.buildingSince) {
       if (now.getTime() - Date.parse(runner.buildingSince) > opts.buildMaxMin * 60_000) return done({ how: "gave-up", step: "runner", didNot: "start", minutes: opts.buildMaxMin });

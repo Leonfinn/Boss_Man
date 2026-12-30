@@ -67,6 +67,8 @@ export type MergeAttempt = {
   leftReview: () => Promise<boolean>;
   /** BOS-4223: this attempt was stopped (cancel_merge) since it began. */
   stopped: () => Promise<boolean>;
+  /** Waits for a runner that is away; throws RunnerGone when it stays offline. */
+  runnerBack: () => Promise<void>;
   ask: <T>(build: (requestId: string) => Parameters<ReviewCtx["deps"]["runners"]["send"]>[1], timeoutMs: number) => Promise<T>;
   sendBack: (text: string, reason: string, what?: string, checkFailed?: string) => Promise<Awaited<ReturnType<ReviewCtx["tellAgent"]>>>;
   keepBounce: (text: string) => Promise<void>;
@@ -84,10 +86,18 @@ export type MergeAttempt = {
   checkFailed: (command: string, v: VerifyResult) => Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }>;
   checkPrio: number;
   serverChecks: boolean;
+  /**
+   * BOS-4700: the branch commit a pull-request landing's checks run on: the approved head, and once a check has answered, the
+   * commit it ran on. Null: no approved head is recorded, so the runner takes the branch's head and says which it was.
+   */
+  checkCommit: string | null;
   ci: CiTarget | null;
   // Merge train: the check that failed once, then passed its one re-run (a flaky test), named on the landing's result.
   flakyCheck: string | null;
 };
+
+/** A commit written in full, as workspace.verify takes it (CommitId in protocol.ts). */
+const FULL_COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
 export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
   const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, releaseMerged, afterMergeLeft, prepareMerged, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
@@ -125,19 +135,21 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   }
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) throw new ReviewError(409, "The company has no runner.");
+  const runnerBack = async () => {
+    if (deps.runners.isConnected(runner.id)) return;
+    const beat = setInterval(() => void touch().catch(() => undefined), MERGE_ACTIVITY_MS);
+    beat.unref?.();
+    try {
+      if (!(await deps.runners.waitConnected(runner.id, RUNNER_WAIT_MS))) throw new RunnerGone("The company's runner stayed offline.");
+    } finally {
+      clearInterval(beat);
+    }
+  };
   const ask = async <T>(build: (requestId: string) => Parameters<typeof deps.runners.send>[1], timeoutMs: number) => {
     try {
       // A runner that is away (a swap takes minutes) is waited for, not retried against: no try is used until a request is delivered.
       // The wait sits inside the check gate's slot, so queued merges keep their order and never run out of the line.
-      if (!deps.runners.isConnected(runner.id)) {
-        const beat = setInterval(() => void touch().catch(() => undefined), MERGE_ACTIVITY_MS);
-        beat.unref?.();
-        try {
-          if (!(await deps.runners.waitConnected(runner.id, RUNNER_WAIT_MS))) throw new RunnerGone("The company's runner stayed offline.");
-        } finally {
-          clearInterval(beat);
-        }
-      }
+      await runnerBack();
       return await deps.runners.request<T>(runner.id, build, timeoutMs);
     } catch (err) {
       // The runner went away: land() runs the merge again by itself instead of raising a card (DR-014).
@@ -370,7 +382,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const fullNext = needsDeep && !!deepVerifyCommand && !!verifyCommand && deepVerifyCommand !== verifyCommand;
   const project = verifyCommand && fullNext ? `export ${FULL_CHECK_NEXT}=1; ${verifyCommand}` : verifyCommand;
   // BOS-1365: the server queue runs both checks as ONE job (project check, then deep check), so no merge lands between them.
-  const combinedCommand = fullNext ? `${project} && ${deepVerifyCommand}` : null;
+  // BOS-4700: a pull-request landing used to run the two separately; grouping each in a subshell (newline before `)`) stops
+  // `;`, `||`, `#` or `exit` in one command from changing what the other means or swallowing a failure.
+  const combinedCommand = fullNext ? (landing === "pull_request" ? `(${project}\n) && (${deepVerifyCommand}\n)` : `${project} && ${deepVerifyCommand}`) : null;
   const combinedName = fullNext ? `${verifyCommand} && ${deepVerifyCommand}` : null;
   const named = (command: string) => (combinedCommand && command === combinedCommand ? combinedName! : command === project && verifyCommand ? verifyCommand : command);
   const checks = opts?.skipChecks ? [] : [project, needsDeep ? deepVerifyCommand : null].filter((c): c is string => !!c);
@@ -458,14 +472,17 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // let through first while it wasn't, unless their check has passed. Before the merge rounds, so it queues behind none of them.
   await takeTurnWhenReady(db, ticketId, { trial: deps.runners });
 
-  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, deepAdded, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
+  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, runnerBack, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, deepAdded, timedCheck, checkFailed, checkPrio, serverChecks, checkCommit: pinHead && FULL_COMMIT.test(pinHead) ? pinHead : null, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
   const { ci } = attempt;
   const { unqueuedChecks } = ciParts;
+  const leftWhileChecked = { outcome: "check_stuck" as const, delivered: null, detail: { note: "The ticket left review while its merge check ran, so nothing was merged." } };
   if (!ci) {
     const r = await unqueuedChecks({ stopped: false });
     if (r) return r;
+    // BOS-4700: as after a queued check (BOS-1769), a pass on a ticket that left review meanwhile pushes nothing.
+    if (checks.length && !serverChecks && (await leftReview())) return leftWhileChecked;
   }
 
   // BOS-1540: no migration-number send-back here. The runner's merge renumbers a clashing branch itself
@@ -571,6 +588,15 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     return { outcome: "empty", delivered, detail: { ...m, note: `${line}${where}` } };
   }
   if (m.status === "pushed" && pr) {
+    // BOS-4700: only a commit the checks passed on gets a pull request. askMerge lets the pin move when main alone was merged
+    // into the branch while the merge waited, and then the pushed commit is not the one checked: check it now. The host merges
+    // exactly this commit (headSha in mergePullRequest), so one more round is enough.
+    if (checks.length && m.commit !== attempt.checkCommit) {
+      attempt.checkCommit = m.commit;
+      const r = await unqueuedChecks({ stopped: false });
+      if (r) return r;
+      if (await leftReview()) return leftWhileChecked;
+    }
     let opened;
     try {
       opened = await deps.gitHosts!.open(pr.cfg, pr.token, {
