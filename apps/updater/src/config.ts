@@ -292,7 +292,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       socketHostPath: env["UPDATER_DOCKER_SOCK_HOST"]?.trim() || "/var/run/docker.sock",
       serverMemory: Number(env["UPDATER_SERVER_MEMORY"] || 0) || 0,
       serverMemoryReserved: Number(env["UPDATER_SERVER_MEMORY_RESERVED"] || 0) || 0,
-      layout: num("UPDATER_LAYOUT", 1),
+      layout: num("UPDATER_LAYOUT", 2),
       readySeconds: num("UPDATER_READY_SECONDS", 120),
       handoverSeconds: num("UPDATER_HANDOVER_SECONDS", 30),
       soakSeconds: num("UPDATER_SOAK_SECONDS", 900),
