@@ -27,7 +27,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `merge-queue-ci-wait-${name}.png`) : null);
 
 // No running checks, twelve merges waiting on GitHub CI: plenty of digits so the longest figure is covered.
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Running rows={[]} slots={5} ciWaiting={12} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Running rows={[]} slots={5} ciWaiting={12} />)}</main></body></html>`;
 
 /** Read what the head line says and where it sits, from the rendered page. */
 const read = () =>

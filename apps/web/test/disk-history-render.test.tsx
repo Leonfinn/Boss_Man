@@ -52,7 +52,7 @@ const dbHistory = days.map((day, i) => ({ day, bytes: (2 + i * 0.05) * GB }));
 const diskHistory = days.map((day, i) => ({ day, usedBytes: (117 + i * 9) * GB, totalBytes: 500 * GB }));
 const trend = { perDayBytes: 9 * GB, growthPercent7d: 12.6, daysToFull: 25 };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   // The same card and list the Server health box renders (Section in settings/shared.tsx, ServerHealth in System.tsx).
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <h2 style={{ fontSize: 17, fontWeight: 600 }}>Server health</h2>

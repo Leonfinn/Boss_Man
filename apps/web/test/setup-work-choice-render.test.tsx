@@ -46,7 +46,7 @@ describe.skipIf(!browser)("setup work choice, in a browser", () => {
   for (const [name, width] of [["desktop", 1280], ["phone", 380]] as const) {
     it(`shows both cards inside the page at ${name} width`, async () => {
       const page = await browser!.newPage({ viewport: { width, height: 800 } });
-      const html = `<!doctype html><html><head><style>${css}</style></head><body><main class="card">${renderToStaticMarkup(<PurposeChoice purpose={null} onPick={() => {}} />)}</main></body></html>`;
+      const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="card">${renderToStaticMarkup(<PurposeChoice purpose={null} onPick={() => {}} />)}</main></body></html>`;
       await page.setContent(html, { waitUntil: "load" });
       if (scratch) await page.screenshot({ path: `${scratch}/work-choice-${name}.png`, fullPage: true });
       const m = await page.evaluate(() => {
