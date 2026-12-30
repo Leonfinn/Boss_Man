@@ -71,7 +71,7 @@ echo "The new files are in place. The updater now installs $V by itself."
 **Success:** the last line starts "The new files are in place." Within a few minutes **Settings → Server and runner → Updates** shows the update's steps, and then that the server is on the new version. If the last line is anything else, it says what stopped. You can then paste the block again: it changes nothing until everything has been downloaded.
 
 - **Your own settings.** Lines you added to `images.env`, such as the address or port, are carried over. A value you changed on a line the new release also has, such as `BOSSMAN_REGISTRY`, is not: the release's value replaces yours. Changes inside `docker-compose.images.yml` itself are replaced too. Your old files are in the folder `files-before-update`: compare them with the new ones, and make those changes again.
-- **The line that removes the updater** (`docker rm -f`) is there because an updater that has already updated itself blocks the start command. It removes only that helper, no data. This is a stopgap until that fault is fixed.
+- **The line that removes the updater** (`docker rm -f`) is there because the updater in 0.1.0-beta.7 and older releases blocks the start command once it has updated itself. It removes only that helper, no data.
 - **You used the earlier fix** (a file called `update-fix.yml`)? Paste the same block. You don't need that file any more.
 - **"does not have the fix yet":** the fixed release isn't out. To update before it is, use the steps under "Until a release with the fix is out" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md).
 - **If it goes back to the old version,** or shows no steps after 15 minutes, run `docker logs --tail 40 boss-man-updater` and tell the CEO in chat what it says. Your data is unchanged.
@@ -89,7 +89,7 @@ An image install makes two kinds of database backup. Both go into the same Docke
 - **Before every update**, the updater backs up the database. It keeps the newest 3, named `bossman-YYYYMMDD-HHMMSS.sql.gz`.
 - **Every day**, a service called `backup` (it is in `docker-compose.images.yml`, and you set nothing up) makes a new backup when the newest one is more than 24 hours old. It keeps the newest 14, named `daily-YYYY-MM-DD-HHMM.sql.gz`. Settings shows when the last one was made. To stop the service, run `docker compose --env-file images.env -f docker-compose.images.yml stop backup`.
 
-These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. The file is readable only by you. Not yet confirmed on a real image install.
+These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. The file is readable only by you. Confirmed on an x86 Debian 12 machine with Docker 29.1.2 on 28 December 2026.
 
 ```sh Run in the folder with images.env
 (umask 077 && docker run --rm -v boss-man_backups:/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-backups.tgz)
@@ -119,7 +119,7 @@ To go back to an earlier version after that, restore a database backup into a fr
 
 **The backup holds the database only.** Agents' working files, and any work not yet merged or pushed to your git host, are not in it, whatever their age, so merge or push what you want to keep first. A restore also loses everything Boss Man recorded after the backup. Clearing the machine with "Start again from nothing" deletes the working files for good; using a new machine keeps the old copy until you are happy. Follow the steps in docs/35 to copy the keys and backups off the machine first.
 
-The restore steps were confirmed on a Debian 12 machine with Docker on 20 December 2026. Going back to an older release this way is not yet confirmed.
+The restore steps were confirmed on an x86 Debian 12 machine with Docker on 20 December 2026, and stopping an old 0.1.0-beta.7 install with the four commands in docs/35 was confirmed on that same machine on 28 December 2026. Going back to an older release (restoring a pre-update 0.1.0-beta.6 backup into 0.1.0-beta.6) was confirmed on 28 December 2026 inside a throwaway Debian 12 container with its own Docker, not on a second real machine: the server started healthy with its data, and HTTP sign-in worked after setting a new password in the restored copy. Not yet confirmed: restoring onto a second real machine, signing in through a browser or with the old owner password (not tried), the fourth stop command on 0.1.0-beta.8 or newer, and arm64, Proxmox or TrueNAS.
 
 ### Build from source
 

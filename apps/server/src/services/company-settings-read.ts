@@ -13,6 +13,7 @@ import {
   agents, companies, companyNetworkExtras, deployTargets, feedbackSettings, fundingSources, mcpServers, projects, secretGrantAgents, secretGrants, secrets,
   settings, wikiSemanticSettings,
 } from "../db/schema.js";
+import { readInHandLimits } from "./agent-wip.js";
 import { togglesOf } from "./purpose.js";
 import { SecondOpinionSettings } from "./second-opinion.js";
 
@@ -149,7 +150,9 @@ export async function readCompanySettings(db: Db, companyId: string, only?: read
       "Asking the CEO for advice": { minutesBeforeItGoesBackToTheOwner: co.adviceTimeoutMinutes },
       Nudges: { mostPerHour: co.nudgesPerHour },
       "Run time limit": { minutes: co.maxRunMinutes },
-      "Hold new starts": { whileMergesWait: co.holdStartsMergesWaiting, whileQuickChecksQueued: co.holdStartsQuickChecksQueued, whileCardsNeedYou: co.holdStartsOwnerWaiting },
+      // BOS-4466: the merges-waiting brake is no longer read; the work-in-hand limit (owner only) replaces it.
+      "Hold new starts": { whileQuickChecksQueued: co.holdStartsQuickChecksQueued, whileCardsNeedYou: co.holdStartsOwnerWaiting },
+      "Work in hand limits (set by the owner only)": await readInHandLimits(db),
       "Workflow retros": { agent: typeof retroId?.agentId === "string" ? (agentName.get(retroId.agentId) ?? "an agent that is no longer on the team") : "not chosen (the Product Manager, else the CEO)" },
       "Ticket references": { prefix: co.ticketPrefix },
       "Did it move the goal?": { daysAfterRelease: co.goalCheckDays },

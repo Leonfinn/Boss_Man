@@ -44,7 +44,7 @@ describe("runner build inputs come from the Dockerfiles (BOS-1648)", () => {
   });
 
   it("the pattern counts what the images take in and nothing else beside it", () => {
-    for (const p of ["apps/runner/src/main.ts", "apps/runner/Dockerfile", "apps/runner/claude-pack/package.json", "packages/shared/src/go-live.ts", "scripts/check-slot.sh", "pnpm-lock.yaml", "package.json", "NOTICE", "apps/launcher/tsconfig.build.json", "apps/netguard/netguard.sh"]) {
+    for (const p of ["apps/runner/src/main.ts", "apps/runner/Dockerfile", "apps/runner/claude-pack/package.json", "apps/runner/managed-policy/claude-managed-settings.json", "apps/runner/managed-policy/codex-requirements.toml", "packages/shared/src/go-live.ts", "scripts/check-slot.sh", "pnpm-lock.yaml", "package.json", "NOTICE", "apps/launcher/tsconfig.build.json", "apps/netguard/netguard.sh"]) {
       expect(touchesRunnerCode([p]), p).toBe(true);
     }
     for (const p of ["apps/runner/test/x.test.ts", "packages/shared/test/go-live-words.test.ts", "apps/netguard/netguard.test.sh", "apps/server/package.json", "apps/server/src/app.ts", "apps/web/src/x.tsx", "scripts/deploy.sh", "docs/x.md", "apps/runner-extra/y"]) {

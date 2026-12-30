@@ -16,8 +16,10 @@ type Reason = "permission" | "money" | "secret" | "sign-off" | "host step";
 const ALERTS: Partial<Record<AlertKind, Reason | null>> = {
   run_time_limit: "money",
   github_watch: "secret",
+  release_result_watch_unreadable: "secret",
   account_limit: "secret",
   account_used_up_owner: "money",
+  ceo_blocked_owner: "host step",
   no_progress: null,
   server_freezes: "host step",
   runner_memory_over: "host step",
@@ -110,7 +112,8 @@ const DIRECT_INSERTS: Listed = [
   ["services/decisions.ts raise", "per card"],
   // `store.insert(entry)` writes the permission log; what it writes to can't be read from the call.
   ["services/permission-log.ts decision", "not a card"],
-  ...Array<Listed[number]>(5).fill(["services/disk.ts onReport", "host step"]),
+  // Disk cap, low host disk, scratch-total, OpenCode over-cap, prune-failure and combined total-over cards: each warns about host disk use and names the runner settings to change.
+  ...Array<Listed[number]>(6).fill(["services/disk.ts onReport", "host step"]),
   // The repeated-failure and review-loop fallbacks (null) and the account-limit one: used only with no alert ladder.
   ["services/loop-guards.ts failure", "secret"],
   ["services/loop-guards.ts failure", null],
@@ -126,6 +129,7 @@ const DIRECT_INSERTS: Listed = [
  * ownerFollowUp, with the kind read from the code. A kind here must be in ALERTS above.
  */
 const OWNER_STARTS: string[] = [
+  "services/alert-ladder.ts ceo_blocked_owner",
   "app.ts google_agy_stopped_owner",
   "app.ts google_signin",
   "services/account-used-up.ts account_used_up_owner",

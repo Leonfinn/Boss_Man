@@ -128,7 +128,7 @@ git -C "$G" update-ref refs/remotes/origin/main "$W"
 out="$(run newest 2)" || fail "the workflow-change head should pass: $(cat "$S/err")"
 [ "$out" = "$W" ] || fail "the head is releaseable and should be picked, got: $out"
 out="$(run explain "$C4")" && fail "C4's workflow files differ from main's and must be refused"
-echo "$out" | grep -q "^${C4:0:12}: workflow files differ from main's" || fail "the reason for C4 should say the workflow files differ: $out"
+grep -q "^${C4:0:12}: workflow files differ from main's" <<<"$out" || fail "the reason for C4 should say the workflow files differ: $out"
 
 # --- 5. explain: the reason for each commit, the 19979be94 case in one list ------------------------
 # A fresh repository where main's workflow files hold a workflow file from the first commit, so every commit here equals
@@ -142,9 +142,9 @@ touch "$S/fake/single/boss-man-server_$(dig_of boss-man-server "$D3")" "$S/fake/
 run5() { (cd "$G5" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_CI="$FAKE_CI" GITHUB_REPOSITORY=acme/boss-man \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" GH_TOKEN=test-token "$CAND" "$@" 2>"$S/err"); }
 out="$(run5 explain "$D1" "$D2" "$D3")" || fail "explain should pass when at least one commit is ok: $(cat "$S/err")"
-echo "$out" | grep -qx "^${D1:0:12}: ok" || fail "D1 should be ok: $out"
-echo "$out" | grep -q "^${D2:0:12}: no green CI run" || fail "D2 should say no green CI run: $out"
-echo "$out" | grep -q "^${D3:0:12}: images missing" || fail "D3 should say images missing: $out"
+grep -qx "^${D1:0:12}: ok" <<<"$out" || fail "D1 should be ok: $out"
+grep -q "^${D2:0:12}: no green CI run" <<<"$out" || fail "D2 should say no green CI run: $out"
+grep -q "^${D3:0:12}: images missing" <<<"$out" || fail "D3 should say images missing: $out"
 # Explain exits 1 when nothing is ready, so a caller can tell "nothing to release now".
 out="$(run5 explain "$D2" "$D3")" && fail "explain should fail when no commit is ready: $out"
 
@@ -168,8 +168,8 @@ reset_fake; good "$C4"; touch "$S/fake/ci-error"
 out="$(run explain "$C4")" && fail "an error body must not pass as ready: $out"
 run docs-record "$C4" >/dev/null && fail "an error body must not let the docs line name the commit"
 why="$(run explain "$C4")" || : # explain exits 1 when nothing is ready, which is what we assert on below
-! printf '%s' "$why" | grep -q "no green CI run" || fail "an error body must not be reported as 'no green CI run': $why"
-printf '%s' "$why" | grep -q "could not read the CI runs" || fail "an error body must be 'could not read the CI runs': $why"
+! grep -q "no green CI run" <<<"$why" || fail "an error body must not be reported as 'no green CI run': $why"
+grep -q "could not read the CI runs" <<<"$why" || fail "an error body must be 'could not read the CI runs': $why"
 
 # --- 7c. a registry that cannot be read is "could not read", never "images missing" ----------------------------------
 # (BOS-4158, Rex's must-fix 1: on a host that cannot reach ghcr.io the gate must skip, not refuse with a false
@@ -177,8 +177,8 @@ printf '%s' "$why" | grep -q "could not read the CI runs" || fail "an error body
 reset_fake; good "$C4"; touch "$S/fake/registry-unreachable"
 run docs-record "$C4" >/dev/null && fail "an unreadable registry must not let the docs line name the commit"
 why="$(run docs-record "$C4" 2>&1)" || :
-printf '%s' "$why" | grep -q "could not read the images" || fail "an unreadable registry must say 'could not read the images': $why"
-! printf '%s' "$why" | grep -q "images missing" || fail "an unreadable registry must not be reported as 'images missing': $why"
+grep -q "could not read the images" <<<"$why" || fail "an unreadable registry must say 'could not read the images': $why"
+! grep -q "images missing" <<<"$why" || fail "an unreadable registry must not be reported as 'images missing': $why"
 # The docs-record gate skips on "could not read", so a branch that moves the line to this commit is not refused (the
 # release run judges it again where the network is known good). A small repository with a branch that adds the line,
 # compared with a base that does not have it, so the gate judges the new commit.
@@ -194,14 +194,14 @@ git -C "$G7" add -A; git -C "$G7" commit -qm "move the line"
 out="$(cd "$G7" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_CI="$FAKE_CI" GITHUB_REPOSITORY=acme/boss-man \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" GH_TOKEN=test-token RELEASE_DOCS_BRANCH="origin/main" \
   "$REPO_ROOT/scripts/docs-record-gate.sh" check origin/main 2>&1)" || fail "an unreadable registry should let the gate pass with a skip, not refuse: $out"
-printf '%s' "$out" | grep -q "SKIPPED" || fail "the gate should skip, not refuse, when the registry cannot be read: $out"
+grep -q "SKIPPED" <<<"$out" || fail "the gate should skip, not refuse, when the registry cannot be read: $out"
 
 # --- 7d. a real 404 in the registry is still "images missing" -------------------------------------------------------
 # (The other half of must-fix 1: a package that is genuinely not published must read as missing, not as a read failure.)
 reset_fake; good "$C4"; mkdir -p "$S/fake/notfound"
 touch "$S/fake/notfound/boss-man-launcher_$(tag_of "$C4")"
 why="$(run docs-record "$C4" 2>&1)" && fail "a 404 image must not let the docs line name the commit"
-printf '%s' "$why" | grep -q "images missing (no boss-man-launcher image)" || fail "a 404 must say 'no <name> image', not a read failure: $why"
+grep -q "images missing (no boss-man-launcher image)" <<<"$why" || fail "a 404 must say 'no <name> image', not a read failure: $why"
 
 # --- 9. BOS-4846: a green CI run whose test jobs were skipped is judged by each job's last real run -----------------
 # main skips the jobs a push does not touch, and GitHub calls a run with skipped jobs a success. C4 is such a commit.
@@ -212,13 +212,13 @@ refused() { # <label> <words the reason must hold>... ; CODE=3 when nothing fail
   out="$(run ci "$C4")" || rc=$?
   [ "$rc" = "${CODE:-1}" ] || fail "$label: ci should refuse C4 with exit ${CODE:-1}, got $rc: $out $(cat "$S/err")"
   why="$(cat "$S/err")"
-  for word in "$@"; do printf '%s' "$why" | grep -qF -- "$word" || fail "$label: the reason should say '$word', got: $why"; done
-  ! printf '%s' "$why" | grep -q "could not read" || fail "$label: a refusal must not read as 'could not read' (the docs gate would skip it): $why"
+  for word in "$@"; do grep -qF -- "$word" <<<"$why" || fail "$label: the reason should say '$word', got: $why"; done
+  ! grep -q "could not read" <<<"$why" || fail "$label: a refusal must not read as 'could not read' (the docs gate would skip it): $why"
   # The same answer from every command that offers or accepts a commit.
   out="$(run explain "$C4")" && fail "$label: explain must turn C4 down, got: $out"
-  printf '%s' "$out" | grep -qF -- "$1" || fail "$label: explain should name '$1', got: $out"
+  grep -qF -- "$1" <<<"$out" || fail "$label: explain should name '$1', got: $out"
   out="$(run docs-record "$C4")" && fail "$label: the docs line must not name C4, got: $out"
-  printf '%s' "$out" | grep -qF -- "$1" || fail "$label: docs-record should name '$1', got: $out"
+  grep -qF -- "$1" <<<"$out" || fail "$label: docs-record should name '$1', got: $out"
 }
 accepted() { # <label>
   local out
@@ -326,7 +326,7 @@ rc=0; run ci "$C4" || rc=$?
 [ "$rc" = 75 ] || fail "an unreadable job list should exit 75, got $rc: $(cat "$S/err")"
 "$REPO_ROOT/scripts/retry-external.sh" --is-transient "$S/err" || fail "a 503 should be passed on in words the retry script knows: $(cat "$S/err")"
 out="$(run explain "$C4")" && fail "an unreadable job list must not pass, got: $out"
-printf '%s' "$out" | grep -q "could not read the CI runs" || fail "explain should say 'could not read the CI runs', got: $out"
+grep -q "could not read the CI runs" <<<"$out" || fail "explain should say 'could not read the CI runs', got: $out"
 # A copy without main's history can't look back: that is not "no real run".
 reset_fake; good "$C3"; runs_of "$C4" "$SKIPPED"
 git -C "$G" branch four "$C4"

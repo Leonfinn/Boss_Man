@@ -2,12 +2,13 @@
 // on a timeline; the plan is a company's tickets and what they wait on, as a graph with blocked
 // chains and their causes worked out on the server, so the browser only draws.
 import { and, asc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { dateIn, layoutPlan, leftGroup, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
+import { dateIn, layoutPlan, leftGroup, linkWords, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
 import { linkFinished, openBlockers, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { waitChain } from "./wait-chain.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
 import { heldReadyTickets } from "./agent-wip.js";
@@ -15,6 +16,7 @@ import { readingsFor } from "./key-result-readings.js";
 import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
+import { resolveRefs } from "./card-refs.js";
 
 export const OBJECTIVE_STATUSES = ["active", "done", "dropped"] as const;
 
@@ -379,15 +381,15 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const base: Array<Omit<PlanNodeView, "layer" | "blocked" | "causes" | "holdingUp">> = [
         ...ts.map((t) => ({ id: t.id, kind: "ticket" as const, ref: ticketRef(t.prefix, t.number), title: t.title, state: t.state, open: !ticketBlockerFinished({ ticketState: t.state, mergeCommit: t.mergeCommit, until: edges.some((e) => e.ticket === t.id && e.until !== "merged") || !edges.some((e) => e.ticket === t.id) ? "done" : "merged" }), link: `#/tickets/${t.id}`, assignee: t.assignee, project: t.project })),
         ...es.map((e) => ({ id: e.id, kind: "engagement" as const, ref: null, title: e.title, state: e.status, open: e.status !== "signed_off", link: `#/engagements/${e.id}`, assignee: null, project: null })),
-        ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: d.question, state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
+        ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: linkWords(d.question), state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
       ];
       const links = edges.map((e) => ({ id: e.id, from: (e.ticket ?? e.engagement ?? e.decision)!, to: e.to }));
       const layout = layoutPlan(base, links);
       const nodes: PlanNodeView[] = base.map((n) => ({ ...n, layer: layout.layer[n.id] ?? 0, blocked: layout.blocked.has(n.id), causes: layout.causes[n.id] ?? [], holdingUp: layout.holdingUp[n.id] ?? 0 }));
-      // BOS-1489: Ready tickets the merge line or check queue is holding back, for "What's holding work up".
+      // BOS-1489: Ready tickets a long check queue or owner's list is holding back, for "What's holding work up".
       const queueHeld = (await heldReadyTickets(db, companyId)).filter((h) => h.scope === "queue");
       const startHold = queueHeld.length
-        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the merge line or check queue is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
+        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the check queue or your list of items to answer is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
         : null;
       return { nodes, edges: links, columns: layout.columns, startHold };
     },
@@ -438,9 +440,14 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const eIds = rows.flatMap((r) => (r.blockerEngagementId ? [r.blockerEngagementId] : []));
       const es = eIds.length ? await db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [];
       const dIds = rows.flatMap((r) => (r.blockerDecisionId ? [r.blockerDecisionId] : []));
-      const ds = dIds.length ? await db.select({ id: decisions.id, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, dIds)) : [];
+      const ds = dIds.length ? await db.select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, dIds)) : [];
+      // BOS-4167: the ticket references each open card names, so the ticket page's open-card box links a standalone
+      // BOS-3455 as Decisions does, while a number inside a page address stays plain.
+      const cardRefs = await resolveRefs(db, ds.map((d) => ({ id: d.id, companyId: d.companyId, text: d.question })));
       const t = (id: string) => ts.find((x) => x.id === id);
+      const chain = await waitChain(db, ticketId);
       return {
+        chain,
         waitsOn: rows
           .filter((r) => r.blockedTicketId === ticketId)
           .map((r) => {
@@ -456,7 +463,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
               return { dependencyId: r.id, kind: "engagement" as const, id: r.blockerEngagementId, title: e?.title ?? "", state: e?.status ?? "", open: e?.status !== "signed_off", link: `#/engagements/${r.blockerEngagementId}` };
             }
             const d = ds.find((x) => x.id === r.blockerDecisionId);
-            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open", link: `#/decisions/${r.blockerDecisionId}` };
+            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open", link: `#/decisions/${r.blockerDecisionId}`, refs: cardRefs.get(r.blockerDecisionId!) ?? {} };
           }),
         blocks: rows
           .filter((r) => r.blockerTicketId === ticketId)

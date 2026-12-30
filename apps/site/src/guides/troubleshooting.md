@@ -33,7 +33,7 @@ From: [Install Boss Man](/guides/install-boss-man).
 
 Run `ss -tlnp | grep -E ':3100\b'`. If it prints nothing, the port is free. If it prints a line, pick a free port, such as 3200, and use it in your browser from then on.
 
-- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. Not yet confirmed on a real image install.
+- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If it says the updater's name is already in use, see "The start command says the updater's name is already in use" further down this page. Confirmed on an x86 Debian 12 host (Docker 29.10.2), 29 December 2026, on a test install that had already taken an update and had the fix for that fault.
 - **Build-from-source install:** change `BOSSMAN_HOST_PORT` in `$B/src/.env` to the free port and run `docker compose up -d`.
 
 From: [Install Boss Man](/guides/install-boss-man).
@@ -265,6 +265,20 @@ The entries below that name `scripts/` or the host deployer are for a build-from
 
 From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
+### The start command says the updater's name is already in use.
+
+On an image install, the start command stops with a message that contains `The container name "/boss-man-updater" is already in use`. Your data is not affected. It happens when the updater, the helper that installs new versions, has updated itself: 0.1.0-beta.7 and older releases have this fault.
+
+1. Check that no update is running: **Settings → Server and runner → Updates** shows no steps and no 15-minute watch.
+2. Run `docker rm -f boss-man-updater`. On an older install the message may say `/updater` instead: then run `docker rm -f updater`. This removes only that helper, no data. If the message names any other container, do not remove it.
+3. Run the start command again: `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If you added a file called `update-fix.yml`, run `docker compose --env-file images.env -f docker-compose.images.yml -f update-fix.yml up -d` instead.
+
+**Success:** the command finishes without that message, and Boss Man opens in your browser as before.
+
+The start command makes the updater named in your `images.env`, which can be older than the Boss Man you run. It moves itself forward to your version within a few minutes, once it can reach GitHub. On these releases the message can come back after that: do the same steps again. If **Install** stops later, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
+
+From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
+
 ### `scripts/deploy.sh` says the server is not healthy.
 
 This is for a build-from-source install. The script stops and prints the commands to go back. Run `scripts/deploy.sh --rollback` to put the previous code back. This does not touch the database. To see why, run `docker compose logs --tail 100 server`.
@@ -291,7 +305,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update damaged my data.
 
-On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version); going back to an older release that way is not yet confirmed.
+On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version); going back was confirmed on 28 December 2026 inside a throwaway Debian 12 container (not yet confirmed on a second real machine, or with the old owner password or a browser sign-in).
 
 On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Updating and backups](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
 

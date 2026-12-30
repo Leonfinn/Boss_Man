@@ -255,6 +255,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\blanding turn\b/i,
   },
   {
+    // BOS-4466: the one count the start limit uses, shown on the limits screen as "Work in hand".
+    id: "work-in-hand",
+    term: "Work in hand",
+    meaning: "A ticket from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At the limit, no new ticket starts for that agent or company.",
+    pattern: /\bwork in hand\b/i,
+  },
+  {
     // BOS-3462: the lesson card's scope choice, shown as "Every project in this company" on Decisions.
     id: "every-project",
     term: "Every project in this company",
@@ -368,7 +375,7 @@ export const OWNER_FAMILIES: readonly OwnerFamily[] = [
     allowed: [
       // The owner sets this limit on Anthropic's own website, not in Boss Man: it keeps Anthropic's word.
       { file: "apps/web/src/pages/Funding.tsx", text: "set a spending limit in your Claude account", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
-      { file: "apps/web/src/pages/SetupClaude.tsx", text: "Set a spending limit there if the site offers one", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
+      { file: "apps/web/src/pages/SetupClaude.tsx", text: "If the site lets you set a spending limit, set one now", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
     ],
     saysInstead: "Say \"cap\" for a money limit Boss Man sets, and keep \"spending limit\" only for the limit in the owner's Claude account.",
   },
