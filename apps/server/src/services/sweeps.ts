@@ -2402,7 +2402,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const next = await nextInHandToLand(db, { companyId });
         const ordinaryLimit = Math.max(0, hand.company - hand.kept);
         const keptNote = hand.kept > 0 ? ` (${hand.kept} ${hand.kept === 1 ? "place is" : "places are"} kept for urgent work, so ordinary starts resume under ${ordinaryLimit})` : "";
-        const nextLine = next ? `Next closest to landing: ${next.ref} "${next.title}" (${next.state.replace(/_/g, " ")}).` : null;
+        const nextLine = next ? `Next closest to landing: ${next.ref} "${next.title}" (${stateWordsInSentence(next.state)}).` : null;
         const note = [
           `Ordinary new starts are paused at the company's work-in-hand limit: ${inHandAll} of ${hand.company} tickets in hand${keptNote}.`,
           ...(nextLine ? [nextLine] : []),
