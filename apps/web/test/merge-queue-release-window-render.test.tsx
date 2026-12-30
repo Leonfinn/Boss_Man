@@ -72,7 +72,7 @@ const two = win("p2", "Website", { runGoing: { id: 7, url: "https://github.examp
 const half = win("p3", "Half", { halfMade: hm });
 const halfGoing = win("p4", "Half going", { halfMade: hm, runGoing: { id: 13, url: "https://github.example.com/runs/13" } });
 
-const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
+const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
 
 const read = () => {
   const main = document.querySelector("main")!.getBoundingClientRect();

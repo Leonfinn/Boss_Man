@@ -59,7 +59,7 @@ const SIX = ["updates", "limits", "agents", "runs", "funding", "roadmap"].map((i
 const page = (collapsed: boolean, pinnedPages: { id: string; name?: string }[], withChip = false) => {
   const prefs: OwnerPreferences = { ...DEFAULT_PREFERENCES, pinnedPages };
   return (
-    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${css}</style></head><body><div class="app${collapsed ? " side-collapsed" : ""}">` +
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app${collapsed ? " side-collapsed" : ""}">` +
     renderToStaticMarkup(
       <PreferencesContext.Provider value={{ prefs, save: async () => prefs }}>
         <PinnedProvider companyId="c1">
