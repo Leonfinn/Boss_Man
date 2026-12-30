@@ -417,6 +417,19 @@ export function skippedNotesNote(skipped: SkippedNote[]): string | null {
   return parts.join(" ");
 }
 
+/**
+ * BOS-4253 (trim 2 from BOS-3708): glob patterns passed to Claude Code's `claudeMdExcludes` setting
+ * for non-code roles and review wakes. Stops Claude Code from loading the repository's developer hand-in
+ * files (CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md, .claude/rules/**) while keeping `settingSources`
+ * untouched so skills supplied via `additionalDirectories` still load.
+ */
+export const CLAUDE_MD_EXCLUDES: readonly string[] = [
+  "**/CLAUDE.md",
+  "**/CLAUDE.local.md",
+  "**/.claude/CLAUDE.md",
+  "**/.claude/rules/**",
+];
+
 const SETTINGS = {
   codex: [".codex/config.toml", ".codex/hooks.json", ".codex/rules"],
   opencode: ["opencode.json", "opencode.jsonc", ".opencode"],

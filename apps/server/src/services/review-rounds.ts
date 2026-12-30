@@ -13,9 +13,10 @@ import { serverIsGoLive } from "./go-live-wait.js";
 import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
+import { dropQueuedUnblockedWakes } from "./review-change-requests.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonTooLongMessage, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
@@ -245,9 +246,11 @@ export async function submit(
   if (input.reviewerAgentId && t.assigneeAgentId === input.reviewerAgentId) throw new ReviewError(403, "You can't review a ticket assigned to you.");
   if (t.systemState === "done") throw new ReviewError(409, "That ticket is already done.");
   if (input.lesson?.trim() && input.verdict !== "changes_requested") throw new ReviewError(422, "A lesson goes with changes requested, not with an approval.");
-  if ((input.lesson?.trim().length ?? 0) > LESSON_MAX) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
-  const lesson = normalizeLesson(input.lesson ?? "");
-  if (input.lesson?.trim() && !lesson) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
+  const rawLesson = input.lesson ?? "";
+  const tooLong = lessonTooLongMessage(rawLesson);
+  if (tooLong) throw new ReviewError(422, tooLong);
+  const lesson = normalizeLesson(rawLesson);
+  if (rawLesson.trim() && !lesson) throw new ReviewError(422, `A lesson is one line, up to ${LESSON_MAX} characters.`);
   const rows = input.reviewerAgentId ? await latestRows(db, ticketId) : [];
   if (input.verdict === "changes_requested" && !input.comments?.length && !input.summary?.trim()) throw new ReviewError(422, "Say what needs changing: add comments or a summary.");
   // BOS-2074: a reviewer who says an owner step is wrong can't approve; a code or infra approval of a ticket with owner setup steps must give a verdict on them.
@@ -399,6 +402,9 @@ export async function submit(
     // BOS-1958: keep the head this verdict was given on, so a later move to review can tell whether the code changed since.
     const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
+    // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note; drop
+    // stale ones now. Wakes carrying a card answer wait for send-back, which carries the answer into the review wake.
+    await dropQueuedUnblockedWakes(db, t.assigneeAgentId, t.id).catch(() => ({ dropped: 0, carried: [] }));
   }
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
   await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
@@ -746,9 +752,14 @@ export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     internal: true,
     ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
   });
+  // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note and
+  // could overtake this review wake. Drop it so the next run opens with the changes asked for; a card answer it was
+  // carrying is kept and joined into the review wake's note, uncut, so nothing the author was told is lost.
+  const carried = (await dropQueuedUnblockedWakes(db, t.assigneeAgentId, ticketId, { carryAnswers: true }).catch(() => ({ dropped: 0, carried: [] as string[] }))).carried;
   // BOS-4575: a card for this ticket (owner sign-off or "no agent can review") is stale the moment it leaves review.
   await supersedeSignoffs(db, ticketId, { by: "system", note: "The ticket went back to its assignee for changes.", at: new Date().toISOString() });
-  return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
+  const fullText = carried.length ? `${text}\n\n${carried.join("\n\n")}` : text;
+  return tellAgent({ ...t, systemState: "in_progress" }, fullText, "review", causedByRunId);
 }
 
 /**

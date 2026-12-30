@@ -15,6 +15,7 @@ import { addTicketDependency, WorkError } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
 import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
+import { openChangeRequestsOnHead } from "./review-change-requests.js";
 import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds, type PlanMoveWake } from "./ticket-moves.js";
 
 type Ticket = typeof tickets.$inferSelect;
@@ -553,7 +554,13 @@ export async function findSignedOffStuck(db: Db, deps: { headOf: (ticketId: stri
   const out: Ticket[] = [];
   for (const { t } of rows) {
     if (t.planFirst && !t.planApprovedAt && refused.has(t.id)) continue;
-    if (await signedOffHeadOutsideReview(db, t, deps.headOf)) out.push(t);
+    // Read the head once and share it with the BOS-4580 check below.
+    let head: string | null | undefined;
+    const readHead = async (id: string) => (head === undefined ? (head = await deps.headOf(id).catch(() => null)) : head);
+    if (!(await signedOffHeadOutsideReview(db, t, readHead))) continue;
+    // BOS-4580: do not send an unchanged head back to review while a reviewer's request for changes on it is unanswered.
+    if (head && (await openChangeRequestsOnHead(db, t.id, head).catch(() => [])).length) continue;
+    out.push(t);
   }
   return out;
 }

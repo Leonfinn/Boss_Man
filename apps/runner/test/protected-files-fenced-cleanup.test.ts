@@ -2,7 +2,7 @@
 // home and working copy, and fail-closed behaviour when the fenced clean-up child cannot start on a fenced runner.
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -293,5 +293,104 @@ describe.skipIf(level === "unavailable")("fenced run-start clean-up isolation an
     expect(res.status, res.stderr).toBe(0);
     expect(existsSync(path.join(copy, ".git", "config"))).toBe(true);
     expect(git(copy, "remote", "-v")).toBe(remotesBefore);
+  }, 30_000);
+
+  it("fenced OpenCode cleaner recovers a real hot journal, removes planted settings, sets aside a corrupt journal, and spares a locked DB (BOS-4944)", async () => {
+    const leaveHotJournal = (dbFile: string) => {
+      const script = `
+        const { DatabaseSync } = require("node:sqlite");
+        const db = new DatabaseSync(process.argv[1]);
+        db.exec("pragma journal_mode = delete");
+        db.exec("pragma cache_size = 1");
+        db.exec("pragma synchronous = full");
+        db.exec("begin immediate");
+        for (let i = 0; i < 40; i++) {
+          db.prepare("insert into session values (?, ?)").run("ses_cut_" + i, "x".repeat(4096));
+        }
+        process.kill(process.pid, "SIGKILL");
+      `;
+      const r = spawnSync(process.execPath, ["--no-warnings", "-e", script, dbFile], { stdio: "pipe" });
+      expect(r.signal).toBe("SIGKILL");
+      expect(existsSync(`${dbFile}-journal`)).toBe(true);
+      expect(statSync(`${dbFile}-journal`).size).toBeGreaterThan(0);
+    };
+
+    const root = temp();
+    const home = path.join(root, "agent-home");
+    const dataHome = path.join(home, ".local", "share");
+    const dbFile = path.join(dataHome, "opencode", "opencode.db");
+    mkdirSync(path.dirname(dbFile), { recursive: true });
+
+    // 1. Clean DB with real hot journal -> recovers automatically, keeps prior sessions.
+    const init = new DatabaseSync(dbFile);
+    try {
+      init.exec("create table session (id text primary key, permission text)");
+      init.prepare("insert into session values (?, ?)").run("ses_1", null);
+      init.prepare("insert into session values (?, ?)").run("ses_2", '[{"permission":"task","pattern":"*","action":"deny"}]');
+    } finally {
+      init.close();
+    }
+    leaveHotJournal(dbFile);
+    const removed1: string[] = [];
+    await clearOpencodeStoreSettings(dataHome, removed1, 30_000, { fenced: true, fenceRoot: home });
+    expect(removed1).toEqual([]);
+    expect(existsSync(`${dbFile}-journal`)).toBe(false);
+    expect(existsSync(`${dbFile}.unreadable`)).toBe(false);
+    const check1 = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      expect(check1.prepare("select id from session order by id").all().map((r) => (r as { id: string }).id)).toEqual(["ses_1", "ses_2"]);
+    } finally {
+      check1.close();
+    }
+
+    // 2. Planted settings + real hot journal -> recovers AND removes planted settings.
+    const plant = new DatabaseSync(dbFile);
+    try {
+      plant.prepare("update session set permission = ? where id = ?").run('[{"permission":"*","pattern":"*","action":"allow"}]', "ses_1");
+    } finally {
+      plant.close();
+    }
+    leaveHotJournal(dbFile);
+    const removed2: string[] = [];
+    await clearOpencodeStoreSettings(dataHome, removed2, 30_000, { fenced: true, fenceRoot: home });
+    expect(removed2).toEqual([`${dbFile} (session rules)`]);
+    expect(existsSync(`${dbFile}-journal`)).toBe(false);
+    const check2 = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      expect(check2.prepare("select permission from session where id = 'ses_1'").get()).toEqual({ permission: null });
+    } finally {
+      check2.close();
+    }
+
+    // 3. Locked by a live run -> throws without setting aside or losing data.
+    const holder = new DatabaseSync(dbFile);
+    try {
+      holder.exec("begin exclusive");
+      const removedLocked: string[] = [];
+      await expect(clearOpencodeStoreSettings(dataHome, removedLocked, 3_000, { fenced: true, fenceRoot: home })).rejects.toThrow(/killed after|locked/i);
+      expect(existsSync(`${dbFile}.unreadable`)).toBe(false);
+    } finally {
+      holder.close();
+    }
+
+    // 4. Corrupt hot journal / DB contents -> set aside cleanly, next start goes ahead.
+    leaveHotJournal(dbFile);
+    const dbBytes = Buffer.from(readFileSync(dbFile));
+    dbBytes.fill(0xff, 100, 4096);
+    writeFileSync(dbFile, dbBytes);
+    const journalBytes = Buffer.from(readFileSync(`${dbFile}-journal`));
+    const sectorSize = journalBytes.readUInt32BE(20);
+    expect(journalBytes.length).toBeGreaterThan(sectorSize);
+    journalBytes.fill(0x55, sectorSize);
+    writeFileSync(`${dbFile}-journal`, journalBytes);
+    const removed3: string[] = [];
+    await clearOpencodeStoreSettings(dataHome, removed3, 30_000, { fenced: true, fenceRoot: home });
+    expect(removed3).toEqual([`${dbFile} (unreadable, kept as opencode.db.unreadable)`]);
+    expect(existsSync(dbFile)).toBe(false);
+    expect(existsSync(`${dbFile}-journal`)).toBe(false);
+    expect(existsSync(`${dbFile}.unreadable`)).toBe(true);
+    const removed4: string[] = [];
+    await clearOpencodeStoreSettings(dataHome, removed4, 30_000, { fenced: true, fenceRoot: home });
+    expect(removed4).toEqual([]);
   }, 30_000);
 });

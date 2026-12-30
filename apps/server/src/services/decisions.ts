@@ -18,6 +18,7 @@ import {
   evaluatePermission,
   ruleProblems,
   isBossmanCall,
+  normalizeCodexBossmanCall,
   safetyAlreadyWorking,
   readCriteria,
   criterionText,
@@ -130,10 +131,10 @@ import {
   LESSON_DONT_ADD,
   LESSON_EDIT,
   LESSON_DROP,
-  LESSON_MAX,
   companyLessons,
   lessonsFrom,
   lessonsPageRow,
+  lessonTooLongMessage,
   normalizeLesson,
   writeCompanyLesson,
   writeLesson,
@@ -142,6 +143,7 @@ import { activity, agents, budgetPolicies, companies, decisions, deploys, engage
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
 import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
+import { openChangeRequestsNote, openChangeRequestsOnLatestRound } from "./review-change-requests.js";
 import { MIGRATION_RENAMED_MARKER_KIND, consumeMigrationRenamedMarker } from "./overlap-return.js";
 import { CARD_ANSWER } from "./wake-reasons.js";
 import { openAlertsLine } from "./go-live-card.js";
@@ -151,6 +153,7 @@ import { openReviewProposal } from "./skill-proposals.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeContext } from "./decision-context.js";
 import { planCostRange, type PlanCostRange } from "./plan-cost-range.js";
+import type { EngagementStepContext } from "./engagement-cards.js";
 import { cardInvalidReason, closeCardBySystem, isCheckableCard, holdsLiveRun, replacedPlanReason } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
@@ -298,6 +301,8 @@ export function readyHeading(items: Array<{ symptom: string; ref: string }>): st
 export type DecisionContext =
   | { type: "permission"; runnerId: string; runId: string; requestId: string; /** The tool call this was raised for and its title: a later request for the same call is covered by an Allow here. */ toolCallId?: string; toolTitle?: string | null; /** The whole tool input, normalised, so only an exact repeat matches this card (BOS-376). */ toolInput?: string; plan?: boolean; /** The planner's plan text, kept on the card so approving it records that plan (BOS-4425). */ planText?: string | null; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; ticketId?: string | null; /** BOS-3766: what work of this ticket's size has cost lately, shown as one line on a plan card. Absent when there is too little history. */ planCostRange?: PlanCostRange; explain?: PermissionExplanation; /** What the rules judge made of it and the company setting at the time (BOS-337); the human's answer is logged next to it. */ judge?: JudgeNote; always?: AlwaysChoice[]; /** The agent that asked, so an "always" rule can be limited to it (BOS-294). */ alwaysAgent?: { id: string; name: string }; /** Temp-file cleanup, sent to the CEO first (BOS-111). */ tempCleanup?: boolean; /** Deletes in the agent's working copy, sent to the CEO first (BOS-120). */ workingCopy?: WorkingCopy; /** Who on the team settled it, and why (BOS-111 audit). */ settled?: Settled; /** A repeat of a command this run already had an Allow once for (BOS-376): the card answered at once, with sameAs. */ settledByRepeat?: { sameAs: string; at: string }; /** A repeat of the same command in the same run, settled from this card when its answer arrives (BOS-376). */ repeats?: Array<{ requestId: string; runnerId: string; at: string; settled?: "allow" | "deny" }> }
   | { type: "engagement"; engagementId: string }
+  /** BOS-3538: a step by another company, sent straight to the owner in place of the CEO's wake. */
+  | ({ type: "engagement_step" } & EngagementStepContext)
   | { type: "question"; /** Why only the owner can take this card (BOS-1318). Counted by Moony; the CEO may never answer one. */ ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; /** What the agent tried first, and why only the owner can do this. */ triedFirst?: string; /** Numbered steps when the owner must do something, with no checker tags (BOS-1665). */ steps?: string[]; /** Where each step's clicks came from (R19), by step; the owner reads a muted line from it, never the tag. */ stepSources?: Array<StepSource | null>; /** Why this ask is still fresh even though the owner answered something like it before (BOS-123). */ stillNeeded?: string; /** The card opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** The owner has to act (BOS-243 rule 1: never phone-approvable). */ ownerMustDo?: true; /** The raiser marked it as holding the linked ticket's merge until it is answered (BOS-1078); without it the card never holds a merge. */ holdsMerge?: true; /** One line, by the asking agent, on what the recommended option does: the phone Approve text (BOS-243). */ approveSummary?: string; /** What the owner-step lint flagged, and a CEO override (BOS-417). */ lint?: CardLint; /** A plan put by submit_plan for a plan-first ticket that has no ExitPlanMode (BOS-531): approving it sets planApprovedAt. */ plan?: boolean; /** The planner's plan text, kept on the card so approving it records that plan (BOS-4425). */ planText?: string; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; /** BOS-4483: a non-CEO's card naming a new host; kept with the CEO to confirm and reissue with newHost. */ hostConfirm?: { host: string }; ticketId?: string; /** The after-merge criteria this card settles, as 0-based indexes into the ticket's list (BOS-963): the owner's answer records those, whatever its wording. Unset means the card's own words decide. */ criterionIndexes?: number[]; /** What each option means for those criteria, by option text: pass, fail or none (BOS-1155). The only thing that turns an answer into a verdict. */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** Ordering against other owner cards (BOS-551): this one has to be done after these. */ doAfter?: OrderLink[]; /** Ordering against other owner cards: this one has to be done before these. */ doBefore?: OrderLink[]; /** A restart of the server would reset what this card measures, so a server update card lists it to do first (BOS-551). */ resetsOnRestart?: boolean; /** BOS-2085 (R54): the card asks the owner to put something live; a repo security alert opening or closing sends it back for a re-check. */ goLive?: true; /** The full commit sha the card's question or steps name as the one to release. */ releasesCommit?: string; /** BOS-2742: options the raiser marked as needing a screenshot (raise_decision needsAttachment), on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note (raise_decision needsNote), on top of the ones whose words promise it. */ noteOptions?: string[]; /** BOS-3513: every answer the owner took back, newest first: kept as its history, never deleted. */ takenBack?: TakenBackAnswer[]; /** BOS-3513: the other tickets one answer released along with ticketId (BOS-1591), recorded so a take-back can refuse a card whose answer freed several tickets. */ alsoBlockedTicketIds?: string[] }
   /** BOS-4056: blockedTicketIds are all the tickets one blocker holds, and a grouped card's options act on all of their links. A one-ticket card leaves it unset and keeps blockedTicketId alone. */
   | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockedTicketIds?: string[]; blockerTicketId: string | null; blockerEngagementId: string | null; ladder?: Ladder }
@@ -1305,6 +1310,7 @@ function sameAsk(a: { toolTitle?: string | null; toolInput?: string }, b: { titl
 type WakeHook = (input: { agentId: string; reason: string; ticketId?: string | null; note?: string | null; priority?: number; replyLane?: boolean; batch?: boolean }) => Promise<unknown>;
 
 type EngagementHook = (engagementId: string, approved: boolean) => Promise<unknown>;
+type EngagementStepHook = (companyId: string, ctx: EngagementStepContext, answer: string, note?: string | null) => Promise<unknown>;
 type DeployHook = (deployId: string, approved: boolean) => Promise<unknown>;
 export type LoopHooks = {
   sendBack(ticketId: string, text: string, reviewer: string): Promise<unknown>;
@@ -1404,7 +1410,9 @@ async function latestMigrationRenamed(db: Db, ticketId: string): Promise<Array<{
  * decision's dependency row is already gone by then, so its question and answer come in as `answered`.
  * The question is cut, never the answer: the answer is what the agent has to act on (BOS-951).
  */
-export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }) {
+export type UnblockedHead = string | null | undefined | (() => Promise<string | null | undefined>);
+
+export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }, currentHead?: UnblockedHead) {
   const blockers = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
@@ -1412,7 +1420,7 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
     .where(eq(ticketDependencies.blockedTicketId, ticketId));
   // BOS-2291: a card the assignee did not raise is said so at the top, with who raised it and when they need to act.
-  const [own] = await db.select({ assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId));
+  const [own] = await db.select({ assignee: tickets.assigneeAgentId, noCode: tickets.noCode }).from(tickets).where(eq(tickets.id, ticketId));
   const raisers = [...blockers.flatMap((b) => (b.question ? [b.raisedBy ?? null] : [])), ...(answered ? [answered.raisedByAgentId ?? null] : [])];
   const others = [...new Set(raisers.filter((r) => r !== (own?.assignee ?? null) || r === null))];
   const names = others.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, others.filter((r): r is string => !!r))) : [];
@@ -1446,12 +1454,32 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   });
   if (answered) answers.push(answerLine(answered.raisedByAgentId ?? null, answered.question, answered.answer));
   const lines = [...answers, ...finished];
-  if (!lines.length) return undefined;
+  // BOS-4580: when a reviewer asked for changes and the request is still unanswered on the branch's current head, the wake
+  // opens with it, so a release note cannot send the author to the same head again without mentioning what the reviewer
+  // asked for. When the head cannot be read, say the request may still be open instead of claiming it is unanswered.
+  // The branch head is read only when there is an open request, so ordinary unblocked wakes do not wait for the runner.
+  const allOpenChanges = await openChangeRequestsOnLatestRound(db, ticketId).catch(() => []);
+  let head: string | null | undefined;
+  if (typeof currentHead === "string") head = currentHead;
+  else if (typeof currentHead === "function") head = allOpenChanges.length && !own?.noCode ? await currentHead().catch(() => null) : undefined;
+  else head = currentHead ?? undefined;
+  const openChanges = own?.noCode || typeof head !== "string" ? allOpenChanges : allOpenChanges.filter((r) => r.head === head);
+  const wantedHeads = [...new Set(openChanges.flatMap((r) => (r.head ? [r.head.slice(0, 8)] : [])))];
+  const requestLines = openChangeRequestsNote(openChanges);
+  const changeText = !openChanges.length
+    ? ""
+    : own?.noCode
+      ? `Before anything else, check the changes asked for in the last review:\n${requestLines}\nMake them, then move the ticket to review again. If nothing needs changing, say why in the summary.\n\n`
+      : typeof head === "string"
+        ? `Before anything else, deal with the changes asked for in review. They have not been answered yet:\n${requestLines}\nChange the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.\n\n`
+        : `Before anything else, check the changes asked for in the last review${wantedHeads.length === 1 ? ` (on commit ${wantedHeads[0]})` : wantedHeads.length ? ` (on commits ${wantedHeads.join(", ")})` : ""}. Boss Man could not read your branch, so it does not know whether you have already made them:\n${requestLines}\nIf you have committed them, carry on. If not, change the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.\n\n`;
+  if (!lines.length) return changeText ? changeText.trimEnd() : undefined;
   const foreign = blockers.some((b) => b.question && b.answer && byOther(b.raisedBy)) || (!!answered && byOther(answered.raisedByAgentId));
   const text = `${foreign ? "Not your card: you need to act on this answer only if it changes your work.\n" : ""}What you were waiting on:\n${lines.join("\n")}`;
   // A short note is sent whole. A long one keeps its first 800 characters, which now leaves room for the answer
   // because the question above is cut; the whole thing is on the ticket's conversation either way (BOS-951).
-  return text.length <= UNBLOCKED_TOTAL_MAX ? text : `${text.slice(0, UNBLOCKED_TOTAL_MAX)}\n\n${UNBLOCKED_POINTER}`;
+  const waiting = text.length <= UNBLOCKED_TOTAL_MAX ? text : `${text.slice(0, UNBLOCKED_TOTAL_MAX)}\n\n${UNBLOCKED_POINTER}`;
+  return changeText + waiting;
 }
 
 /**
@@ -1603,6 +1631,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let pushClear: ((decisionId: string) => Promise<unknown>) | null = null;
   let cancelRun: ((runId: string) => Promise<{ endedHere?: boolean }>) | null = null;
   let onEngagement: EngagementHook | null = null;
+  let onEngagementStep: EngagementStepHook | null = null;
   let secondOpinion: SecondOpinionHook | null = null;
   // Second opinions still being asked, so a shutdown or a test can wait for them. Not kept: lost on restart, harmless because
   // expireSecondOpinions (the advice sweep) settles any card still pending past the deadline as "failed".
@@ -1619,6 +1648,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let selfDeploy: SelfDeployHook | null = null;
   let deployWait: DeployWaitHook | null = null;
   let maintenance: MaintenanceHook | null = null;
+  let headOf: ((ticketId: string) => Promise<string | null>) | null = null;
+  const noteHead = async (ticketId: string): Promise<string | null | undefined> => (headOf ? await headOf(ticketId).catch(() => null) : undefined);
 
   // (BOS-996) The tally, kept for a few seconds per view so the badge, the page heading and the
   // dashboard share one walk of the ranked queue instead of one each. Cleared on every answer.
@@ -1680,7 +1711,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     // DR-061 Q2a: the same "held in Blocked" rule Blocked is accepted by (a date ahead, an open blocker, another open card, unreported after-merge checks, a go-live wait).
     if ((await blockedHolds(db, ticketId, { now: now() })).length) return null;
     const t = await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now(), stateNote: await releasedNote(db, ticketId, answered) });
-    if (wakeAssignee && t?.assigneeAgentId && wake) await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id) });
+    if (wakeAssignee && t?.assigneeAgentId && wake) await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id)) });
     return t ?? null;
   }
 
@@ -1749,6 +1780,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (problem) throw new AnswerError(problem);
     }
     if (ctx.type === "lesson" && answer === LESSON_EDIT && !extra.note?.trim()) throw new AnswerError("Write the corrected lesson in the note box.");
+    if (ctx.type === "lesson") {
+      const tooLong = lessonTooLongMessage(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
+      if (tooLong) throw new AnswerError(tooLong);
+    }
     if (ctx.type === "lesson_replace" && !extra.custom && answer !== LESSON_DONT_ADD && !replacedLesson(answer)) throw new AnswerError(`Answer must be one of the listed lessons, or "${LESSON_DONT_ADD}".`);
     if (ctx.type === "lesson_replace" && !extra.custom) {
       const dropped = replacedLesson(answer);
@@ -1789,8 +1824,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Adds the approved lesson to the project's brief (or the company's, when the owner ticked it), unless the cap needs a line first (R-review-lessons). */
   async function answerLessons(d: typeof decisions.$inferSelect, ctx: Extract<DecisionContext, { type: "lesson" }>, answer: string, extra: AnswerExtra) {
     if (answer === LESSON_DROP) return lessonOutcome(d, ctx.projectName, `not added: "${ctx.lesson}".`, extra.note, ctx.company);
-    const text = normalizeLesson(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
-    if (text.length > LESSON_MAX) throw new AnswerError(`A lesson is one line, up to ${LESSON_MAX} characters.`);
+    const typed = answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson;
+    const tooLong = lessonTooLongMessage(typed);
+    if (tooLong) throw new AnswerError(tooLong);
+    const text = normalizeLesson(typed);
     // An edit with no usable note adds nothing: nothing reaches the brief without words behind it.
     if (!text) return lessonOutcome(d, ctx.projectName, `not added: the edited wording was empty ("${ctx.lesson}").`, undefined, ctx.company);
     const { shared, own } = await lessonLines(d, ctx);
@@ -2266,6 +2303,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         return `deploy:${c.deployId}`;
       case "engagement":
         return `engagement:${c.engagementId}`;
+      case "engagement_step":
+        return `engagement_step:${c.stepDownKey}`;
       case "goal_check":
         return `feature:${c.featureId}`;
       case "milestone_date":
@@ -2442,6 +2481,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     return rows.find((r) => (r.context as { toolTitle?: string | null }).toolTitle === event.title)?.id ?? null;
   }
 
+  /**
+   * BOS-4924: normalise a Codex Boss Man MCP approval request into the standard `mcp__bossman__<tool>`
+   * shape before any judgement, logging, card or repeat check. The original `event` is never mutated,
+   * so stored runner events keep what Codex really sent.
+   */
+  async function judgeEvent(event: PermissionEvent, agentId: string | null): Promise<{ judged: PermissionEvent; info: PermissionInfo }> {
+    const [agent] = agentId ? await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, agentId)) : [];
+    const base: PermissionInfo = { title: event.title, kind: event.kind, rawInput: event.rawInput, agentId };
+    const info = normalizeCodexBossmanCall(base, agent?.agentKind);
+    const judged: PermissionEvent = info === base ? event : { ...event, title: info.title, kind: info.kind, rawInput: info.rawInput };
+    return { judged, info };
+  }
+
   return {
     async onPermissionRequest(runner: { id: string; companyId: string }, event: PermissionEvent) {
       // An agent asking to leave plan mode is presenting its plan for approval (R40).
@@ -2449,14 +2501,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const [r] = await db.select({ purpose: runs.purpose }).from(runs).where(eq(runs.id, event.runId));
         if (r?.purpose !== "chat") return planRequest(runner, event);
       }
-      const [run] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
-      const info: PermissionInfo = { title: event.title, kind: event.kind, rawInput: event.rawInput, agentId: run?.agentId ?? null };
+      const [run] = await db.select({ purpose: runs.purpose, agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
+      const { judged, info } = await judgeEvent(event, run?.agentId ?? null);
       // The owner chat may use Boss Man's own (board) tools and nothing else.
-      const [asking] = await db.select({ purpose: runs.purpose, agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
       // BOS-1300: an ordinary agent's owner chat has its working tools, so it goes through the company's rules like its ticket runs.
       // The CEO, Scrum Master and personal assistant chats stay board-only.
-      const [chatAgent] = asking?.purpose === "chat" && asking.agentId ? await db.select({ role: agents.role, duty: agents.duty }).from(agents).where(eq(agents.id, asking.agentId)) : [];
-      const boardOnlyChat = asking?.purpose === "chat" && (!chatAgent || runCapabilities(chatAgent, true).boardToolsOnly);
+      const [chatAgent] = run?.purpose === "chat" && run.agentId ? await db.select({ role: agents.role, duty: agents.duty }).from(agents).where(eq(agents.id, run.agentId)) : [];
+      const boardOnlyChat = run?.purpose === "chat" && (!chatAgent || runCapabilities(chatAgent, true).boardToolsOnly);
       const { outcome, rule, position } =
         boardOnlyChat
           ? isBossmanCall(info)
@@ -2465,10 +2516,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           : evaluatePermission(info, await rulesFor(runner.companyId), { autoTempCleanup: await autoCleanupOn(runner.companyId) });
       // tier is where a card ended up (the CEO's own requests, or a paused CEO, go to the owner); outcome is what the rule said.
       const record = (decisionId: string | null, tier: string = outcome, ruleName: string = rule) =>
-        permLog.decision({ companyId: runner.companyId, runId: event.runId, agentId: asking?.agentId ?? null, ticketId: asking?.ticketId ?? null, title: event.title, kind: event.kind, rule: ruleName, position, outcome, tier, decisionId });
+        permLog.decision({ companyId: runner.companyId, runId: event.runId, agentId: run?.agentId ?? null, ticketId: run?.ticketId ?? null, title: judged.title, kind: judged.kind, rule: ruleName, position, outcome, tier, decisionId });
       // OpenCode asks twice for one shell command that reaches outside the checkout: first for the folder, then for the command. If the owner or CEO has already allowed this tool call, the second ask is not a new question. The rules still apply first, so a denial stands.
-      if (outcome !== "allow" && outcome !== "deny" && event.toolCallId) {
-        const earlier = await allowedSameToolCall(event);
+      if (outcome !== "allow" && outcome !== "deny" && judged.toolCallId) {
+        const earlier = await allowedSameToolCall(judged);
         if (earlier && send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "allow" })) {
           record(null, "allow", `Same tool call as decision ${earlier}, already allowed`);
           return { outcome: "allow" as const, rule: `Same tool call as decision ${earlier}, already allowed`, decisionId: null };
@@ -2478,8 +2529,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // command (`G="git -C $R"; $G grep x`) is refused at once, with the rewrite, and raises no card: nobody approves these.
       // Anything else about the command (another risk, `read`, `$(...)`, a variable set twice) keeps its card.
       // BOS-4417: never swallow a Protected-file write; it must reach the company's CEO first.
-      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
-        const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && judged.kind === "execute") {
+        const shell = (judged.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? selfSetVariableRefusal(shell) : null;
         if (refusal) {
           // The text goes first, so the agent picks it up as its next turn, as with a plan that wasn't approved.
@@ -2494,8 +2545,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // one fixed hint and raises no card: the rule is to use the Write or Edit tool. Like the refusal above it only replaces a card.
       // A plain `echo >> f` is a built-in allow (no card), so the rule applies to an allow too: the agent is sent to its Write tool either way.
       // BOS-4417: redirects/edits targeting Protected permission, hook, git config or start-up files must reach the company's CEO first, never silently.
-      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
-        const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
+      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && judged.kind === "execute") {
+        const shell = (judged.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? shellFileWriteRefusal(shell) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2508,12 +2559,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // with one fixed hint telling the agent to write the script to $BOSSMAN_SCRATCH and run it by literal path, raising no card.
       // If the runner dropped off, fall through to the card path, where INLINE_CODE_RULE routes it to the company's CEO first.
       if (outcome !== "allow" && outcome !== "deny" && rule === INLINE_CODE_RULE) {
-        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const raw = judged.rawInput && typeof judged.rawInput === "object" ? (judged.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
           Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+            : commandOf(judged.rawInput) ?? (judged.kind === "execute" && judged.title ? judged.title : null);
         const refusal = rawCmd ? inlineCodeRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2528,12 +2579,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // or inline code held in a shell variable, or syntax it couldn't parse) is refused at once with how to retype it in full,
       // raising no card. Kept after PROTECTED_FILE_RULE and falls through to today's card if the runner is offline.
       if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE) {
-        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const raw = judged.rawInput && typeof judged.rawInput === "object" ? (judged.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
           Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+            : commandOf(judged.rawInput) ?? (judged.kind === "execute" && judged.title ? judged.title : null);
         const refusal = rawCmd ? unreadableCommandRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2551,10 +2602,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // a rule's denial or the private-network block, both of which the rules engine returns as deny above.
       // Two asks are the same only when the run, the tool title and the whole input match, so a fetch of a
       // home-network address can't reuse the Allow once given for a public one.
-      if (event.kind !== "switch_mode" && outcome !== "allow" && outcome !== "deny") {
-        const fingerprint = inputFingerprint(event.rawInput);
+      if (judged.kind !== "switch_mode" && outcome !== "allow" && outcome !== "deny") {
+        const fingerprint = inputFingerprint(judged.rawInput);
         // A repeat of a card still waiting rides on it: one card, and the answer settles both.
-        const waiting = await openSameAsk(event, fingerprint);
+        const waiting = await openSameAsk(judged, fingerprint);
         if (waiting) {
           const ctx = waiting.context as Extract<DecisionContext, { type: "permission" }>;
           const repeats = [...(ctx.repeats ?? []), { requestId: event.requestId, runnerId: runner.id, at: now().toISOString() }].slice(-20);
@@ -2565,7 +2616,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           record(waiting.id, "ceo", "A repeat of a card already waiting");
           return { outcome: "ceo" as const, rule: "A repeat of a card already waiting", decisionId: waiting.id };
         }
-        const decided = await repeatAnswer(event, fingerprint);
+        const decided = await repeatAnswer(judged, fingerprint);
         if (decided.allow && send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "allow" })) {
           await db.update(decisions).set({ context: mergeContext({ settledByRepeat: { sameAs: decided.allow, at: now().toISOString() } }) }).where(eq(decisions.id, decided.allow));
           record(null, "allow", `Same request as decision ${decided.allow}, already allowed`);
@@ -2578,9 +2629,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
-          const [who] = asking?.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, asking.agentId)) : [];
+          const [who] = run?.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId)) : [];
           const command = commandOf(info.rawInput) ?? "";
-          await recordActivity(db, { companyId: runner.companyId, agentId: asking?.agentId ?? null, ticketId: asking?.ticketId ?? null, kind: "temp_cleanup_allowed", summary: `Allowed a temp-file cleanup by ${who?.name ?? "an agent"} without asking (only entries directly in /tmp): ${command.slice(0, 300)}`, detail: { command: command.slice(0, 2000), rule }, at: now() });
+          await recordActivity(db, { companyId: runner.companyId, agentId: run?.agentId ?? null, ticketId: run?.ticketId ?? null, kind: "temp_cleanup_allowed", summary: `Allowed a temp-file cleanup by ${who?.name ?? "an agent"} without asking (only entries directly in /tmp): ${command.slice(0, 300)}`, detail: { command: command.slice(0, 2000), rule }, at: now() });
         }
         if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: outcome })) return { outcome, rule, decisionId: null };
         // The runner dropped off between sending the request and getting the verdict. The event
@@ -2591,7 +2642,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .values({
             companyId: runner.companyId,
             kind: "permission",
-            question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (event.rawInput as { command?: unknown } | null)?.command === "string" ? (event.rawInput as { command: string }).command : (event.title ?? "a tool")}`,
+            question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (judged.rawInput as { command?: unknown } | null)?.command === "string" ? (judged.rawInput as { command: string }).command : (judged.title ?? "a tool")}`,
             options: [ALLOW, DENY],
             recommendedOption: outcome === "allow" ? ALLOW : DENY,
             status: "answered",
@@ -2623,7 +2674,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // command somewhere else (BOS-120 adversarial review).
       let workingCopy: WorkingCopy | undefined;
       if (tier === "ceo" && rule === WORKING_COPY_RULE) {
-        const raw = (event.rawInput ?? {}) as Record<string, unknown>;
+        const raw = (judged.rawInput ?? {}) as Record<string, unknown>;
         const files = Object.keys(raw).every((k) => SHELL_INPUT_KEYS.has(k)) ? (cleanupScope(typeof raw["command"] === "string" ? raw["command"] : "")?.workingCopy ?? []) : [];
         const [ws] = run?.ticketId && files.length
           ? await db.select({ payload: runnerEvents.payload }).from(runnerEvents).where(and(eq(runnerEvents.runnerId, runner.id), eq(runnerEvents.type, "run.workspace"), sql`(${runnerEvents.payload}->>'runId') = ${event.runId}`, sql`(${runnerEvents.payload}->>'ticketId') = ${run.ticketId}`)).orderBy(desc(runnerEvents.seq)).limit(1)
@@ -2667,7 +2718,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const actNeedsModel = judgeMode === "act" && tier === "ceo" && !!reading && reading.verdict === "allow" && !fenced;
       const askSecond = modelOn && (judgeMode !== "act" || actNeedsModel);
       const judge: JudgeNote | undefined = reading && judgeMode !== "off" ? { mode: judgeMode, verdict: reading.verdict, row: reading.row, reason: reading.reasonLabel, ...(askSecond ? { second: { state: "pending" as const } } : {}) } : undefined;
-      const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}), toolTitle: event.title, toolInput: inputFingerprint(event.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
+      const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(judged.toolCallId ? { toolCallId: judged.toolCallId } : {}), toolTitle: judged.title, toolInput: inputFingerprint(judged.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
       // workingCopy stays when it falls to the owner (CEO paused), so the card and the audit still say so.
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
       const [row] = await db
@@ -2998,24 +3049,24 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .limit(1);
         if (!ev) continue;
         const payload = ev.payload as PermissionEvent;
-        const fingerprint = inputFingerprint(payload.rawInput);
         // A repeat of the same request this run was already allowed (BOS-376): the old answer reaches the
         // runner again, and the ask gets no second card. Only when the rules would instead raise a card: a
         // replayed request the rules deny (a home-network fetch) must still be denied, never allowed by an
         // earlier Allow for a different request (security review).
         // The asking agent counts too: a rule limited to one agent must apply here as it did at the first ask (BOS-598).
         const [asker] = await db.select({ agentId: runs.agentId }).from(runs).where(eq(runs.id, p.runId));
-        const info: PermissionInfo = { title: payload.title, kind: payload.kind, rawInput: payload.rawInput, agentId: asker?.agentId ?? null };
+        const { judged, info } = await judgeEvent(payload, asker?.agentId ?? null);
+        const fingerprint = inputFingerprint(judged.rawInput);
         const { outcome } = evaluatePermission(info, await rulesFor(runner.companyId), { autoTempCleanup: await autoCleanupOn(runner.companyId) });
         const mayRepeat = outcome !== "allow" && outcome !== "deny";
-        const allowed = mayRepeat ? await allowedCommandOnRun(p.runId, payload, fingerprint) : null;
+        const allowed = mayRepeat ? await allowedCommandOnRun(p.runId, judged, fingerprint) : null;
         if (allowed && send(runner.id, { type: "permission.decide", runId: p.runId, requestId: p.requestId, verdict: "allow" })) {
           resent++;
           continue;
         }
         // A request that never got a row of its own because its first card is still open (BOS-376): it
         // rides on that card, so the runner waits for the same answer, not a new decision.
-        if (mayRepeat && (await openSameAsk(payload, fingerprint))) continue;
+        if (mayRepeat && (await openSameAsk(judged, fingerprint))) continue;
         const r = await this.onPermissionRequest(runner, payload);
         if (r && (r.outcome === "allow" || r.outcome === "deny")) resent++;
       }
@@ -3027,6 +3078,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     setEngagementHook(hook: EngagementHook) {
       onEngagement = hook;
+    },
+
+    setEngagementStepHook(hook: EngagementStepHook) {
+      onEngagementStep = hook;
     },
 
     setDeployHook(hook: DeployHook) {
@@ -3208,6 +3263,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     setWakeHook(hook: WakeHook) {
       wake = hook;
+    },
+
+    /** BOS-4580: reads a ticket's branch head so an unblocked wake only names a change request still on that head. */
+    setHeadHook(hook: (ticketId: string) => Promise<string | null>) {
+      headOf = hook;
     },
 
     setUnlinkedHook(hook: (ticketId: string) => Promise<unknown>) {
@@ -3554,7 +3614,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       );
       const engagementTicketIds = [...new Set(open.flatMap(({ d }) => {
         const c = d.context as DecisionContext;
-        return c.type === "engagement" ? [c.engagementId] : [];
+        return (c.type === "engagement" || c.type === "engagement_step") && c.engagementId ? [c.engagementId] : [];
       }))];
       const engagementDeps = engagementTicketIds.length
         ? await db.select({ engagementId: ticketDependencies.blockerEngagementId, blockedTicketId: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(inArray(ticketDependencies.blockerEngagementId, engagementTicketIds))
@@ -3577,6 +3637,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             return id ? [id] : [];
           }
           case "engagement":
+          case "engagement_step":
             return engagementDeps.filter((x) => x.engagementId === c.engagementId).map((x) => x.blockedTicketId);
           default:
             return directDeps.filter((x) => x.blockerDecisionId === d.id).map((x) => x.blockedTicketId);
@@ -4238,7 +4299,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
         for (const t of releasedTickets) {
           if (t.assigneeAgentId && !(t.assigneeAgentId === d.raisedByAgentId && t.id === onTicketId)) {
-            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id) });
+            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id)) });
           }
         }
       }
@@ -4632,6 +4693,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await db.update(runs).set({ lastEventAt: now() }).where(eq(runs.id, ctx.runId));
       } else if (ctx.type === "engagement") {
         await onEngagement?.(ctx.engagementId, answer === "Approve");
+      } else if (ctx.type === "engagement_step") {
+        await onEngagementStep?.(d.companyId, ctx, answer, extra.note);
       } else if (ctx.type === "deploy") {
         await onDeploy?.(ctx.deployId, answer === "Approve");
       } else if (ctx.type === "self_deploy") {
@@ -4942,7 +5005,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
-      if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && answer !== TODO_FAILED) {
+      // An engagement step (BOS-3538) sends them to the CEO itself, with what the other company wrote.
+      if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && ctx.type !== "engagement_step" && answer !== TODO_FAILED) {
         try {
           const ownerNote = extra.note?.trim() || null;
           if (ownerNote || ownWords || answer === TODO_PARTLY) {
@@ -5072,7 +5136,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       for (const t of unblocked) {
-        if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }) });
+        if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }, () => noteHead(t.id)) });
       }
       // BOS-3000: a plan card (ExitPlanMode) answered after its run ended reached nobody, and it is no "question" card, so
       // nothing above woke anyone. The ticket's assignee is woken on that ticket, as the owner-answer wake the question cards get.

@@ -2,6 +2,7 @@
 // releases change nothing.
 import { afterEach, describe, expect, test } from "vitest";
 import { installPinned } from "../src/firststart.js";
+import { signalOf } from "./fake-daemon.js";
 import { closeAll, setup } from "./swap-helpers.js";
 
 afterEach(closeAll);
@@ -19,8 +20,9 @@ describe("installPinned", () => {
     expect(s.state.get().stage).toBe("done");
     expect(s.state.get().autoInstalled).toBe("0.2.0");
     expect(s.daemon.containers.get("server-green")!.labels["com.bossman.release"]).toBe("0.2.0");
-    // The usual backup happened (the same swap as the Install button).
-    expect(writes(s.daemon.calls).some((x) => x.includes("backup") || x.endsWith("/exec"))).toBe(true);
+    // The usual backup happened (the same swap as the Install button; signals are exec too since BOS-4814).
+    const nonSignal = s.daemon.calls.filter((c) => !signalOf(c) && !c.path.startsWith("/exec/"));
+    expect(writes(nonSignal).some((x) => x.includes("backup") || x.endsWith("/exec"))).toBe(true);
     // A second call in the same run, and a call after a restart (new flag, same state file), do nothing.
     const before = s.daemon.calls.length;
     expect(await installPinned(s.deps, tried)).toEqual([]);

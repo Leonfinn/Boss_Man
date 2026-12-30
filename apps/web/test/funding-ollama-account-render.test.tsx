@@ -116,9 +116,27 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(text).toContain("be read here"); // apostrophes are HTML-escaped
     expect(text).toContain("OLLAMA_API_KEY");
     expect(text).toContain("Settings → Secrets");
-    expect(text).toContain("Ollama Cloud plan");
+    expect(text).toContain("attach the one this source uses).");
+    expect(text).not.toContain("preset signs in");
     expect(text).toContain("ollama.com");
     expect(text).not.toContain("left");
+  });
+
+  it("hides Hold settings on an Ollama plan card, while a Claude plan keeps them (BOS-4796)", () => {
+    const ollama = textOf(renderToStaticMarkup(<SourceCard s={status(withAccount)} />));
+    expect(ollama).not.toContain("Hold settings");
+    expect(ollama).not.toContain("Hold routine work at");
+    const claude = textOf(renderToStaticMarkup(<SourceCard s={status({ source: { id: "s9", name: "Claude Max", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null } })} />));
+    expect(claude).toContain("Hold settings");
+    expect(claude).toContain("Hold routine work at");
+  });
+
+  it("prices every Ollama token including included credit, not pay-as-you-go only (BOS-4796)", () => {
+    const text = textOf(renderToStaticMarkup(<SourceCard s={status(withAccount)} />));
+    expect(text).toContain("The estimate prices every token, including any your plan");
+    expect(text).toContain("s included credit covers.");
+    expect(text).toContain("Cached input has its own per-model price, and there is no separate cache-write price.");
+    expect(text).not.toContain("bills every token as pay-as-you-go");
   });
 
   it("with an API-credit source, no reading and no 1.x runs, keeps Boss Man's credit figure", () => {

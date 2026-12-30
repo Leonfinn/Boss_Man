@@ -98,6 +98,8 @@ describe("wake classes: the table", () => {
     "runner_cannot_fence",
     // The status reason written on a wake the WIP limit refused (BOS-1180), not a wake reason.
     "held by the WIP limit",
+    // The status reason on a wake held until a new install has an AI account connected (BOS-5187), not a wake reason.
+    "waiting for an AI account to be connected",
     // The reason of a "can't tell" go-live answer (BOS-1644), not a wake.
     "nothing is recorded yet about which version the server runs",
     // The status reason on a wake the maintenance hold stopped holding (BOS-1414), not a wake reason.
@@ -222,10 +224,10 @@ describe("wake classes: scheduled wakes", () => {
     const old = await ctx!.scheduler.wake({ agentId: watcher.id, reason: "missed work", priority: 1, note: "old" });
     const fresh = await ctx!.scheduler.wake({ agentId: worker.id, reason: "assigned", priority: 2, note: "fresh" });
     // With no ageing the priority-2 wake would go first; 40 minutes of waiting is worth +2.
-    await ctx!.db.update(wakes).set({ createdAt: new Date(Date.now() - 40 * 60_000) }).where(eq(wakes.id, old.id));
+    await ctx!.db.update(wakes).set({ createdAt: new Date(Date.now() - 40 * 60_000) }).where(eq(wakes.id, old.id!));
     await ctx!.scheduler.tick();
     expect(ctx!.commands.map((c) => c.agentId)).toEqual([watcher.id]);
-    expect((await ctx!.db.select().from(wakes).where(eq(wakes.id, fresh.id)))[0]!.status).toBe("queued");
+    expect((await ctx!.db.select().from(wakes).where(eq(wakes.id, fresh.id!)))[0]!.status).toBe("queued");
   });
 
   it("ranks a wake for an urgent ticket one higher within its class (BOS-346)", async () => {
@@ -250,7 +252,7 @@ describe("wake classes: scheduled wakes", () => {
     const b = await ctx!.agent("B");
     const old = await ctx!.scheduler.wake({ agentId: a.id, reason: "assigned", priority: 1 });
     await ctx!.scheduler.wake({ agentId: b.id, reason: "assigned", priority: 2 });
-    await ctx!.db.update(wakes).set({ createdAt: new Date(Date.now() - 40 * 60_000) }).where(eq(wakes.id, old.id));
+    await ctx!.db.update(wakes).set({ createdAt: new Date(Date.now() - 40 * 60_000) }).where(eq(wakes.id, old.id!));
     await ctx!.scheduler.tick();
     expect(ctx!.commands.map((c) => c.agentId)).toEqual([a.id]);
   });
@@ -276,12 +278,12 @@ describe("wake classes: a held agent wake gains rank until it gets a slot (BOS-5
     const engagement = await ctx!.scheduler.wake({ agentId: liaison.id, reason: "engagement", note: "Engagement 443477d4: the server is back." });
     const check = await ctx!.scheduler.notify(checker.id, { ticketId: t1.id, reason: "check due", note: "Check due (1 of 5)" });
     const watch = await ctx!.scheduler.wake({ agentId: watcher.id, reason: "missed work", note: "fresh" });
-    await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, engagement.id));
+    await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, engagement.id!));
     // Newer than the engagement but old enough that, with only scheduled wakes ageing, it led by 4.
-    await ctx!.db.update(wakes).set({ createdAt: ago(1 * HOUR) }).where(eq(wakes.id, check.id));
+    await ctx!.db.update(wakes).set({ createdAt: ago(1 * HOUR) }).where(eq(wakes.id, check.id!));
     await ctx!.scheduler.tick();
     expect(ctx!.commands).toHaveLength(0);
-    expect((await ctx!.db.select().from(wakes).where(eq(wakes.id, engagement.id)))[0]!.statusReason).toBe(HELD_COMPANY);
+    expect((await ctx!.db.select().from(wakes).where(eq(wakes.id, engagement.id!)))[0]!.statusReason).toBe(HELD_COMPANY);
 
     // The slot frees: the engagement goes first, and the scheduled wakes wait their turn.
     await ctx!.db.update(runs).set({ endedAt: new Date(), outcome: "end_turn" }).where(eq(runs.id, live!.id));
@@ -299,8 +301,8 @@ describe("wake classes: a held agent wake gains rank until it gets a slot (BOS-5
     // 3 hours at priority 3 would be rank 15 without the cap, ahead of 18 hours at priority 2 (rank 10).
     const newer = await ctx!.scheduler.wake({ agentId: a.id, reason: "resume", priority: 3, note: "newer" });
     const older = await ctx!.scheduler.wake({ agentId: b.id, reason: "nudge", priority: 2, note: "older" });
-    await ctx!.db.update(wakes).set({ createdAt: ago(3 * HOUR) }).where(eq(wakes.id, newer.id));
-    await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, older.id));
+    await ctx!.db.update(wakes).set({ createdAt: ago(3 * HOUR) }).where(eq(wakes.id, newer.id!));
+    await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, older.id!));
     await ctx!.scheduler.tick();
     expect(ctx!.commands.map((c) => c.agentId)).toEqual([b.id]);
   });
@@ -309,7 +311,7 @@ describe("wake classes: a held agent wake gains rank until it gets a slot (BOS-5
     ctx = await setup({ instance: 1, company: 1 });
     const a = await ctx!.agent("A");
     const old = await ctx!.scheduler.wake({ agentId: a.id, reason: "engagement", note: "old" });
-    await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, old.id));
+    await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, old.id!));
     await ctx!.scheduler.wake({ agentId: ctx!.ceo.id, reason: "decision", note: "A card." });
     await ctx!.scheduler.tick();
     expect(ctx!.commands.map((c) => c.agentId)).toEqual([ctx!.ceo.id]);
@@ -415,6 +417,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/check-dispatcher.ts": NEVER_DROPPED + " (check_result is scheduled; fix first picked is a waiting reason)",
     "services/check-hold.ts": NEVER_DROPPED + " (check_result is scheduled)",
     "services/chat.ts": NEVER_DROPPED,
+    "services/chat-silence.ts": NEVER_DROPPED + " (the restart of an unanswered chat run uses the owner chat reason)",
     "services/closed-notice.ts": NEVER_DROPPED + " (a flag note to an engaged owner, passed in as a dep)",
     "services/pa.ts": NEVER_DROPPED,
     "services/decisions.ts": NEVER_DROPPED + "; chased and engagement are " + DROP_RECORDED,
@@ -452,6 +455,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/hold-wording.ts": NEVER_DROPPED + " (stale hold wording is a waiting reason)",
     "services/plan-refs.ts": NEVER_DROPPED + " (the CEO is told a plan names a card that just closed, using the waiting reason \"decision answered\")",
     "services/fence-default.ts": NEVER_DROPPED + " (deps.notify is the owner's notification about a safety choice kept or recovered, not a wake)",
+    "services/work-kind-gate.ts": CHECKS_OUTCOME + " (a dropped daily wiki wake keeps its mark for the next pass; a dropped wake for kept messages is tried again an hour later)",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {

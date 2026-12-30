@@ -325,9 +325,9 @@ export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { words: string; blocker: s
 };
 
 /**
- * BOS-4217: the row's step, cause and blocker for a seat wait, from the reason recorded on its merge line (or worked out now when
- * there is none yet). The cause is what the Merge queue page shows beside the waiting ticket in plain words; the blocker is
- * null where the cause already says it all, so the page does not print the same reason twice.
+ * BOS-4217: the row's step, cause and blocker for a seat wait, from the reason recorded on its merge queue record (or worked out
+ * now when there is none yet). The cause is what the Merge queue page shows beside the waiting ticket in plain words; the blocker
+ * is null where the cause already says it all, so the page does not print the same reason twice.
  */
 export function seatWaitCopy(reason: SeatWaitReason, detail: string | null): { step: string; message: string; blocker: string | null } {
   const r = SEAT_WAIT_WORDS[reason] ?? SEAT_WAIT_WORDS.other;
@@ -589,7 +589,7 @@ export function carriedNoteText(note: string | null | undefined): string {
  */
 export function ciWaitLabel(ci: { minutes: number; waiting: string[]; rides?: string; workflowOnly?: boolean; checkEnd?: MergeCheckEnd; seatMinutes?: number | null }): string {
   const passed = ci.checkEnd === undefined ? "" : ` (${checkEndWords(ci.checkEnd)})`;
-  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge line)`;
+  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge queue)`;
   // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
   const on = ci.rides ? `on ${ci.rides}'s run, which includes this change` : "on its merge copy";
   return `waiting for GitHub CI ${on}${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${seat}${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
@@ -1358,7 +1358,7 @@ export function mergeQueueService(
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
           if (detail?.mainRed) redHeld.push(r.id);
-          // BOS-4217: say why it waits for a place, from the reason on its merge line (or worked out now when it has none yet).
+          // BOS-4217: say why it waits for a place, from the reason on its merge queue record (or worked out now when it has none yet).
           const r0 = await deps.seatWaitReason?.(r.id).catch(() => null);
           const copy = seatWaitCopy(r0?.reason ?? "slots_full", r0?.detail ?? null);
           if (copy.blocker) blockerOf.set(r.id, copy.blocker);

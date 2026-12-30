@@ -40,7 +40,7 @@ afterAll(async () => {
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="lane" style="max-width:100%">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="lane" style="max-width:100%">${renderToStaticMarkup(
   <article className="ticket" data-ticket-id="t1">
     <h3>Add the export button</h3>
     <QueuedBehindLine refs={["BOS-4", "BOS-9", "BOS-1203", "BOS-1204", "BOS-1205"]} who="Penfold" />

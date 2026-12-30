@@ -76,7 +76,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = (name: string) => (scratch ? join(scratch, `date-focus-${name}.png`) : null);
 
-const doc = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css} body { margin: 0; padding: 24px; }</style></head><body>${body}</body></html>`;
+const doc = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css} body { margin: 0; padding: 24px; }</style></head><body>${body}</body></html>`;
 
 /**
  * Reach the field with Tab from the field in front of it (as a keyboard user does), screenshot the area around it
