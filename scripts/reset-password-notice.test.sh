@@ -44,12 +44,11 @@ curl() {
   case "$all" in
     */api/setup*) code=201 ;;
     */api/me*) code=401; [ "${STALE:-}" = blue ] && code=200; [ "${STALE:-}" = green ] && [ -e "$S/green" ] && code=200 ;;
-    *initial-ci-password*/api/login*) [ -e "$S/reset-done" ] && code=401; case "$all" in *reset-s2*) code=200 ;; esac ;;
+    *initial-ci-password*/api/login*) [ -e "$S/company-made" ] && code=401 ;;
     *reset-on-blue*/api/login*) [ -e "$S/green" ] && code=401 ;;
-    */api/login*) ;;
-    *'-d '*/api/companies*) code=201 ;;
+    *'-d '*/api/companies*|*'-d '*/tickets*) code=201 ;;
   esac
-  case "$all" in *reset-co.body*) : >"$S/reset-done" ;; esac
+  case "$all" in *reset-co.body*) : >"$S/company-made" ;; esac
   [ -z "$body" ] || [ "$body" = /dev/null ] || echo '{}' >"$body"
   case "$all" in *-w*) printf '%s' "$code" ;; esac
 }
