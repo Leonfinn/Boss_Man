@@ -38,6 +38,7 @@ const card = (feature: "fence" | "guard", question: string): Decision => ({
 const cards = {
   "fence card": card("fence", safetyCardQuestion("fence", { company: "App Co", chatgpt: true })),
   "guard card with the check's reason": card("guard", safetyCardQuestion("guard", { company: "App Co", reason: "connected to the gateway." })),
+  "guard card stopped working (BOS-5083)": card("guard", safetyCardQuestion("guard", { company: "App Co", reason: "connected to the gateway.", askReason: "stopped_working" })),
 };
 
 const page = (d: Decision) =>

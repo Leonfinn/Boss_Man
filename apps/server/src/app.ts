@@ -7,12 +7,13 @@ import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql }
 import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, stateWords, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
+import { OWNER_PASSWORD_RESET_KEY } from "./reset-password-lib.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
@@ -118,8 +119,9 @@ import { accountUsedUp } from "./services/account-used-up.js";
 import { runErrorRetry } from "./services/run-error-retry.js";
 import { record } from "./services/activity.js";
 import { branchOverlapView } from "./services/branch-overlaps.js";
-import { chooseFence, chooseGuard, closeFenceCard, closeFenceUnavailableCard, featureStates } from "./services/fence-default.js";
+import { chooseFence, chooseGuard, computeFenceModePatch, featureStates, SafetyChoiceError, updateCompanyWithFenceMode } from "./services/fence-default.js";
 import { workService, WorkError } from "./services/work.js";
+import { ticketLaneFacts } from "./services/ticket-lane.js";
 import { workingHoursNotes } from "./services/working-hours-note.js";
 import { refreshBriefs } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
@@ -225,6 +227,7 @@ import { clearStoredSetupCode, setupCodesMatch } from "./setup-code.js";
 import { refusedInputMessage } from "./refused-input.js";
 import { policyRulesService } from "./services/policy-rules.js";
 import { notificationsService } from "./services/notifications.js";
+import { chatPushService } from "./services/chat-push.js";
 import { webhookDeliveryService } from "./services/webhook-delivery.js";
 import { alertDestinationRoutes } from "./routes/alert-destinations.js";
 import { phoneApproveService } from "./services/phone-approve.js";
@@ -421,7 +424,7 @@ export async function buildApp(opts: AppOptions) {
   });
   const privateDetails = privateDetailsService(db, master);
   const funding = fundingService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, now: opts.now });
-  const runners = runnersService(db, funding);
+  const runners = runnersService(db, funding, { notify: (n) => notes.notify(n) });
   const notesSvc = notesService(db);
   const agentsSvc = agentsService(db, {
     now: opts.now,
@@ -448,6 +451,8 @@ export async function buildApp(opts: AppOptions) {
   watchCiTokenGrant(secretsSvc, db);
   const rules = policyRulesService(db);
   const notes = notificationsService(db, { reveal: (id) => secretsSvc.reveal(id), now: opts.now, fetch: opts.fetch, log: (m) => app.log.warn(m) });
+  // BOS-3866: unprompted owner-chat messages reach the owner's phone, batched and held in quiet hours.
+  const chatPush = chatPushService(db, { notes, quietHours: async () => (await notes.getSettings()).quietHours, timeZone: OWNER_TZ, now: opts.now, log: (m) => app.log.warn(m) });
   setDecisionSettledListener((decisionId) => notes.clearPush(decisionId));
   // BOS-3461: the company whose CEO gets every server-level card and alert, as the owner chose it in Settings → Server
   // and runner → This server (the oldest company by default). A fallback from that choice tells the owner once.
@@ -663,6 +668,7 @@ export async function buildApp(opts: AppOptions) {
     onReleased: (f) => notes.notify({ companyId: f.companyId, level: "note", title: `Released: ${f.title}`, body: "Every ticket delivering it is done.", link: `#/features/${f.companyId}/${f.id}` }),
     // BOS-2686: a merge is live once the server runs it; a fresh server has nothing recorded yet, so it is its own commit.
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
+    log: (m) => app.log.warn(m),
   });
   // The scheduler is made below; the chat only needs it once a message is sent.
   const trace = chatTraceService();
@@ -1421,6 +1427,12 @@ export async function buildApp(opts: AppOptions) {
       }
       return raised;
     },
+    // BOS-3632: every open feature's release rule is worked out again each pass, so a feature a ticket's move
+    // or a go-live left behind is put right within a minute without anyone stepping in.
+    syncOpenFeatures: () => feedback.syncLiveFeatures(),
+    // BOS-3632: this sweep's own system moves (a released ticket) re-check the feature it delivers now, like a
+    // person's or agent's move does, instead of waiting for the next pass.
+    featureHook: (id) => feedback.syncFeature(id),
     // The same sweep settles second opinions whose asker was lost to a restart (BOS-338).
     expireAdvice: () => Promise.all([decisionsSvc.expireAdvice(), decisionsSvc.expireSecondOpinions()]),
     limits: opts.sweepLimits,
@@ -2372,9 +2384,23 @@ export async function buildApp(opts: AppOptions) {
       if (home) await record(db, { companyId: home.id, kind: "security", summary: `Sign-in locked after ${limits.maxFailures} failed attempts from ${address} at ${at.toISOString()}`, detail: { address, at: at.toISOString(), byAddress: e.byAddress, byUsername: e.byUsername, held: gate.held }, at });
     })().catch((err) => app.log.warn({ err }, "sign-in lockout alert failed"));
   });
+  // shortcut: lost on restart, harmless because a restart already clears the in-memory login limiter above (BOS-4985).
+  let lastResetClearedAt = 0;
   app.post("/api/login", async (req, reply) => {
     const body = Credentials.parse(req.body);
-    const wait = logins.retryAfter(req.ip, body.username);
+    let wait = logins.retryAfter(req.ip, body.username);
+    if (wait > 0) {
+      // BOS-4985: a host-side password reset writes its timestamp to settings so a locked-out owner can sign in
+      // straight away without restarting the server; failures after that timestamp still lock out.
+      const [resetRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, OWNER_PASSWORD_RESET_KEY));
+      const resetAt = (resetRow?.value as { at?: unknown } | undefined)?.at;
+      const resetMs = typeof resetAt === "string" ? Date.parse(resetAt) : Number.NaN;
+      if (Number.isFinite(resetMs) && resetMs > lastResetClearedAt) {
+        lastResetClearedAt = resetMs;
+        logins.clearBefore(resetMs);
+        wait = logins.retryAfter(req.ip, body.username);
+      }
+    }
     if (wait > 0) {
       const minutes = Math.ceil(wait / 60_000);
       return reply
@@ -2524,6 +2550,7 @@ export async function buildApp(opts: AppOptions) {
         purposeToggles: z.object(Object.fromEntries(PURPOSE_TOGGLES.map((k) => [k, z.union([z.boolean(), z.array(z.string().max(80)).max(20)]).optional()]))).strict(), nudgesPerHour: z.number().int().min(1).max(1000), adviceTimeoutMinutes: z.number().int().min(5).max(1440), maxRunMinutes: z.number().int().min(1).max(10_080).nullable(), permissionJudge: z.enum(PERMISSION_JUDGE_MODES), autoTempCleanup: z.boolean(), fenceMode: z.enum(FENCE_MODES), diskCapGb: z.number().positive().max(100_000).nullable(), holdStartsMergesWaiting: z.number().int().min(1).max(1000).nullable(), holdStartsQuickChecksQueued: z.number().int().min(1).max(1000).nullable(), holdStartsOwnerWaiting: z.number().int().min(1).max(1000).nullable(), ticketPrefix: z.string().trim().toUpperCase().regex(TICKET_PREFIX, "1 to 10 letters or digits") }).partial().parse(req.body);
       const { diskCapGb, purpose, purposeToggles, ...rest } = b;
       const [before] = await db.select({ name: companies.name, paused: companies.paused, fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
+      if (!before) return reply.code(404).send({ error: "not_found" });
       const renaming = b.name !== undefined && before !== undefined && b.name !== before.name;
       // BOS-3256: a picked purpose fills the whole toggle list from the preset; sending toggles alone changes only those
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
@@ -2536,16 +2563,18 @@ export async function buildApp(opts: AppOptions) {
           : {};
       // Enforce changes what an agent can do without asking (BOS-325): not selectable until BOS-323 has closed the git gap.
       if (b.fenceMode === "enforce" && !FENCE_ENFORCE_AVAILABLE) return reply.code(400).send({ error: "fence_enforce_locked", message: "Enforce isn't available yet: it waits for the fix that stops a fenced agent running programs outside the fence." });
-      if (b.fenceMode && b.fenceMode !== "off") {
-        const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
-        if (b.fenceMode === "enforce" && r?.sandbox?.level !== "full" && r?.sandbox?.level !== "partial") return reply.code(400).send({ error: "fence_unavailable", message: "This company's runner can't fence agents, so enforce can't be switched on." });
-        // Watch on a host that reported it can't fence would be saved and then do nothing (BOS-555 G2):
-        // refuse it, as enforce is. A runner that hasn't reported yet is let through; a saved mode is never changed here.
-        if (b.fenceMode === "watch" && r?.sandbox?.level === "unavailable")
-          return reply.code(400).send({ error: "fence_unavailable", message: "The agent fence isn't working on this machine, so Watch would do nothing. Choose what to do in Settings → Server and runner → Runner." });
-      }
-      // A fence mode sent from Settings is the owner's choice (BOS-940): Boss Man never changes it, and its card goes.
+      // A fence mode sent from Settings is the owner's choice (BOS-940, BOS-5083): pre-validate before cancelPending so a
+      // refused request never cancels a pending delete, then apply atomically under lock below.
       const chosenAt = b.fenceMode ? new Date() : null;
+      if (b.fenceMode) {
+        const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
+        try {
+          computeFenceModePatch(r?.sandbox ?? null, b.fenceMode, chosenAt!);
+        } catch (err) {
+          if (err instanceof SafetyChoiceError) return reply.code(err.status).send({ error: err.code, message: err.message });
+          throw err;
+        }
+      }
       // The act level is built but locked off until its safety gate is recorded (BOS-339). The stored setting could only
       // be "act" from a future unlock, so refusing it here is the first of the two locks (the other reads any stored act as advise).
       if (b.permissionJudge === "act") {
@@ -2577,8 +2606,18 @@ export async function buildApp(opts: AppOptions) {
           throw err;
         }
       }
-      const patch = { ...rest, ...purposePatch, ...(restoreUnpaused ? { paused: false } : {}), ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}), ...(chosenAt ? { fenceModeChosenAt: chosenAt, fenceOffFingerprint: null } : {}) };
-      const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
+      const basePatch = { ...rest, ...purposePatch, ...(restoreUnpaused ? { paused: false } : {}), ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}) };
+      let c: typeof companies.$inferSelect | undefined;
+      if (chosenAt && b.fenceMode) {
+        try {
+          c = (await updateCompanyWithFenceMode(db, id, basePatch, b.fenceMode, chosenAt)) ?? undefined;
+        } catch (err) {
+          if (err instanceof SafetyChoiceError) return reply.code(err.status).send({ error: err.code, message: err.message });
+          throw err;
+        }
+      } else {
+        [c] = await db.update(companies).set(basePatch).where(eq(companies.id, id)).returning();
+      }
       if (!c) return reply.code(404).send({ error: "not_found" });
       // A delete that had reached the launcher purge may have removed the runner: start it again so the renamed company works.
       if (runnerMayBeRemoved && launch.enabled) {
@@ -2602,9 +2641,6 @@ export async function buildApp(opts: AppOptions) {
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
-      if (chosenAt) await closeFenceCard(db, id, chosenAt);
-      // Choosing Off is one of the held card's two ways out (BOS-373).
-      if (chosenAt && b.fenceMode === "off") await closeFenceUnavailableCard(db, id, chosenAt, "The owner chose Off in Settings.");
       // The disk cap is the owner's own setting (BOS-274): keep a record of who changed it and to what.
       if (diskCapGb !== undefined) {
         const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
@@ -2794,19 +2830,21 @@ export async function buildApp(opts: AppOptions) {
       return { registered: true, runnerId: r.id, connected: runners.isConnected(r.id), connection, lastSeenAt: r.lastSeenAt, imageVersion: r.imageVersion, diskUsedBytes: r.diskUsedBytes, diskCheckedAt: r.diskCheckedAt, addons: r.addons, sandbox: r.sandbox, sandboxCheckedAt: r.sandboxCheckedAt, safety, launcher, report, memoryLine: memory };
     });
 
-    // Settings → Server and runner: the two buttons on a safety-feature card (DR-049 point 1). "run" is "Run agents without ...";
-    // false is "Keep agents stopped". The choice is kept with this runner's platform.
+    // Settings → Server and runner: the two buttons on a safety-feature card (DR-049 point 1, BOS-5083). "run" is "Run agents without ...";
+    // false is "Keep agents stopped". The choice is pinned to this runner's machine under lock.
     owner.post("/api/companies/:id/safety-choice", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const b = z.object({ feature: z.enum(["guard", "fence"]), run: z.boolean() }).parse(req.body);
-      const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
+      const [r] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
       if (!r) return reply.code(404).send({ error: "no_runner", message: "No runner is connected, so this can't be saved yet. Try again once the runner is back." });
-      // Without a report the choice would have no platform, and so would hold on every machine.
-      if (b.run && !r.sandbox) return reply.code(409).send({ error: "not_checked", message: "Your choice wasn't saved, because Boss Man hasn't checked this machine yet. The check usually finishes within a minute of the runner connecting. Then try again." });
       const at = new Date();
-      if (b.feature === "guard") await chooseGuard(db, id, b.run, at);
-      else await chooseFence(db, id, b.run, at);
-      return { ok: true };
+      try {
+        const res = b.feature === "guard" ? await chooseGuard(db, id, b.run, at) : await chooseFence(db, id, b.run, at);
+        return { ok: true, alreadyWorking: res.alreadyWorking };
+      } catch (err) {
+        if (err instanceof SafetyChoiceError) return reply.code(err.status).send({ error: err.code, message: err.message });
+        throw err;
+      }
     });
 
     // The runner's container through the launcher (R55): start or reconnect (a new token), restart, stop.
@@ -3312,6 +3350,9 @@ export async function buildApp(opts: AppOptions) {
       const signoffNow = (await signoffState(db, row.t)).state;
       // signoffWaiting keeps its BOS-471 meaning: a card is open for the button to settle.
       const signoff = !!(await openSignoffCard(db, row.t.id));
+      // BOS-3711: the ticket page reads its stage from the same server lane rule as the Board and Dashboard, so a review
+      // with no reviewer, held work, or signed-off merging reads the same word on the page as in its lane and on the Dashboard.
+      const lane = (await ticketLaneFacts(db, [row.t])).get(row.t.id);
       const liveNote = row.t.systemState !== "done" && row.t.goLiveWait ? goLiveNote(row.t.goLiveWait as GoLiveWait, await openUpdateCards(db, row.t.companyId)) : null;
       const workingHoursNote = needsAgent || row.t.systemState === "backlog" ? ((await workingHoursNotes(db, [{ id: row.t.id, assigneeAgentId: row.t.assigneeAgentId }], opts.now?.() ?? new Date())).get(row.t.id) ?? null) : null;
       // BOS-4626: the same criteria-aware watch end (and default flag) the Board uses, so the ticket page can't show another date.
@@ -3321,7 +3362,7 @@ export async function buildApp(opts: AppOptions) {
       const startBlock = needsStart ? await setup.startBlock(row.t.companyId) : null;
       const startHold = startBlock ? ((await ticketStartHolds(db, row.t.companyId, [{ ...row.t, projectName: row.project }], startBlock, startHoldDeps())).get(row.t.id) ?? null) : null;
       // BOS-3953: the CEO's plan is shown read against the live cards and tickets it names ("Out of date: card … closed …").
-      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };
+      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };
     });
 
     // Images attached to a ticket (screenshots), oldest first; the bytes are served one at a time.
@@ -3640,7 +3681,7 @@ export async function buildApp(opts: AppOptions) {
       if (blockedUntil && new Date(blockedUntil).getTime() > Date.now() + BLOCKED_UNTIL_MAX_MS) throw new WorkError(422, `The blocked-until time can be at most ${BLOCKED_UNTIL_MAX_DAYS} days ahead.`);
       const refused = await ownerMoveRefusal(db, id, { state });
       if (refused) throw new WorkError(422, refused);
-      const label = ({ backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" } as Record<string, string>)[state] ?? state;
+      const label = stateWords(state);
       // One move, one history line, and a review round only on a real move into review (DR-010, DR-047): moveTicket does all three.
       const moved = await work.updateTicket(id, { state, moveReason: `Owner moved it to ${label}`, reviewRound: "new", ...(state === "blocked" ? { blockedUntil: blockedUntil ? new Date(blockedUntil) : null, blockedUntilReason: blockedUntil ? blockedUntilReason || null : null } : {}) });
       await afterOwnerMove(id, state, label, moved);
@@ -3670,7 +3711,7 @@ export async function buildApp(opts: AppOptions) {
           if (a.type === "move") {
             const refused = await ownerMoveRefusal(db, id, { state: a.state });
             if (refused) throw new WorkError(422, refused);
-            const label = ({ backlog: "Backlog", ready: "Ready", blocked: "Blocked" } as Record<string, string>)[a.state]!;
+            const label = stateWords(a.state);
             const moved = await work.updateTicket(id, { state: a.state, moveReason: `Owner moved it to ${label}`, reviewRound: "new", ...(a.state === "blocked" ? { blockedUntil: null, blockedUntilReason: null } : {}) });
             await afterOwnerMove(id, a.state, label, moved);
           } else if (a.type === "assign") {
@@ -4182,5 +4223,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

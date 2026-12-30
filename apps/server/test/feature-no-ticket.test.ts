@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { AlertKind } from "../src/services/alert-kinds.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, runs, tickets } from "../src/db/schema.js";
+import { agents, decisions, features, runs, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -93,14 +93,15 @@ describe("a roadmap feature with no open ticket (BOS-595)", () => {
   it("a feature with an open ticket raises no card, and a done ticket does not count as being worked on", async () => {
     const worked = await ctx.feature({ title: "Being built", status: "in_progress" });
     await ctx.ticket({ title: "Build it", featureId: worked.id, state: "in_progress" });
-    // A done ticket is not work in flight, whether or not the feature also moved on (a done ticket
-    // in a feature with nothing else can even release the feature, which then needs no card).
+    // A done ticket is not work in flight. BOS-3632: the sweep works the release rule out first, so a feature
+    // whose only ticket is done releases by itself and then needs no card (rather than a card saying nothing works on it).
     const finishedOnly = await ctx.feature({ title: "Already done", status: "planned" });
     const old = await ctx.ticket({ title: "Old attempt", featureId: finishedOnly.id, state: "ready" });
     await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, old.id));
     await ctx.sweep();
     expect(await cardFor(worked.id)).toHaveLength(0);
-    expect(await cardFor(finishedOnly.id)).toHaveLength(1);
+    expect(await cardFor(finishedOnly.id)).toHaveLength(0);
+    expect((await ctx.db.select().from(features).where(eq(features.id, finishedOnly.id)))[0]!.status).toBe("released");
   });
 
   it("the card closes by itself once a ticket is linked, with the reason on it, and the sweep leaves it closed", async () => {

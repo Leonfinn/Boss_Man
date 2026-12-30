@@ -86,5 +86,13 @@ export function loginLimiter(limits: LoginLimits = DEFAULT_LOGIN_LIMITS, now: ()
       failures.delete(keys(ip, username)[0]!);
       failures.delete(keys(ip, username)[1]!);
     },
+    /** BOS-4985: clears failure timestamps at or before `cutoffMs` after a host-side password reset. */
+    clearBefore(cutoffMs: number) {
+      for (const [key, list] of failures) {
+        const kept = list.filter((t) => t > cutoffMs);
+        if (kept.length) failures.set(key, kept);
+        else failures.delete(key);
+      }
+    },
   };
 }

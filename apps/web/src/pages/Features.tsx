@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { short } from "../short-date";
-import { featureHorizon, HORIZONS, portalTitle, type Horizon } from "@boss-man/shared";
+import { featureHorizon, HORIZONS, portalTitle, stateWords, type Horizon } from "@boss-man/shared";
 import {
   api,
   FEATURE_STATUS_LABEL,
@@ -554,7 +554,7 @@ function FeatureRow({ f, drivers, maxDemand, sub, hasSubfeatures, open, onToggle
             {f.tickets.items.map((t) => (
               <li key={t.id}>
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{stateWords(t.state, t.outcome)}</span>
                 <span className="muted">{t.assignee ?? "unassigned"}</span>
               </li>
             ))}
@@ -631,7 +631,7 @@ function FeatureCard({ f, drivers, sub, hasSubfeatures, open, onToggle, onPatch 
             {f.tickets.items.map((t) => (
               <li key={t.id}>
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{stateWords(t.state, t.outcome)}</span>
                 <span className="muted">{t.assignee ?? "unassigned"}</span>
               </li>
             ))}
@@ -993,12 +993,12 @@ type FeatureTask = { id: string; title: string; state: string; outcome: string |
 const TASK_FILTERS: Array<{ key: string; label: string; match: (t: FeatureTask) => boolean }> = [
   { key: "all", label: "All", match: () => true },
   { key: "open", label: "Open", match: (t) => t.state !== "done" },
-  { key: "backlog", label: "Backlog", match: (t) => t.state === "backlog" },
-  { key: "ready", label: "Ready", match: (t) => t.state === "ready" },
-  { key: "in_progress", label: "In progress", match: (t) => t.state === "in_progress" },
-  { key: "blocked", label: "Blocked", match: (t) => t.state === "blocked" },
-  { key: "review", label: "Review", match: (t) => t.state === "review" },
-  { key: "done", label: "Done", match: (t) => t.state === "done" && t.outcome !== "cancelled" },
+  { key: "backlog", label: stateWords("backlog"), match: (t) => t.state === "backlog" },
+  { key: "ready", label: stateWords("ready"), match: (t) => t.state === "ready" },
+  { key: "in_progress", label: stateWords("in_progress"), match: (t) => t.state === "in_progress" },
+  { key: "blocked", label: stateWords("blocked"), match: (t) => t.state === "blocked" },
+  { key: "review", label: stateWords("review"), match: (t) => t.state === "review" },
+  { key: "done", label: stateWords("done"), match: (t) => t.state === "done" && t.outcome !== "cancelled" },
   { key: "cancelled", label: "Cancelled", match: (t) => t.state === "done" && t.outcome === "cancelled" },
 ];
 
@@ -1028,7 +1028,7 @@ export function TaskList({ tasks }: { tasks: FeatureTask[] }) {
           {shown.map((t) => (
             <li key={t.id}>
               <a href={`#/tickets/${t.id}`}>{t.title}</a>
-              <span className={`tag ${t.state === "done" ? "green" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+              <span className={`tag ${t.state === "done" ? "green" : ""}`}>{stateWords(t.state, t.outcome)}</span>
               <span className="muted">{t.assignee ?? "unassigned"}</span>
             </li>
           ))}
@@ -1116,6 +1116,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
   const hasChildren = d.subfeatures.length > 0;
   const scored = d.drivers.filter((x) => f.driverScores[x.id] != null && x.weight > 0);
   const autoColumn = featureHorizon(f);
+  const building = f.status === "in_progress";
   return (
     <>
       <header className="page-head">
@@ -1285,7 +1286,13 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
           </div>
           <div className="field">
             <label htmlFor="f-column">Roadmap column</label>
-            <select id="f-column" value={f.horizon ?? "auto"} onChange={(e) => patch({ horizon: e.target.value === "auto" ? null : e.target.value })}>
+            <select
+              id="f-column"
+              value={building ? "now" : f.horizon ?? "auto"}
+              disabled={building}
+              aria-describedby={building ? "f-column-note" : undefined}
+              onChange={(e) => patch({ horizon: e.target.value === "auto" ? null : e.target.value })}
+            >
               <option value="auto">Automatic ({autoColumn === "released" ? "Released" : HORIZON_LABEL[autoColumn]})</option>
               {HORIZONS.map((h) => (
                 <option key={h} value={h}>
@@ -1293,6 +1300,11 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
                 </option>
               ))}
             </select>
+            {building && (
+              <p id="f-column-note" className="muted" style={{ fontSize: 12, margin: 0 }}>
+                This feature's status is In progress, so it stays in Now. To use another column, change its status first.
+              </p>
+            )}
           </div>
           <div className="field">
             <label htmlFor="f-rank">Rank</label>

@@ -15,6 +15,8 @@ import {
   CHATGPT_SIGNIN_FEATURE,
   CHATGPT_SIGNIN_NEEDED,
   CHATGPT_TOKEN_EXPIRED_STOP,
+  hostKey,
+  platformFingerprint,
   type RunnerCommand,
   type RunnerEvent,
 } from "@boss-man/shared";
@@ -461,11 +463,22 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     const dev = await c.makeAgent("Plan Dev", c.plan.id);
     await c.db.delete(wakes);
     const [w] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: dev, reason: "assigned", note: "Work on feature" }).returning();
+    const platform = { hostId: "a".repeat(32), kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" };
     const held = async (state: "signed_out" | "sign_in_again", level: "unavailable" | "full" | null, fenceMode: "off" | "watch") => {
       await c.setSignin(state);
-      const sandbox = level ? { landlockAbi: level === "full" ? 5 : 0, errno: null, level, missing: [], userns: false, probe: null } : null;
+      const sandbox = level ? { landlockAbi: level === "full" ? 5 : 0, errno: null, level, missing: [], userns: false, probe: null, platform } : null;
       await c.db.update(runners).set({ sandbox }).where(eq(runners.id, c.runnerId));
-      await c.db.update(companies).set({ fenceMode, fenceModeChosenAt: new Date() }).where(eq(companies.id, c.company.id));
+      const pinnedOff = fenceMode === "off" && level === "unavailable";
+      await c.db
+        .update(companies)
+        .set({
+          fenceMode,
+          fenceModeChosenAt: new Date(),
+          fenceOffWhileWorking: fenceMode === "off" && level === "full",
+          fenceOffHostId: pinnedOff ? hostKey(platform) : null,
+          fenceOffFingerprint: pinnedOff ? platformFingerprint(platform) : null,
+        })
+        .where(eq(companies.id, c.company.id));
       await c.scheduler.tick();
       expect(c.starts()).toEqual([]);
       const reason = (await c.db.select().from(wakes).where(eq(wakes.id, w!.id)))[0]!.statusReason!;

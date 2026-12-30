@@ -37,7 +37,12 @@ async function setup(features: string[]) {
     await req("POST", "/api/scheduler/tick");
     return commands[0]!;
   };
-  const report = (level: "full" | "partial" | "unavailable") => built.runners.recordSandbox(runnerRow!.id, { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null }, new Date());
+  const report = (level: "full" | "partial" | "unavailable") =>
+    built.runners.recordSandbox(
+      runnerRow!.id,
+      { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null, platform: { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" } },
+      new Date(),
+    );
   return { ...built, db, close, req, company, runnerRow: runnerRow!, launch, commands, report };
 }
 
@@ -50,6 +55,7 @@ describe("the fence setting (BOS-325)", () => {
 
   it("off asks for no fence, even of a runner that can fence", async () => {
     const c = (ctx = await setup(["fence"]));
+    await c.report("full");
     expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "off" })).statusCode).toBe(200);
     expect(await c.launch()).not.toHaveProperty("fence");
   });
@@ -76,7 +82,12 @@ describe("the fence setting (BOS-325)", () => {
 
   it("refuses watch on a runner that reported it can't fence, and keeps a saved mode (BOS-555)", async () => {
     const c = (ctx = await setup(["fence"]));
-    const report = (level: "full" | "partial" | "unavailable") => c.runners.recordSandbox(c.runnerRow.id, { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null }, new Date());
+    const report = (level: "full" | "partial" | "unavailable") =>
+      c.runners.recordSandbox(
+        c.runnerRow.id,
+        { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null, platform: { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" } },
+        new Date(),
+      );
     // Saved while the host could fence; the host then loses Landlock (a kernel downgrade, a new profile).
     await report("full");
     expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "watch" })).statusCode).toBe(200);
@@ -306,8 +317,9 @@ describe("no agent run goes unfenced unless the owner chose Off (BOS-373)", () =
     const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
     await expect(c.decisions.answer(card!.id, FENCE_RUN_UNFENCED, { settledBy: { agentId: ceo!.id } } as never)).rejects.toThrow(/Only the owner/);
     await c.report("full");
-    expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ released: 1 });
+    // BOS-5083: recordSandbox withdraws the open card immediately upon recovery, so the sweep finds nothing left to release.
     expect((await heldCards(c))[0]).toMatchObject({ status: "withdrawn", dedupeKey: null });
+    expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ released: 0 });
     await c.report("unavailable");
     expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ heldCards: 1 });
     expect((await heldCards(c)).filter((d) => d.status === "open")).toHaveLength(1);
@@ -361,6 +373,7 @@ describe("the activity log for fence, advice and run limit changes (BOS-2063)", 
 
   it("records each changed setting with its new value, and nothing for an unchanged one", async () => {
     const c = (ctx = await setup(["fence"]));
+    await c.report("full");
     const url = `/api/companies/${c.company.id}`;
     // A new company now starts with a default run time limit (BOS-3666, 480 minutes), so 120 is the real change here.
     expect((await c.req("PATCH", url, { fenceMode: "off", permissionJudge: "advise", maxRunMinutes: 120 })).statusCode).toBe(200);
