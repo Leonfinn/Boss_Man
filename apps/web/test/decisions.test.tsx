@@ -138,7 +138,7 @@ describe("decision queue", () => {
   });
 
   it("uses the visible cards when a tally figure is missing or not a number (BOS-5074)", async () => {
-    stubFetchByUrl({ "/api/decisions/tally": { open: null, waiting: "x" } });
+    stubFetchByUrl({ "/api/decisions/tally": { open: null, waiting: "x" }, "/api/companies/c1/company-lessons": { lessons: [] } });
     render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(document.body.textContent).not.toContain("NaN"));
     expect(screen.getByText(`1 needs you in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
