@@ -133,6 +133,19 @@ describe("stepTie: a step that fails, is cancelled or gives up lifts the wrap-up
     ]);
     expect(r.at(-1)!.end).toEqual({ how: "failed", step: "server", switchedBack: false });
   });
+  it("BOS-5101: nothing_new when the approved commit is already live counts as in, not failed", () => {
+    const r = passes([
+      [T("11:29"), chain({ wait: wait("sent") })],
+      [T("11:31"), chain({ last: { id: ID, target: "server", result: "nothing_new", ended: T("11:31").toISOString(), alreadyLive: true } })],
+    ]);
+    expect(r.at(-1)!.end).toEqual({ how: "in", server: true, runner: false });
+    // A live trial stays held through its window: the report is not a failure.
+    const trial = passes([
+      [T("11:35"), chain({ wait: wait("window", { windowUntil: T("11:47").toISOString() }) })],
+      [T("11:40"), chain({ wait: wait("window", { windowUntil: T("11:47").toISOString() }), last: { id: ID, target: "server", result: "nothing_new", ended: T("11:40").toISOString(), alreadyLive: true } })],
+    ]);
+    expect(trial.at(-1)!.end).toBeNull();
+  });
   it("switched back in its trial, even with a runner update queued", () => {
     const r = passes([
       [T("11:29"), chain({ wait: wait("window"), runnerQueued: { pressedAt: T("11:29").toISOString(), startsAt: null, why: null } })],

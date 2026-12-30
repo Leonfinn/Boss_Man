@@ -44,6 +44,7 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
     opencodeDatabases?: Extract<RunnerEvent, { type: "runner.disk" }>["opencodeDatabases"],
     storeBytes?: number,
     scratch?: Array<{ ticketId: string; bytes: number }>,
+    opencodeTotal?: { maxBytes?: number; settled?: boolean },
   ) => {
     const event: RunnerEvent = {
       type: "runner.disk",
@@ -53,6 +54,8 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
       ...(storeBytes !== undefined ? { storeBytes } : {}),
       ...(folders ? { folders } : {}),
       ...(opencodeDatabases ? { opencodeDatabases } : {}),
+      ...(opencodeTotal?.maxBytes !== undefined ? { opencodeTotalMaxBytes: opencodeTotal.maxBytes } : {}),
+      ...(opencodeTotal?.settled !== undefined ? { opencodeTotalSettled: opencodeTotal.settled } : {}),
       ...(scratch ? { scratch } : {}),
       usedBytes: tickets.reduce((a, t) => a + t.bytes, 0) + extra,
       tickets: tickets.map((t) => ({ ...t, projectId: project.id })),
@@ -239,6 +242,36 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const second = (await c.db.select().from(runners))[0]!;
     expect(second.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
     expect(second.diskCheckedAt!.getTime()).toBeGreaterThan(first.diskCheckedAt!.getTime());
+  });
+
+  // BOS-4561: the company's own ticket copy sizes are stored from the last report, biggest first, and never another company's.
+  it("stores the company's own ticket copy sizes from the runner's last report, biggest first", async () => {
+    const c = (ctx = await setup());
+    const small = await c.ticket("Small");
+    const big = await c.ticket("Big");
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const otherProject = (await c.req("POST", `/api/companies/${other.id}/projects`, { name: "Theirs" })).json() as { id: string };
+    const theirs = (await c.req("POST", `/api/projects/${otherProject.id}/tickets`, { title: "Theirs" })).json() as { id: string };
+    const gone = randomUUID();
+
+    await c.report([{ ticketId: small.id, bytes: 1000 }, { ticketId: theirs.id, bytes: 9 * GB }, { ticketId: big.id, bytes: 2 * GB }, { ticketId: gone, bytes: 50 }]);
+    expect((await c.db.select().from(runners))[0]!.diskTickets).toEqual({
+      total: 2,
+      tickets: [{ ticketId: big.id, bytes: 2 * GB }, { ticketId: small.id, bytes: 1000 }],
+    });
+  });
+
+  // BOS-4561: the stored list is capped at WORKSPACE_DISK_TICKET_LIMIT, keeping the biggest, and says how many the company had.
+  it("caps the stored ticket copy list at the stated limit, keeping the biggest and the total", async () => {
+    const c = (ctx = await setup());
+    const ids: string[] = [];
+    for (let i = 0; i < 52; i++) ids.push((await c.ticket(`Ticket ${i}`)).id);
+    await c.report(ids.map((ticketId, i) => ({ ticketId, bytes: i + 1 })));
+    const stored = (await c.db.select().from(runners))[0]!.diskTickets!;
+    expect(stored.total).toBe(52);
+    expect(stored.tickets).toHaveLength(50);
+    expect(stored.tickets[0]).toEqual({ ticketId: ids[51], bytes: 52 });
+    expect(stored.tickets[49]).toEqual({ ticketId: ids[2], bytes: 3 });
   });
 
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {
@@ -789,5 +822,83 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const both = await card(over(randomUUID()), over(null));
     expect(both).toContain(own);
     expect(both).toContain(shared);
+  });
+
+  it("warns once a day when all OpenCode databases together are over 35 GB, naming the total, limit and largest agents (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const names = ["Big Agent", "Second Agent", "Third Agent", "Fourth Agent", "Fifth Agent"];
+    const agentIds = names.map((name) => randomUUID());
+    await c.db.insert(agents).values(agentIds.map((id, i) => ({ id, companyId: c.company.id, name: names[i]!, role: "worker" as const, agentKind: "opencode" })));
+    // Six databases, each under the 10 GB per-database cap, together 39 GB (over the 35 GB total).
+    const databases = [
+      ...agentIds.map((agentId, i) => ({ agentId, bytes: (9 - i) * GB, sessions: 100, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 })),
+      { agentId: null, bytes: 4 * GB, sessions: 50, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 },
+    ];
+    const totalCards = async () =>
+      (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+
+    const total = { maxBytes: 35 * GB, settled: true };
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, total);
+    let cards = await totalCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("39.0 GB together across 6 databases");
+    expect(cards[0]!.question).toContain("over the 35.0 GB total limit");
+    expect(cards[0]!.question).toContain("Big Agent (9.0 GB)");
+    expect(cards[0]!.question).toContain("Second Agent (8.0 GB)");
+    expect(cards[0]!.question).toContain("Fifth Agent (5.0 GB)");
+    expect(cards[0]!.question).toContain("lower BOSSMAN_OPENCODE_SESSION_DAYS");
+    // No per-database cap card: every database is under 10 GB.
+    const capCards = (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-db-cap:"));
+    expect(capCards).toHaveLength(0);
+
+    // The same day's later reading adds no second total card.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, total);
+    expect(await totalCards()).toHaveLength(1);
+
+    // The next day, still over, gives one more card.
+    c.advance(DAY);
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, total);
+    cards = await totalCards();
+    expect(cards).toHaveLength(2);
+  });
+
+  it("uses the runner's configured total limit and waits for a settled clean-up pass before warning (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const agentId = randomUUID();
+    await c.db.insert(agents).values({ id: agentId, companyId: c.company.id, name: "Big Agent", role: "worker" as const, agentKind: "opencode" });
+    // 50 GB across databases, each under the 10 GB per-database cap.
+    const databases = Array.from({ length: 10 }, () => ({ agentId, bytes: 5 * GB, sessions: 100, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 }));
+    const totalCards = async () =>
+      (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+
+    // Before a pass settles, or with the limit off, raised, or absent (older runner): no card.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 35 * GB, settled: false });
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 0, settled: true });
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 60 * GB, settled: true });
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
+    expect(await totalCards()).toHaveLength(0);
+
+    // Over the configured limit after a settled pass: one card naming that limit, the total and largest agents.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 35 * GB, settled: true });
+    const cards = await totalCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("50.0 GB together");
+    expect(cards[0]!.question).toContain("over the 35.0 GB total limit");
+    expect(cards[0]!.question).toContain("Big Agent (5.0 GB)");
+  });
+
+  it("names a damaged database on the total-over warning while still showing the full figure (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const agentId = randomUUID();
+    await c.db.insert(agents).values({ id: agentId, companyId: c.company.id, name: "Broken Agent", role: "worker" as const, agentKind: "opencode" });
+    const databases = [
+      { agentId, bytes: 40 * GB, sessions: 0, oldestSessionAgeMs: null, consecutiveFailures: 2, lastFailure: "couldn't read database for the total limit" },
+      { agentId: null, bytes: 2 * GB, sessions: 20, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 },
+    ];
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases, undefined, undefined, { maxBytes: 35 * GB, settled: true });
+    const cards = (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("42.0 GB together");
+    expect(cards[0]!.question).toContain("Broken Agent (40.0 GB, couldn't read database for the total limit)");
   });
 });

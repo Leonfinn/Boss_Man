@@ -98,9 +98,10 @@ export async function defaultLogin(db: Db, companyId: string): Promise<DefaultLo
 type HoldKey = { fundingSourceId: string } | { companyId: string };
 const keyOf = (t: HoldTarget): HoldKey => (isDefault(t) ? { companyId: t.defaultOf } : { fundingSourceId: t.id });
 
-async function loadHold(db: Db, key: HoldKey): Promise<HoldTarget | null> {
+async function loadHold(db: Db, key: HoldKey, lock = false): Promise<HoldTarget | null> {
   if ("companyId" in key) return defaultLogin(db, key.companyId);
-  const [src] = await db.select().from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId));
+  const q = db.select().from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId));
+  const [src] = lock ? await q.for("update") : await q;
   return src ?? null;
 }
 
@@ -156,7 +157,8 @@ function zonedTime(y: number, mo: number, d: number, h: number, mi: number, time
 /**
  * The reset time a limit refusal states, or null when it states none we can trust. Read forms, from the agent tools'
  * own wording: "limit reached|1733500000" (epoch seconds), "resets in 3h 20m" / "try again in 45 minutes", and
- * "resets Dec 6, 2pm (Europe/London)" / "resets 3pm" / "resets Oct 9 at 10:30am" / "resets 14:00 (UTC)". A time with
+ * "resets Dec 6, 2pm (Europe/London)" / "resets 3pm" / "resets Oct 9 at 10:30am" / "resets 14:00 (UTC)" /
+ * "Try again at 7:09 PM" / "Try again at Dec 29th, 2026 8:19 PM" (Codex usage_limit_reached). A time with
  * no zone is read as UTC (the runner's clock). The result must lie after `at` and within 8 days of it.
  */
 export function parseLimitReset(text: string, at: Date): Date | null {
@@ -166,9 +168,12 @@ export function parseLimitReset(text: string, at: Date): Date | null {
   if (epoch) return sane(Number(epoch[1]) * 1000);
   const rel = text.match(/(?:resets?|try again)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)\b)?\s*(?:(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
   if (rel && (rel[1] || rel[2])) return sane(now + Number(rel[1] ?? 0) * 3_600_000 + Number(rel[2] ?? 0) * 60_000);
-  const abs = text.match(/resets?\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i);
+  const abs = text.match(/(?:resets?|try again)\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+on\s+([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?)?(?:\s*\(([^)]+)\))?/i);
   if (!abs) return null;
-  const [, mon, day, year, hourText, minText, ampm, zoneText] = abs;
+  const [, mon1, day1, year1, hourText, minText, ampm, mon2, day2, year2, zoneText] = abs;
+  const mon = mon1 ?? mon2;
+  const day = day1 ?? day2;
+  const year = year1 ?? year2;
   // "resets 14" says nothing: a bare number is a time only with am/pm or minutes.
   if (!ampm && minText === undefined) return null;
   let hour = Number(hourText);
@@ -231,21 +236,27 @@ export function resetWords(d: Date): string {
   return `${day} ${d.toISOString().slice(11, 16)} UTC`;
 }
 
+/** Marks a used-up wake reason whose stored time is Boss Man's next try, not a reset the provider gave (BOS-5074). */
+export const USED_UP_NO_RESET = "no reset time given";
+
 /** The held wake's reason, shown on its ticket: "subscription used up: waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC". */
 export function usedUpReason(account: string, resetAt: Date, known: boolean): string {
-  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (no reset time given; Boss Man tries one run on it at ${resetWords(resetAt)})`;
+  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (${USED_UP_NO_RESET}; Boss Man tries one run on it at ${resetWords(resetAt)})`;
 }
 
 /**
  * Records a limit refusal on the run's funding source, inside the run-end transaction. A refusal in the same period
  * keeps the period's start (one alert per period) and never replaces a known reset with a probe time.
  */
-export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } | { companyId: string }) & { text: string; at: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
+export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } | { companyId: string }) & { text: string; at: Date; runStartedAt?: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
   const limit = usedUpLimit(input.text);
   if (!limit) return null;
   const key: HoldKey = "fundingSourceId" in input ? { fundingSourceId: input.fundingSourceId } : { companyId: input.companyId };
-  const src = await loadHold(tx, key);
+  const src = await loadHold(tx, key, true);
   if (!src) return null;
+  // BOS-4729: a refusal from a run that started on the account before its key or provider changed belongs to the old
+  // account and must not mark the new one used up. Without a run start time, it cannot be tied to the new account.
+  if (!isDefault(src) && src.accountChangedAt && (!input.runStartedAt || input.runStartedAt.getTime() < src.accountChangedAt.getTime())) return null;
   const at = input.at;
   // BOS-3741: a dead process's error ends in its stderr, which the agent's own session may be able to write. A limit
   // seen there still counts (the next probe will find out), but no reset time is read from it, and neither is the
@@ -283,6 +294,11 @@ export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } |
 export async function endUsedUpOnCleanRun(tx: Db, run: { fundingSourceId: string | null; companyId?: string | null; startedAt: Date }, at: Date): Promise<boolean> {
   const key: HoldKey | null = run.fundingSourceId ? { fundingSourceId: run.fundingSourceId } : run.companyId ? { companyId: run.companyId } : null;
   if (!key) return false;
+  // BOS-4729: a clean run that started before the account changed proves nothing about the new account's hold.
+  if ("fundingSourceId" in key) {
+    const [src] = await tx.select({ accountChangedAt: fundingSources.accountChangedAt }).from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId)).for("update");
+    if (src?.accountChangedAt && run.startedAt.getTime() < src.accountChangedAt.getTime()) return false;
+  }
   const ended = await updateHold(tx, key, { usedUpUntil: at, usedUpResetKnown: true, usedUpSince: null }, (c) => and(isNotNull(c.usedUpSince), lt(c.usedUpSince, run.startedAt)));
   if (ended && "fundingSourceId" in key) {
     await tx
@@ -481,13 +497,15 @@ export function accountUsedUp(
      * on that source gets one alert for the period, never one per run.
      */
     async afterRun(runId: string): Promise<number> {
-      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome, agentKind: agents.agentKind }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
+      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome, agentKind: agents.agentKind, startedAt: runs.startedAt }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
       if (!run || !usedUpLimit(run.outcome)) return 0;
       // BOS-3730: a run with no funding source used its company's default login; only that company's agents wait on it.
       const onDefault = onDefaultLogin(run);
       if (!run.fundingSourceId && !onDefault) return 0;
       const source: HoldTarget | null = onDefault ? await defaultLogin(db, run.companyId) : await loadHold(db, { fundingSourceId: run.fundingSourceId! });
       if (!source?.usedUpSince || !source.usedUpUntil) return 0;
+      // BOS-4729: a run that started before the account changed is the old account's refusal, not the new one's alert.
+      if (!isDefault(source) && source.accountChangedAt && run.startedAt.getTime() < source.accountChangedAt.getTime()) return 0;
       const t = deps.now();
       const companySet = new Set<string>([run.companyId]);
       if (!isDefault(source)) for (const r of await db.selectDistinct({ companyId: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))) companySet.add(r.companyId);

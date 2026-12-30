@@ -724,3 +724,23 @@ describe("editing and deleting funding sources", () => {
     expect((await send("DELETE", `/api/funding-sources/${s.id}`)).statusCode).toBe(404);
   });
 });
+
+describe("agents set to a funding source (BOS-3590)", () => {
+  it("lists the active agents set to it before any run, with their provider for the row's no-price mark", async () => {
+    const co = await company("App Co");
+    const s = (await post("/api/funding-sources", { name: "Ollama payg", kind: "api_payg", provider: "ollama" })).json();
+    const ada = (await post(`/api/companies/${co}/agents`, { name: "Ada", agentKind: "opencode", fundingSourceId: s.id })).json();
+    const bob = (await post(`/api/companies/${co}/agents`, { name: "Bob", agentKind: "opencode", fundingSourceId: s.id })).json();
+    const before = (await get(`/api/funding-sources/${s.id}/status`)).json();
+    expect(before.assignedAgents).toEqual([
+      { id: ada.id, name: "Ada", companyId: co, companyName: "App Co" },
+      { id: bob.id, name: "Bob", companyId: co, companyName: "App Co" },
+    ]);
+    const rows = (await get(`/api/companies/${co}/agents`)).json() as Array<{ name: string; fundingKind: string; fundingProvider: string }>;
+    expect(rows.find((r) => r.name === "Ada")).toMatchObject({ fundingKind: "api_payg", fundingProvider: "ollama" });
+    // A retired agent is no longer paid from the account, so it leaves the card's list.
+    expect((await post(`/api/agents/${bob.id}/retire`, {})).statusCode).toBe(200);
+    const after = (await get(`/api/funding-sources/${s.id}/status`)).json();
+    expect(after.assignedAgents).toEqual([{ id: ada.id, name: "Ada", companyId: co, companyName: "App Co" }]);
+  });
+});

@@ -112,4 +112,32 @@ describe("an agent session's environment", () => {
     expect(headers[0]).toContain(Buffer.from("bot:ghp_secret_token").toString("base64"));
     expect(JSON.stringify(launchEnv(secrets))).not.toContain("Authorization: Basic");
   });
+
+  it("withholds all four paid Claude API-key logins from Claude's launch env while keeping CLAUDE_CODE_OAUTH_TOKEN (BOS-4627)", () => {
+    const apiEnv = launchEnv({
+      ANTHROPIC_API_KEY: "dummy-api-key",
+      ANTHROPIC_AUTH_TOKEN: "dummy-auth-token",
+      AWS_BEARER_TOKEN_BEDROCK: "dummy-bedrock-token",
+      ANTHROPIC_FOUNDRY_API_KEY: "dummy-foundry-key",
+      ANTHROPIC_BASE_URL: "https://gateway.example/api",
+    });
+    expect(apiEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(apiEnv.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(apiEnv.AWS_BEARER_TOKEN_BEDROCK).toBeUndefined();
+    expect(apiEnv.ANTHROPIC_FOUNDRY_API_KEY).toBeUndefined();
+    expect(apiEnv.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(apiEnv.NO_PROXY).toContain("127.0.0.1");
+
+    const oauthEnv = launchEnv({ CLAUDE_CODE_OAUTH_TOKEN: "dummy-oauth-token" });
+    expect(oauthEnv.CLAUDE_CODE_OAUTH_TOKEN).toBe("dummy-oauth-token");
+
+    // Host baseEnv credentials never hijack a subscription run or strip its custom ANTHROPIC_BASE_URL (Rod round 1).
+    const hostIsolated = launchEnv(
+      { CLAUDE_CODE_OAUTH_TOKEN: "dummy-oauth-token", ANTHROPIC_BASE_URL: "https://oauth-proxy.example" },
+      { PATH: "/usr/bin", ANTHROPIC_API_KEY: "host-leaked-key", ANTHROPIC_BASE_URL: "https://host.example" },
+    );
+    expect(hostIsolated.CLAUDE_CODE_OAUTH_TOKEN).toBe("dummy-oauth-token");
+    expect(hostIsolated.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(hostIsolated.ANTHROPIC_BASE_URL).toBe("https://oauth-proxy.example");
+  });
 });

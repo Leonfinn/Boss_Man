@@ -1,6 +1,6 @@
 # Scrum Master watchdog (BOS-58)
 
-Every few minutes Boss Man runs rule checks over each company's board, with no model and no tokens. It wakes the company's Scrum Master only when a rule trips: once per sweep, with the whole list of problems (about 30,000 characters of it; anything beyond waits for the next sweep), so a busy board costs one run, not several. A wake the scheduler drops leaves the flags due and is tried again after 15 minutes. If more than three tickets wait on the owner, they get one summary notification. It is **on by default** for a new or imported company (BOS-762, DR-041), but it wakes nobody until the owner picks a Scrum Master in Settings → Watchdog. An existing company keeps the setting it has; the owner switches it off there.
+Every few minutes Boss Man runs rule checks over each company's board, with no model and no tokens. It wakes the company's Scrum Master only when a rule trips: once per sweep, with the whole list of problems (about 30,000 characters of it; anything beyond waits for the next sweep), so a busy board costs one run, not several. A wake the scheduler drops leaves the flags due and is tried again after 15 minutes. If more than three tickets wait on the owner, they get one summary notification. It is **on by default** for a new or imported company (BOS-762, DR-041), and works with nobody picked as Scrum Master in Settings → Watchdog: Boss Man then takes the fixed steps itself and puts what is left on cards for the CEO (BOS-5038, "With nobody picked" below). An existing company keeps the setting it has; the owner switches it off there.
 
 The plan, with the agreed data shapes, is on the wiki: `product/analysis/scrum-master-watchdog-plan-bos-58`.
 
@@ -63,13 +63,19 @@ Ten of the thirteen rules have one fixed step, so no agent is woken just to take
 - `stale_review`: chase every pending reviewer, logged as `chase_review`;
 - `check_line_backed_up`: one note to the CEO for all such flags in the sweep, logged as one `nudge` row with every flag on it (`after.flagIds`).
 
-`owner_decision_waiting` needs nothing: Boss Man reminds the owner, as before. `unassigned`, `run_ended_unmoved` and `review_loop` need a choice and always go to the Scrum Master.
+`owner_decision_waiting` needs nothing: Boss Man reminds the owner, as before. `unassigned`, `run_ended_unmoved` and `review_loop` need a choice and always go to the Scrum Master (or, with nobody picked, on a card).
 
 The step is taken once per open flag. A flag that stays open after it gets nothing more and wakes nobody. It stays on the board ("Looks stuck"), the health chip, **Open now** and the daily summary. A flag that clears and opens again gets its step again, after the usual wait for a problem that comes straight back.
 
 A flag goes to the Scrum Master after all only when its step can't be taken: nobody assigned, no pending reviewer, the CEO missing or paused, or the wake was dropped. It goes in the same sweep.
 
-Each step counts against `maxNudgesPerHour` like his own actions, and the owner can undo it the same way. With no Scrum Master picked, or with him paused, no step is taken (the watchdog reaches nobody, as before). In record-only mode each step is a `record_auto_step` row and reaches nobody. The backtest counts a fixed-step rule as no Scrum Master wake. The `fixedSteps` setting (on by default, owner-only through `PATCH /api/companies/:id/watchdog`, never in a retro proposal) switches this off and hands every due flag to the Scrum Master as before.
+Each step counts against `maxNudgesPerHour` like his own actions, and the owner can undo it the same way. With a Scrum Master picked but paused, no step is taken (the watchdog reaches nobody, as before). In record-only mode each step is a `record_auto_step` row and reaches nobody. The backtest counts a fixed-step rule as no Scrum Master wake. The `fixedSteps` setting (on by default, owner-only through `PATCH /api/companies/:id/watchdog`, never in a retro proposal) switches this off and hands every due flag to the Scrum Master as before.
+
+### With nobody picked as Scrum Master (BOS-5038)
+
+- **Fixed steps run**, at most 10 in one pass and never past `maxNudgesPerHour`: the rest wait for a later pass, so a company with many old flags is not flooded and the watchdog never pauses itself over them.
+- **Everything else goes on a card**: the three rules that need a choice, and any flag whose fixed step can't be taken. There is one card per rule, listing its tickets (30 lines at most, then a count), logged as `rule_card`. It goes to the CEO and stays there; it never climbs to the owner. While it is open, later passes rewrite its list instead of raising another, and it closes by itself when none of its flags is open. Answering a `review_loop` card settles the send-backs it listed.
+- With `fixedSteps` off, every due flag goes on its rule's card. In record-only mode each card is a `record_rule_card` row and none is raised.
 
 ## Scrum Master actions
 

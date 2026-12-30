@@ -56,7 +56,7 @@ describe("signing in with ChatGPT on the Funding card (BOS-4885)", () => {
       },
     });
     expect(await screen.findByText("Not signed in yet")).toBeTruthy();
-    expect(screen.getByText("Agents can't use this plan yet.")).toBeTruthy();
+    expect(screen.queryByText(/Agents can't use this plan yet/)).toBeNull();
     expect(button("Continue with ChatGPT")!.disabled).toBe(true);
     expect(pasteBox()).toBeNull();
 

@@ -43,6 +43,8 @@ const WAKE_TABLE = {
   "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
+  // A ticket three or more finished ones wait on is marked urgent and the CEO is told once (BOS-3715). Never dropped.
+  "blocker marked urgent": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
   "idle check slot": "waiting",
   // Line holder sent back (BOS-1669): a ticket others wait on to merge failed the gate; the CEO may have promised the owner word.
@@ -147,6 +149,8 @@ const WAKE_TABLE = {
   // BOS-2356: Boss Man tells an agent its nudge was dropped, and why. Ticketless; scheduled so it never takes the
   // agent's hourly allowance of ticketless wakes or is itself dropped as stale (it would be silent again).
   "nudge dropped": "scheduled",
+  // BOS-4900: Boss Man's automatic move into review was refused because the plan-first ticket has no approved plan; assignee told once.
+  "plan approval needed": "scheduled",
   // Started by agents.
   nudge: "agent",
   chased: "agent",
@@ -251,6 +255,7 @@ const CEO_TREATMENT = {
   // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
   "run repeating": "immediate",
   "milestone at risk": "immediate",
+  "blocker marked urgent": "immediate",
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
@@ -318,6 +323,7 @@ const CEO_TREATMENT = {
   "deploy left the server unchanged": "clock",
   "secret scan": "clock",
   "nudge dropped": "clock",
+  "plan approval needed": "clock",
   "wiki upkeep": "clock",
 } satisfies Record<WakeReason, CeoTreatment>;
 export const CEO_WAKE_TREATMENT: Record<string, CeoTreatment> = CEO_TREATMENT;

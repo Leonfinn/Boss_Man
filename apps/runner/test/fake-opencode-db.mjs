@@ -37,14 +37,16 @@ if (args[0] === "db") {
   }
   const byAge = args[1].match(/^select id from session where time_updated < (\d+) order by time_updated limit (\d+)$/);
   const oldest = args[1].match(/^select id from session order by time_updated limit (\d+)$/);
-  if ((!byAge && !oldest) || args[2] !== "--format" || args[3] !== "json") {
+  const byAgeWithTime = args[1].match(/^select id, time_updated from session where time_updated < (\d+) order by time_updated limit (\d+)$/);
+  if ((!byAge && !oldest && !byAgeWithTime) || args[2] !== "--format" || args[3] !== "json") {
     process.stderr.write(`unexpected query: ${args.join(" ")}\n`);
     process.exit(2);
   }
-  const rows = (byAge ? sessions.filter((s) => s.time_updated < Number(byAge[1])) : sessions)
+  const matcher = byAge ?? byAgeWithTime;
+  const rows = (matcher ? sessions.filter((s) => s.time_updated < Number(matcher[1])) : sessions)
     .sort((a, b) => a.time_updated - b.time_updated)
-    .slice(0, Number(byAge ? byAge[2] : oldest[1]));
-  process.stdout.write(JSON.stringify(rows.map((s) => ({ id: s.id })), null, 2));
+    .slice(0, Number(matcher ? matcher[2] : oldest[1]));
+  process.stdout.write(JSON.stringify(rows.map((s) => (byAgeWithTime ? { id: s.id, time_updated: s.time_updated } : { id: s.id })), null, 2));
 } else if (args[0] === "session" && args[1] === "delete") {
   if (control.fail === args[2]) {
     process.stderr.write(`Session not found: ${args[2]}\n`);

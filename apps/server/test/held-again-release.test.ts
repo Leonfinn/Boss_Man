@@ -3,7 +3,7 @@
 // Ready; the next pass held it again, and so on every minute. Real app and scheduler; the runner's answers are fakes that the
 // tests hold open, so each order of events is made on purpose and nothing waits on a clock.
 import { randomBytes } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -12,6 +12,7 @@ import { lineEvent } from "../src/services/merge-line.js";
 import { heldBeforeReviewBy, OVERLAP_HOLD_KIND, releaseLeftOverlapHolds, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 import { OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, returnHeldToReview } from "../src/services/overlap-return.js";
 import { sweepService } from "../src/services/sweeps.js";
+import { moveTicket } from "../src/services/ticket-moves.js";
 import { answerTrial, clashOnSharedFiles } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -216,6 +217,32 @@ describe("BOS-4573: a late release leaves a newer hold alone", () => {
     expect(await seen(t.id)).toEqual(before);
     expect(await heldBy(t.id)).toEqual([b!.id]);
     expect((await kinds(t.id, OVERLAP_DECLINED_KIND)).map((k) => (k.detail as { why: string }).why)).toEqual(["held_again"]);
+  });
+
+  it("BOS-4466: the release to Ready, inside its transaction, does not queue behind another ticket's start", async () => {
+    const held = await mk("Image clean-up", { reviewHeldAt: new Date() });
+    const other = await mk("Another ticket", { systemState: "ready", assigneeAgentId: ctx.other.id });
+    // The second read a move makes is its first one in the company's queue: by then the start holds its turn.
+    const turnTaken = gate();
+    let reads = 0;
+    const watched = new Proxy(ctx.db, {
+      get(db, prop) {
+        if (prop === "select" && ++reads === 2) turnTaken.open();
+        const value = Reflect.get(db, prop) as unknown;
+        return typeof value === "function" ? value.bind(db) : value;
+      },
+    });
+    const transaction = ctx.db.transaction.bind(ctx.db);
+    let start: ReturnType<typeof moveTicket> | undefined;
+    vi.spyOn(ctx.db, "transaction").mockImplementationOnce(async (...args) => {
+      start = moveTicket(watched, other.id, "in_progress", { internal: true, overLimit: true });
+      await turnTaken.done;
+      return transaction(...args);
+    });
+
+    expect(await ctx.scheduler.releaseHeldReview(await row(held.id))).toBe(true);
+    expect((await row(held.id)).systemState).toBe("ready");
+    expect((await start!).ticket.systemState).toBe("in_progress");
   });
 
   it("a release that read the ticket while it was held but asks after another returned it does nothing", async () => {

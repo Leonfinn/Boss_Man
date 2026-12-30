@@ -175,6 +175,20 @@ describe("review refusal for the quick check", () => {
     await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.ticketId, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
   });
+  it("a check that only timed out waiting for a slot does not refuse the move to review, and a real failure still does (BOS-4902)", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    for (const tail of [
+      "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock",
+      "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock: the queue made no progress for 120 min (place 1 of 1; the check holding the slot has not changed)",
+    ]) {
+      await s.db.update(checkJobs).set({ state: "failed", exitCode: 75, logTail: tail }).where(eq(checkJobs.ticketId, s.ticket));
+      expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBeNull();
+    }
+    await s.db.update(checkJobs).set({ state: "failed", exitCode: 1, logTail: "FAIL typecheck" }).where(eq(checkJobs.ticketId, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toMatch(/Fix what it reports/);
+  });
+
   it("a check on an older head does not hold a new head, and a cancelled one is not a hold", async () => {
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });

@@ -18,7 +18,7 @@ import { TicketChecks } from "../components/TicketChecks";
 import { TicketStateHistory } from "../components/TicketStateHistory";
 import { ScrumMasterLog } from "../components/ScrumMasterLog";
 import { TicketOutputs, type Artifact } from "../components/TicketOutputs";
-import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, ownerTerm, readVerdicts, reviewStageWords, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
+import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, ownerTerm, readVerdicts, reviewStageWords, stateWords, SYSTEM_STATES, ticketStage, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { usePoll } from "../hooks";
 import { clearDraft, readDraft, saveDraft as keepDraftText } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
@@ -28,6 +28,8 @@ import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
 import { blockedUntilWords, checkDeferredReason, checkDeferredStarts, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
+import { plainText } from "../components/MessageText";
+import { TicketWaitChain } from "../components/TicketWaitChain";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
@@ -375,7 +377,6 @@ const atTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { ho
 const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Checking and merging", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted", retrying_git: "Retrying after a push/fetch failure to the git host" };
 const startedByLabel = (who: string) => (/interrupted merge/i.test(who) ? "the automatic retry" : who);
 const ALREADY_LANDING = /already being checked and merged|merge is running now/i;
-const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" };
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 
 /**
@@ -407,7 +408,7 @@ function refusedReason(t: Pick<TicketDetail, "systemState" | "mergeCommit">, sta
 function refusedNote(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">): string | null {
   const refused = refusedStatuses(t);
   if (!refused.size) return null;
-  const names = [...refused].map((k) => STATE_LABEL[k]).join(" and ");
+  const names = [...refused].map((k) => stateWords(k)).join(" and ");
   if (refused.has("blocked") && refused.has("watching")) return null;
   const reason = refused.has("blocked") ? "a merged task goes in Watching, not Blocked" : "Watching is only for merged work whose after-merge checks are still to report";
   return `${names} is greyed out: ${reason}.`;
@@ -424,9 +425,9 @@ export function StatusMovesMenu({ t, refusal, onMove }: { t: Pick<TicketDetail, 
     <>
       <select aria-label="Change status" value="" onChange={(e) => e.target.value && onMove(e.target.value)}>
         <option value="">Change…</option>
-        {Object.entries(STATE_LABEL).map(([k, label]) => (
+        {SYSTEM_STATES.map((k) => (
           <option key={k} value={k} disabled={k === t.systemState || refused.has(k)} title={k === t.systemState ? undefined : refusedReason(t, k)}>
-            {label}
+            {stateWords(k)}
           </option>
         ))}
       </select>
@@ -866,15 +867,30 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const beingChecked = !!t.checkHoldAt && !open.length;
   const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
   const earlyDecide = beingChecked || approvedMerging;
+  // BOS-3715: a held ("Passed, held") or Blocked ticket shows its whole wait chain to the end, and says what the approval did.
+  const allApproved = !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
+  // BOS-3715: only a ticket still in review can say its approval is waiting to merge; a Blocked or in-progress
+  // ticket may carry approved rows from an earlier round and will need a new review.
+  const approvedOnReview = allApproved && t.systemState === "review";
+  const showWaitChain = !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
   const openCard = (links.data?.waitsOn ?? []).find((w) => w.kind === "decision" && w.open);
+  // BOS-3711: the ticket's stage in the owner's words, from the one shared function. The server sends the same lane facts
+  // the Board and the Dashboard use (reviewStage, waitingOnOwner), so the page cannot follow a different rule: a review
+  // with no reviewer is the owner's, a CEO-tier card is not, and signed-off merging/held work keeps its sub-stage.
+  const pageStage = ticketStage({
+    systemState: t.systemState,
+    outcome: t.outcome,
+    reviewStage: t.reviewStage ?? null,
+    waitingOnOwner: t.waitingOnOwner ?? false,
+  });
   const wait = waitLine(
     t,
     open.length > 0,
     (links.data?.waitsOn ?? []).map((w) => ({ ...w, ref: ticketRef(prefix, w.number) })),
-    openCard ? { id: openCard.id, question: openCard.title.split("\n")[0]!.trim() } : null,
+    openCard ? { id: openCard.id, question: plainText(openCard.title.split("\n")[0]!.trim()) } : null,
   );
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
@@ -950,6 +966,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       </header>
 
       {wait && <TicketWaitLine wait={wait} />}
+      {showWaitChain && <TicketWaitChain t={t} chain={links.data?.chain} approved={approvedOnReview} />}
 
       {statusLine.data?.statusLine && (
         <div className="card" role="status" data-ticket-status-line="true" style={{ marginBottom: 16 }}>
@@ -1335,9 +1352,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
 
           {/* The pending decision box stays above the conversation (BOS-1159): it is the owner's main action
               on a ticket that waits on a card, and a long feed must not push it out of sight. */}
-          <TicketOpenCards ticketId={t.id} />
+          <TicketOpenCards ticketId={t.id} companyId={t.companyId} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
-          <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
+          <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} startHold={t.startHold} onReload={ticket.reload} />
           <TicketRecord ticketId={t.id} />
           <TicketChecks ticketId={t.id} />
           <TicketStateHistory ticketId={t.id} />
@@ -1349,7 +1366,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             {/* Folded on a phone, the heading says what the panel holds: one line instead of a whole card. */}
             {propsCollapsed && (
               <span className="props-glance muted">
-                · {t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}
+                · {pageStage.words}
                 {t.assignee ? ` · ${t.assignee}` : ""}
               </span>
             )}
@@ -1364,9 +1381,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               <FieldHelp label="Status">Done closes it without merging. In review asks the reviewers. Ready and In progress wake the assignee. <GuideLink slug="board-and-decisions">Read more</GuideLink></FieldHelp>
             </dt>
             <dd>
-              <span className={`tag ${t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? "")}`}>{t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}</span>
+              <span className={`tag ${pageStage.stage === "waiting_for_you" ? "amber" : (t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? ""))}`}>{pageStage.words}</span>
               {/* BOS-3742: the Status tag is where the owner first meets the stage word "In review" (and "Watching"), so it carries the owner terms list's plain meaning here. */}
-              {t.systemState === "review" && (
+              {pageStage.words === stateWords("review") && (
                 <small className="muted" data-testid="ticket-status-in-review-words" style={{ display: "block" }}>{reviewStageWords("review")}</small>
               )}
               {t.systemState === "watching" && (
@@ -1390,7 +1407,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             </dd>
             <dt>
               <label htmlFor="t-assignee">{t.systemState === "review" ? "Written by" : "Assigned to"}</label>
-              <FieldHelp label="Assigned to">Assigning an agent starts it straight away. In review this shows who wrote the work.</FieldHelp>
+              <FieldHelp label="Assigned to">The agent you choose starts within a minute or so, if they are free and nothing is holding the task. In review, this shows who wrote the work.</FieldHelp>
             </dt>
             <dd>
               <select id="t-assignee" value={t.assigneeAgentId ?? (t.assignedToOwner ? "owner" : "")} disabled={t.systemState === "done"} onChange={(e) => void assign(e.target.value)}>

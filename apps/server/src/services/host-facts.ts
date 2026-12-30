@@ -140,8 +140,38 @@ export type HostRecord = z.infer<typeof HostRecord>;
 /** BOS-4108: which part of this install a container belongs to. */
 export type ContainerPart = "server" | "database" | "runner" | "other";
 /** BOS-4108: one container's memory and log readings from the host's report, as the Server health panel and the agents'
- * host facts use them. A null is a figure the host did not report (memory not read, no limit set, or no log file). */
-export type HostContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
+ * host facts use them. A null is a figure the host did not report (memory not read, no limit set, or no log file).
+ * BOS-4655: `logLimited` is set on image installs from Docker's log driver/config, so containers without a log limit are
+ * named even though `logBytes` is not measured there. */
+export type HostContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; logLimited?: boolean; part: ContainerPart };
+
+/** BOS-4655: one container's reading as reported by the image-install updater (no logBytes: Docker API does not report log size). */
+export type ImageContainerEntry = {
+  memoryBytes?: number;
+  memoryLimitBytes?: number;
+  logDriver?: string;
+  logLimitBytes?: number;
+  logLimited?: boolean;
+  project?: string;
+  service?: string;
+  stack?: string;
+  install?: string;
+  launcher?: boolean;
+};
+
+/** BOS-4655: the image-install updater's per-container readings snapshot. */
+export type ImageContainersReport = {
+  install: string;
+  checkedAt: string;
+  containers: Record<string, ImageContainerEntry>;
+};
+
+/** BOS-4655: container readings together with when they were read and whether they are past HOST_REPORT_STALE_MS. */
+export type HostContainersStatus = {
+  readings: HostContainerReading[];
+  readAt: string | null;
+  stale: boolean;
+};
 
 /** BOS-4108: the part a container belongs to, using only labels that name this install's own project, install or
  * stack; anything from another project (Penpot, staging, an unrelated app) is "other". */
@@ -308,9 +338,38 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
 }
 
 
+/** BOS-4655: flattens the image-install updater's container readings into `container.<name>.*` host facts.
+ * Never writes `logBytes` (Docker's API does not report log file size) and omits any unread figure (never 0). */
+export function flattenImageContainers(r: ImageContainersReport): Record<string, string> {
+  const o: Record<string, string> = {};
+  for (const [name, c] of Object.entries(r.containers)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)) continue;
+    const base = `container.${name}`;
+    if (typeof c.memoryBytes === "number" && Number.isSafeInteger(c.memoryBytes) && c.memoryBytes >= 0) o[`${base}.memoryBytes`] = String(c.memoryBytes);
+    if (typeof c.memoryLimitBytes === "number" && Number.isSafeInteger(c.memoryLimitBytes) && c.memoryLimitBytes > 0) o[`${base}.memoryLimitBytes`] = String(c.memoryLimitBytes);
+    if (typeof c.logLimitBytes === "number" && Number.isSafeInteger(c.logLimitBytes) && c.logLimitBytes > 0) o[`${base}.logLimitBytes`] = String(c.logLimitBytes);
+  }
+  for (const k of Object.keys(o)) if (!/^container\.[A-Za-z0-9_.-]{1,120}$/.test(k) || o[k]!.length > 500) delete o[k];
+  return o;
+}
+
 /** The recorded hosts a card may name, for the lint (`lintOwnerSteps`). Falls back to an empty list. */
-export function hostFactsService(deps: { dir?: string; log?: (msg: string) => void; db?: Db; now?: () => Date }) {
+export function hostFactsService(deps: { dir?: string; log?: (msg: string) => void; db?: Db; now?: () => Date; imageContainers?: () => Promise<ImageContainersReport | null>; imageContainersLastAt?: () => string | null }) {
   const now = deps.now ?? (() => new Date());
+  /** BOS-4655: serialises load -> merge -> save across sync() and confirm() so a slow external read never overwrites a concurrent confirmation. */
+  let writeChain: Promise<unknown> = Promise.resolve();
+  function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = writeChain.then(fn, fn);
+    writeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+  function isFreshReading(iso: string): boolean {
+    const at = Date.parse(iso);
+    return Number.isFinite(at) && now().getTime() - at <= HOST_REPORT_STALE_MS;
+  }
   /** Read the host's own record; null when there is none (an older deployer) or it is unreadable. */
   async function read(): Promise<HostRecord | null> {
     if (!deps.dir) return null;
@@ -345,15 +404,25 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     await deps.db.insert(settings).values({ key: HOST_FACTS_KEY, value: rec }).onConflictDoUpdate({ target: settings.key, set: { value: rec } });
   }
 
-  /** Fold the host's latest report into the settings record. Reported facts replace older ones; an owner-confirmed
-   * fact stays until the host reports the same key, and a different value there is kept as a conflict (the host's
-   * value wins). A fact the host stops reporting is dropped, so a card can't be filled from a stale one. */
-  async function sync(): Promise<HostFactsRecord> {
-    const prev = await load();
+  type ExternalFacts = { kind: "host"; record: HostRecord } | { kind: "image"; report: ImageContainersReport } | null;
+
+  /** Reads host.json or the image-install updater's container readings outside the write lock so slow I/O never blocks confirm(). */
+  async function readExternal(): Promise<ExternalFacts> {
     const r = await read();
-    if (!r) return prev; // no report (older deployer, not ticked yet): keep what we have
-    const reported = flattenHostRecord(r);
-    const at = r.writtenAt;
+    if (r) return { kind: "host", record: r };
+    if (!deps.imageContainers) return null;
+    const img = await deps.imageContainers().catch(() => null);
+    if (!img || !isFreshReading(img.checkedAt)) return null;
+    return { kind: "image", report: img };
+  }
+
+  async function foldExternalLocked(ext: ExternalFacts): Promise<HostFactsRecord> {
+    const prev = await load();
+    if (!ext) return prev;
+    const reported = ext.kind === "host" ? flattenHostRecord(ext.record) : flattenImageContainers(ext.report);
+    const at = ext.kind === "host" ? ext.record.writtenAt : ext.report.checkedAt;
+    // BOS-4655: keep hostName null on image installs so host-deployer checks (deployerScript, host.checks, host warnings) never fire.
+    const hostName = ext.kind === "host" ? ext.record.name : null;
     const facts: Record<string, HostFact> = {};
     for (const [k, v] of Object.entries(reported)) {
       const old = prev.facts[k];
@@ -361,9 +430,17 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
       facts[k] = confirmed !== undefined && confirmed !== v ? { value: v, source: "host", at, conflict: { confirmed, reported: v } } : { value: v, source: "host", at };
     }
     for (const [k, f] of Object.entries(prev.facts)) if (f.source === "owner" && !(k in reported)) facts[k] = f;
-    const rec: HostFactsRecord = { facts, hostName: r.name, reportedAt: at };
+    const rec: HostFactsRecord = { facts, hostName, reportedAt: at };
     if (JSON.stringify(rec) !== JSON.stringify(prev)) await save(rec);
     return rec;
+  }
+
+  /** Fold the host's latest report into the settings record. Reported facts replace older ones; an owner-confirmed
+   * fact stays until the host reports the same key, and a different value there is kept as a conflict (the host's
+   * value wins). A fact the host stops reporting is dropped, so a card can't be filled from a stale one. */
+  async function sync(): Promise<HostFactsRecord> {
+    const ext = await readExternal();
+    return withWriteLock(() => foldExternalLocked(ext));
   }
 
   /** The owner confirms a fact the host can't detect. Only keys on OWNER_FACTS, or keys the host doesn't report. */
@@ -371,11 +448,14 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     if (!/^[A-Za-z0-9_.]{1,80}$/.test(key)) throw new Error("That isn't a fact name.");
     value = value.trim();
     if (!value || value.length > 500) throw new Error("A fact needs a value of 1 to 500 characters.");
-    const rec = await sync();
-    if (rec.facts[key]?.source === "host") throw new Error("The host reports that fact itself, so it can't be confirmed by hand.");
-    rec.facts[key] = { value, source: "owner", at: now().toISOString() };
-    await save(rec);
-    return rec;
+    const ext = await readExternal();
+    return withWriteLock(async () => {
+      const rec = await foldExternalLocked(ext);
+      if (rec.facts[key]?.source === "host") throw new Error("The host reports that fact itself, so it can't be confirmed by hand.");
+      const next: HostFactsRecord = { ...rec, facts: { ...rec.facts, [key]: { value, source: "owner", at: now().toISOString() } } };
+      await save(next);
+      return next;
+    });
   }
 
   /** A fact's value for a card token, or null when it is missing. */
@@ -419,8 +499,9 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
   async function deployerScript(): Promise<{ scriptSha: string; repoSha: string; reportedAt: string } | null> {
     // BOS-1057: read the same record the "This host" facts come from (sync keeps the last report when host.json is
     // missing or unreadable right now), so the line shows whenever the facts do instead of vanishing as "none".
+    // BOS-4655: an image install has no host deployer (hostName is null), so return null there.
     const rec = await sync();
-    if (!rec.reportedAt) return null;
+    if (!rec.reportedAt || !rec.hostName) return null;
     return { scriptSha: rec.facts["deployer.scriptSha"]?.value ?? "", repoSha: rec.facts["deployer.repoSha"]?.value ?? "", reportedAt: rec.reportedAt };
   }
 
@@ -459,21 +540,73 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return Object.keys(out).length ? out : null;
   }
 
-  /** BOS-4108: each container's memory in use, memory limit, log size and log limit, from the host's newest report.
-   * Empty when the report has no `containers` section (an older reporter, or Docker absent). */
-  async function containers(): Promise<HostContainerReading[]> {
-    const r = await read();
-    if (!r?.containers) return [];
-    const ownProject = r.compose?.project?.toLowerCase() ?? "";
-    const ownStack = r.compose?.stack ?? "";
-    return Object.entries(r.containers).map(([name, c]) => ({
+  function mapImageContainers(img: ImageContainersReport): HostContainerReading[] {
+    const ownProject = img.install.toLowerCase();
+    return Object.entries(img.containers).map(([name, c]) => ({
       name,
       memoryBytes: c.memoryBytes ?? null,
       memoryLimitBytes: c.memoryLimitBytes ?? null,
-      logBytes: c.logBytes ?? null,
+      logBytes: null,
       logLimitBytes: c.logLimitBytes ?? null,
-      part: containerPart(name, c, ownProject, ownStack),
+      ...(c.logLimited !== undefined ? { logLimited: c.logLimited } : {}),
+      part: containerPart(name, c, ownProject, ""),
     }));
+  }
+
+  /** BOS-4108 / BOS-4655: each container's memory in use, memory limit, log size (source installs only) and log limit,
+   * from the host's newest report or, on an image install, from the updater's Docker API readings. */
+  async function containers(): Promise<HostContainerReading[]> {
+    const r = await read();
+    if (r?.containers) {
+      const ownProject = r.compose?.project?.toLowerCase() ?? "";
+      const ownStack = r.compose?.stack ?? "";
+      return Object.entries(r.containers).map(([name, c]) => ({
+        name,
+        memoryBytes: c.memoryBytes ?? null,
+        memoryLimitBytes: c.memoryLimitBytes ?? null,
+        logBytes: c.logBytes ?? null,
+        logLimitBytes: c.logLimitBytes ?? null,
+        part: containerPart(name, c, ownProject, ownStack),
+      }));
+    }
+    if (!deps.imageContainers) return [];
+    const img = await deps.imageContainers().catch(() => null);
+    if (!img || !isFreshReading(img.checkedAt)) return [];
+    return mapImageContainers(img);
+  }
+
+  /** BOS-4655: per-container readings together with when they were read and whether they are past HOST_REPORT_STALE_MS,
+   * so Server health withholds old figures and shows "not read since <time>" instead. */
+  async function containersStatus(): Promise<HostContainersStatus> {
+    const r = await read();
+    if (r?.containers) {
+      if (!isFreshReading(r.writtenAt)) return { readings: [], readAt: r.writtenAt, stale: true };
+      const ownProject = r.compose?.project?.toLowerCase() ?? "";
+      const ownStack = r.compose?.stack ?? "";
+      const readings = Object.entries(r.containers).map(([name, c]) => ({
+        name,
+        memoryBytes: c.memoryBytes ?? null,
+        memoryLimitBytes: c.memoryLimitBytes ?? null,
+        logBytes: c.logBytes ?? null,
+        logLimitBytes: c.logLimitBytes ?? null,
+        part: containerPart(name, c, ownProject, ownStack),
+      }));
+      return { readings, readAt: r.writtenAt, stale: false };
+    }
+    if (deps.imageContainers) {
+      const img = await deps.imageContainers().catch(() => null);
+      if (img) {
+        if (!isFreshReading(img.checkedAt)) return { readings: [], readAt: img.checkedAt, stale: true };
+        return { readings: mapImageContainers(img), readAt: img.checkedAt, stale: false };
+      }
+      let lastAt = deps.imageContainersLastAt?.() ?? null;
+      if (!lastAt && deps.db) {
+        const prev = await load();
+        if (!prev.hostName && prev.reportedAt && Object.keys(prev.facts).some((k) => k.startsWith("container."))) lastAt = prev.reportedAt;
+      }
+      if (lastAt) return { readings: [], readAt: lastAt, stale: true };
+    }
+    return { readings: [], readAt: null, stale: false };
   }
 
   /** BOS-4053: database backup folder sizes as the host last reported them, for the disk breakdown and alert. */
@@ -482,5 +615,5 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return r?.backups ?? null;
   }
 
-  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers, backupsReport };
+  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers, containersStatus, backupsReport };
 }

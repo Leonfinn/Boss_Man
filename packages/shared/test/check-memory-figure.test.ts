@@ -90,9 +90,8 @@ describe("one memory figure for a check (BOS-4104)", () => {
         perCheck: (Number(m[1]) - Number(m[2])) / Number(m[3]),
       })),
     );
-    expect(examples.map((e) => e.rel)).toEqual(
-      expect.arrayContaining(["apps/site/src/guides/the-runner.md", "apps/site/src/guides/checks-and-check-workers.md"]),
-    );
+    // BOS-5070 replaced that line in the wizard and in Settings, so a website guide that quotes it describes a screen nobody sees.
+    expect(examples.filter((e) => e.rel.startsWith("apps/site/")).map((e) => e.rel)).toEqual([]);
     expect(examples.filter((e) => e.perCheck !== CHECK_PEAK_GB)).toEqual([]);
   });
 

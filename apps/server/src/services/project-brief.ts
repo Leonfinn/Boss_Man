@@ -266,7 +266,7 @@ async function startFirstBrief(
     return;
   }
   const assignee = (await briefAssignee(db, p.companyId))!;
-  await deps.work.createTicket(p.id, { title: BRIEF_TITLES[0]!, body: briefTicketBody(p, false), assigneeAgentId: assignee.id, noCode: true });
+  await deps.work.createTicket(p.id, { title: BRIEF_TITLES[0]!, body: briefTicketBody(p, false), assigneeAgentId: assignee.id, noCode: true, createdBySystem: true });
   const value = (deps.now ?? (() => new Date()))().toISOString();
   await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
   await setAutoNote(db, p.id, null);
@@ -303,7 +303,7 @@ export async function refreshBriefs(
       const assignee = await briefAssignee(db, p.companyId);
       if (!assignee) throw new Error("the company has no wiki maintainer or CEO");
       const extra = `${p.defaultBranch} moved from ${brief.commit} to ${head}. Run \`git log --oneline ${brief.commit}..${head}\` and \`git diff --stat ${brief.commit}..${head}\` in your workspace, and update only the sections those changes affect. Then set the first line to the new commit. If nothing relevant changed, only update the first line.`;
-      await deps.work.createTicket(p.id, { title: BRIEF_TITLES[1]!, body: briefTicketBody(p, true, extra), assigneeAgentId: assignee.id, noCode: true });
+      await deps.work.createTicket(p.id, { title: BRIEF_TITLES[1]!, body: briefTicketBody(p, true, extra), assigneeAgentId: assignee.id, noCode: true, createdBySystem: true });
       const value = now().toISOString();
       await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
     } catch (err) {

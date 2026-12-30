@@ -16,7 +16,7 @@ import { buildApp } from "../src/app.js";
 import { createLeader } from "../src/leader.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, projects, reviewRequests, settings, ticketMessages, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, projects, reviewRequests, settings, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { MAINTENANCE_KEY } from "../src/services/maintenance.js";
 import { newestSeatHold } from "../src/services/merge-line.js";
@@ -61,6 +61,8 @@ function fakeGit() {
     /** BOS-1515: who had a trial merge on main, and whether the runner answers it. */
     trials: [] as string[],
     clashUnknown: false,
+    /** BOS-4982: why the gate couldn't renumber a migration, sent with a trial's clash when set. */
+    clashWhy: "",
     /** BOS-1604: tickets whose next finish pushes but whose answer is lost. */
     cutOff: new Set<string>(),
     clashesOnMain: (ticket: string) => g.clashes.some(([x, y]) => (x === ticket && g.has(g.main).includes(y)) || (y === ticket && g.has(g.main).includes(x))),
@@ -144,7 +146,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
           const who = names.get((c as unknown as { ticketId: string }).ticketId)!;
           git.trials.push(who);
           if (git.clashUnknown) queueMicrotask(() => b.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "no copy of that repo" }));
-          else reply({ clashes: git.clashesOnMain(who), files: git.clashesOnMain(who) ? ["src/a.ts"] : [] });
+          else reply({ clashes: git.clashesOnMain(who), files: git.clashesOnMain(who) ? ["src/a.ts"] : [], ...(git.clashesOnMain(who) && git.clashWhy ? { why: git.clashWhy } : {}) });
         }
         if (c.type === "workspace.merge") {
           const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
@@ -729,11 +731,15 @@ describe("merge train landings (BOS-1366)", () => {
     const c = await setup({ slots: 1, features: ["carried-check", "check-jobs", "merge-base", "merge-pin", "clash-check"] });
     c.git.outside("X");
     c.git.clashes.push(["X", "B"]);
+    c.git.clashWhy = "real code conflicts too: src/a.ts";
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
     await c.approve(a);
     expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "A"))).toBe(true);
     await c.approve(b);
     expect(await c.outcome(b)).toBe("conflicts");
+    // BOS-4982: the author is told the file, and why the gate couldn't renumber the migration itself.
+    const sentBack = (await c.db.select({ note: wakes.note }).from(wakes).where(eq(wakes.ticketId, b))).map((w) => w.note).join("\n");
+    expect(sentBack).toContain("your branch conflicts with main in: src/a.ts. The gate tried to renumber the migration itself and refused: real code conflicts too: src/a.ts.");
     expect(c.git.seen.filter((s) => s.ticket === "B")).toEqual([]);
     expect(await c.events(b, "train_clash")).toEqual([expect.objectContaining({ on: "main", action: "sent_back", with: [], files: ["src/a.ts"] })]);
     const stop = c.runJobs(() => false);

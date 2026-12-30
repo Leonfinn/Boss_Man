@@ -99,6 +99,19 @@ describe("merge queue screen (BOS-587)", () => {
     expect(screen.queryByRole("link", { name: "Needs you: open the card" })).toBeNull();
   });
 
+  it("BOS-4167: a card holding a merge keeps its wiki page link whole, with no ticket link from inside the slug", async () => {
+    const link = `[Where the 253 GB on the data disk goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)`;
+    const card = { id: "22222222-3333-4444-8555-666666666666", kind: "hold", question: `Please read ${link} before this merges. See also BOS-3455.`, raisedBy: "Kit", raisedAt: new Date().toISOString(), staleHint: null };
+    const held = { ticketId: "t5", ref: "APP-5", title: "Held by a page-linked card", minutes: 30, state: "waiting_for_decision", label: `held by Kit's card: "Please read Where the 253 GB on the data disk goes before this merges. See also BOS-3455."`, stuck: false, next: "it merges once that card is answered.", actor: "owner", decisionId: card.id, risk: "high", urgent: false, failedCheck: false, card, signedOffAt: null, refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB goes" } } };
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...data, waiting: [held], waitingCount: 1 })));
+    render(<MergeQueue companies={[company]} companyId="c1" />);
+    const line = (await screen.findByText(/Held by a card:/)).closest('[data-held-by="card"]') as HTMLElement;
+    const page = within(line).getByRole("link", { name: "Where the 253 GB on the data disk goes" });
+    expect(page.getAttribute("href")).toBe(`#/wiki/c1/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes`);
+    expect(line.textContent).not.toContain("](#/wiki/");
+    expect(within(line).queryByRole("link", { name: /bos-3455/i })).toBeNull();
+  });
+
   it("says a running merge is also waiting for GitHub CI, with the jobs left and the minutes so far (BOS-1070)", async () => {
     const running = [{ ...data.running[0], ci: { minutes: 12, waiting: ["images (arm64)", "check"] } }];
     vi.stubGlobal("fetch", vi.fn(async () => json({ ...data, running })));
@@ -162,7 +175,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     render(<MergeQueue companies={[company]} companyId="c1" />);
     expect(await screen.findByText("Behind the queue")).toBeTruthy();
     expect(screen.getByText(/Waiting for a check slot \(2 ahead\)\. Boss Man starts it as soon as a slot frees/)).toBeTruthy();
-    expect(screen.getByText("0 merge checks running · 1 check slot in all, shared with quick checks · flagged after an hour")).toBeTruthy();
+    expect(screen.getByText("0 merge checks running · 1 check slot in all, shared with quick checks · flagged when one looks stuck")).toBeTruthy();
   });
 
   // BOS-3116: with every merge waiting on GitHub CI the running figure is 0, so the waits are named beside it.
@@ -180,7 +193,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
     render(<MergeQueue companies={[company]} companyId="c1" />);
     expect(await screen.findByText("Waiting on GitHub 1")).toBeTruthy();
-    expect(screen.getByText("0 merge checks running · 2 waiting for GitHub CI · 1 check slot in all, shared with quick checks · flagged after an hour")).toBeTruthy();
+    expect(screen.getByText("0 merge checks running · 2 waiting for GitHub CI · 1 check slot in all, shared with quick checks · flagged when one looks stuck")).toBeTruthy();
   });
 });
 

@@ -46,14 +46,17 @@ describe("self-set variable commands (BOS-2244)", () => {
     expect(String(message?.["text"])).toMatch(/Type the command out in full/);
     expect(c.sent.find((m) => m["type"] === "permission.decide")).toMatchObject({ verdict: "deny" });
   });
-  it("still raises a card for a variable it can't read (read, $(...)) and for a plain destructive command", async () => {
+  it("still raises a card for a plain destructive command, while unreadable-only variable commands are refused by BOS-5036", async () => {
     const c = (ctx = await setup());
-    for (const cmd of ["read G; $G status", "G=$(cat /tmp/g); $G status", "rm -rf /etc"]) {
-      const before = (await c.db.select().from(decisions)).length;
+    for (const cmd of ["read G; $G status", "G=$(cat /tmp/g); $G status"]) {
       const { result, cards } = await ask(c, cmd);
-      expect(result.outcome, cmd).not.toBe("deny");
-      expect(cards.length, cmd).toBe(before + 1);
+      expect(result.outcome, cmd).toBe("deny");
+      expect(cards, cmd).toHaveLength(0);
     }
-    expect(c.sent.some((m) => m["type"] === "run.message")).toBe(false);
+    const sentBefore = c.sent.length;
+    const { result, cards } = await ask(c, "rm -rf /etc");
+    expect(result.outcome).not.toBe("deny");
+    expect(cards).toHaveLength(1);
+    expect(c.sent.slice(sentBefore).some((m) => m["type"] === "run.message")).toBe(false);
   });
 });
