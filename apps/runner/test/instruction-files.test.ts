@@ -201,6 +201,8 @@ describe("a held run on the runner", () => {
     expect(held).toMatchObject(HELD_PROJECT_INSTRUCTIONS_CLAUDE);
     // Holding also works for an owner-chat style run that has no built-in tools.
     expect((await claude({ holdProjectInstructions: true, boardToolsOnly: true })).params._meta?.claudeCode.options).toMatchObject({ tools: [], settingSources: ["user"] });
+    // A role that normally skips project notes must still keep the project setting source off while held.
+    expect((await claude({ holdProjectInstructions: true, projectInstructions: false })).params._meta?.claudeCode.options).toMatchObject({ settingSources: ["user"], strictMcpConfig: true });
   });
 
   it("without the flag nothing changes: no setting-source limit and no strict MCP list", async () => {
@@ -241,6 +243,8 @@ describe("a held run on the runner", () => {
     expect(held.config.skills).toBeUndefined();
     // BOS-4629 hands every OpenCode run the project's AGENTS.md by name, since the switch stops OpenCode finding it; not a held one.
     expect(held.config.instructions).toBeUndefined();
+    // The role-specific skip must not hand AGENTS.md back to a run held for the owner's review.
+    expect((await run({ holdProjectInstructions: true, projectInstructions: false })).config.instructions).toBeUndefined();
     // With skills of its own the held run keeps both: the skills folder and the runner's plugin.
     const withSkill = await run({ holdProjectInstructions: true, skills: [SKILL] });
     expect(withSkill.pluginText).toBe(held.pluginText);
