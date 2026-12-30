@@ -46,7 +46,15 @@ afterAll(async () => {
   await browser?.close();
 });
 
-const wideFallback = `:root { --sans: "DejaVu Sans", "Liberation Sans", sans-serif; --mono: "DejaVu Sans Mono", "Liberation Mono", monospace; }`;
+// Load the bundled fonts in the test and scale them to the wider DejaVu metrics GitHub's runner falls back to
+// ('x' 0.5918em for sans, 0.602em for mono), so the runner and GitHub exercise the same wide glyph widths.
+const wideSans = readFileSync(new URL("../node_modules/@fontsource/ibm-plex-sans/files/ibm-plex-sans-latin-400-normal.woff2", import.meta.url)).toString("base64");
+const wideMono = readFileSync(new URL("../node_modules/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2", import.meta.url)).toString("base64");
+const wideFallback = [
+  `@font-face { font-family: "TestWideSans"; src: url(data:font/woff2;base64,${wideSans}) format("woff2"); size-adjust: 116.73%; }`,
+  `@font-face { font-family: "TestWideMono"; src: url(data:font/woff2;base64,${wideMono}) format("woff2"); size-adjust: 100.34%; }`,
+  `:root { --sans: "TestWideSans", sans-serif; --mono: "TestWideMono", monospace; }`,
+].join("\n");
 const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style><style>${wideFallback}</style></head><body><main class="main" style="padding:16px;max-width:1100px">${inner}</main></body></html>`;
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
@@ -120,28 +128,11 @@ describe.skipIf(!browser)("phone-width line limits with wide fallback fonts (BOS
       const pg = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await pg.setContent(page(decisionsHtml), { waitUntil: "load" });
+        await pg.evaluate(async () => {
+          await document.fonts.ready;
+        });
         const got = await pg.evaluate(() => {
           const cards = [...document.querySelectorAll("li.decision")] as HTMLElement[];
-          // The runner has no DejaVu Sans, so its fallback 'x' is narrower than GitHub's. Add the small
-          // letter-spacing needed to reach DejaVu's 0.5918em 'x' advance on unbroken text, so this exercises
-          // the same wide glyphs everywhere.
-          for (const card of cards) {
-            const why = card.querySelector(".rec-why") as HTMLElement;
-            if (!why.textContent?.includes("x".repeat(20))) continue;
-            const style = getComputedStyle(why);
-            const probe = document.createElement("span");
-            probe.style.position = "absolute";
-            probe.style.visibility = "hidden";
-            probe.style.whiteSpace = "nowrap";
-            probe.style.fontFamily = style.fontFamily;
-            probe.style.fontSize = style.fontSize;
-            probe.textContent = "x".repeat(100);
-            document.body.appendChild(probe);
-            const advance = probe.getBoundingClientRect().width / 100;
-            probe.remove();
-            const target = (1212 / 2048) * parseFloat(style.fontSize);
-            if (advance < target) why.style.letterSpacing = `${target - advance}px`;
-          }
           return cards.map((card) => {
             const why = card.querySelector(".rec-why") as HTMLElement;
             const style = getComputedStyle(why);
@@ -177,6 +168,9 @@ describe.skipIf(!browser)("phone-width line limits with wide fallback fonts (BOS
       const pg = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await pg.setContent(page(updatesHtml), { waitUntil: "load" });
+        await pg.evaluate(async () => {
+          await document.fonts.ready;
+        });
         const got = await pg.evaluate(() => {
           const table = document.querySelector("[data-testid='update-impact']") as HTMLElement;
           const box = table.getBoundingClientRect();
