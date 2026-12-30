@@ -63,6 +63,8 @@ beforeAll(async () => {
   states.push({ name: "add-ticked", html: checkedIn(add.container.innerHTML, ["cred-expires"]) });
 
   // 3. Add form, ticked with no date: Save is refused with a plain message (click the button, so real validation runs).
+  // Save stays off until someone says who gets the key (BOS-4444).
+  rtl.fireEvent.click(rtl.screen.getByRole("radio", { name: "Every agent in this company" }));
   rtl.fireEvent.click(rtl.screen.getByRole("button", { name: "Save" }));
   await rtl.screen.findByRole("alert");
   states.push({ name: "add-refused", html: checkedIn(add.container.innerHTML, ["cred-expires"]) });

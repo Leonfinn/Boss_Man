@@ -138,6 +138,31 @@ describe("host warning watch", () => {
     expect(await t.svc.check()).toEqual([]);
   });
 
+  it("ignores container-only image-install readings with no hostName (BOS-4655)", async () => {
+    const baseMs = Date.now();
+    const raised: Array<Record<string, unknown>> = [];
+    let current: HostFactsRecord = {
+      hostName: null,
+      reportedAt: new Date(baseMs - 60_000).toISOString(),
+      facts: {
+        "container.acme-db-1.memoryBytes": { value: "1000", source: "host", at: new Date(baseMs - 60_000).toISOString() },
+        "check.container_status.unhealthy": { value: "1", source: "host", at: new Date(baseMs - 60_000).toISOString() },
+      },
+    };
+    const svc = hostWarningService(db, {
+      now: () => new Date(baseMs),
+      facts: async () => current,
+      homeCompany: async () => "co-1",
+      isOpen: async () => false,
+      raise: async (i) => (raised.push(i), { id: "card" }),
+    });
+    expect(await svc.check()).toEqual([]);
+    current = { ...current, reportedAt: new Date(baseMs - 30_000).toISOString() };
+    expect(await svc.check()).toEqual([]);
+    expect(raised).toEqual([]);
+    expect(await svc.handling()).toEqual({});
+  });
+
   it("raises no alert for an add-on taken down on purpose, but still alerts for a crashed one (BOS-4485)", async () => {
     const t = setup();
     t.report("2026-11-26T11:58:00Z", { "addon.penpot": "taken_down" });

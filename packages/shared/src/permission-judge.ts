@@ -1,5 +1,6 @@
 import { explainCommand, readPush } from "./explain.js";
 import { isPrivateHost, matchesDestructive } from "./policy.js";
+import { isProtectedPath, writesProtectedFile } from "./protected-files.js";
 
 /**
  * The rules judge (BOS-337, from the BOS-329 study): where does this request reach? An ordered table
@@ -306,6 +307,8 @@ export function judgePermission(question: string, command: string | null, ownFol
       return result("outside");
     }
   }
+  // BOS-4417: writing any Protected permission/hook/git-config/startup file (e.g. relative .claude, .codex, opencode.json, .git/hooks) is never recommended Allow.
+  if (writesProtectedFile({ title: null, kind: "execute", rawInput: { command: c } })) return result("others");
   return result("ok");
 }
 
@@ -2142,6 +2145,11 @@ function judgeWithoutCommand(question: string, ownFolder?: string, ownProject?: 
   const ownMemory = ownProject && /^[\w.-]+$/.test(ownProject) && !ownProject.includes("..") ? new RegExp(`^(?:\\/home\\/[\\w.-]+|\\/root)\\/\\.claude\\/projects\\/${ownProject.replace(/[.]/g, "\\.")}\\/memory\\/.+`) : null;
   if (change && paths.some((p) => /\/\.claude\b/.test(p) && !ownMemory?.test(p))) return result("others");
   if (change && paths.some((p) => !/^\/tmp\//.test(p) && !WORKSPACE_PATH.test(p) && !ownMemory?.test(p))) return result("outside");
+  // BOS-4417: any remaining Protected file change (relative .claude, .codex, opencode.json, .opencode, .git/config, .git/hooks, .mcp.json, .gemini) is Deny.
+  if (change) {
+    const rawTokens = question.split(/[\s'"`(),;{}[\]]+/).map((t) => t.replace(/[.,]+$/, "")).filter((t) => t.includes("/") || t.startsWith(".") || t.startsWith("~") || t === "opencode.json" || t === "opencode.jsonc");
+    if ([...paths, ...rawTokens].some((p) => isProtectedPath(p) && !ownMemory?.test(p))) return result("others");
+  }
   return result("ok");
 }
 

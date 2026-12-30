@@ -93,6 +93,22 @@ const STAGE_WORDS: Record<string, string> = {
 };
 const RUNNING = new Set(Object.keys(STAGE_WORDS));
 
+export function updaterRunning(up: UpdaterProgress | null | undefined): boolean {
+  return !!up && RUNNING.has(up.stage);
+}
+
+/**
+ * BOS-4811: whether the notice above the Updates line is asking for something (a newer release on offer, an update in progress
+ * or failed, or a notice to act on). Used so the plain line never says "nothing to do now" under one of those.
+ */
+export function releaseNoticeAsks(v: Extract<ReleaseWatchView, { active: true }>): boolean {
+  const up = v.install?.updater ?? null;
+  const running = updaterRunning(up);
+  const unread = up && !running && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
+  const failed = !!unread && (unread.error !== null || unread.report?.level === "problem");
+  return !!v.available || running || failed || (up?.composeLogCaps?.uncapped.length ?? 0) > 0 || (up?.watch?.configWarnings?.length ?? 0) > 0;
+}
+
 /**
  * BOS-2663 and BOS-2713: a new release of an install from the published images, found by the server's daily check. Shows nothing on
  * a source install. The line names the version, says in plain words what is in it, links the release notes and has the Install
@@ -130,7 +146,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
   const watch = up?.watch ?? null;
   const uncappedLogCaps = up?.composeLogCaps?.uncapped ?? [];
   const logCapCeilingMb = up?.composeLogCaps?.ceilingMb ?? 30;
-  const running = !!up && RUNNING.has(up.stage);
+  const running = updaterRunning(up);
   // What the updater last did, until it is read: a finished install, a roll-back, a failure, or an unread notice left while idle (BOS-4610).
   const finished = up && !running && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
   return (
@@ -156,7 +172,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
             Install {v.available.version}
           </button>
           <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>
-            Backs up the database first, switches over without stopping the page, and goes back by itself if the update misbehaves.
+            Backs up the database first, switches over without stopping the page, and goes back by itself if the update misbehaves during its 15-minute watch.
           </p>
         </div>
       )}

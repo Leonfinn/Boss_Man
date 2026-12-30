@@ -12,7 +12,7 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agentChanges, agentSkills, agents, companies, decisions, retros, skillProposals, skills, ticketReviews, tickets, wakes, wikiPages, workflowChanges } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
-import { LESSON_ADD, LESSON_DROP } from "../src/services/project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_MAX, briefSlug, companyLessons } from "../src/services/project-brief.js";
 import { SKILL_ADD, SKILL_REJECT } from "../src/services/decisions.js";
 import { retroService } from "../src/services/retro.js";
 
@@ -456,6 +456,14 @@ describe("proposing a change", () => {
     expect((await changes(c, c.eng2.id))[0]).toMatchObject({ field: "model", after: "claude-sonnet-4-5" });
   });
 
+  it("a model move card says the thinking level stays as it is (BOS-4871)", async () => {
+    const { c, p } = await ready();
+    await c.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, c.eng2.id));
+    await p({ lever: "model", target: "Ed", change: { model: "claude-sonnet-4-5" } });
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d!.question).toContain("Thinking stays at max.");
+  });
+
   it("Skip changes nothing", async () => {
     const { c, p } = await ready();
     await p();
@@ -708,6 +716,18 @@ describe("proposing a change", () => {
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]!.status).toBe("skipped");
   });
 
+  it("a proposed lesson over the limit is refused with the limit and the length sent (BOS-4651)", async () => {
+    const { c, p } = await ready();
+    const long = "L".repeat(LESSON_MAX + 7);
+    const r = await p({ lever: "lesson", target: "notes", change: { lesson: long }, metric: "meanRework", scope: { role: "engineer" } });
+    expect(isError(r)).toBe(true);
+    expect(textOf(r)).toContain(`The lesson is ${LESSON_MAX + 7} characters long`);
+    expect(textOf(r)).toContain(`the limit is ${LESSON_MAX}`);
+    expect(textOf(r)).toContain("Make it shorter.");
+    expect(await c.db.select().from(workflowChanges).where(eq(workflowChanges.lever, "lesson"))).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).toHaveLength(0);
+  });
+
   it("a lesson with a live card still holds the project's slot, but one whose card is gone does not", async () => {
     const { c, p } = await ready();
     const lesson = (text: string) => p({ lever: "lesson", target: "notes", change: { lesson: text }, metric: "meanRework", scope: { role: "engineer" } });
@@ -728,6 +748,22 @@ describe("proposing a change", () => {
     await c.db.delete(decisions).where(eq(decisions.id, id));
     expect(await retro.skipOrphanLessons(c.company.id, { changeId: ch.id, reason: "Overlaps an existing lesson." })).toEqual([ch.id]);
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]).toMatchObject({ status: "skipped", reason: "Overlaps an existing lesson." });
+  });
+
+  it("a retro lesson answered with 'Every project in this company' is applied as a company-wide lesson", async () => {
+    const { c, p } = await ready();
+    await p({ lever: "lesson", target: "notes", change: { lesson: "Always cover the null case in importers." }, metric: "meanRework", scope: { role: "engineer" } });
+    const { ch, id } = await decisionOf(c, "lesson");
+    // The CEO answers from the decisions tool with "Every project in this company". The scope must reach the retro
+    // hook, or the change stays proposed for good because the line is never in the project brief.
+    const ceo = await c.mcp(c.ceo.id);
+    const answered = await tool(ceo, "decisions", { action: "answer", id, answer: LESSON_ADD, company: true, note: "Applies to every project." });
+    expect(isError(answered)).toBe(false);
+    expect(textOf(answered)).toBe("Answered: Add.");
+    expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]).toMatchObject({ status: "applied" });
+    // It lives on the company's lessons, not the project's brief.
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Always cover the null case in importers."]);
+    expect((await c.db.select().from(wikiPages).where(eq(wikiPages.slug, briefSlug(c.project.id))))[0]?.body ?? "").not.toContain("null case");
   });
 
   it("measures a handoff pair and the whole company", async () => {
@@ -761,12 +797,18 @@ describe("checking a change's result (part 4)", () => {
     await c.retro.start(c.company.id);
     const evidence = [await ref(c, rows[0]!.id), await ref(c, rows[1]!.id)];
     const pm = await c.mcp(opts.pm === false ? c.ceo.id : c.pm!.id);
-    /** Proposes and applies a change, then makes it `ageDays` old. */
-    const apply = async (over: Record<string, unknown> = {}, ageDays = 20) => {
+    /** Proposes and applies a change, then makes it `ageDays` old. A lesson may be applied for every project (company). */
+    const apply = async (over: Record<string, unknown> = {}, ageDays = 20, company = false) => {
       expect(isError(await propose(pm, { evidence, ...over }))).toBe(false);
       const [ch] = await c.db.select().from(workflowChanges).where(eq(workflowChanges.lever, (over.lever as string) ?? "instructions"));
       const a = (over.lever as string) === "lesson" ? LESSON_ADD : "Apply";
-      expect((await answer(c, ch!.decisionId!, a)).statusCode).toBe(200);
+      if ((over.lever as string) === "lesson" && company) {
+        const ceo = await c.mcp(c.ceo.id);
+        const r = await tool(ceo, "decisions", { action: "answer", id: ch!.decisionId!, answer: a, company: true, note: "Applies to every project." });
+        expect(isError(r)).toBe(false);
+      } else {
+        expect((await answer(c, ch!.decisionId!, a)).statusCode).toBe(200);
+      }
       if ((over.lever as string) === "playbook") {
         const [proposal] = await c.db.select().from(skillProposals).where(eq(skillProposals.name, (over.change as { name: string }).name));
         await c.skillProposals.recordVerdict(c.company.id, c.reviewer!.id, proposal!.id, { bundleHash: proposal!.bundleHash, verdict: "recommend", summary: "No scripts." });
@@ -951,6 +993,19 @@ describe("checking a change's result (part 4)", () => {
     expect(rd.description).toEqual({ before: "New", after: "Old" });
     expect(rd.skillMd.before).toContain("NEW");
     expect(rd.skillMd.after).toContain("OLD");
+  });
+
+  it("Revert drops a company-wide lesson from the company's list, and refuses when it is no longer there", async () => {
+    const { c, apply, checked } = await ready();
+    const id = await apply({ lever: "lesson", target: "Notes", change: { lesson: "Always cover the null case in importers." }, metric: "meanRework" }, 20, true);
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Always cover the null case in importers."]);
+    const d = await checked(id);
+    // Gone from the company's list: Revert must refuse rather than claim to have dropped it.
+    await c.db.update(wikiPages).set({ companyLessons: [] }).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, "company-lessons")));
+    expect((await answer(c, d.id, "Revert")).statusCode).toBe(422);
+    await c.db.update(wikiPages).set({ companyLessons: ["Always cover the null case in importers.", "Keep this one."] }).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, "company-lessons")));
+    expect((await answer(c, d.id, "Revert")).statusCode).toBe(200);
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Keep this one."]);
   });
 
   it("Revert drops a lesson from the brief, and refuses when it is no longer there", async () => {

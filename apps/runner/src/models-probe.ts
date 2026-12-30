@@ -3,7 +3,7 @@
 // and asks it to initialize (a local control request); no model request is made until a prompt
 // is sent. Like the setup-token check, it runs in a throwaway folder, with no Boss Man tools.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -12,7 +12,9 @@ import { BASE_ENV_KEYS, adapterArgs, defaultBin, killGroup, modelChoices, openco
 import { refreshSyntheticModels } from "./synthetic-models.js";
 import { INFINITE_MODEL_CHOICE, isInfiniteModel } from "@boss-man/shared";
 import { prepareOpencodeConfigHome, reopenOpencodeConfigHome } from "./opencode-config-home.js";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 import { newRunMark, RUN_MARK_ENV } from "./run-procs.js";
+import { adapterCommand, programLaunchFromEnv, type ProgramLaunch } from "./program-launch.js";
 
 export type ProbedModels = Array<{ value: string; name: string; description: string | null }>;
 
@@ -30,7 +32,7 @@ const CLAUDE_PASSED_ON = ["PATH", "LANG", "TZ", "CLAUDE_CODE_EXECUTABLE", "HTTPS
 export async function probeModels(
   agentKind: string,
   credentials: Record<string, string>,
-  opts: { baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; timeoutMs?: number } = {},
+  opts: { baseEnv?: NodeJS.ProcessEnv; adapterBin?: string; timeoutMs?: number; programLaunch?: ProgramLaunch | null } = {},
 ): Promise<ProbedModels> {
   const base = opts.baseEnv ?? process.env;
   const home = mkdtempSync(path.join(tmpdir(), "bm-models-"));
@@ -65,14 +67,25 @@ export async function probeModels(
       env.XDG_CONFIG_HOME = probeXdg;
       prepareOpencodeConfigHome(probeXdg);
     } catch (err) {
-      rmSync(home, { recursive: true, force: true });
+      await retryRemoveFolder(home);
       throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
     }
   }
   // BOS-4084: a mark of its own, like a run's, so the stop below also ends what the adapter started in a session of its own.
   const mark = newRunMark();
   env[RUN_MARK_ENV] = mark;
-  const child = spawn(opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  // BOS-4449: the probe's adapter holds the login too, so on a hardened runner it starts the same way as a run's.
+  let launch: { bin: string; args: string[]; env?: Record<string, string> };
+  try {
+    launch = adapterCommand(agentKind, opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch);
+  } catch (err) {
+    if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
+    await retryRemoveFolder(home);
+    throw err;
+  }
+  // Codex's adapter starts Codex's native program directly (CODEX_PATH), never a second Node the debugger signal opens.
+  if (launch.env) Object.assign(env, launch.env);
+  const child = spawn(launch.bin, launch.args, { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-2000)));
   const connection = acpClient({ name: "boss-man-runner" }).connect(
@@ -110,7 +123,7 @@ export async function probeModels(
     killGroup(child, 5000, mark);
     try {
       if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
-      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      await retryRemoveFolder(home);
     } catch {
       // A leftover temp folder doesn't change the result.
     }

@@ -32,7 +32,7 @@ export type AgyReading = {
   type: "runner.antigravity";
   version: string | null;
   signedIn: boolean | "unknown";
-  windows: Array<{ group: "gemini" | "partner"; window: "five_hour" | "weekly"; remainingFraction: number; resetsAt: string | null }>;
+  windows: Array<{ group: string; window: "five_hour" | "weekly"; remainingFraction: number; resetsAt: string | null }>;
   readAt: string;
   error?: string;
   /** The owner pressed Sign out here and hasn't signed in since, so "not signed in" is no lapse (no card). */

@@ -94,11 +94,12 @@ npm_config_cache="$work/npm" npx -y pnpm@10.28.0 install --frozen-lockfile --fil
 stage="running the test"
 cd apps/runner
 rc=0
-BOSSMAN_TEST_AGY="$agy" ../../node_modules/.bin/vitest run test/agy-server-real.test.ts \
+BOSSMAN_TEST_AGY="$agy" NO_COLOR=1 FORCE_COLOR=0 ../../node_modules/.bin/vitest run test/agy-server-real.test.ts \
   --reporter=default --reporter=json --outputFile.json="$work/result.json" 2>&1 | tee "$work/test.log" || rc=$?
 
 stage="reading the test results"
-sandbox_line=$(grep -m 1 '^fence: ' "$work/test.log") || sandbox_line="fence: not reported"
+sandbox_line=$(sed -E $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' "$work/test.log" | awk '/^fence: / && !seen { print; seen = 1 }') || sandbox_line=""
+sandbox_line=${sandbox_line:-fence: not reported}
 counts=$(node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(r.numTotalTests, r.numPassedTests, r.numFailedTests, r.numPendingTests + r.numTodoTests)' "$work/result.json")
 read -r total passed failed skipped <<<"$counts"
 tests_line="$passed passed, $failed failed, $skipped not run, of $total"

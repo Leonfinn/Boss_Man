@@ -34,7 +34,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, wr
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CommandEnvError } from "./command-env.js";
-import { fencedCommand, type FenceRules } from "./fence.js";
+import { FENCE_PERL, fencedCommand, type FenceRules } from "./fence.js";
 
 /** Names taken out of every command's environment besides the run's tool-server logins. ANTIGRAVITY_ is a prefix: all of them go. */
 export const AGY_COMMAND_STRIP = ["GEMINI_API_KEY", "GOOGLE_API_KEY"];
@@ -45,13 +45,16 @@ export const agyBrainDir = (agyDir: string) => path.join(agyDir, "gemini", "anti
 /** The start gate. Runs outside the run's fence, as agy's parent. */
 export const AGY_GATE = fileURLToPath(new URL("./fence/agy-gate.pl", import.meta.url));
 
-/** `command` (the fence helper starting agy, or agy itself) under the start gate, with `dir` first on its PATH. */
+/**
+ * `command` (the fence helper starting agy, or agy itself) under the start gate, with `dir` first on its PATH. The gate's Perl
+ * is started by its fixed path (BOS-4449): it holds the run's logins, and a folder on PATH may be the agents' own to write.
+ */
 export function gatedAgyCommand(o: { bin: string; dir: string }, command: { bin: string; args: string[] }): { bin: string; args: string[] } {
-  return { bin: "perl", args: [AGY_GATE, "--bin", o.bin, "--dir", o.dir, "--", command.bin, ...command.args] };
+  return { bin: FENCE_PERL, args: [AGY_GATE, "--bin", o.bin, "--dir", o.dir, "--", command.bin, ...command.args] };
 }
 
 /** Why this machine can't run the start gate, or null when it can (it needs Linux 5.5 and perl; Docker's default profiles allow it). */
-export function agyGateProblem(perl = "perl"): string | null {
+export function agyGateProblem(perl = FENCE_PERL): string | null {
   const r = spawnSync(perl, [AGY_GATE, "--probe"], { encoding: "utf8", timeout: 10_000 });
   try {
     const out = JSON.parse(r.stdout) as { ok: boolean; error: string | null };

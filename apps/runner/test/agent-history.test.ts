@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_HISTORY_DAYS, fencedRemover, historyDaysFrom, pruneAgentHistory } from "../src/agent-history.js";
+import { DEFAULT_HISTORY_DAYS, fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "../src/agent-history.js";
+import { measureFolder } from "../src/disk-folders.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { diskUsage } from "../src/workspace.js";
 
@@ -197,6 +198,112 @@ describe("agent history clean-up (BOS-3475)", () => {
     expect(existsSync(path.join(root, A1, ".claude", "projects", "p", "old.jsonl"))).toBe(true);
     expect(await pruneAgentHistory({ agentsRoot: path.join(root, "missing"), keepDays: 14, now: NOW })).toEqual({ agents: 0, removed: 0, bytes: 0 });
     rmSync(root, { recursive: true });
+  });
+
+  // BOS-4102: the runner's own Claude folder, which every run with no fence writes to.
+  describe("the shared Claude folder (BOS-4102)", () => {
+    const S2 = "66666666-6666-4666-8666-666666666666";
+    // Logical sizes: ZFS allocates a new file's blocks seconds later, so block counts of fresh files are not exact.
+    const logical = (st: { size: number; isDirectory(): boolean }) => (st.isDirectory() ? 0 : st.size);
+    const shared = () => {
+      const configDir = mkdtempSync(path.join(tmpdir(), "bm-shared-claude-"));
+      return { configDir, projects: path.join(configDir, "projects") };
+    };
+
+    it("the first sweep leaves only newer files, the memory notes and what isn't history, and the folder's counted size falls with it", async () => {
+      const { configDir, projects } = shared();
+      const oldFiles = [path.join(projects, "p1", `${SESSION}.jsonl`), path.join(projects, "p1", SESSION, "tool-results", "x.txt"), path.join(projects, "p2", "agent-1.jsonl")];
+      const kept = [path.join(projects, "p1", `${S2}.jsonl`), path.join(projects, "p1", S2, "tool-results", "y.txt"), path.join(projects, "p2", "memory", "MEMORY.md"), path.join(configDir, "settings.json")];
+      put(oldFiles[0]!, 15, 40_000);
+      put(oldFiles[1]!, 40, 30_000);
+      put(oldFiles[2]!, 200, 20_000);
+      age(path.join(projects, "p1", SESSION, "tool-results"), 40);
+      age(path.join(projects, "p1", SESSION), 40);
+      put(kept[0]!, 20, 5_000); // an old transcript of a session with a tool result written 13 days ago: stays whole
+      put(kept[1]!, 13, 4_000);
+      put(kept[2]!, 200, 300);
+      put(kept[3]!, 200, 200);
+      const before = await measureFolder("claude", configDir, undefined, logical);
+      expect(before.bytes).toBe(99_500);
+      const logs: string[] = [];
+
+      const r = await pruneSharedHistory({ configDir, keepDays: DEFAULT_HISTORY_DAYS, now: NOW, log: (m) => logs.push(m) });
+
+      expect(r.removed).toBe(3); // two transcripts and one session folder
+      expect(oldFiles.filter((f) => existsSync(f))).toEqual([]);
+      expect(kept.filter((f) => !existsSync(f))).toEqual([]);
+      expect((await measureFolder("claude", configDir, undefined, logical)).bytes).toBe(9_500);
+      expect(logs).toEqual([expect.stringMatching(/^Shared Claude history clean-up: removed 3 Claude transcripts untouched for 14 days/)]);
+      rmSync(configDir, { recursive: true });
+    });
+
+    it("never removes a session a run is using, even one that starts during the pass, and cleans the others", async () => {
+      const { configDir, projects } = shared();
+      const file = (id: string) => path.join(projects, `p-${id[0]}`, `${id}.jsonl`);
+      const all = [A1, A2, A3];
+      for (const id of all) put(file(id), 30);
+      // A1 is in use all along (named in capitals: ids are compared whatever their case). The run that reopens the last one
+      // standing starts once another is gone.
+      const live = () => {
+        const left = all.filter((id) => existsSync(file(id)));
+        return left.length < all.length ? left.map((id) => id.toUpperCase()) : [A1.toUpperCase()];
+      };
+      const r = await pruneSharedHistory({ configDir, keepDays: 14, now: NOW, liveSessionIds: live });
+      expect(r.removed).toBe(1);
+      expect(existsSync(file(A1))).toBe(true);
+      // With no run left, the next pass takes them.
+      expect((await pruneSharedHistory({ configDir, keepDays: 14, now: NOW, liveSessionIds: () => [] })).removed).toBe(2);
+      rmSync(configDir, { recursive: true });
+    });
+
+    it("follows no link, whether the projects folder, a project or a memory folder is one", async () => {
+      const { configDir, projects } = shared();
+      const outside = mkdtempSync(path.join(tmpdir(), "bm-shared-outside-"));
+      const precious = path.join(outside, "p", `${SESSION}.jsonl`);
+      put(precious, 90);
+      mkdirSync(path.join(projects, "real"), { recursive: true });
+      symlinkSync(path.join(outside, "p"), path.join(projects, "linked"));
+      symlinkSync(path.join(outside, "p"), path.join(projects, "real", "memory"));
+      expect((await pruneSharedHistory({ configDir, keepDays: 14, now: NOW })).removed).toBe(0);
+      const other = shared();
+      symlinkSync(outside, other.projects);
+      expect((await pruneSharedHistory({ configDir: other.configDir, keepDays: 14, now: NOW })).removed).toBe(0);
+      expect(existsSync(precious)).toBe(true);
+      for (const d of [configDir, other.configDir, outside]) rmSync(d, { recursive: true });
+    });
+
+    // Root ignores the mode bits, so this can't be set up as root.
+    it.skipIf(process.getuid?.() === 0)("a project that can't be read is logged and the others are still cleaned", async () => {
+      const { configDir, projects } = shared();
+      put(path.join(projects, "a", "old.jsonl"), 30);
+      put(path.join(projects, "b", "old.jsonl"), 30);
+      chmodSync(path.join(projects, "a"), 0o600); // listable, but nothing in it can be looked at
+      const logs: string[] = [];
+      try {
+        expect((await pruneSharedHistory({ configDir, keepDays: 14, now: NOW, log: (m) => logs.push(m) })).removed).toBe(1);
+        expect(existsSync(path.join(projects, "b", "old.jsonl"))).toBe(false);
+        expect(logs.join("\n")).toMatch(/1 problem, the first: a: .*EACCES/);
+      } finally {
+        chmodSync(path.join(projects, "a"), 0o700);
+        rmSync(configDir, { recursive: true });
+      }
+    });
+
+    it("does nothing when turned off or when there is no history", async () => {
+      const { configDir, projects } = shared();
+      expect(await pruneSharedHistory({ configDir, keepDays: 14, now: NOW })).toEqual({ removed: 0, bytes: 0 });
+      put(path.join(projects, "p", "old.jsonl"), 30);
+      expect(await pruneSharedHistory({ configDir, keepDays: 0, now: NOW })).toEqual({ removed: 0, bytes: 0 });
+      expect(existsSync(path.join(projects, "p", "old.jsonl"))).toBe(true);
+      rmSync(configDir, { recursive: true });
+    });
+
+    // main.ts starts the daemon, so no test runs it; without this call nothing would ever be cleaned.
+    it("runs in the runner's hourly clean-up, only on a folder named by CLAUDE_CONFIG_DIR, and spares live sessions", () => {
+      const main = readFileSync(path.join(import.meta.dirname, "..", "src", "main.ts"), "utf8");
+      expect(main).toMatch(/const pruneHistory = async \(\) => \{[\s\S]*?if \(!env\.CLAUDE_CONFIG_DIR\) return;[\s\S]*?pruneSharedHistory\(\{ configDir: env\.CLAUDE_CONFIG_DIR, keepDays: historyKeepDays, liveSessionIds: \(\) => sessions\.liveSessionIds\(\), log \}\)[\s\S]*?\n\};/);
+      expect(main).toMatch(/const housekeeping = async \(\) => \{[\s\S]*?await pruneHistory\(\);\n\};/);
+    });
   });
 
   it("reads the setting, falling back to 14 days and saying so for junk", () => {

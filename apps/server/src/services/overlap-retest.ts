@@ -22,7 +22,7 @@ import { ticketRef, TRIAL_MERGE_BATCH } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, runners, settings, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { approvedAhead, heldBeforeReviewBy, OVERLAP_HOLD_KIND, overlapHold, releaseWithin } from "./overlap-hold.js";
+import { approvedAhead, attributeLegacyHoldLinks, heldBeforeReviewBy, OVERLAP_HOLD_KIND, overlapHold, releaseWithin } from "./overlap-hold.js";
 import { RETEST_RELEASED_KIND } from "./overlap-return.js";
 import { openBlockers, openCardIds } from "./ticket-links.js";
 import { TRIAL_STEP_BUDGET_MS, trialBatch, trialWithin, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
@@ -69,12 +69,15 @@ export type RetestDeps = {
   budgetMs?: number;
   /** The clock that time is measured on, in ms (tests pin it, so a slow machine can't end a pass early). */
   clock?: () => number;
+  /** The sweep already ran attributeLegacyHoldLinks before its release passes. */
+  attributed?: boolean;
 };
 
 export type RetestTally = { projects: number; tested: number; released: number; stillHeld: number; noAnswer: number };
 
 /** One pass over every project whose runner can try a merge and whose re-test isn't done yet. Never throws per ticket. */
 export async function retestOverlapHolds(db: Db, deps: RetestDeps): Promise<RetestTally> {
+  if (!deps.attributed) await attributeLegacyHoldLinks(db);
   const now = deps.now ?? (() => new Date());
   const budgetMs = deps.budgetMs ?? TRIAL_STEP_BUDGET_MS;
   const trial = trialWithin(deps.trial, budgetMs, deps.clock);
@@ -204,7 +207,7 @@ async function settleOne(db: Db, deps: RetestDeps, h: typeof tickets.$inferSelec
   // Something ahead couldn't be read and nothing clashes: nothing is known, so nothing changes, not even one link.
   if (answer.unreadable.length && !answer.clashes.length) return "unreadable";
   const by = await heldBeforeReviewBy(db, h.id);
-  const r = await overlapHold(db, h.id, { answer, now: () => at });
+  const r = await overlapHold(db, h.id, { answer, now: () => at, attributed: true });
   if (r.tested === "error") return "error";
   if (r.tested !== "clean" && r.tested !== "clash") return "wait";
   // A real clash with one ticket and no answer about another: held, and tried again for the other.

@@ -5,13 +5,13 @@
 //    earlier records are not touched (no round was open, and a bounce from the hold never resets one). BOS-4062: when the agent
 //    already holds its limit of in-progress tickets it goes to Ready instead, and the idle-slot sweep wakes the agent once there is room.
 // It runs when a check job ends and again from a sweep, so a restart between a job's end and this step loses nothing.
-import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { fullLogPointer, missingVerdicts, readCriteria, squeezeFailures } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { checkJobs, runs, tickets, workflowColumns } from "../db/schema.js";
+import { activity, agents, checkJobs, runs, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkQueue, type CheckJob } from "./check-queue.js";
-import { moveTicket } from "./ticket-moves.js";
+import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { agentLimitHold } from "./agent-wip.js";
 import { holdInReady } from "./ready-hold-send-back.js";
@@ -20,6 +20,7 @@ import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
+import { checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
 /**
  * BOS-3150: at most this many branch heads are read per standing-sweep pass. Each is a runner request; on 30 Nov 13 tickets
@@ -134,9 +135,17 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       if (head && head !== last.commit) return (await bounceStale(ticketId, last, head)) ? "bounced" : "none";
       // BOS-2880: a branch that changes CI or image files also waits for GitHub's CI before review, which starts after the quick check.
       const ci = deps.ci ? await deps.ci(ticketId, last.commit).catch(() => ({ state: "none" }) as PreflightHoldState) : ({ state: "none" } as PreflightHoldState);
-      if (ci.state === "waiting") return "waiting";
+      // BOS-4231: GitHub's run could not start for a reason no branch caused (a refused push, an open merge-check fix). The quick
+      // check's pass stands and the ticket stays held; ci-preflight starts the run by itself once the hold clears.
+      if (ci.state === "waiting" || ci.state === "deferred") return "waiting";
       if (ci.state === "failed") return (await bounceCi(ticketId, last, ci.detail)) ? "bounced" : "none";
       return (await release(ticketId, last)) ? "released" : "none";
+    }
+    // BOS-4902: the check only timed out waiting for a check slot and never ran. Boss Man queued it again by itself
+    // (check-dispatcher.ts); once the tries are used up the ticket stays in review and the CEO is told, never the author.
+    if (last?.state === "failed" && checkTimedOutForSlot({ exitCode: last.exitCode, output: last.logTail ?? "" })) {
+      await keepForSlotTimeout(ticketId, t, last);
+      return "waiting";
     }
     // BOS-3567: the failure is recorded first (once per job), so a second ticket failing the same untouched test has already
     // asked for the re-run on main when its own fault is judged; a failure that is main's keeps the ticket where it is.
@@ -162,6 +171,32 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       );
     }
     return true;
+  }
+
+  /**
+   * BOS-4902: a held ticket's quick check gave up waiting for a slot after its tries. It never ran, so the ticket is
+   * not sent back to its author: it stays in review, and the CEO is told once, plainly, that the check never ran.
+   */
+  async function keepForSlotTimeout(ticketId: string, t: typeof tickets.$inferSelect, job: CheckJob): Promise<void> {
+    const [had] = await db
+      .select({ id: activity.id })
+      .from(activity)
+      .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "quick_check_slot_timeout"), sql`${activity.detail}->>'jobId' = ${job.id}`))
+      .limit(1);
+    if (had) return;
+    const message = `The quick check of ticket "${t.title}" (${job.commit.slice(0, 8)}) never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries, so nothing in the code was tested or failed. The ticket stays in Review as Being checked; no reviewer was woken and its author was not sent back. Ask the author to request the check again once the check line has room, or move the ticket back to In progress with set_ticket_state if it should be worked on again.`;
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    if (ceo) {
+      const told = await tellOnce(`check hold slot timeout ${job.id}`, async () => deps.wake(ceo.id, { ticketId, reason: "decision", priority: 2, note: message }), deps.log);
+      if (told === null) return; // BOS-2632: not recorded as told, so the next sweep tries the CEO wake again.
+    }
+    await record(db, {
+      companyId: t.companyId,
+      ticketId,
+      kind: "quick_check_slot_timeout",
+      summary: `Its quick check never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries. It was not sent back to the author; the ticket stays in review and the CEO was told.`,
+      detail: { jobId: job.id, tries: SLOT_RETRY_ATTEMPTS },
+    });
   }
 
   /** Back to In progress, no wake: the agent's own run is what changed the branch (or nobody is working on it and the next wake finds the note). */
@@ -191,13 +226,17 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     const order = [...new Set(live.map((l) => l.ticketId))];
     const found = await db.select().from(tickets).where(and(inArray(tickets.id, order), inArray(tickets.systemState, ["in_progress", "review"]), isNull(tickets.mergedAt), eq(tickets.noCode, false)));
     const own = await withOwnRun(found);
+    // BOS-4900: skip unapproved plan-first tickets Boss Man already noted and woke the assignee about, so sweeps don't repeat.
+    const refused = await planMoveRefusedIds(db, found.filter((t) => t.planFirst && !t.planApprovedAt).map((t) => t.id));
     // BOS-3150: everything that can be told from the database is told before any branch head is read (a runner request per
     // ticket): only an In progress ticket that could move in (no run of its own, every before-merge criterion reported) or a
     // held one whose agent runs again needs its head, and at most SWEEP_HEADS_MAX of them per pass.
     // A request_check made mid-work queues the same job as one on finished work. Only a ticket whose agent has reported every
     // before-merge criterion is taken to be finished; any other stays In progress, so the reviews never open on unfinished code.
     const finished = (t: (typeof found)[number]) => missingVerdicts(readCriteria(t.acceptanceCriteria), t.stateNote, "before").length === 0;
-    const candidate = (t: (typeof found)[number]) => (t.systemState === "in_progress" && !own.has(t.id) && finished(t)) || (t.systemState === "review" && !!t.checkHoldAt && own.has(t.id));
+    const candidate = (t: (typeof found)[number]) =>
+      (t.systemState === "in_progress" && !own.has(t.id) && finished(t) && !(t.planFirst && !t.planApprovedAt && refused.has(t.id))) ||
+      (t.systemState === "review" && !!t.checkHoldAt && own.has(t.id));
     const byId = new Map(found.map((t) => [t.id, t]));
     const rows = order.map((id) => byId.get(id)).filter((t): t is (typeof found)[number] => !!t && candidate(t)).slice(0, SWEEP_HEADS_MAX);
     for (const t of rows) {
@@ -207,7 +246,12 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       if (t.systemState === "in_progress" && job) {
         // Through moveTicket (BOS-922): no hooks, so no review round opens and no reviewer is woken until the check passes.
         const at = now();
-        const moved = await moveTicket(db, t.id, "review", { from: ["in_progress"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: only its quick check was left", fields: { checkHoldAt: at }, now: at }).then((r) => r.changed, () => false);
+        let moved = false;
+        try {
+          moved = (await moveTicket(db, t.id, "review", { from: ["in_progress"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: only its quick check was left", fields: { checkHoldAt: at }, now: at })).changed;
+        } catch (err) {
+          if (isPlanApprovalError(err)) await notePlanMoveRefused(db, t, { source: "check_hold", at, wake: deps.wake, log: deps.log });
+        }
         if (moved) {
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "check_hold_swept", summary: `Only its quick check of ${head.slice(0, 8)} was left, so it moved to Being checked.` });
           out.held++;

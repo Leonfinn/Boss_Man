@@ -432,6 +432,7 @@ describe("the main-CI watcher", () => {
     expect(made).toHaveLength(1);
     expect(made[0]!.assigneeAgentId).toBe(c.dev.id);
     expect(made[0]!.urgent).toBe(true); // every main-CI ticket is urgent, whoever it goes to (BOS-1635)
+    expect(made[0]!.keptMarkBy).toBe("system"); // BOS-4466: the fix may take a kept place
     expect(made[0]!.body).toContain("https://github.com/leon/site/actions/runs/11");
     expect(made[0]!.body).toContain("test");
     expect(made[0]!.body).toContain("Run tests");
@@ -586,6 +587,25 @@ describe("the main-CI watcher", () => {
     expect(DAILY_INSTALL_STEP).toBe(INSTALL);
   });
 
+  it("BOS-4225: a gate-only daily install run stores no result but records when the workflow was first seen", async () => {
+    ctx = await setup();
+    const c = ctx;
+    // Ordinary CI says nothing about the daily install workflow.
+    c.gh.runs = [run(94, "success", sha("a"))];
+    await c.service.run();
+    const [before] = await c.db.select().from(settings).where(eq(settings.key, `main_ci:${c.project.id}`));
+    expect((before!.value as { dailyInstallSeenAt?: string }).dailyInstallSeenAt).toBeUndefined();
+
+    // A gate-only daily run tests nothing, so no result is stored, but the workflow has now been seen.
+    c.gh.runs = [dailyRun(95, "success"), ...c.gh.runs];
+    c.gh.jobs[95] = [gateJob("success"), skippedMachines];
+    await c.service.run();
+    expect(await latestDailyInstall(c.db, c.company.id)).toBeNull();
+    const [after] = await c.db.select().from(settings).where(eq(settings.key, `main_ci:${c.project.id}`));
+    const seenAt = (after!.value as { dailyInstallSeenAt?: string }).dailyInstallSeenAt;
+    expect(Number.isFinite(Date.parse(seenAt ?? ""))).toBe(true);
+  });
+
   it("BOS-4139: a red gate after a pass keeps the pass, opens a quiet could-not-run ticket, and the next gate clears it", async () => {
     ctx = await setup();
     const c = ctx;
@@ -601,6 +621,7 @@ describe("the main-CI watcher", () => {
     expect(made).toHaveLength(1);
     expect(made[0]!.title).toBe("The daily install test could not run cleanly: gate (is there anything new to test?) / Run actions/checkout@v7");
     expect(made[0]!.urgent).toBe(false);
+    expect(made[0]!.keptMarkBy).toBeNull();
     expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
     expect(made[0]!.body).toContain("does not say the website's install command is broken");
     expect(made[0]!.body).toContain("https://github.com/leon/site/actions/runs/101");

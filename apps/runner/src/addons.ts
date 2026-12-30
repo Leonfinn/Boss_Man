@@ -2,7 +2,7 @@
 // Each one's check proves it still runs; a failure only holds back the skills that need it.
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { addonById, type AddonReport } from "@boss-man/shared";
+import type { AddonReport } from "@boss-man/shared";
 
 export function installedAddons(list: string | undefined): Array<{ id: string; version: string }> {
   return (list ?? "")
@@ -36,6 +36,7 @@ export const addonNotWorkingDetail = (title: string, raw: string) =>
   `${title} isn't answering on this runner. Press Restart runner in Settings → Server and runner; if it stays red, ${REBUILD}. Details: ${raw}`.slice(0, 500);
 
 export async function checkAddons(list: string | undefined, run: Exec = exec): Promise<AddonReport[]> {
+  const { addonById } = await import("@boss-man/shared");
   return Promise.all(
     installedAddons(list).map(async ({ id, version }) => {
       const addon = addonById(id);
@@ -52,6 +53,7 @@ export async function checkAddons(list: string | undefined, run: Exec = exec): P
 
 /** The image canary's add-on step: each installed add-on does its real work, or the build isn't promoted. */
 export async function canaryAddons(list: string | undefined, run: Exec = exec): Promise<{ ok: boolean; failures: string[] }> {
+  const { addonById } = await import("@boss-man/shared");
   const failures: string[] = [];
   for (const { id } of installedAddons(list)) {
     const addon = addonById(id);

@@ -55,7 +55,7 @@ async function setup(kind: Kind, opts: { token?: boolean; githubCi?: string } = 
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: BASE[kind], ...(opts.githubCi ? { githubCi: opts.githubCi } : {}) }).where(eq(projects.id, project.id));
+  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: BASE[kind], githubCi: opts.githubCi ?? "every_merge" }).where(eq(projects.id, project.id));
   if (opts.token !== false) {
     const { secret } = (await req("POST", "/api/secrets", { name: "Git", kind: "generic", value: "example-token-value" })).json();
     await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
@@ -266,6 +266,20 @@ describe("a project that does not use GitHub CI (BOS-4625)", () => {
       expect(x.host.state.calls).toBeGreaterThan(0);
     });
   }
+
+  it("review_only: the read line still reads the copy pushed before review (BOS-4370)", async () => {
+    const x = (ctx = await setup("github", { githubCi: "review_only" }));
+    x.host.state.branch = { status: 404 };
+    const sha = "c0ffee00".padEnd(40, "d");
+    x.host.state.copy = { sha, checks: { check_runs: [ghRun("lint", "completed", "failure", 2)] } };
+    expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toBe(`CI on the merge copy bossman-ci/${x.ticketId} ${sha.slice(0, 8)}: FAILED (lint).`);
+  });
+
+  it("review_only: with no copy, says merges send none rather than 'not used'", async () => {
+    const x = (ctx = await setup("github", { githubCi: "review_only" }));
+    x.host.state.branch = { status: 404 };
+    expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toContain(`CI on the merge copy bossman-ci/${x.ticketId}: none. This project's merges send no copy to GitHub`);
+  });
 
   it("gitea keeps reading even with a stored GitHub CI setting", async () => {
     const x = (ctx = await setup("gitea", { githubCi: "off" }));

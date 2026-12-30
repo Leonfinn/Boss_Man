@@ -87,14 +87,14 @@ grep -q 'release create rehearsal-555-1 .*--draft' "$S/fake/log" || fail "the dr
 grep -qx 'release delete rehearsal-555-1 --yes' "$S/fake/log" || fail "the draft, which has no tag, was not deleted without --cleanup-tag"
 [ -z "$(left)" ] || fail "the rehearsal left a release or a tag: $(left)"
 grep -q 'release create v0.1.0-beta.5' "$S/fake/log" && fail "the rehearsal created the real release"
-echo "$out" | grep -q "14 files" || fail "the result line does not say how many files: $out"
+grep -q "14 files" <<<"$out" || fail "the result line does not say how many files: $out"
 
 # 2. Each mode refuses the other's command.
 reset; files "${all_files[@]}"; run 1 prepare >/dev/null
 out="$(run 1 public 2>&1)" && fail "public ran in a rehearsal"
-echo "$out" | grep -q "refusing to publish in a rehearsal" || fail "public's refusal does not say why: $out"
+grep -q "refusing to publish in a rehearsal" <<<"$out" || fail "public's refusal does not say why: $out"
 out="$(run 0 rehearse 2>&1)" && fail "rehearse ran in a real run"
-echo "$out" | grep -q "refusing to rehearse in a real run" || fail "rehearse's refusal does not say why: $out"
+grep -q "refusing to rehearse in a real run" <<<"$out" || fail "rehearse's refusal does not say why: $out"
 # Publishing fails closed: an empty or odd setting is not a real run.
 for mode in "" true; do
   out="$(run "$mode" public 2>&1)" && fail "public ran with REHEARSAL='$mode'"
@@ -105,8 +105,8 @@ done
 reset; files "${all_files[@]}"
 run 0 prepare >/dev/null; run 0 public >/dev/null || fail "public failed"
 grep -q '^public 14$' "$S/fake/releases/v0.1.0-beta.5" || fail "the real release does not hold the 14 files: $(cat "$S/fake/releases/v0.1.0-beta.5")"
-grep 'release create' "$S/fake/log" | grep -q -- '--draft' && fail "the real release was made as a draft"
-grep 'release create' "$S/fake/log" | grep -q -- '--prerelease' || fail "a beta must be a pre-release"
+grep 'release create' "$S/fake/log" | grep -- '--draft' >/dev/null && fail "the real release was made as a draft"
+grep 'release create' "$S/fake/log" | grep -- '--prerelease' >/dev/null || fail "a beta must be a pre-release"
 
 # 4. An older release without the install script or images.env: 2 files only, and a missing file is named.
 reset; files release.json release.json.sigstore.json
@@ -114,7 +114,7 @@ run 1 prepare >/dev/null || fail "prepare of a two-file release failed"
 [ "$(wc -l < "$S/work/release-assets.txt" | tr -d ' ')" = 2 ] || fail "expected 2 release files"
 reset; files release.json release.json.sigstore.json images.env
 out="$(run 0 prepare 2>&1)" && fail "prepare passed with images.env but none of its signed companions"
-echo "$out" | grep -q "images.env.sigstore.json is missing or empty" || fail "the missing file is not named: $out"
+grep -q "images.env.sigstore.json is missing or empty" <<<"$out" || fail "the missing file is not named: $out"
 
 # 5. A draft left by a killed rehearsal is swept; a real release and a similar name are not.
 reset; files "${all_files[@]}"
@@ -136,7 +136,7 @@ extra=(GITHUB_RUN_ATTEMPT=2)
 out="$(run 1 rehearse)" || fail "rehearse beside a running rehearsal failed: $out"
 extra=()
 [ -e "$S/fake/releases/rehearsal-222-1" ] || fail "the draft of a run still going was deleted"
-echo "$out" | grep -q "leaving the draft rehearsal-222-1" || fail "the kept draft is not named: $out"
+grep -q "leaving the draft rehearsal-222-1" <<<"$out" || fail "the kept draft is not named: $out"
 for t in 333-1 444-1 555-1; do [ ! -e "$S/fake/releases/rehearsal-$t" ] || fail "the leftover draft rehearsal-$t was not swept"; done
 # When GitHub cannot say whether a run has ended, its draft stays and the rehearsal goes on.
 reset; files "${all_files[@]}"; echo "draft 14" > "$S/fake/releases/rehearsal-333-1"; run 1 prepare >/dev/null
@@ -151,8 +151,8 @@ reset; files "${all_files[@]}"; run 1 prepare >/dev/null
 extra=(FAKE_FAIL_CREATE=1)
 out="$(run 1 rehearse 2>&1)" && fail "rehearse passed although GitHub refused the draft"
 extra=()
-echo "$out" | grep -q "403" || fail "the 403 is not in the output: $out"
-echo "$out" | grep -q '::error title=gh release create failed::' || fail "no annotation for the refusal"
+grep -q "403" <<<"$out" || fail "the 403 is not in the output: $out"
+grep -q '::error title=gh release create failed::' <<<"$out" || fail "no annotation for the refusal"
 [ -z "$(find "$S/fake/releases" -type f)" ] || fail "something is left after a refused create"
 
 # 7. A delete that does not delete, or a draft that makes a tag, is caught.
@@ -160,7 +160,7 @@ reset; files "${all_files[@]}"; run 1 prepare >/dev/null
 extra=(FAKE_KEEP_ON_DELETE=1)
 out="$(run 1 rehearse 2>&1)" && fail "rehearse passed with the draft still there"
 extra=()
-echo "$out" | grep -q "Rehearsal left a release" || fail "no 'left a release' error: $out"
+grep -q "Rehearsal left a release" <<<"$out" || fail "no 'left a release' error: $out"
 reset; files "${all_files[@]}"; run 1 prepare >/dev/null
 extra=(FAKE_DRAFT_MAKES_TAG=1)
 out="$(run 1 rehearse 2>&1)" || fail "a draft that made a tag, then deleted with its tag, must pass: $out"
@@ -168,12 +168,20 @@ extra=()
 [ -z "$(find "$S/fake/tags" -type f)" ] || fail "the tag the draft made is still there"
 grep -qx 'release delete rehearsal-555-1 --yes --cleanup-tag' "$S/fake/log" || fail "a draft with a tag was not deleted with it"
 
+# A release that made the TrueNAS file (BOS-4545) publishes it with its signature, and refuses it without one.
+reset; files "${all_files[@]}" docker-compose.truenas.yml docker-compose.truenas.yml.sigstore.json
+run 0 prepare >/dev/null; run 0 public >/dev/null || fail "public with the TrueNAS file failed"
+grep -q '^public 16$' "$S/fake/releases/v0.1.0-beta.5" || fail "the release does not hold the TrueNAS file and its signature"
+reset; files "${all_files[@]}" docker-compose.truenas.yml
+out="$(run 0 prepare 2>&1)" && fail "prepare passed with the TrueNAS file but no signature"
+grep -q "docker-compose.truenas.yml.sigstore.json is missing or empty" <<<"$out" || fail "the missing signature is not named: $out"
+
 # GitHub not answering is never read as "there is no tag".
 reset; files "${all_files[@]}"; run 1 prepare >/dev/null
 extra=(FAKE_API_503=1)
 out="$(run 1 rehearse 2>&1)" && fail "rehearse passed while GitHub answered 503"
 extra=()
-echo "$out" | grep -q "Could not read GitHub" || fail "the outage is not named: $out"
+grep -q "Could not read GitHub" <<<"$out" || fail "the outage is not named: $out"
 
 # 8. A rehearsal never creates the real version's release even when its tag already existed: the state is unchanged.
 reset; files "${all_files[@]}"; : > "$S/fake/tags/v0.1.0-beta.5"; run 1 prepare >/dev/null

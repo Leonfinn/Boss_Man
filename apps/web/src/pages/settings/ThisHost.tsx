@@ -2,6 +2,7 @@ import { Fragment, useState } from "react";
 import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
+import { GuideLink } from "../../guide-links";
 import { factDisplayValue, isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stagingFaultLine, stoppedAddonLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../../host-facts-display";
 import { Section, useAction } from "./shared";
 
@@ -52,7 +53,11 @@ export function reportedProblems(d: HostFactsView): { missing: string[]; failing
     else if (k.startsWith("addon.") && lv !== ADDON_RUNNING && lv !== ADDON_TAKEN_DOWN) addonsDown.push(k.slice("addon.".length));
     else if (isFailingCheck(k, v)) failing.push(k);
   }
-  for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
+  // BOS-4655: when there is no hostName (image-install container readings only, no host deployer),
+  // unanswered owner-only facts (such as the code-host deploy key) are not missing host warnings.
+  if (d.hostName) {
+    for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
+  }
   return { missing, failing, addonsDown };
 }
 
@@ -137,7 +142,9 @@ export function ThisHost() {
     <Section id="this-host-h" title="This host">
       <p className="muted" style={{ fontSize: 14 }}>
         {d.reportedAt
-          ? `What the host${d.hostName ? ` ${d.hostName}` : ""} last told Boss Man about itself, ${when(d.reportedAt)}. Agents' cards use these facts, so a card can't be raised while one it needs is missing.`
+          ? d.hostName
+            ? `What the host ${d.hostName} last told Boss Man about itself, ${when(d.reportedAt)}. Agents' cards use these facts, so a card can't be raised while one it needs is missing.`
+            : `Container memory and limit readings last reported by the updater, ${when(d.reportedAt)}. This install has no host deployer, so only its container readings show up here.`
           : "The host hasn't reported yet. Once its deployer runs, its facts show up here."}
       </p>
       {d.reportAge?.stale && (
@@ -201,7 +208,7 @@ export function ThisHost() {
                   <Fragment key={k}>
                     <dt className="mono">{k}</dt>
                     <dd>
-                      <span className="mono host-fact-value">{factDisplayValue(k, f.value)}</span> <span className="muted">({f.source === "host" ? "reported by the host" : "confirmed by you"})</span>
+                      <span className="mono host-fact-value">{factDisplayValue(k, f.value)}</span> <span className="muted">({f.source === "host" ? (d.hostName ? "reported by the host" : "reported by the updater") : "confirmed by you"})</span>
                       {f.conflict && (
                         <span className="error" role="alert">
                           {" "}
@@ -518,11 +525,17 @@ export function ServerCopies({ b, movedAway }: { b: Extract<BlueGreen, { enabled
         <>
           <dt>Note</dt>
           <dd data-testid="copy-down-note">
-            {movedAway
-              ? "This copy was moved to another machine and is held back on purpose, so it is not in charge here. That is right when the live copy now runs on the new machine. To bring this copy back, follow \"Clearing the mark\" in the move guide."
-              : b.colours.find((c) => c.colour === b.self)?.role === "leader"
-                ? "One of the two server copies is not running, so there is nothing to switch back to. This is normal after a finished update (the old copy is stopped on purpose); if it is not, check the last update's result."
-                : "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."}
+            {movedAway ? (
+              "This copy was moved to another machine and is held back on purpose, so it is not in charge here. That is right when the live copy now runs on the new machine. To bring this copy back, follow \"Clearing the mark\" in the move guide."
+            ) : b.colours.find((c) => { return c.colour === b.self; })?.role === "leader" ? (
+              <>
+                One of the two server copies is not running. This is normal after a finished update: the previous version is stopped on purpose and replaced at the next update. Boss Man only switches back by itself during the 15-minute watch just after an update, and there is no switch back in the app after that. To return to an earlier version, see{" "}
+                <GuideLink slug="updates-and-backups" anchor="go-back-to-an-earlier-version">Go back to an earlier version</GuideLink>{" "}
+                in Updating and backups. If this is not just after an update, check the last update's result.
+              </>
+            ) : (
+              "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."
+            )}
           </dd>
         </>
       )}

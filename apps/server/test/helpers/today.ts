@@ -1,7 +1,7 @@
 // A literal date a test compares with the real clock expires on the day nobody chose (BOS-3564): on 4 Dec a test's
 // literal future blocked_until date lay in the past and every branch's quick check went red. A test that needs a date
 // near today asks here, so it is always the same distance from now; the guard in scripts/check-guards.sh refuses a
-// literal date within 60 days of today, without a pinned clock.
+// literal date that is today or still to come, without a pinned clock (2090 and later means "never" and is left alone).
 const DAY_MS = 86_400_000;
 
 /** Today in UTC, as YYYY-MM-DD. */

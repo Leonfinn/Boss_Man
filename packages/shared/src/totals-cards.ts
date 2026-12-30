@@ -9,6 +9,7 @@
 // separately and hid the gap. Each builder below goes through the one `breakdown()`; no card adds its own sum.
 import { breakdown, type Breakdown, type BreakdownPart } from "./breakdown.js";
 import { diskBreakdown, type DiskBreakdownInput } from "./disk-breakdown.js";
+import { stateWords } from "./stage-words.js";
 
 export type TokenKinds = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 
@@ -79,11 +80,11 @@ export function whoUsedItBreakdown(w: WhoUsedItInput, by: "agents" | "projects")
  * server with no who-used-it figures) the rows are their own total.
  */
 export function byCompanyBreakdown(
-  rows: Array<{ companyId: string; name: string; tokens: { total: number }; costMicros: number }>,
+  rows: Array<{ companyId: string | null; name: string; tokens: { total: number }; costMicros: number }>,
   subscription: boolean,
   who: Pick<WhoUsedItInput, "totalTokens" | "totalMicros" | "bossCalls"> | null | undefined,
 ): Breakdown {
-  const parts: BreakdownPart[] = rows.map((r) => ({ key: r.companyId, label: r.name, value: subscription ? r.tokens.total : r.costMicros }));
+  const parts: BreakdownPart[] = rows.map((r) => ({ key: r.companyId ?? "deleted", label: r.name, value: subscription ? r.tokens.total : r.costMicros }));
   if (subscription) {
     const boss = (who?.bossCalls ?? []).reduce((n, r) => n + r.tokens.total, 0);
     if (boss) parts.push({ key: "bossCalls", label: "Boss Man itself", value: boss });
@@ -240,9 +241,9 @@ export const TOTALS_CARDS: readonly TotalsCard[] = [
     fixture: () =>
       boardLaneBreakdown(
         [
-          { key: "ready", label: "Ready", count: 4 },
-          { key: "in_progress", label: "In progress", count: 2 },
-          { key: "done", label: "Done", count: 20 },
+          { key: "ready", label: stateWords("ready"), count: 4 },
+          { key: "in_progress", label: stateWords("in_progress"), count: 2 },
+          { key: "done", label: stateWords("done"), count: 20 },
         ],
         180,
       ),

@@ -104,7 +104,8 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
     /** One pass: count each warning once per host report; raise the CEO's alert when it has lasted. Returns the keys raised. */
     async check(): Promise<string[]> {
       const rec = await deps.facts();
-      if (!rec.reportedAt) return [];
+      // BOS-4655: an image install has no host deployer (hostName is null); container-only readings are not host reports.
+      if (!rec.reportedAt || !rec.hostName) return [];
       const age = deps.now().getTime() - Date.parse(rec.reportedAt);
       if (!Number.isFinite(age) || age > HOST_REPORT_FRESH_MS) return []; // a silent host is the stale-record warning's business, not a repeat of the old report
       const prev = await readStreak(db);

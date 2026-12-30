@@ -74,8 +74,8 @@ describe("the [reread <fact>] marker", () => {
   });
 
   it("may stand before a [when] marker: both come off and the fact is still read back", () => {
-    const c = checkOwnerSetup([`[reread ${FACT}] [when network guard allow line can go] Open Settings → Server and runner → Updates and press Build and update runners.`], {}, "write");
-    expect(c.steps).toEqual(["Open Settings → Server and runner → Updates and press Build and update runners."]);
+    const c = checkOwnerSetup([`[reread ${FACT}] [when network guard allow line can go] Open Settings → Server and runner → Updates and press Save.`], {}, "write");
+    expect(c.steps).toEqual(["Open Settings → Server and runner → Updates and press Save."]);
     expect(c.readbacks).toEqual([{ step: 1, fact: FACT }]);
   });
 

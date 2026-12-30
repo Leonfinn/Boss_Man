@@ -232,6 +232,19 @@ describe("setup steps are checked like an owner card when they are written (DR-0
     expect((await row(/([0-9a-f-]{36})/.exec(ok)![1]!)).ownerSetup).toBe(GOOD);
   });
 
+  it("BOS-4666: refuses an unrecognised runner-update wording, naming the exact line and to put anything else on its own line", async () => {
+    const c = await agentFor(ctx.dev.id);
+    const bad = "Open Settings → Server and runner → Updates and press Build and update runners, then restart the server.";
+    const out = textOf(await c.callTool({ name: "create_ticket", arguments: { size: 2, project: "Customer app", title: "Unlisted runner wording", ownerSetup: bad, ownerSetupWhy: "Adds the runner tool.", ownerSetupIfSkipped: "Nothing breaks." } }));
+    expect(out).toContain("Settings → Server and runner → Updates → Build and update runners");
+    expect(out).toMatch(/on its own line/);
+    expect(out).toContain("Build and update runners");
+    expect(await ctx.db.select().from(tickets).where(eq(tickets.title, "Unlisted runner wording"))).toHaveLength(0);
+    // The exact line is accepted.
+    const ok = textOf(await c.callTool({ name: "create_ticket", arguments: { size: 2, project: "Customer app", title: "Exact runner path", ownerSetup: "Settings → Server and runner → Updates → Build and update runners", ownerSetupWhy: "Adds the runner tool.", ownerSetupIfSkipped: "Nothing breaks." } }));
+    expect((await row(/([0-9a-f-]{36})/.exec(ok)![1]!)).ownerSetup).toBe("Settings → Server and runner → Updates → Build and update runners");
+  });
+
   // BOS-1650: steps need their "why" and "if skipped" lines.
   it("create_ticket and set_ticket_state refuse steps without why or if-skipped, and store them when given", async () => {
     const c = await agentFor(ctx.dev.id);

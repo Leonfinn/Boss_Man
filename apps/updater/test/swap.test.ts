@@ -64,6 +64,8 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
     expect(d.find("server-blue")!.networks["test_front"]).toEqual(["server-blue-front"]);
     expect(await currentVersion(s.deps)).toBe("0.2.0");
     expect(s.state.get().report?.text).toMatch(/Updated to 0\.2\.0/);
+    expect(s.state.get().report?.text).toContain("The 15-minute watch is over");
+    expect(s.state.get().report?.text).not.toMatch(/ready to go back to/i);
     expect(s.state.get().backup).toMatch(/^bossman-\d{8}-\d{6}\.sql\.gz$/);
   });
 
@@ -469,6 +471,8 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     await recover(s.deps);
     expect(s.state.get().stage).toBe("done");
     expect(s.daemon.find("server-blue")).toMatchObject({ running: false });
+    expect(s.state.get().report?.text).toContain("The 15-minute watch is over");
+    expect(s.state.get().report?.text).not.toMatch(/ready to go back to/i);
   });
 
   test("the stopped standby is never started by a restart, and the live colour is never removed", async () => {

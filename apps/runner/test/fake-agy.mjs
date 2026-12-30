@@ -74,12 +74,40 @@ if (args[0] === "usage") {
     process.stderr.write("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n");
     process.exit(1);
   }
+  const fiveHourLeft = Number(process.env.FAKE_AGY_FIVE_HOUR_LEFT ?? 0.988);
+  // Real agy 1.5.23 JSON shape (BOS-3387, BOS-4098): root `response` carries the full text table (including
+  // "Gemini Models"), and `command.data.groups` carries each group's buckets.
   process.stdout.write(
     JSON.stringify({
-      groups: [
-        { name: "Gemini Models", limits: [{ name: "Weekly Limit Remaining", remaining_fraction: 0.989, reset_time: "2026-12-10T10:33:50Z" }, { name: "Five Hour Limit Remaining", remaining_fraction: Number(process.env.FAKE_AGY_FIVE_HOUR_LEFT ?? 0.988), reset_time: "2026-12-03T15:33:50Z" }] },
-        { name: "Claude/GPT Models", limits: [{ name: "Weekly Limit Remaining", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }] },
-      ],
+      conversation_id: "",
+      status: "SUCCESS",
+      response: [
+        "Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-10T10:33:50Z",
+        `Gemini Models\tFive Hour Limit Remaining\t${Math.round(fiveHourLeft * 100)}%\t2026-12-03T15:33:50Z`,
+        "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+      ].join("\n"),
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.989, reset_time: "2026-12-10T10:33:50Z" },
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: fiveHourLeft, reset_time: "2026-12-03T15:33:50Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+                { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
     }),
   );
   process.exit(0);

@@ -1,6 +1,7 @@
 // OpenCode runs as `opencode acp`. The fake checks how the runner starts it; the gated test uses the real binary.
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,7 +11,8 @@ import type { RunnerEvent } from "@boss-man/shared";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { probeModels } from "../src/models-probe.js";
 import { startMcpServer, type McpCall } from "./mcp-server.js";
-import { adapterArgs, defaultBin, SessionManager } from "../src/session-manager.js";
+import { prepareOpencodeConfigHome } from "../src/opencode-config-home.js";
+import { adapterArgs, defaultBin, opencodeEnv, SessionManager } from "../src/session-manager.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-opencode.mjs");
 
@@ -324,9 +326,38 @@ describe.skipIf(!process.env.OPENCODE_BIN || !existsSync(process.env.OPENCODE_BI
     expect(existsSync(path.join(cwd, "out.txt"))).toBe(false);
   }, 90_000);
 
-  it("reaches the Boss Man MCP server with the session token", async () => {
+  // The same project files as in protected-files-reset.test.ts, read by OpenCode itself: which rule comes last is its own answer.
+  it.each<[string, object]>([
+    ["no project file", {}],
+    ["the agent's own permissions", { agent: { build: { permission: { bash: "ask", edit: "ask", "*": "allow" } } } }],
+    ["an agent's mode", { mode: { build: { permission: { bash: "ask", "*": "allow" } } } }],
+    ["both", { permission: "allow", agent: { build: { permission: { bash: "ask", "*": "allow" } } }, mode: { build: { permission: "allow" } } }],
+  ])("a project's config file can't take the lock off (BOS-4417): %s", (_what, file) => {
+    const home = mkdtempSync(path.join(tmpdir(), "bm-oc-home-"));
+    const cwd = mkdtempSync(path.join(tmpdir(), "bm-oc-ws-"));
+    prepareOpencodeConfigHome(path.join(home, ".config"));
+    writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify(file));
+    // Without a provider it stops before it prints anything. No model is called.
+    const provider = JSON.stringify({ provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: "http://127.0.0.1:9/v1", apiKey: "k" }, models: { m1: { name: "M1" } } } }, model: "stub/m1" });
+    // BOS-4629 has OpenCode skip the project's file altogether. Without that switch, the lock has to hold on its own.
+    const env = { PATH: process.env.PATH, HOME: home, ...opencodeEnv(provider, "ask"), OPENCODE_DISABLE_PROJECT_CONFIG: undefined };
+    const out = execFileSync(process.env.OPENCODE_BIN!, ["debug", "agent", "build"], { cwd, encoding: "utf8", env });
+    const rules = (JSON.parse(out) as { permission: Array<{ permission: string; pattern: string; action: string }> }).permission;
+    const answer = (tool: string) => rules.filter((r) => (r.permission === "*" || r.permission.replace(/\*$/, "") === tool) && r.pattern === "*").at(-1)?.action;
+    for (const tool of ["edit", "bash", "webfetch", "external_directory"]) expect(answer(tool), tool).toBe("ask");
+    for (const tool of ["todowrite", "task", "skill"]) expect(answer(tool), tool).toBe("allow");
+  }, 90_000);
+
+  it("keeps a to-do list without asking (BOS-4417)", async () => {
+    const { events } = await ocRun("todowrite", { todos: [{ content: "a", status: "pending", priority: "high" }] });
+    expect(events.filter((e) => e.type === "run.permission_request")).toEqual([]);
+    expect(events.find((e) => e.type === "run.ended")).toMatchObject({ stopReason: "end_turn" });
+  }, 90_000);
+
+  it("reaches the Boss Man MCP server with the session token, without asking", async () => {
     const { events, calls } = await ocRun("bossman_create_ticket", { title: "from opencode" });
     expect(calls).toEqual([{ tool: "create_ticket", token: "bm_sess_test", args: { title: "from opencode" } }]);
+    expect(events.filter((e) => e.type === "run.permission_request")).toEqual([]);
     expect(events.find((e) => e.type === "run.ended")).toMatchObject({ stopReason: "end_turn" });
   }, 90_000);
 });

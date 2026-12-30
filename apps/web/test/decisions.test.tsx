@@ -5,6 +5,7 @@ import type { Company, Decision } from "../src/api";
 import { Decisions, kindKeyOf } from "../src/pages/Decisions";
 import { when } from "../src/pages/Runs";
 import { clearAllDrafts } from "../src/drafts";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   clearAllDrafts();
@@ -134,6 +135,13 @@ describe("decision queue", () => {
     await waitFor(() => expect(screen.getByText("Answered: Raise to $80.")).toBeTruthy());
     expect(fetch).toHaveBeenCalledWith("/api/decisions/d1/answer", expect.objectContaining({ method: "POST", body: JSON.stringify({ answer: "Raise to $80" }) }));
     expect(onAnswered).toHaveBeenCalled();
+  });
+
+  it("uses the visible cards when a tally figure is missing or not a number (BOS-5074)", async () => {
+    stubFetchByUrl({ "/api/decisions/tally": { open: null, waiting: "x" } });
+    render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(document.body.textContent).not.toContain("NaN"));
+    expect(screen.getByText(`1 needs you in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
   });
 
   it("the to-do an approved update leaves is tagged Waiting for you, not Question (BOS-3074)", () => {
@@ -677,7 +685,7 @@ describe("model change cards (BOS-128)", () => {
 
   it("shows current vs proposed for all four fields and sends an edited setup through the same answer", async () => {
     const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         { id: "f2", name: "Ollama Cloud", kind: "subscription", provider: "ollama" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
@@ -705,7 +713,7 @@ describe("model change cards (BOS-128)", () => {
   it("warns before approval when a dollar-measured source gets a model with no price (BOS-3384), and not on a subscription", async () => {
     const sourceKind = { current: "api_payg" };
     const fetch = vi.fn(async (url: string) => {
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         // BOS-3377 prices Ollama Cloud's models, so a Synthetic model (no first-party price) is the unpriced case.
         { id: "f2", name: "Synthetic", kind: sourceKind.current, provider: "synthetic" },
@@ -715,7 +723,7 @@ describe("model change cards (BOS-128)", () => {
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
-    const warning = "Boss Man has no price for this model: its cost won't be counted.";
+    const warning = "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
     const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "synthetic", model: "synthetic/kimi-k3.1-pro", fundingSourceId: "f2" } } });
     render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());
@@ -738,7 +746,7 @@ describe("model change cards (BOS-128)", () => {
     ];
     const lists = { current: { runner: {} as Record<string, unknown>, api: [] as unknown[] } };
     vi.stubGlobal("fetch", async (url: string) => {
-      const body = String(url) === "/api/funding-sources" ? sources : String(url).endsWith("/models") ? lists.current : {};
+      const body = String(url) === "/api/companies/c1/funding-sources" ? sources : String(url).endsWith("/models") ? lists.current : {};
       return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     });
     render(<Decisions decisions={[modelChange()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
@@ -758,7 +766,7 @@ describe("model change cards (BOS-128)", () => {
     ];
     const runner = { opencode: { models: [{ value: "ollama-cloud/mistral-large-4", name: "Mistral Large 4" }, { value: "ollama-cloud/kimi-k3.1-pro", name: "ollama-cloud/kimi-k3.1-pro" }, { value: "openrouter/anthropic/claude-sonnet-4", name: "Sonnet via OpenRouter" }] } };
     vi.stubGlobal("fetch", async (url: string) => {
-      const body = String(url) === "/api/funding-sources" ? sources : String(url).endsWith("/models") ? { runner, api: [] } : {};
+      const body = String(url) === "/api/companies/c1/funding-sources" ? sources : String(url).endsWith("/models") ? { runner, api: [] } : {};
       return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     });
     render(<Decisions decisions={[modelChange()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
@@ -769,9 +777,34 @@ describe("model change cards (BOS-128)", () => {
     expect(screen.getByLabelText("Model").getAttribute("list")).toBe(document.querySelector("datalist")!.id);
   });
 
+  it("lists only accounts this company can use on a model-change card (BOS-3586 review)", async () => {
+    const own = [
+      { id: "f1", name: "Own Claude", kind: "subscription", provider: "anthropic" },
+      { id: "f3", name: "Own Claude 2", kind: "subscription", provider: "anthropic" },
+    ];
+    stubFetchByUrl({
+      "/api/companies/c1/funding-sources": own,
+      "/api/funding-sources": [...own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
+      "/api/companies/c1/models": { runner: {}, api: [] },
+      "/api/decisions/tally": { open: 1, waiting: 0 },
+    });
+    const card = modelChange({
+      context: {
+        type: "model_change",
+        before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1", fundingSourceName: "Own Claude" },
+        proposed: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1", fundingSourceName: "Own Claude" },
+      },
+    });
+    render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const select = (await screen.findByLabelText("Paid from")) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Own Claude (Anthropic)", "Own Claude 2 (Anthropic)"]);
+    expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
+  });
+
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
     const fetch = vi.fn(async (url: string) => {
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         { id: "f3", name: "Claude Max 2", kind: "subscription", provider: "anthropic" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
@@ -790,7 +823,9 @@ describe("model change cards (BOS-128)", () => {
     fireEvent.submit(screen.getByRole("button", { name: "Save and approve" }).closest("form")!);
     expect(fetch.mock.calls.some((c) => c[0] === "/api/decisions/d1/answer")).toBe(false);
 
-    // A Claude model on a Claude account fits again: the line names the account and Save is back on.
+    // A Claude model on a Claude account fits again once the program is Claude Code too (a Claude plan only works
+    // there): the line names the account and Save is back on.
+    fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "claude" } });
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect((screen.getByRole("button", { name: "Save and approve" }) as HTMLButtonElement).disabled).toBe(false);
   });

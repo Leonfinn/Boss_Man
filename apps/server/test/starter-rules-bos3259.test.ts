@@ -250,6 +250,12 @@ describe("the text every company reads (BOS-3259)", () => {
     for (const t of [...AGENT_TEMPLATES, CEO_TEMPLATE]) for (const line of t.codeLines ?? []) expect(line, t.id).not.toMatch(OWN);
   });
 
+  // BOS-3890: work nobody has started waits in Backlog with its link; only started work that now waits goes to Blocked.
+  it("no skill tells agents to park work they have not started in Blocked", () => {
+    for (const s of STARTER_SKILLS) expect(textOf(s.name), s.name).not.toMatch(/\bqueue\b[^.\n]*\bas Blocked\b|\bthe rest are Blocked\b/i);
+    expect(STARTER_SKILLS.map((s) => textOf(s.name)).join("\n")).toContain("leave it in Backlog with a waits-on link to their current one");
+  });
+
   // Round 3 review: two skills told agents to do what the server refuses or handles another way. Each is pinned to the
   // product's own wording, so a change in the product that moves the rule fails here too.
   it("the go-live skill parks merged work in Watching, never Blocked (the server refuses Blocked for merged work)", () => {

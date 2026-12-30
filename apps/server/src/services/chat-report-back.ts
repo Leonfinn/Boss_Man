@@ -13,9 +13,29 @@ import { ASK_A_QUESTION, saysStillWrong, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
+import { closeCardBySystem, type CloseDeps } from "./card-validity.js";
 
 const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const REPORTS_MAX = 5;
+
+// BOS-4167: a card that names a wiki page links the page's title, not its address, so the owner opens the report in
+// one click and still sees the page's name. The address is the page's stored slug, folder and all (engineering/bos-3455-…),
+// with the company id so the link opens on every screen a card shows (Decisions, the board's Your review lane, the
+// ticket page). Balanced square brackets in a title stay as written; an unbalanced one is softened so it can never break
+// the link. Cards raised before this still carry the old plain "(page <slug>)" text; the shared card renderer (links.ts)
+// links that literal address too (BOS-4494), without making the number inside the slug a ticket link.
+const balancedBrackets = (title: string) => {
+  let depth = 0;
+  for (const ch of title) {
+    if (ch === "[") depth++;
+    else if (ch === "]" && --depth < 0) return false;
+  }
+  return depth === 0;
+};
+const pageLink = (companyId: string, p: { title: string; slug: string }) => {
+  const title = balancedBrackets(p.title) ? p.title : p.title.replace(/\[/g, "(").replace(/\]/g, ")");
+  return `[${title}](#/wiki/${companyId}/${p.slug})`;
+};
 
 /** A chat run changed this ticket: it is to be reported back in that run's agent's chat. The first chat run to touch it keeps the mark. */
 export async function markReportInChat(db: Db, runId: string, ticketId: string, now: Date = new Date()): Promise<void> {
@@ -78,7 +98,7 @@ async function factsOf(db: Db, t: Due): Promise<{ pages: string[]; followUps: st
   const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
   const made = ids.length ? await db.select({ number: tickets.number, title: tickets.title }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, t.companyId))) : [];
   return {
-    pages: pages.map((p) => `"${p.title}" (page ${p.slug})`),
+    pages: pages.map((p) => pageLink(t.companyId, p)),
     followUps: made.sort((a, b) => (a.number ?? 0) - (b.number ?? 0)).map((f) => `${ticketRef(c?.prefix, f.number) ?? "a ticket"} "${f.title}"`),
   };
 }
@@ -182,7 +202,7 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
   const stillWrong = (await lastStillWrongAnswers(db, t.companyId, [t.id])).get(t.id) ?? null;
   const parts = [
     `${due.ref} "${t.title}" ${stillWrong ? appliesStillWrong(outcomeWords(due), stillWrong) : `${outcomeWords(due)}.`}`,
-    ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []),
+    ...(pages.length ? [`The report: ${pages.map((p) => pageLink(t.companyId, p)).join(", ")}.`] : []),
     ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : []),
   ];
   const [row] = await db
@@ -203,6 +223,29 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
     .onConflictDoNothing()
     .returning({ id: decisions.id });
   return row ? [row.id] : [];
+}
+
+export const REPORT_CARD_DAYS = 7;
+
+/**
+ * BOS-4786: the owner's queue holds what needs them, so a report card nobody answered closes itself after
+ * REPORT_CARD_DAYS. "Ask a question" answers the card; "Ask the CEO for advice" leaves it open with `advice`,
+ * and a card carrying that is theirs to close. Returns how many it closed.
+ */
+export async function closeOldReportCards(db: Db, deps: CloseDeps = {}): Promise<number> {
+  const before = (deps.now ?? (() => new Date()))().getTime() - REPORT_CARD_DAYS * 86_400_000;
+  const open = await db
+    .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, createdAt: decisions.createdAt })
+    .from(decisions)
+    .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'report_ready'`));
+  let closed = 0;
+  for (const d of open) {
+    const c = d.context as { raisedAt?: string; advice?: unknown };
+    if (c.advice || (c.raisedAt ? Date.parse(c.raisedAt) : d.createdAt.getTime()) > before) continue;
+    const note = `Nobody answered this report card in ${REPORT_CARD_DAYS} days, so it closed by itself. The report is still in chat, on its ticket and on any wiki page it wrote.`;
+    if (await closeCardBySystem(db, d, note, deps)) closed++;
+  }
+  return closed;
 }
 
 /** The chat prompt's section: what to report, and that the answer goes in this chat naming each reference. Empty when nothing is due. */

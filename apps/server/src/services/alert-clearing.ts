@@ -5,12 +5,13 @@
 // a person, except an add-on's setup card (raise_decision with setsUp, DR-023 D, BOS-522), which goes
 // once that add-on is seen working.
 import { and, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { stateWordsInSentence } from "@boss-man/shared";
 import { releaseClearedKey } from "./card-keys.js";
 import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes, watchdogFlags } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
@@ -26,12 +27,15 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { releaseResultWatchOkReason } from "./release-result-watch.js";
 import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
+import { featureHasOpenDeliveryTickets } from "./stuck-ledger-readback.js";
 import { lineClearReason } from "./stuck-line-rules.js";
-import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
+import { fundingFiguresAgreeNow } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { dailyInstallFreshReason } from "./stuck-ledger-daily-install.js";
 import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
 
@@ -106,10 +110,14 @@ export type ClearWhen =
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner (any runner, on an older card) says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The ChatGPT sign-in card (BOS-4885): the company's runner is signed in again, or its sign-in was removed on purpose. */
+  | { kind: "chatgptSignedIn"; companyId: string }
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again (or there is no Google source or runner any more). */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
   | { kind: "ceoCanAct"; companyId: string }
+  /** BOS-5088: the CEO-cannot-work owner card's cause (a shared start-hold code) is gone. */
+  | { kind: "ceoStartCauseGone"; companyId: string; cause: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -119,6 +127,8 @@ export type ClearWhen =
   /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
   | { kind: "sweepStepOk"; step: string }
   | { kind: "hostWarningGone"; key: string }
+  /** A release-result watch alert (BOS-4769): the GitHub releases list was read successfully again. */
+  | { kind: "releaseResultWatchOk"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
   /** A token-expiry card (BOS-2825): that secret now has a newer version (a new value was saved), or its end date changed (BOS-4012). */
@@ -150,13 +160,17 @@ export type ClearWhen =
   | { kind: "fundingFiguresAgree"; sourceId: string }
   /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
   | { kind: "folderUnderCeiling"; key: string }
+  /** BOS-4225: the daily install test's stored newest run is fresh and green again (daily-install-stale's fault). */
+  | { kind: "dailyInstallFresh"; companyId: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
    */
   | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string }
   /** BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen; each member drops off when met, and the card closes when none are left. */
-  | { kind: "undeliveredGroupCleared" };
+  | { kind: "undeliveredGroupCleared" }
+  /** BOS-5038: none of the watchdog flags the card lists (context.ruleCard.flagIds) is still open. */
+  | { kind: "watchdogFlagsClosed" };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -251,17 +265,26 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "googleSignedIn":
         if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId, ...(typeof c.companyId === "string" ? { companyId: c.companyId } : {}) });
         break;
+      case "chatgptSignedIn":
+        if (typeof c.companyId === "string") out.push({ kind: "chatgptSignedIn", companyId: c.companyId });
+        break;
       case "googleAgyStarts":
         if (typeof c.companyId === "string") out.push({ kind: "googleAgyStarts", companyId: c.companyId });
         break;
       case "ceoCanAct":
         if (typeof c.companyId === "string") out.push({ kind: "ceoCanAct", companyId: c.companyId });
         break;
+      case "ceoStartCauseGone":
+        if (typeof c.companyId === "string" && typeof c.cause === "string") out.push({ kind: "ceoStartCauseGone", companyId: c.companyId, cause: c.cause });
+        break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
         break;
       case "hostWarningGone":
         if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
+        break;
+      case "releaseResultWatchOk":
+        if (typeof c.key === "string") out.push({ kind: "releaseResultWatchOk", key: c.key });
         break;
       case "ceoCardAnswered":
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
@@ -325,8 +348,14 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "folderUnderCeiling":
         if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
         break;
+      case "dailyInstallFresh":
+        if (typeof c.companyId === "string") out.push({ kind: "dailyInstallFresh", companyId: c.companyId });
+        break;
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
+        break;
+      case "watchdogFlagsClosed":
+        out.push({ kind: "watchdogFlagsClosed" });
         break;
       default:
         break;
@@ -377,6 +406,8 @@ export type AlertClearingDeps = {
   freeSlots?: (companyId: string) => Promise<number>;
   /** BOS-4616: whether the company's CEO can act on a card now (google-stopped-card.ts stuckCeo); without it that condition never clears. */
   ceoCanAct?: (companyId: string) => Promise<boolean>;
+  /** BOS-5088: the cause that stops the CEO starting, or null; for the CEO-cannot-work card's closer. */
+  ceoStartCause?: (companyId: string) => Promise<{ code: string; retrying?: boolean } | null>;
   /** BOS-2359: whether the ticket still holds a landing turn in the company; without it the landing-turn-late card stays open. */
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
@@ -396,10 +427,10 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  * is read back (held-off portal), and one that only hands the news to someone else (ceoCanAct).
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
-  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "checkFailureQuiet", "companyRanOk", "costBackInBand",
+  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
-  "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
 ]);
 
@@ -443,7 +474,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "ticketLeft": {
         const [t] = await db.select({ state: tickets.systemState, title: tickets.title }).from(tickets).where(eq(tickets.id, c.ticketId));
         if (!t) return "the ticket is no longer on record";
-        return t.state !== c.state ? `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${t.state.replace("_", " ")}`}` : null;
+        return t.state !== c.state ? `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${stateWordsInSentence(t.state)}`}` : null;
       }
       case "ticketMerged": {
         const [t] = await db.select({ state: tickets.systemState, title: tickets.title, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, c.ticketId));
@@ -513,7 +544,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "noReviewerGone": {
         const [t] = await db.select({ state: tickets.systemState, title: tickets.title }).from(tickets).where(eq(tickets.id, c.ticketId));
         if (!t) return "the ticket is no longer on record";
-        if (t.state !== "review") return `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${t.state.replace("_", " ")}`}`;
+        if (t.state !== "review") return `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${stateWordsInSentence(t.state)}`}`;
         const open = await db.select({ reviewer: reviewRequests.reviewerAgentId }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, c.ticketId), inArray(reviewRequests.status, ["pending", "approved"])));
         return open.length && open.every((r) => r.reviewer) ? "a reviewer now has the review" : null;
       }
@@ -552,6 +583,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         }
         return s.state === "signed_in" ? "Google's agy on the runner is signed in again" : null;
       }
+      case "chatgptSignedIn": {
+        const [r] = await db.select({ saved: runners.chatgptSignin, account: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, c.companyId));
+        if (!r) return "the company's runner was removed";
+        if (!r.account) return "the ChatGPT account was removed from Boss Man";
+        if (r.saved?.state === "signed_in") return "the company's runner is signed in with ChatGPT again";
+        return r.saved?.ownerSignedOut ? "the ChatGPT sign-in was removed on purpose" : null;
+      }
       case "googleAgyStarts": {
         const [s] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
         if (!s) return "the Google subscription was removed";
@@ -561,12 +599,19 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       case "ceoCanAct":
         return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
+      case "ceoStartCauseGone": {
+        const cause = await deps.ceoStartCause?.(c.companyId);
+        if (!cause || cause.retrying) return "this problem is fixed or no longer applies";
+        return cause.code === c.cause ? null : "the CEO is stopped by a different problem now";
+      }
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":
         return sweepStepOkReason(db, c.step);
       case "hostWarningGone":
         return hostWarningGoneReason(db, c.key);
+      case "releaseResultWatchOk":
+        return releaseResultWatchOkReason(db, c.key);
       case "ceoCardAnswered":
         return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
@@ -605,19 +650,23 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "featureReleased": {
         const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, c.featureId));
         if (!f) return "the feature is no longer on record";
-        return f.status === "released" ? "the feature is released" : null;
+        if (f.status === "released") return "the feature is released";
+        if (await featureHasOpenDeliveryTickets(db, c.featureId)) return "the feature has open tickets again";
+        return null;
       }
       case "stuckTrendCalm": {
         const up = await trendUpReason(db, card.companyId, c.pile, now());
         return up ? null : "the pile is no longer up on a week ago";
       }
       case "fundingFiguresAgree": {
-        const v = await fundingFigureVerdict(db, c.sourceId, now());
+        const v = await fundingFiguresAgreeNow(db, c.sourceId, now());
         if (!v) return "the account is no longer on record";
-        return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
+        return v.agree ? v.reason : null;
       }
       case "folderUnderCeiling":
         return (await folderFlag(db, c.key, now())) ? null : "the folder is back under its ceiling, or has stopped growing";
+      case "dailyInstallFresh":
+        return dailyInstallFreshReason(db, c.companyId, now());
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off
@@ -626,6 +675,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!f) return "the feature is no longer on record";
         if (f.portalVisible && !f.keepOffPortal) return `"${f.title}" was put on the portal`;
         return null;
+      }
+      case "watchdogFlagsClosed": {
+        // The list changes while the card is open (watchdog.ts refreshRuleCards), so it is read from the card itself.
+        const ids = (card.context as { ruleCard?: { flagIds?: unknown } }).ruleCard?.flagIds;
+        if (!Array.isArray(ids) || !ids.length) return null;
+        const [open] = await db.select({ id: watchdogFlags.id }).from(watchdogFlags).where(and(eq(watchdogFlags.companyId, card.companyId), inArray(watchdogFlags.id, ids as string[]), eq(watchdogFlags.status, "open"))).limit(1);
+        return open ? null : "none of the tickets on it is stuck any more";
       }
       default:
         return null;

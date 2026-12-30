@@ -3,7 +3,7 @@
 // owner's own token, which owns the repo and could be locked the same way. Now such a refusal pauses the second account's token
 // for CI_TOKEN_PAUSE_MS, makes no call with either token meanwhile, and raises one card to the owner. The pause is a row in
 // `settings` (kept across restarts and the blue/green swap), never memory. ci-publish.ts reads it through CiPauseGate.
-import { usesGithubCi } from "@boss-man/shared";
+import { gatesMerges } from "@boss-man/shared";
 import { and, eq, gte, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, decisions, projects, secretGrants, secrets, settings, tickets } from "../db/schema.js";
@@ -12,7 +12,6 @@ import { pushRefusalOf, CI_PAUSED, type ActionsRefusal, type CiPauseGate, type C
 import { clearMergeCards, clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
 import { actionsRefusalKind, saidOf, storableText } from "./git-hosts.js";
 import { lineEvent } from "./merge-line.js";
-import { WAIT_FOR_CI_KEY } from "./review-common.js";
 import { clearPauseDates, ensurePauseHold } from "./review-holds.js";
 import { SCREEN_DIFFERENT_OPTION } from "./steps.js";
 
@@ -57,7 +56,7 @@ export async function raiseCiPauseCard(db: Db, companyId: string, pause: { said:
       key: ciPauseCardKey(companyId, pause.episodeAt),
       repeat: "once",
       ofDecisionId: "system",
-      question: `GitHub refused the second account's token for Boss Man (it said: "${pause.said}"). Boss Man has stopped using that token for sending merge copies to GitHub, re-running checks and cancelling them, and it will not use your own token in its place, so your account is not put at the same risk. GitHub CI is paused: merges that wait for GitHub's checks are held, and Boss Man's own checks still run. Boss Man asks GitHub about the second account again after about ${utc(pause.until)}, or as soon as you give it a new second-account token. You only need to act to get the merges moving sooner. To merge without waiting for GitHub CI at all, turn off "Wait for GitHub CI" in Settings → Server and runner → Limits and checks: merges then go on Boss Man's own check alone. To stop waiting for GitHub for one project only, press Edit settings next to it on the Projects page, set "GitHub CI" to "Before a release only" or "Off" and press Save: that project's held merges then start again by themselves.`,
+      question: `GitHub refused the second account's token for Boss Man (it said: "${pause.said}"). Boss Man has stopped using that token for sending merge copies to GitHub, re-running checks and cancelling them, and it will not use your own token in its place, so your account is not put at the same risk. GitHub CI is paused: merges that wait for GitHub's checks are held, and Boss Man's own checks still run. Boss Man asks GitHub about the second account again after about ${utc(pause.until)}, or as soon as you give it a new second-account token. You only need to act to get the merges moving sooner. To merge without waiting for GitHub CI, press Edit settings next to the project on the Projects page, set "GitHub CI" to "Only before review of CI and image changes", "Before a release only" or "Off" and press Save: that project's held merges then start again by themselves, and every project is set on its own.`,
       steps: [
         `On GitHub, sign in as the second account and open its profile page. You should see the account's name and, if GitHub has suspended it, a notice saying so. Answer "${SCREEN_DIFFERENT_OPTION}" instead of going on when the page shows neither. If the account is suspended, contact GitHub Support to ask why and to appeal. (not seen: ${CI_ACCOUNT_DOC}, 2026-12-12)`,
         `To use a different second account instead: on GitHub, add it as a collaborator on the repo with write access and, signed in as it, create a classic token with the scopes repo and workflow. (not seen: ${PAT_DOC}, 2026-12-12)`,
@@ -114,12 +113,10 @@ async function ciTokenSince(db: Db, companyId: string): Promise<Date | null> {
  * The open `check_stuck` cards (the merge cards of tickets still in review) whose output is a refused push that
  * actionsRefusalKind calls "stopped": the same reading the push itself gets. Any other cause (a failed check, a runner gone, a 5xx,
  * a plain "Permission denied", the workflow-scope card) is not read as one. Also left out: a card raised before the present second
- * account's token began (the owner's own token, or a replaced one, pushed), and every card while merges don't wait for GitHub CI
- * (the company switch, or the project's setting, BOS-4243). One company, or every company.
+ * account's token began (the owner's own token, or a replaced one, pushed), and every card of a project whose merges don't wait
+ * for GitHub CI (BOS-4243, BOS-4370). One company, or every company.
  */
 async function openPushRefusalCards(db: Db, companyId?: string): Promise<PushRefusalCard[]> {
-  const [wait] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
-  if (wait?.value !== true) return [];
   const rows = await db
     .select({ companyId: decisions.companyId, context: decisions.context, at: decisions.createdAt, githubCi: projects.githubCi })
     .from(decisions)
@@ -139,7 +136,7 @@ async function openPushRefusalCards(db: Db, companyId?: string): Promise<PushRef
   const tokens = new Map<string, Date | null>();
   for (const r of rows) {
     const c = r.context as { ticketId?: unknown; output?: unknown };
-    if (typeof c.ticketId !== "string" || typeof c.output !== "string" || !usesGithubCi(r.githubCi)) continue;
+    if (typeof c.ticketId !== "string" || typeof c.output !== "string" || !gatesMerges(r.githubCi)) continue;
     if (!tokens.has(r.companyId)) tokens.set(r.companyId, await ciTokenSince(db, r.companyId));
     const since = tokens.get(r.companyId);
     if (!since || r.at < since) continue;

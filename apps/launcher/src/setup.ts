@@ -1,6 +1,6 @@
 // `docker compose run --rm setup` (BOS-974): makes the secrets a pull-only install needs, inside a volume, with nothing on the host.
 // Safe to run twice: a file that exists is never touched, because a new master key would make every stored secret unreadable.
-import { chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { socketModeProblem } from "./startup.js";
@@ -112,6 +112,13 @@ function writeOnce(file: string, body: string, chown: Chown, mode: number, gid: 
  */
 export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, rand: (n: number) => Buffer = randomBytes): SetupResult {
   for (const d of [dir, dbDir]) if (!existsSync(d) || !statSync(d).isDirectory()) throw new Error("Setup couldn't find its storage folder. Run docker compose up -d again; if it keeps failing, see the install guide's Setup section.");
+  const filled = (f: string) => existsSync(f) && statSync(f).size > 0;
+  // The master key is written first, so a password without it means the key was lost. Read the password first: a setup running
+  // at the same time then can't be mistaken for that.
+  if (filled(path.join(dbDir, "db_password")) && !filled(path.join(dir, "master.key")))
+    throw new Error(
+      "Setup stopped and made no new key. The database password is here but the master key is missing, so this install has run before and has lost its master key. A new key would leave every stored secret unreadable. Put your saved master.key back and start again, or remove the whole install and begin afresh. See \"If the master key is lost\" in docs/35-install-from-images.md.",
+    );
   const result: SetupResult = { created: [], kept: [] };
   const files: [string, string, () => string, number, number][] = [
     // Same shape as `openssl rand -base64 32`, which docs and the server already expect. Server only (0400).
@@ -147,7 +154,25 @@ export function prepareLauncherKeyDir(dir: string, chown: Chown = chownSync): bo
  */
 export function prepareUpdaterKey(dir: string, chown: Chown = chownSync, rand: (n: number) => Buffer = randomBytes): boolean {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) return false;
-  return writeOnce(path.join(dir, "key"), `${rand(32).toString("base64url")}\n`, chown, 0o400, SERVER_UID);
+  // `up -d` on an empty machine (TrueNAS) makes every container before setup runs, so the new volume takes the owner of the updater
+  // image's folder (uid 1000) and setup, root with only CHOWN, can't write in it (BOS-5125): take the folder, write, give it back.
+  const before = statSync(dir);
+  const take = !canWriteIn(dir);
+  if (take) chown(dir, process.getuid!(), process.getgid!());
+  try {
+    return writeOnce(path.join(dir, "key"), `${rand(32).toString("base64url")}\n`, chown, 0o400, SERVER_UID);
+  } finally {
+    if (take) chown(dir, before.uid, before.gid);
+  }
+}
+
+function canWriteIn(dir: string): boolean {
+  try {
+    accessSync(dir, constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

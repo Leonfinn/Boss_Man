@@ -1,3 +1,4 @@
+import { stateWords } from "@boss-man/shared";
 import type { TicketDetail } from "../api";
 
 /**
@@ -13,7 +14,7 @@ export function BranchOverlaps({ t }: { t: Pick<TicketDetail, "branchOverlaps"> 
       {list.map((o) => (
         <p key={o.ticketId} className="muted" style={{ fontSize: 14, margin: "4px 0" }}>
           Changes the same files as <a href={`#/tickets/${o.ticketId}`}>{o.ref ?? `"${o.title}"`}</a>
-          {o.ref ? ` "${o.title}"` : ""} ({o.state === "review" ? "in review" : o.state === "blocked" ? "blocked" : "in progress"}): {o.files.join(", ")}
+          {o.ref ? ` "${o.title}"` : ""} ({stateWords(o.state).toLowerCase()}): {o.files.join(", ")}
           {o.more ? ` and ${o.more} more` : ""}. Nothing is held; agree the order if one should land first.
         </p>
       ))}

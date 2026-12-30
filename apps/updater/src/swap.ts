@@ -12,7 +12,7 @@ import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
 import { colourName, colourNetworks, colourSpec, frontAlias, LABEL_COLOUR, LABEL_DIGEST, LABEL_RELEASE, LIVE_ALIAS, migrateSpec, otherColour, type Colour, type SwapReady } from "./spec.js";
 
-export type Ready = { ok: boolean; role?: string; commit?: string };
+export type Ready = { ok: boolean; role?: string; commit?: string; standbyReason?: string | null };
 /** GET /api/ready of a name on the front network (a colour's own alias, or the live one). null = no answer. */
 export type Probe = (host: string) => Promise<Ready | null>;
 export type Clock = { now(): number; sleep(ms: number): Promise<void> };
@@ -25,8 +25,8 @@ export const httpProbe: Probe = (host) =>
       res.on("data", (c: Buffer) => chunks.push(c));
       res.on("end", () => {
         try {
-          const j = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ok?: boolean; role?: string; commit?: string };
-          resolve({ ok: res.statusCode === 200 && j.ok === true, role: j.role, commit: j.commit });
+          const j = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ok?: boolean; role?: string; commit?: string; standbyReason?: string | null };
+          resolve({ ok: res.statusCode === 200 && j.ok === true, role: j.role, commit: j.commit, standbyReason: j.standbyReason });
         } catch {
           resolve(null);
         }
@@ -272,6 +272,16 @@ async function removeOrStopNew(d: SwapDeps, idle: Colour, restore: boolean) {
   else await removeNewColour(d, idle);
 }
 
+/**
+ * BOS-4811: the words after the 15-minute watch ends. The updater only switches back by itself during that watch; once it is over
+ * the old copy is kept stopped for the next update to replace, and there is no switch back in the app. Returning to it means
+ * restoring a backup, which loses everything recorded since (see the website guide, "Go back to an earlier version").
+ */
+export const updatedMessage = (version: string, stopped = true) =>
+  stopped
+    ? `Updated to ${version}. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Go back to an earlier version" in "Updating and backups".`
+    : `Updated to ${version}. The 15-minute watch is over, and there is no switch back in the app. The previous version could not be stopped; it no longer serves and the next update will remove it. Returning to it means restoring a backup, which loses everything recorded since: see "Go back to an earlier version" in "Updating and backups".`;
+
 /** Step 6 to 8 after the alias moved: soak, switch back by itself on a sustained failure, then stop the old colour. */
 export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, commit: string, version: string): Promise<"done" | "rolled-back"> {
   const { state } = d;
@@ -296,7 +306,7 @@ export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, com
   }
   state.update({ stage: "stopping-old" });
   const stopped = await d.docker.stop(await colourRefOf(d, live), sw(d).stopGraceSeconds).then(() => true, () => false);
-  state.finish("done", stopped ? `Updated to ${version}. The previous version is kept stopped, ready to go back to.` : `Updated to ${version}. The previous version could not be stopped; it no longer serves and the next update will remove it.`, "info", { currentVersion: version, soakUntil: null, live: idle, idle: live });
+  state.finish("done", updatedMessage(version, stopped), "info", { currentVersion: version, soakUntil: null, live: idle, idle: live });
   return "done";
 }
 

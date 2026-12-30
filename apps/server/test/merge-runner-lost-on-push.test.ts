@@ -21,7 +21,7 @@ import { buildApp } from "../src/app.js";
 import { createLeader } from "../src/leader.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 import { createHold } from "../src/services/review-holds.js";
@@ -85,6 +85,14 @@ function fakeGit() {
     outside(name: string) {
       g.main = add(g.main, [...g.has(g.main), name]);
     },
+    /** A carried push lands `who` on top of the current main as a brand-new commit (not the prepared one). */
+    carry(who: string) {
+      const has = [...new Set([...g.has(g.main), who])];
+      const commit = add(g.main, has);
+      g.pushes.push(who);
+      g.main = commit;
+      return commit;
+    },
   };
   return g;
 }
@@ -97,7 +105,7 @@ async function until(what: () => Promise<boolean> | boolean, name: string, ms = 
   }
 }
 
-async function setup(o: { slots?: number } = {}) {
+async function setup(o: { slots?: number; mergeTrain?: boolean; carry?: boolean } = {}) {
   await shared.reset();
   resetTrains();
   const { db } = shared;
@@ -105,8 +113,10 @@ async function setup(o: { slots?: number } = {}) {
   const names = new Map<string, string>(); // ticket id -> A, B, C
   /** What the runner was asked for each merge, in order. */
   const seen: Array<{ who: string; phase: string }> = [];
-  /** How many of this ticket's next pushes find the runner gone; `after` = the push reached main first. */
-  const lose = new Map<string, { times: number; after?: boolean }>();
+  /** How many of this ticket's next pushes find the runner gone; `after` = true (same commit landed) or "carried" (carried commit landed on newer main). */
+  const lose = new Map<string, { times: number; after?: boolean | "carried" }>();
+  /** Tickets whose branch head was moved onto main while the runner was away (no work on the branch). */
+  const resetToMain = new Set<string>();
   let runnerId = "";
   /** A server on this database, with the runner connected. `stop` is what a restart does to it. */
   const server = async () => {
@@ -117,8 +127,13 @@ async function setup(o: { slots?: number } = {}) {
       const requestId = (c as { requestId: string }).requestId;
       const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
       if (c.type === "workspace.diff") {
-        const landed = git.landedAs(names.get((c as { ticketId: string }).ticketId)!);
-        reply(landed ? { ...DIFF, commits: [], files: [], diff: "", mergedInto: { commit: landed, files: ["src/a.ts"] } } : DIFF);
+        const who = names.get((c as { ticketId: string }).ticketId)!;
+        if (resetToMain.has(who)) {
+          reply({ ...DIFF, head: git.main, commits: [], files: [], diff: "", mergedInto: { commit: git.main, files: [] } });
+        } else {
+          const landed = git.landedAs(who);
+          reply(landed ? { ...DIFF, commits: [], files: [], diff: "", mergedInto: { commit: landed, files: ["src/a.ts"] } } : DIFF);
+        }
       }
       if (c.type === "workspace.carried") reply({ carried: [] });
       if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
@@ -129,7 +144,11 @@ async function setup(o: { slots?: number } = {}) {
         const l = x.phase === "finish" ? lose.get(who) : undefined;
         if (l && l.times > 0) {
           l.times--;
-          if (l.after) git.finish(who, x.commit, x.tree, x.expectBase);
+          if (l.after === true) git.finish(who, x.commit, x.tree, x.expectBase);
+          else if (l.after === "carried") {
+            git.outside("Other");
+            git.carry(who);
+          }
           queueMicrotask(() => (cut?.(), (cut = null))); // the socket closes; nothing answers
           return true;
         }
@@ -137,7 +156,8 @@ async function setup(o: { slots?: number } = {}) {
       }
       return true;
     };
-    const back = () => void (cut = built.runners.connect(runnerId, send, ["carried-check", "check-jobs", "merge-base", "merge-pin"]));
+    const features = ["carried-check", "check-jobs", "merge-base", "merge-pin", ...(o.carry ? ["merge-carry"] : [])];
+    const back = () => void (cut = built.runners.connect(runnerId, send, features));
     let up = true;
     const stop = async () => {
       if (!up) return;
@@ -163,13 +183,13 @@ async function setup(o: { slots?: number } = {}) {
     { key: "check_queue_mode", value: "server" },
     { key: "check_slots", value: slots },
     { key: "merge_train_unproven_cap", value: 20 },
-    { key: "merge_train", value: true },
+    { key: "merge_train", value: o.mergeTrain ?? true },
   ]);
 
-  const ticket = async (name: string) => {
+  const ticket = async (name: string, opts?: { head?: string }) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: `Ticket ${name}`, assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
     await db.update(tickets).set({ branch: `bossman/${t.id}` }).where(eq(tickets.id, t.id));
-    const [review] = await db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: worker.id, round: 1, seq: 0, status: "approved", decidedAt: new Date() }).returning();
+    const [review] = await db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: worker.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(), ...(opts?.head ? { head: opts.head } : {}) }).returning();
     names.set(t.id, name);
     reviews.set(t.id, review!.id);
     return t.id;
@@ -214,7 +234,7 @@ async function setup(o: { slots?: number } = {}) {
   const state = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   const approvals = async (id: string) => (await db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, id))).map((r) => r.status);
   return {
-    db, git, seen, lose, ticket, approve, queued, jobs, count, checks, passChecks, outcome, events, said, waiting, state, approvals, reviews, names, slots,
+    db, git, seen, lose, resetToMain, ticket, approve, queued, jobs, count, checks, passChecks, outcome, events, said, waiting, state, approvals, reviews, names, slots, projectId: project.id,
     train: () => trainFor(project.id, slots).train,
     back: () => live.back(),
     away: () => live.away(),
@@ -310,11 +330,12 @@ describe("the runner goes away as the head pushes its checked merge (BOS-4360)",
   it("a newer attempt that takes the place meanwhile keeps it: the waiting one pushes nothing (BOS-4336)", async () => {
     const c = await lostUnderPush();
     c.train().join(c.a, { priority: 1, place: 1, attempt: "newer" });
+    expect(c.train().seated(c.a)).toBe(true); // a newer landing replaces the old attempt's place (leaving B as head)
     c.back();
     expect(await c.outcome(c.a)).not.toBe("merged");
     expect(c.train().attemptOf(c.a)).toBe("newer");
     expect(c.count("A", "finish")).toBe(1);
-    expect(c.git.pushes).toEqual([]);
+    expect(c.git.pushes).not.toContain("A"); // B is now head and may already have pushed on a busy machine
     c.train().leave(c.a, "newer");
     expect(await c.outcome(c.b)).toBe("merged");
     expect(c.git.pushes).toEqual(["B"]);
@@ -393,5 +414,140 @@ describe("the runner goes away as the head pushes its checked merge (BOS-4360)",
     expect(c.git.pushes).toEqual(["A", "B"]);
     expect([c.checks.get("A"), c.checks.get("B")]).toEqual([1, 1]);
     expect(await c.jobs(c.a)).toHaveLength(1);
+  }, T);
+});
+
+describe("with the merge queue switched off, the runner goes away during the push (BOS-4596)", () => {
+  it("lands once the runner is back, without a second check, when main has not moved", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    expect(c.git.pushes).toEqual([]);
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    // Two pushes asked for and nothing in between: A was not prepared or checked again.
+    expect(fromFirstPush(c.seen)).toEqual(["finish", "finish"]);
+    expect(c.checks.get("A")).toBe(1);
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+  }, T);
+
+  it("a hold placed while the runner is away stops the push and keeps the approval", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    const blocker = await c.ticket("Prerequisite");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    await createHold(c.db, { ticketId: a, reviewRequestId: c.reviews.get(a)!, reviewerAgentId: c.workerId, reason: "Wait for the prerequisite", releaseAt: null, waits: [{ ticketId: blocker }] });
+    c.back();
+    expect(await c.outcome(a)).toBe("held");
+    expect(c.git.pushes).toEqual([]);
+    expect(c.count("A", "finish")).toBe(1); // only the push the runner never ran
+    expect(await c.events(a, "hold_started")).toEqual([expect.objectContaining({ hold: "review_hold" })]);
+    expect(await c.state(a)).toMatchObject({ systemState: "review", mergeCommit: null });
+    expect(await c.approvals(a)).not.toContain("changes_requested");
+  }, T);
+
+  it("when main moves while the runner is away, the retry sees main_moved and checks the rebuilt merge", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    c.git.outside("Other");
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    expect(c.git.has(c.git.main).sort()).toEqual(["A", "Other"]);
+    expect(c.checks.get("A")).toBe(2); // main moved, so a new tree and a second check
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+  }, T);
+
+  it("a push that did reach main before the runner went is recorded as merged and never pushed twice", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1, after: true });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    expect(c.git.pushes).toEqual(["A"]);
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    expect(fromFirstPush(c.seen)).toEqual(["finish"]);
+    expect(c.checks.get("A")).toBe(1);
+    expect((await c.state(a)).mergeCommit).toBe(c.git.landedAs("A"));
+  }, T);
+
+  it("a ticket sent back while the runner is away is not pushed, even before the runner returns", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a));
+    expect(await c.outcome(a)).not.toBe("merged");
+    expect(c.away()).toBe(true); // stopped waiting without needing the runner back
+    expect(c.git.pushes).toEqual([]);
+    expect(c.count("A", "finish")).toBe(1);
+  }, T);
+
+  it("a server restart while waiting for the runner: the new server takes the merge up again and reuses the pass (BOS-1289)", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    expect(c.git.pushes).toEqual([]);
+    expect(await c.restart()).toMatchObject({ started: 1 });
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    expect(c.checks.get("A")).toBe(1);
+    expect(await c.jobs(a)).toHaveLength(1);
+  }, T);
+
+  it("a carried push whose answer was lost leaves a red main red and does not record the carried commit as checked", async () => {
+    const c = await setup({ mergeTrain: false, carry: true });
+    const a = await c.ticket("A", { head: HEAD });
+    c.lose.set("A", { times: 1, after: "carried" });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    const carriedCommit = c.git.main;
+    expect(c.git.pushes).toEqual(["A"]);
+    await c.db.update(projects).set({ mainState: "red", mainStateCommit: carriedCommit }).where(eq(projects.id, c.projectId));
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    expect(c.checks.get("A")).toBe(1);
+    const row = await c.state(a);
+    expect(row.mergeCommit).toBe(carriedCommit);
+    expect(row.checkedCommit).not.toBe(carriedCommit);
+    const [proj] = await c.db.select({ mainState: projects.mainState }).from(projects).where(eq(projects.id, c.projectId));
+    expect(proj?.mainState).toBe("red");
+  }, T);
+
+  it("a branch head moved onto main while the runner is away is not recorded as merged", async () => {
+    const c = await setup({ mergeTrain: false, carry: true });
+    const a = await c.ticket("A", { head: HEAD });
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    c.resetToMain.add("A");
+    c.back();
+    expect(await c.outcome(a)).not.toBe("merged");
+    expect(c.git.pushes).toEqual([]);
+    const row = await c.state(a);
+    expect(row.systemState).not.toBe("done");
+    expect(row.mergeCommit).toBeNull();
   }, T);
 });

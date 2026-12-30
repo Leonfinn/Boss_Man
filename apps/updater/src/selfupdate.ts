@@ -5,13 +5,13 @@
 // Nothing live depends on the updater, so a failure costs a notice. The Docker daemon starts the new one, so it outlives the old.
 import http from "node:http";
 import { UpdaterError, type Config } from "./config.js";
-import type { ContainerInfo } from "./docker.js";
+import { DockerError, type ContainerInfo } from "./docker.js";
 import type { MoveDeps } from "./move.js";
 import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
-import { updaterSpec, type SwapReady } from "./spec.js";
-import type { Report } from "./state.js";
-import { realClock, type SwapDeps } from "./swap.js";
+import { RELABEL_FROM, updaterSpec, type SwapReady } from "./spec.js";
+import { RUNNING_STAGES, type Report } from "./state.js";
+import { isSwap, realClock, type SwapDeps } from "./swap.js";
 
 export const NEXT_SUFFIX = "-next";
 export const OLD_SUFFIX = "-old";
@@ -146,6 +146,40 @@ export async function healSelfNetwork(
   }
 }
 
+const egressProblem = (network: string, e: unknown): string =>
+  e instanceof DockerError && e.status === 404
+    ? `this install has no network called ${network}, so the updater may have no way to reach GitHub: follow "Updating" in the update guide`
+    : `could not join ${network}, the updater's way out: ${e instanceof Error ? e.message : String(e)}`;
+
+/** What was last said about the way out, so a missing network is one log line and not one every 5 minutes. */
+export type EgressNote = { said: string | null };
+
+/**
+ * BOS-4805: joins this updater to its one way out when it is not on it. An updater made by an older one, or whose join failed at the
+ * hand-over, starts on internal networks only and could never download a release again. Never throws and never stops anything: an
+ * install file without the network simply has no such network to join.
+ */
+export async function healEgress(d: Pick<MoveDeps, "cfg" | "docker">, note: EgressNote): Promise<"skipped" | "ok" | "joined" | "failed"> {
+  const sw = d.cfg.swap;
+  if (!sw?.egressNetwork) return "skipped";
+  try {
+    const info = await d.docker.inspectOurs(sw.selfName);
+    if (!info) return "skipped";
+    const joined = !!info.NetworkSettings?.Networks?.[sw.egressNetwork];
+    if (!joined) {
+      await d.docker.connect(sw.egressNetwork, sw.selfName, []);
+      console.log(`[updater] joined ${sw.egressNetwork}, the updater's way out`);
+    }
+    note.said = null;
+    return joined ? "ok" : "joined";
+  } catch (e) {
+    const text = egressProblem(sw.egressNetwork, e);
+    if (text !== note.said) console.error(`[updater] ${text}`);
+    note.said = text;
+    return "failed";
+  }
+}
+
 /** The one place a /handover request is matched with what the old updater is waiting for. */
 export type HandoverGate = { expecting: { digest: string; run: (beforeNetworkSwap?: () => Promise<void>) => Promise<void> } | null };
 export const newGate = (): HandoverGate => ({ expecting: null });
@@ -164,28 +198,45 @@ export type Next = { version: string; digest: string };
  * `pending` is a move the new updater must carry on with (layout-first update).
  */
 export async function selfUpdate(d: SwapDeps, release: Release, pending: { version: string; serverDigest: string; runnerAddons?: boolean } | null): Promise<"skipped" | "handed-over" | "failed"> {
-  const { cfg, docker, state } = d;
   const entry = release.images["boss-man-updater"];
-  const gate = d.gate;
-  if (!entry || !gate) return "skipped";
-  const self = cfg.swap.selfName;
-  const mine = digestOfInfo(await docker.inspectOurs(self).catch(() => null));
+  if (!entry || !d.gate) return "skipped";
+  const mine = digestOfInfo(await d.docker.inspectOurs(d.cfg.swap.selfName).catch(() => null));
   if (!mine || mine === entry.digest) return "skipped";
+  // With no move of its own waiting on it, it gives way to one that started during an await: handOver writes over the stage.
+  if (!pending && RUNNING_STAGES.includes(d.state.get().stage)) return "skipped";
+  return handOver(d, d.gate, { version: release.version, digest: entry.digest }, pending);
+}
+
+/** `relabelFrom` marks a same-image replacement made only for its labels: it leaves the stage, pending move and report alone. */
+type Replacement = Next & { relabelFrom?: string };
+
+async function handOver(d: SwapDeps, gate: HandoverGate, next: Replacement, pending: Parameters<typeof selfUpdate>[2]): Promise<"handed-over" | "failed"> {
+  const { cfg, docker, state } = d;
+  const self = cfg.swap.selfName;
   const nextName = `${self}${NEXT_SUFFIX}`;
   const oldName = `${self}${OLD_SUFFIX}`;
-  state.update({ stage: "updating-updater", nextUpdater: entry.digest, pending });
+  const relabel = next.relabelFrom !== undefined;
+  const before = state.get().stage;
+  const giveUp = (why: string): "failed" => {
+    if (!relabel) return failed(d, pending, why);
+    console.error(`[updater] could not remake itself with Compose's labels: ${why}`);
+    state.update({ stage: before, nextUpdater: null });
+    return "failed";
+  };
+  state.update({ stage: "updating-updater", nextUpdater: next.digest, ...(relabel ? {} : { pending }) });
   try {
     await docker.remove(nextName);
-    await docker.createServer(nextName, updaterSpec(cfg, imageRef(cfg.registry, "boss-man-updater", entry.digest), release.version, entry.digest), "updater");
+    await docker.createServer(nextName, updaterSpec(cfg, imageRef(cfg.registry, "boss-man-updater", next.digest), next.version, next.digest, next.relabelFrom), "updater");
     await docker.connect(cfg.swap.frontNetwork, nextName, []);
     // BOS-1227: the next updater asks the launcher whether a run is starting, so it needs the launcher's network (and key, a self mount).
     if (cfg.swap.helpers) await docker.connect(cfg.swap.launcherNetwork, nextName, []);
-    // BOS-4040: connect the next updater to the dedicated egress network when the install defines one (best-effort so older installs without it still self-update).
-    if (cfg.swap.egressNetwork) await docker.connect(cfg.swap.egressNetwork, nextName, []).catch(() => undefined);
+    // BOS-4040: connect the next updater to the dedicated egress network (best-effort so older installs without it still self-update).
+    // BOS-4805: said in the log, and the next updater tries again itself when it starts and every 5 minutes (healEgress).
+    if (cfg.swap.egressNetwork) await docker.connect(cfg.swap.egressNetwork, nextName, []).catch((e: unknown) => console.error(`[updater] ${egressProblem(cfg.swap.egressNetwork!, e)}`));
     await docker.start(nextName);
   } catch (e) {
     await docker.remove(nextName).catch(() => undefined);
-    return failed(d, pending, e instanceof UpdaterError ? e.message : "The new updater could not be started.");
+    return giveUp(e instanceof UpdaterError ? e.message : "The new updater could not be started.");
   }
   const outcome = await new Promise<"called" | "timeout" | "error">((resolve) => {
     let done = false;
@@ -196,7 +247,7 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
       resolve("timeout");
     }, cfg.swap.handoverCallSeconds * 1000);
     gate.expecting = {
-      digest: entry.digest,
+      digest: next.digest,
       run: async (beforeNetworkSwap?: () => Promise<void>) => {
         done = true;
         clearTimeout(timer);
@@ -216,12 +267,12 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
         }
         // BOS-4610: keep the end-of-release report (a launcher or add-ons note) instead of replacing it with this line.
         const prior = state.get().report;
-        const selfUpdated = `The updater itself was updated to ${release.version}.`;
+        const selfUpdated = `The updater itself was updated to ${next.version}.`;
         const report =
           prior && !prior.acknowledged
             ? { level: prior.level, text: prior.text.includes(selfUpdated) ? prior.text : `${prior.text} ${selfUpdated}`, at: new Date().toISOString(), acknowledged: false }
             : { level: "info" as const, text: selfUpdated, at: new Date().toISOString(), acknowledged: false };
-        state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report }) });
+        state.update(relabel ? { stage: before, nextUpdater: null } : { stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report }) });
         // Send the 200 handover reply BEFORE touching selfNetwork (BOS-4285): POST /handover arrived over selfNetwork,
         // so disconnecting `self` before sending 200 severs the live TCP socket and leaves updater-next retrying until timeout.
         // After 200 goes out, the new updater is the sole writer of state.json: log only on failure here; the new updater
@@ -238,11 +289,11 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
   });
   if (outcome === "error") {
     await docker.remove(nextName).catch(() => undefined);
-    return failed(d, pending, "The hand-over to the new updater failed, so it was removed and the current updater keeps running.");
+    return giveUp("The hand-over to the new updater failed, so it was removed and the current updater keeps running.");
   }
   if (outcome === "timeout") {
     await docker.remove(nextName).catch(() => undefined);
-    return failed(d, pending, "The new updater did not report in within 60 seconds, so it was removed and the current updater keeps running.");
+    return giveUp("The new updater did not report in within 60 seconds, so it was removed and the current updater keeps running.");
   }
   return "handed-over";
 }
@@ -252,6 +303,62 @@ function failed(d: MoveDeps, pending: unknown, why: string): "failed" {
   if (pending) d.state.fail({ code: "updater_update_failed", message: `${text} The move that needed the newer updater was not started.` });
   else d.state.finish("done", text, "problem", { nextUpdater: null });
   return "failed";
+}
+
+/**
+ * BOS-4820: an updater made by an older release has no Compose labels, so `up -d` tries to make a second one. It replaces itself
+ * once with the same image; RELABEL_FROM on the replacement stops a second go where the labels don't stick. Run it last: after
+ * "handed-over" this process is about to exit.
+ */
+export async function healComposeLabels(d: MoveDeps, tried: { done: boolean }): Promise<"skipped" | "ok" | "handed-over" | "failed"> {
+  if (!isSwap(d)) return "skipped";
+  const { cfg, docker, state, gate } = d;
+  if (tried.done || !gate || !cfg.swap.composeProject) return "skipped";
+  const info = await docker.inspectOurs(cfg.swap.selfName).catch(() => null);
+  if (!info) return "skipped";
+  // Read after the await: an Install may have started while Docker answered.
+  const stage = state.get().stage;
+  if (stage !== "idle" && stage !== "done" && stage !== "failed" && stage !== "rolled-back") return "skipped";
+  if (info.Config.Labels?.["com.docker.compose.config-hash"]) return "ok";
+  const digest = digestOfInfo(info);
+  if (!digest) return "skipped";
+  tried.done = true;
+  if (cfg.rawEnv[RELABEL_FROM]) {
+    console.error("[updater] this updater still has no Compose labels after being remade once, so `docker compose up -d` may report its name as already in use");
+    return "skipped";
+  }
+  console.log("[updater] remaking itself once with Compose's labels, so `docker compose up -d` keeps working");
+  return handOver(d, gate, { version: updaterVersion(d), digest, relabelFrom: info.Id }, null);
+}
+
+/**
+ * UPDATER_IS_NEXT stays on a container for life, so a restart while its own replacement waits looks like a take-over, and it would
+ * ask itself to hand over before it listens, for ever. The hostname of an updater container is the start of its id.
+ */
+export async function hasOwnName(d: Pick<MoveDeps, "cfg" | "docker">, hostname: string): Promise<boolean> {
+  if (!d.cfg.swap || !hostname) return false;
+  const holder = await d.docker.inspectOurs(d.cfg.swap.selfName).catch(() => null);
+  return !!holder && holder.Id.startsWith(hostname);
+}
+
+/**
+ * Compose counts a stopped `<name>-old` as a second updater, and `up -d` then removes the new one and keeps the old, so it goes
+ * once it has exited. Never stops a running one.
+ */
+export async function removeStoppedOldUpdater(d: Pick<MoveDeps, "cfg" | "docker" | "clock">, opts: { waitForOld?: boolean } = {}): Promise<"skipped" | "removed" | "failed"> {
+  const sw = d.cfg.swap;
+  if (!sw) return "skipped";
+  if (opts.waitForOld) await waitForOldUpdaterExit(d);
+  const oldName = `${sw.selfName}${OLD_SUFFIX}`;
+  try {
+    const info = await d.docker.inspectOurs(oldName);
+    if (!info || info.State.Running !== false) return "skipped";
+    await d.docker.remove(oldName);
+    return "removed";
+  } catch (e) {
+    console.error(`[updater] could not remove ${oldName}: ${e instanceof Error ? e.message : String(e)}`);
+    return "failed";
+  }
 }
 
 /** The new updater's side: after its own checks, ask the old one to hand over. Retries until the deadline. */

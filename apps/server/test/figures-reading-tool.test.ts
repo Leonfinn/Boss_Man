@@ -121,6 +121,17 @@ describe("figures_reading tool", () => {
     expect(textOf(weekly)).not.toContain("Other Co");
   });
 
+  // BOS-3722: the list leaves the tool out only where every call would be refused.
+  it("lists the tool to the CEO, Data & Analytics and a holder of a ticket with a branch, and to nobody else", async () => {
+    const lists = async (agentId: string) => (await (await ctx.mcp(ctx.appCo.company.id, agentId)).listTools()).tools.some((t) => t.name === "figures_reading");
+    expect(await lists(ctx.appCo.ceo.id)).toBe(true);
+    expect(await lists(ctx.analyst.id)).toBe(true);
+    expect(await lists(ctx.worker.id)).toBe(true);
+    expect(await lists(ctx.nobody.id)).toBe(false);
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, ctx.fundingTicket.id));
+    expect(await lists(ctx.worker.id)).toBe(false);
+  });
+
   it("lets the assignee of a plan-share branch read the weekly by-company card", async () => {
     const [weekTicket] = await ctx.db.insert(tickets).values({
       companyId: ctx.appCo.company.id,

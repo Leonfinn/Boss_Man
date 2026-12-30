@@ -3,11 +3,11 @@
 // checks, the stalled-review card's actions and the "already passed this code" helpers. Each is a review service method
 // moved out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests
 // spy on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, decisions, reviewDiffPins, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
+import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
@@ -15,18 +15,22 @@ import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonTooLongMessage, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
 import { openHold } from "./review-holds.js";
+import { overlappingFiles, quoteFileList } from "./review-diff-page.js";
 import { ReviewError, ReviewHeldError, SignoffPendingError, when, type HoldInput } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { siteReviewCheck } from "./site-shots-move.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
+import { OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND } from "./overlap-return.js";
+import { needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./ticket-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
 
@@ -180,6 +184,29 @@ export async function unsyncedReason(this: ReviewSelf, ctx: ReviewCtx, ticketId:
   return d?.unsynced ?? null;
 }
 
+/**
+ * BOS-4619: the ticket's copy has files that aren't on its branch, or null. The runner lists them with the merge's own
+ * rule (foreign files split out by BOS-1231), so the move to review and the merge never disagree. Foreign files are
+ * never the author's to commit, so they don't cause a refusal; a no-code ticket is unchecked, and an older runner sends
+ * no list, so the move goes ahead as before.
+ */
+export async function uncommittedRefusal(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  const { ticketWithRepo } = ctx;
+  const { t, repoUrl } = await ticketWithRepo(ticketId, companyId);
+  if (!repoUrl || t.noCode || !t.branch) return null;
+  const d = await this.diff(ticketId, companyId).catch(() => null);
+  const files = d?.uncommitted?.files ?? [];
+  const foreign = d?.uncommitted?.foreign ?? [];
+  if (!files.length) return null;
+  if (overlappingFiles({ files, foreign }).length) {
+    return `Not moved to review: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${quoteFileList(files)}. Don't commit them unless you staged an undo on purpose (then commit it); otherwise restore the copy to its branch head (or ask the CEO if you're unsure how), and look before restoring, since restoring discards an intended undo. Then move the ticket to review again.`;
+  }
+  if (foreign.length) {
+    return `Not moved to review: the ticket's copy has fallen behind its branch (its index is at an older commit), and these files in it aren't on its branch: ${quoteFileList(files)}. Don't commit them: committing would undo newer commits on the branch. Get the copy back to its branch head (or ask the CEO if you're unsure how), then move the ticket to review again.`;
+  }
+  return `Not moved to review: these files in the ticket's copy aren't on its branch because they aren't committed: ${quoteFileList(files)}. Commit them or remove them, then move the ticket to review again.`;
+}
+
 /** One file of a ticket's work, from the runner that holds its repo (R77). */
 export async function readFile(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, file: string, companyId?: string): Promise<{ text: string; truncated: boolean; from: "worktree" | "branch" }> {
   const { db, deps, ticketWithRepo } = ctx;
@@ -218,9 +245,11 @@ export async function submit(
   if (input.reviewerAgentId && t.assigneeAgentId === input.reviewerAgentId) throw new ReviewError(403, "You can't review a ticket assigned to you.");
   if (t.systemState === "done") throw new ReviewError(409, "That ticket is already done.");
   if (input.lesson?.trim() && input.verdict !== "changes_requested") throw new ReviewError(422, "A lesson goes with changes requested, not with an approval.");
-  if ((input.lesson?.trim().length ?? 0) > LESSON_MAX) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
-  const lesson = normalizeLesson(input.lesson ?? "");
-  if (input.lesson?.trim() && !lesson) throw new ReviewError(422, "A lesson is one line, up to 240 characters.");
+  const rawLesson = input.lesson ?? "";
+  const tooLong = lessonTooLongMessage(rawLesson);
+  if (tooLong) throw new ReviewError(422, tooLong);
+  const lesson = normalizeLesson(rawLesson);
+  if (rawLesson.trim() && !lesson) throw new ReviewError(422, `A lesson is one line, up to ${LESSON_MAX} characters.`);
   const rows = input.reviewerAgentId ? await latestRows(db, ticketId) : [];
   if (input.verdict === "changes_requested" && !input.comments?.length && !input.summary?.trim()) throw new ReviewError(422, "Say what needs changing: add comments or a summary.");
   // BOS-2074: a reviewer who says an owner step is wrong can't approve; a code or infra approval of a ticket with owner setup steps must give a verdict on them.
@@ -260,7 +289,8 @@ export async function submit(
   }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
-    const question = `Add this lesson to ${projectName}'s brief? "${lesson}"\n\nIt came from the review of ticket "${t.title}" (${ticketId}).\n\n${await lessonsForCeo(db, t.companyId, t.projectId)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note.`;
+    // BOS-3462: the CEO judges it for this project by default, or passes company: true to keep it once for every project in the company.
+    const question = `Add this lesson to ${projectName}'s brief? "${lesson}"\n\nIt came from the review of ticket "${t.title}" (${ticketId}).\n\n${await lessonsForCeo(db, t.companyId, t.projectId)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Pass company: true when answering to keep it once for every project in this company ("Every project in this company"); otherwise it stays in this project's brief only.`;
     const [row] = await db
       .insert(decisions)
       .values({
@@ -285,7 +315,15 @@ export async function submit(
   if (input.verdict === "changes_requested" && input.comments?.some((c) => !c.code)) diffText = await this.diff(ticketId).then((d) => d.diff, () => "");
   if (!rows.length) {
     if (input.hold) throw new ReviewError(422, "You have no review on this ticket to hold the merge from.");
-    if (input.verdict === "approved") return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
+    if (input.verdict === "approved") {
+      // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+      // This path never calls readNowHead(), so the diff read cannot use up BOS-4503's retries.
+      if (ownRepo) {
+        const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+        if (siteProblem) throw new ReviewError(422, siteProblem);
+      }
+      return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
+    }
     // The owner sending it back ends any reviews still open.
     if (!input.reviewerAgentId) await skipPending(db, await latestRows(db, ticketId));
     return this.sendBackRound(t, { reviewer: input.reviewer, comments: input.comments ?? [], text: formatReviewComments(input.reviewer, input.comments ?? [], diffText, input.summary), causedByRunId: input.causedByRunId });
@@ -350,6 +388,12 @@ export async function submit(
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
     }
+    // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
+    // Runs only after the branch head has been read and refused above, so the diff read cannot use up BOS-4503's retries.
+    if (ownRepo) {
+      const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+      if (siteProblem) throw new ReviewError(422, siteProblem);
+    }
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
     if (input.hold) await startHold(t, row, input.hold, who);
@@ -363,11 +407,23 @@ export async function submit(
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
 }
 
+/** BOS-4575: a review has asked for changes and no agent holds an active review that could finish the round. */
+function changesRequestedWithNoAgentPending(rows: ReviewRow[]): boolean {
+  return rows.some((r) => r.status === "changes_requested") && !activeRows(rows).some((r) => !!r.reviewerAgentId);
+}
+
 /** After a verdict, an overrule or a new order: wake who is next, send the work back, or approve it. */
 export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, o: { verdict: "approved" | "changes_requested"; reviewer: string; reviewerAgentId: string; background?: boolean; causedByRunId?: string | null; before: ReviewRow[] }) {
   const { db, state: reviewState } = ctx;
-  const rows = await latestRows(db, t.id);
-  const state = evaluate(rows);
+  let rows = await latestRows(db, t.id);
+  let state = evaluate(rows);
+  // BOS-4575: a changes-requested verdict is not waiting for reviews no agent can give (they wait on the owner):
+  // skip those and send the work back, as for any failed round.
+  if (state === "waiting" && changesRequestedWithNoAgentPending(rows)) {
+    await skipPending(db, rows);
+    rows = await latestRows(db, t.id);
+    state = evaluate(rows);
+  }
   if (state === "waiting") {
     const was = new Set(o.before.map((r) => r.id));
     if (reviewState.wake) await wakeReviewers(db, t, activeRows(rows).filter((r) => !was.has(r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -405,6 +461,80 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
   const text = failed.map((r) => r.notes).join("\n\n");
   const sent = await this.sendBackRound(t, { reviewer: failed.map((r) => (r.kind === "code" ? "the reviewer" : `the ${r.kind} reviewer`)).join(" and "), comments: failed.flatMap((r) => r.comments as ReviewComment[]), text, parts: failed.map((r) => ({ notes: r.notes ?? "", comments: r.comments as ReviewComment[] })), causedByRunId: o.causedByRunId });
   return sent;
+}
+
+/**
+ * BOS-4575: a changes-requested verdict is written before settle() moves the ticket, so a restart or a failed
+ * send-back can leave it in review for good, with no card and no send-back. Past a short grace, send it back the
+ * same way settle() would; a ticket held by an open card (a review-loop escalation) is left to that card.
+ * A resubmitted ticket whose new round has not opened yet (Being checked, held before review, or moved to review
+ * since the verdict) still shows the old failed round: past the grace (from the move or from when its reviews were
+ * free to open, if later), open the missed round the same way the move-to-review hook does (BOS-1958).
+ */
+export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCtx, now: Date, graceMs = 10 * 60_000): Promise<number> {
+  const { db, deps } = ctx;
+  const candidates = await db
+    .select({ t: tickets })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
+  let handled = 0;
+  for (const { t } of candidates) {
+    // BOS-1906 / BOS-3884: Being checked or held before review keeps the old round until the reviews reopen.
+    if (t.checkHoldAt || t.reviewHeldAt) continue;
+    const rows = await latestRows(db, t.id);
+    const failed = rows.filter((r) => r.status === "changes_requested");
+    if (!failed.length) continue;
+    // A review an agent still holds can finish the round itself, and its settle() will send the work back.
+    if (activeRows(rows).some((r) => !!r.reviewerAgentId)) continue;
+    const since = Math.max(...failed.map((r) => (r.decidedAt ?? r.createdAt).getTime()));
+    // BOS-1958 / BOS-4575: moved back to review after the verdict, so a fresh round should open.
+    const resubmitted = t.stateChangedAt.getTime() > since;
+    let from = since;
+    if (resubmitted) {
+      from = t.stateChangedAt.getTime();
+      // BOS-3875: a long quick check (or a released same-files hold) frees the reviews later; run the grace from then.
+      const [opened] = await db
+        .select({ at: activity.at })
+        .from(activity)
+        .where(and(eq(activity.ticketId, t.id), inArray(activity.kind, ["check_passed_review_opened", OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND])))
+        .orderBy(desc(activity.at))
+        .limit(1);
+      if (opened && opened.at.getTime() > from) from = opened.at.getTime();
+    }
+    if (now.getTime() - from < graceMs) continue;
+    // Any open card the ticket waits on holds it, whatever its tier (a CEO-tier review-loop card too).
+    const [held] = await db
+      .select({ id: decisions.id })
+      .from(ticketDependencies)
+      .innerJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
+      .where(and(eq(ticketDependencies.blockedTicketId, t.id), eq(decisions.status, "open")))
+      .limit(1);
+    if (held) continue;
+    if (await openSignoffCard(db, t.id)) continue;
+    if (resubmitted) {
+      // BOS-4575: the resubmitted ticket's new round never opened (a restart, or opening the reviews failed). Open it the
+      // same way the hook does; never send the ticket back on its old verdict.
+      if (await this.keptRound(t.id).catch(() => false)) continue;
+      if (deps.openReviewRound) await deps.openReviewRound(t.id).catch(() => undefined);
+      const opened = await latestRows(db, t.id);
+      if (!opened.some((r) => r.status === "pending")) continue;
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_reopened", summary: "The ticket was moved back to review but its new review round never opened (a restart or a failed open), so Boss Man opened it." });
+      handled++;
+      continue;
+    }
+    await skipPending(db, rows);
+    const result = await this.sendBackRound(t, {
+      reviewer: failed.map((r) => (r.kind === "code" ? "the reviewer" : `the ${r.kind} reviewer`)).join(" and "),
+      comments: failed.flatMap((r) => r.comments as ReviewComment[]),
+      text: failed.map((r) => r.notes).join("\n\n"),
+      parts: failed.map((r) => ({ notes: r.notes ?? "", comments: r.comments as ReviewComment[] })),
+    });
+    if (result.outcome === "escalated") continue;
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_sent_back", summary: "A review asked for changes but the ticket was still in review, so Boss Man sent it back to the assignee." });
+    handled++;
+  }
+  return handled;
 }
 
 /** Approval is final unless the owner signs off (R48); then it asks them. The CEO cannot stand in for that. */
@@ -547,13 +677,15 @@ export async function overrule(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const row = rows.find((r) => r.kind === input.kind && r.status === "changes_requested");
   if (!row) throw new ReviewError(409, `There's no ${input.kind} review asking for changes on that ticket.`);
   if (!input.reason.trim()) throw new ReviewError(422, "Give the reason you're overruling it.");
+  // BOS-4900: overruling a changes-requested review cannot move an unapproved plan-first ticket back into review.
+  if (t.systemState !== "review" && needsPlanApproval(t, "review", { by: input.byAgentId })) throw new ReviewError(409, PLAN_APPROVAL_REFUSAL);
   const before = activeRows(rows);
   await decide(db, row.id, { status: "overruled", overruledByAgentId: input.byAgentId, overruleReason: input.reason.trim() });
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "review_overruled", summary: `The CEO overruled the ${input.kind} review's changes requested: ${input.reason.trim()}` });
   await reviveSkipped(db, rows);
   const after = await latestRows(db, ticketId);
   // Reviews that never ran now have to: the ticket goes back into review for them.
-  if (evaluate(after) === "waiting" && t.systemState !== "review") await deps.work.updateTicket(ticketId, { state: "review", overLimit: true });
+  if (evaluate(after) === "waiting" && t.systemState !== "review") await deps.work.updateTicket(ticketId, { state: "review", overLimit: true, byAgentId: input.byAgentId });
   return this.settle(t, { verdict: "approved", reviewer: "the CEO", reviewerAgentId: input.byAgentId, background: input.background, causedByRunId: input.causedByRunId, before });
 }
 
@@ -605,7 +737,7 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 
 /** Moves the ticket back to in progress and gives the agent the review. */
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
-  const { deps, ticketWithRepo, tellAgent } = ctx;
+  const { db, deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
   // BOS-4636: Boss Man's own sign-off/merge send-backs are marked structurally, so the stuck-work ledger skips them;
   // a reviewer's changes-requested send-back is met by the review record, and an owner's or agent's move still raises it.
@@ -616,6 +748,8 @@ export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     internal: true,
     ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
   });
+  // BOS-4575: a card for this ticket (owner sign-off or "no agent can review") is stale the moment it leaves review.
+  await supersedeSignoffs(db, ticketId, { by: "system", note: "The ticket went back to its assignee for changes.", at: new Date().toISOString() });
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 

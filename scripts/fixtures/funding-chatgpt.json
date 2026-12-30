@@ -1,0 +1,35 @@
+{
+  "/api/funding-sources": [
+    { "id": "fs-new", "name": "ChatGPT Plus", "kind": "subscription", "provider": "openai", "monthlyGrantMicros": null },
+    { "id": "fs-in", "name": "ChatGPT Pro", "kind": "subscription", "provider": "openai", "monthlyGrantMicros": null },
+    { "id": "fs-again", "name": "ChatGPT Business", "kind": "subscription", "provider": "openai", "monthlyGrantMicros": null }
+  ],
+  "/api/funding-sources/fs-new/chatgpt": {
+    "runners": [{ "companyId": "c1", "companyName": "App Co", "state": "signed_out", "words": null, "email": null, "consentAt": null, "renewedAt": null, "readAt": null, "otherAccount": null, "blocked": null }]
+  },
+  "/api/funding-sources/fs-new/chatgpt/signin": { "url": "https://auth.example.com/authorize?state=made-up", "expiresAt": "2026-12-26T18:15:00.000Z" },
+  "/api/funding-sources/fs-in/chatgpt": {
+    "runners": [{ "companyId": "c1", "companyName": "App Co", "state": "signed_in", "words": null, "email": "owner@example.com", "consentAt": "2026-12-20T09:00:00.000Z", "renewedAt": "2026-12-26T06:00:00.000Z", "readAt": "2026-12-26T17:55:00.000Z", "otherAccount": null, "blocked": null }]
+  },
+  "/api/funding-sources/fs-again/chatgpt": {
+    "runners": [
+      { "companyId": "c1", "companyName": "App Co", "state": "sign_in_again", "words": "OpenAI ended this sign-in, so it can't be renewed.", "email": "owner@example.com", "consentAt": "2026-12-20T09:00:00.000Z", "renewedAt": "2026-12-22T06:00:00.000Z", "readAt": "2026-12-26T17:55:00.000Z", "otherAccount": null, "blocked": null },
+      { "companyId": "c2", "companyName": "Shop Co", "state": "signed_out", "words": null, "email": null, "consentAt": null, "renewedAt": null, "readAt": null, "otherAccount": null, "blocked": "fence_off" }
+    ]
+  },
+  "/api/funding-sources/fs-new/status": {
+    "source": { "id": "fs-new", "name": "ChatGPT Plus", "kind": "subscription", "provider": "openai", "monthlyGrantMicros": null },
+    "credit": null, "quota": [], "windowsSeen": [], "forecasts": {}, "daily": [], "timeZone": "UTC",
+    "notRecorded": { "runs": 0, "tokens": { "total": 0, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } }
+  },
+  "/api/funding-sources/fs-in/status": {
+    "source": { "id": "fs-in", "name": "ChatGPT Pro", "kind": "subscription", "provider": "openai", "monthlyGrantMicros": null },
+    "credit": null, "quota": [], "windowsSeen": [], "forecasts": {}, "daily": [], "timeZone": "UTC",
+    "notRecorded": { "runs": 0, "tokens": { "total": 0, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } }
+  },
+  "/api/funding-sources/fs-again/status": {
+    "source": { "id": "fs-again", "name": "ChatGPT Business", "kind": "subscription", "provider": "openai", "monthlyGrantMicros": null },
+    "credit": null, "quota": [], "windowsSeen": [], "forecasts": {}, "daily": [], "timeZone": "UTC",
+    "notRecorded": { "runs": 0, "tokens": { "total": 0, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } }
+  }
+}

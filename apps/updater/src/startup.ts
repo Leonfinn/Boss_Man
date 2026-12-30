@@ -2,7 +2,10 @@
 // The updater starts as root with only SETUID and SETGID, learns the socket's group, joins it, becomes uid 1000 and keeps nothing
 // else. Group 0 (Docker Desktop) is allowed: uid 1000 with group 0 added is not root, and the image test proves group 0 can write
 // nothing the updater ships. If the drop does not end exactly at uid 1000, it stops rather than run as root.
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { causeCode } from "./cause.js";
 import { UpdaterError } from "./config.js";
 
 export type Ids = { getuid(): number; geteuid?(): number; setgroups(g: number[]): void; setgid(g: number): void; setuid(u: number): void };
@@ -26,6 +29,39 @@ export function dropToUnprivileged(socket: string, ids: Ids = realIds(), stat: (
   const euid = ids.geteuid ? ids.geteuid() : uid;
   if (ids.getuid() !== uid || euid !== uid) throw new UpdaterError("drop_failed", `Could not drop to uid ${uid} (now uid ${ids.getuid()}, euid ${euid}); stopping instead of running as root.`);
   return st.gid === 0 ? `socket group is root (0), running as uid ${uid} with that group` : `dropped to uid ${uid}, socket group ${st.gid}`;
+}
+
+/**
+ * BOS-4805: the signature check needs a folder it can write temporary files to, and an updater made by an older one (or by an older
+ * install file) has none: its disk is read-only and nothing is mounted on /tmp. Then a `tmp` folder in the updater's own state
+ * volume is used, emptied at every start. Each file in it is one download of the signature library, at most a few megabytes, removed
+ * as soon as it is read. Runs after the drop to uid 1000, so the folder is that user's. Returns a line for the log; never throws.
+ */
+export function ensureTempFolder(stateDir: string, env: Record<string, string | undefined> = process.env, current: () => string = tmpdir): string | null {
+  const writable = (dir: string): string | null => {
+    try {
+      rmSync(mkdtempSync(path.join(dir, "bm-check-")), { recursive: true, force: true });
+      return null;
+    } catch (e) {
+      return causeCode(e) ?? "no error code";
+    }
+  };
+  const usual = current();
+  const why = writable(usual);
+  const own = path.join(stateDir, "tmp");
+  // Emptied, not removed: at a hand-over the previous updater may still use the folder, and keeps running if the hand-over fails.
+  let ownProblem: string | null = null;
+  try {
+    if (why) mkdirSync(own, { recursive: true, mode: 0o700 });
+    if (existsSync(own)) for (const f of readdirSync(own)) rmSync(path.join(own, f), { recursive: true, force: true });
+  } catch (e) {
+    ownProblem = causeCode(e) ?? "no error code";
+  }
+  if (!why) return null;
+  ownProblem ??= writable(own);
+  if (ownProblem) return `no temporary folder: ${usual} is not writable (${why}) and neither is ${own} (${ownProblem}), so no release can be checked`;
+  env["TMPDIR"] = own;
+  return `using ${own} for temporary files: ${usual} is not writable (${why}), so this container was made without its own temporary folder`;
 }
 
 /** The key the server presents, from the named volume. Short or missing = a plain refusal to start. */

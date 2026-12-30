@@ -1,11 +1,11 @@
 // The Claude pack (DR-050, BOS-972): content-addressed folders, the READY marker written only after
 // every check passed, a runner that never starts on a not-ready pack and never crashes without one,
 // and the installer's fixed order (copy, npm ci, version, canary, then READY).
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { adapterBin, claudeBin, cleanStalePacks, discardDir, installPack, lockHash, markReady, packDirFor, packEnv, packPaths, parseClaudeVersion, readPack, sourceLockHash } from "../src/claude-pack.js";
+import { EXECUTE_ONLY, PackInstallError, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, npmCiError, packDirFor,packEnv, packFaultLine, packPaths, parseClaudeVersion, readPack, sourceLockHash, watchClaudePack } from "../src/claude-pack.js";
 import { defaultBin } from "../src/session-manager.js";
 
 const roots: string[] = [];
@@ -159,6 +159,119 @@ describe("installPack runs the fixed order: copy, npm ci, version, canary, then 
   });
 });
 
+describe("the claude program is execute-only (BOS-4449, DR-098)", () => {
+  const modeOf = (file: string) => statSync(file).mode & 0o7777;
+  /** Lays out a pack the way npm does: .bin/claude a link to @anthropic-ai/claude-code/bin/claude.exe, mode 0755. */
+  const npmLayout = (dir: string) => {
+    const exe = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    mkdirSync(path.dirname(exe), { recursive: true });
+    mkdirSync(path.dirname(packPaths(dir).claudeBin), { recursive: true });
+    writeFileSync(exe, "#!/bin/sh\necho 2.1.316\n", { mode: 0o755 });
+    symlinkSync("../@anthropic-ai/claude-code/bin/claude.exe", packPaths(dir).claudeBin);
+    writeFileSync(packPaths(dir).adapterBin, "#!/bin/sh\n", { mode: 0o755 });
+    return exe;
+  };
+  const stepsSeeingMode = (seen: number[], opts: { canary?: boolean } = {}) => ({
+    copySource: (dir: string) => writeFileSync(path.join(dir, "package.json"), "{}"),
+    npmCi: async (dir: string) => void npmLayout(dir),
+    claudeVersion: async () => "2.1.316 (Claude Code)",
+    canary: async (dir: string) => {
+      seen.push(modeOf(realpathSync(packPaths(dir).claudeBin)));
+      return opts.canary ?? true;
+    },
+  });
+
+  it("a fresh install sets 0111 on claude.exe before the canary, so the canary starts the execute-only file", async () => {
+    const r = root();
+    const seen: number[] = [];
+    await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(seen).toEqual([EXECUTE_ONLY]);
+    const dir = packDirFor(r, HASH);
+    expect(modeOf(path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))).toBe(0o111);
+    expect(isExecuteOnly(dir)).toBe(true);
+    // Only the program: the adapter is a script the private Node reads.
+    expect(modeOf(packPaths(dir).adapterBin)).toBe(0o755);
+  });
+
+  it("a pack already ready at 0755 (an existing host) is made 0111 in place, the canary runs again, hash and READY unchanged", async () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(packPaths(dir).nodeModules, { recursive: true });
+    const exe = npmLayout(dir);
+    const ready = markReady(dir, { version: "2.1.316", hash: HASH, at: "2026-12-01T00:00:00.000Z" });
+    const markerBefore = readFileSync(packPaths(dir).ready, "utf8");
+    expect(modeOf(exe)).toBe(0o755);
+    const seen: number[] = [];
+    const out = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(out).toMatchObject({ installed: false, dir, modeApplied: true });
+    expect(modeOf(exe)).toBe(0o111);
+    expect(seen).toEqual([0o111]); // the canary ran once, after the mode was set
+    expect(readFileSync(packPaths(dir).ready, "utf8")).toBe(markerBefore);
+    expect(readPack(r, HASH)).toEqual({ ready: true, dir, version: ready.version });
+  });
+
+  it("a ready pack already at 0111 is left alone: no canary, cheap re-run", async () => {
+    const r = root();
+    const seen: number[] = [];
+    await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    seen.length = 0;
+    const again = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(again).toMatchObject({ installed: false, modeApplied: false });
+    expect(seen).toEqual([]);
+  });
+
+  it("a canary that fails after the in-place change throws, so the installer exits non-zero", async () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(packPaths(dir).nodeModules, { recursive: true });
+    npmLayout(dir);
+    markReady(dir, { version: "2.1.316", hash: HASH });
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed with its claude program execute-only/);
+  });
+
+  // Round 1 (Rod, Dougal and Freddy): the mode was the only record, and it is set before the canary, so after a failed canary
+  // the next installer run (a retry, a restart, the next Build and update runners) found 0111 and reported the pack ready.
+  it("after a failed canary on an existing pack, every retry runs the canary again: a failing one throws again, a passing one ends it", async () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(packPaths(dir).nodeModules, { recursive: true });
+    const exe = npmLayout(dir);
+    markReady(dir, { version: "2.1.316", hash: HASH });
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed/);
+    expect(modeOf(exe)).toBe(0o111); // the mode stuck: only the record below says the canary passed
+    const seen: number[] = [];
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen, { canary: false }) })).rejects.toThrow(/canary failed/);
+    expect(seen).toEqual([0o111]);
+    const pass = await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(pass).toMatchObject({ installed: false, modeApplied: false });
+    expect(seen).toEqual([0o111, 0o111]);
+    expect(existsSync(packPaths(dir).executeOnlyCanary)).toBe(true);
+    seen.length = 0;
+    await installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode(seen) });
+    expect(seen).toEqual([]); // passed once with the program execute-only: a later run is cheap again
+  });
+
+  it("a fresh install whose canary failed leaves no record that it passed", async () => {
+    const r = root();
+    await expect(installPack({ root: r, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([], { canary: false }) })).rejects.toThrow(/canary failed/);
+    expect(existsSync(packPaths(packDirFor(r, HASH)).executeOnlyCanary)).toBe(false);
+    const fresh = root();
+    await installPack({ root: fresh, hash: HASH, version: "2.1.316", steps: stepsSeeingMode([]) });
+    expect(existsSync(packPaths(packDirFor(fresh, HASH)).executeOnlyCanary)).toBe(true);
+  });
+
+  it("never changes a file outside the pack: a claude link leading out is refused", () => {
+    const r = root();
+    const dir = packDirFor(r, HASH);
+    mkdirSync(path.dirname(packPaths(dir).claudeBin), { recursive: true });
+    const outside = path.join(r, "outside-claude");
+    writeFileSync(outside, "x", { mode: 0o755 });
+    symlinkSync(outside, packPaths(dir).claudeBin);
+    expect(() => makeExecuteOnly(dir)).toThrow(/outside the pack/);
+    expect(modeOf(outside)).toBe(0o755);
+  });
+});
+
 describe("two installers for the same pack don't wipe each other (BOS-1282)", () => {
   it("both succeed when the second starts while the first is part-way through npm ci", async () => {
     const r = root();
@@ -221,7 +334,7 @@ describe("source and version helpers", () => {
 
 describe("a runner with no pack reports Claude absent, not a missing module", () => {
   it("defaultBin for claude with no adapter says Claude isn't installed, in plain words", () => {
-    expect(() => defaultBin("claude")).toThrow(/^Claude Code isn't installed on this runner yet, so the run didn't start\. .*Press Reconnect runner in Settings → Server and runner → Runner to try the install again\./);
+    expect(() => defaultBin("claude")).toThrow(/^Claude Code, the program this agent runs on, isn't installed yet, so the run didn't start\. Open the Dashboard\. If a red bar there says your agents can't start, do what it says\. If there is no red bar, Boss Man may still be installing Claude Code: wait 15 minutes, then try again\. Details: no ready Claude pack yet\.$/);
     expect(() => defaultBin("claude")).not.toThrow(/npm|air-gapped/);
     // Given the pack's adapter path (as main.ts passes from a ready pack), it is used as is.
     expect(defaultBin("claude", "/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp")).toBe("/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp");
@@ -272,5 +385,66 @@ describe("cleaning stale pack folders (BOS-972, Dougal/Freddy)", () => {
 
   it("never throws on a root it can't list (a gone volume): returns nothing", () => {
     expect(cleanStalePacks(path.join(root(), "does-not-exist"), "/x")).toEqual([]);
+  });
+});
+
+describe("BOS-5077: install failure kinds and watching for a pack that arrives later", () => {
+  it("classifies each install step's error into the short kind the launcher names", () => {
+    expect(classifyInstallError({ code: "ENOTFOUND", message: "getaddrinfo ENOTFOUND registry.npmjs.org" }, "npm")).toBe("network");
+    expect(classifyInstallError({ code: "ENOTCACHED", message: "request failed" }, "npm")).toBe("network");
+    expect(classifyInstallError({ code: "ENOMEM", message: "spawn ENOMEM" }, "npm")).toBe("memory");
+    expect(classifyInstallError({ signal: "SIGKILL", killed: false }, "npm")).toBe("memory");
+    expect(classifyInstallError({ killed: true, signal: "SIGTERM", message: "Command failed" }, "npm")).toBe("timeout");
+    expect(classifyInstallError(new PackInstallError("canary", "canary failed"), "canary")).toBe("canary");
+    expect(classifyInstallError({ message: "boom" }, "version")).toBe("version");
+    expect(classifyInstallError({ message: "the pack installed Claude Code 0.0.1, but 2.1.316 is pinned" })).toBe("version");
+    expect(classifyInstallError({ message: "something odd" }, "executeOnly")).toBe("error");
+    expect(packFaultLine("network", "npm error code ENOTFOUND   lots   of space")).toBe('PACK_FAULT {"kind":"network","detail":"npm error code ENOTFOUND lots of space"}');
+  });
+
+  it("names no internet when npm dies with 'Exit handler never called!' and only its log has the network code", () => {
+    // What a real offline `npm ci` of the pack printed and logged (npm 10.9.9, BOS-5077).
+    const crash = { code: 1, message: "Command failed: npm ci", stderr: "npm error Exit handler never called!\n" };
+    const detail = `${crash.message} ${crash.stderr}`;
+    const logs = mkdtempSync(path.join(tmpdir(), "bm-npm-logs-"));
+    expect(npmCiError(crash, logs, detail).kind).toBe("error");
+    writeFileSync(path.join(logs, "npm-debug-0.log"), "5 silly fetch manifest zod@4.6.7\n6 http fetch GET https://registry.npmjs.org/npm attempt 1 failed with EAI_AGAIN\n");
+    const failed = npmCiError(crash, logs, detail);
+    expect(failed.kind).toBe("network");
+    expect(failed.message).toContain("EAI_AGAIN");
+    // A failure that names its own cause is not re-read from the log.
+    expect(npmCiError({ message: "npm error code EINTEGRITY" }, logs, "npm error code EINTEGRITY").kind).toBe("error");
+    expect(npmCiError(crash, path.join(logs, "gone"), detail).kind).toBe("error");
+  });
+
+  it("calls onReady once when a pack that was missing becomes ready, and stops watching", () => {
+    let n = 0;
+    const calls: string[] = [];
+    let cleared = 0;
+    let tick: (() => void) | null = null;
+    const reads = (): { ready: false; reason: string } | { ready: true; dir: string; version: string } => {
+      n++;
+      return n < 2 ? { ready: false, reason: "no READY marker" } : { ready: true, dir: "/opt/bossman-claude/abc", version: "2.1.316" };
+    };
+    watchClaudePack(reads, (p) => calls.push(p.dir), {
+      everyMs: 1,
+      setTimer: (fn) => {
+        tick = fn;
+        return {};
+      },
+      clearTimer: () => {
+        cleared++;
+      },
+    });
+    expect(tick).not.toBeNull();
+    tick!();
+    expect(calls).toEqual([]);
+    tick!();
+    expect(calls).toEqual(["/opt/bossman-claude/abc"]);
+    expect(cleared).toBe(1);
+    // It stops after the first ready reading, even if called again.
+    tick!();
+    expect(calls).toEqual(["/opt/bossman-claude/abc"]);
+    expect(n).toBe(2);
   });
 });

@@ -1,9 +1,10 @@
 // @vitest-environment node
-// BOS-4508 review: renders the real Settings → Funding page (Vite in-process, real app and stylesheet) with an Ollama
-// source in the week of the switch, where both low-run notes appear. Checks on the real page, in Chrome and Safari's
-// engine (WebKit), at laptop (1550) and phone (390) width, that both notes are in the card, stay inside its edges and
-// are visible together when scrolled to, with nothing off-screen or scrolling sideways. Saves the page screenshots to
-// BOSSMAN_SCRATCH. Skipped, not failed, where the browser or Vite is not installed.
+// BOS-4508 / BOS-4618 review: renders the real Settings → Funding page (Vite in-process, real app and stylesheet) with an
+// Ollama source in the week of a store-counted runner, where all three low-run notes appear (last-call-only, fallback
+// beyond the title call, and title-call-only). Checks on the real page, in Chrome and Safari's engine (WebKit), at
+// laptop (1550) and phone (390) width, that all three notes are in the card, stay inside its edges and are visible
+// together when scrolled to, with nothing off-screen or scrolling sideways. Saves the page screenshots to BOSSMAN_SCRATCH.
+// Skipped, not failed, where the browser or Vite is not installed.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -11,7 +12,7 @@ import { API, launch, startVite, stubApi } from "./real-page";
 
 const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const scratch = process.env.BOSSMAN_SCRATCH;
-const shotPath = async (name: string) => (scratch ? path.join(scratch, `bos-4508-funding-page-${name}.png`) : null);
+const shotPath = async (name: string) => (scratch ? path.join(scratch, `bos-4618-funding-page-${name}.png`) : null);
 
 const tokens = (total: number, input: number, output: number, cacheRead: number, cacheWrite: number) => ({ total, input, output, cacheRead, cacheWrite });
 const day = (d: string, runs: number, total: number) => ({
@@ -51,6 +52,8 @@ const status = {
   unpricedRuns: { runs: 0, models: [], tokens: 0 },
   incompleteSince: "2026-12-07T08:00:00.000Z",
   incompleteUntil: "2026-12-08T08:00:00.000Z",
+  fallbackLowSince: "2026-12-09T08:00:00.000Z",
+  fallbackLowUntil: "2026-12-10T08:00:00.000Z",
   titleCallLowSince: "2026-12-10T08:00:00.000Z",
   titleCallLowUntil: "2026-12-11T08:00:00.000Z",
 };
@@ -105,28 +108,30 @@ const gather = () => {
 };
 
 for (const { name: engine, browser: b } of [{ name: "chrome", browser: chrome }, { name: "webkit", browser: webkit }]) {
-  describe.skipIf(!b || !vite)(`Funding page shows both low-run notes in ${engine} (BOS-4508)`, () => {
+  describe.skipIf(!b || !vite)(`Funding page shows all three low-run notes in ${engine} (BOS-4508, BOS-4618)`, () => {
     it("is styled by the real stylesheet, so the page screenshots reflect what a person sees", () => {
       expect(styles).toMatch(/\.source-card\s*\{/);
     });
     for (const d of devices) {
-      it(`${d.name}: both notes are on the Funding page, inside the card and visible together`, async () => {
+      it(`${d.name}: all three notes are on the Funding page, inside the card and visible together`, async () => {
         const page = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.touch, isMobile: d.touch });
         try {
           await stubApi(page, api);
           await page.goto(`${vite!.resolvedUrls.local[0]}#/settings/c1/funding`, { waitUntil: "domcontentloaded", timeout: 60_000 });
           try {
-            await page.waitForFunction(() => (document.body.innerText.match(/Some OpenCode 1\.x runs/g) ?? []).length === 2, null, { timeout: 45_000 });
+            await page.waitForFunction(() => (document.body.innerText.match(/Some OpenCode 1\.x runs/g) ?? []).length === 3, null, { timeout: 45_000 });
           } catch (e) {
             const text = await page.evaluate(() => document.body.innerText.slice(0, 1500)).catch(() => "");
             throw new Error(`${(e as Error).message}\nPage text: ${text}`);
           }
           const got = await page.evaluate(gather);
-          expect(got.lines).toHaveLength(2);
+          expect(got.lines).toHaveLength(3);
           expect(got.lines[0]!.text).toContain("recorded only the last model call");
           expect(got.lines[0]!.text).toContain("the small call OpenCode makes to name a new session");
-          expect(got.lines[1]!.text).toContain("were counted from OpenCode's own session store");
-          expect(got.lines[1]!.text).toContain("normally read low only by that one small title call per session");
+          expect(got.lines[1]!.text).toContain("read low by more than the one title call");
+          expect(got.lines[1]!.text).toContain("fell back to the last model call");
+          expect(got.lines[2]!.text).toContain("were counted from OpenCode's own session store");
+          expect(got.lines[2]!.text).toContain("normally read low only by that one small title call per session");
           for (const line of got.lines) {
             expect(line.visible, "the note is visible in the viewport").toBe(true);
             expect(line.inside, "the note stays inside the card").toBe(true);

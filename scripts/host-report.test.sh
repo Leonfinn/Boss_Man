@@ -176,8 +176,8 @@ done
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/handed.log" BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/handed.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed on root's recorded reads"; }
 [[ ! -s $K/handed.log ]] || fail "handed root's reads, the reporter still ran docker itself"
 for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy": {'; do
-  a="$(grep -oF -- "$part" "$K/by-hand.json" >/dev/null && grep -o -- "${part}[^}]*" "$K/by-hand.json" | head -n 1)"
-  b="$(grep -o -- "${part}[^}]*" "$K/handed.json" | head -n 1 || true)"
+  a="$(grep -oF -- "$part" "$K/by-hand.json" >/dev/null && grep -o -- "${part}[^}]*" "$K/by-hand.json" | awk 'NR==1')"
+  b="$(grep -o -- "${part}[^}]*" "$K/handed.json" | awk 'NR==1' || true)"
   [[ -n $a ]] || fail "the by-hand report has no $part section"
   [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
 done
@@ -473,8 +473,8 @@ rm -rf "$I/deployer/state/report"
 # at all, so root reads only a file it opened itself. Any file the reporter might have written must not appear.
 rm -f "$I/deployer/outbox/host.json"
 so="$(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh 2>"$T/err")" || { cat "$T/err"; fail "BOSSMAN_REPORT_OUT=- made the report fail (BOS-2890)"; }
-[[ $(printf '%s' "$so" | head -c 1) == '{' ]] || fail "BOSSMAN_REPORT_OUT=- did not print a report to stdout: ${so:0:80}"
-printf '%s\n' "$so" | grep -q '"version": 1' || fail "the stdout report has no version (BOS-2890)"
+[[ ${so:0:1} == '{' ]] || fail "BOSSMAN_REPORT_OUT=- did not print a report to stdout: ${so:0:80}"
+grep -q '"version": 1' <<<"$so" || fail "the stdout report has no version (BOS-2890)"
 [[ ! -e $I/deployer/outbox/host.json ]] || fail "BOSSMAN_REPORT_OUT=- also wrote outbox/host.json (BOS-2890)"
 [[ ! -e $I/deployer/outbox/.host.json.tmp ]] || fail "BOSSMAN_REPORT_OUT=- left a temporary file (BOS-2890)"
 

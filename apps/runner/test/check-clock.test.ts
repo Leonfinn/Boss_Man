@@ -1,10 +1,11 @@
 // BOS-2877 / BOS-4461: a queued check's time limit is per finished step, with a hard cap, so a slow host is not mistaken for a stuck check.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CHECK_CAP_FACTOR, createStepWatch, finishesStep, stepLimitMs } from "../src/check-clock.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { Workspaces } from "../src/workspace.js";
 
 const MIN = 60_000;
@@ -66,8 +67,8 @@ describe("runCommitCheck step-clock wiring (BOS-4461)", () => {
     dirs.push(d);
     return d;
   };
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) await retryRemoveFolder(d);
   });
 
   function setupRepo() {

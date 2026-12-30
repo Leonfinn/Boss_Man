@@ -6,10 +6,11 @@
 // they hold on any machine: a pass's reads must not grow with the number of waiting wakes, and calls to tick() made while
 // a pass is busy must merge into one more pass.
 import { randomBytes } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { tickets, wakes } from "../src/db/schema.js";
+import { agents, fundingSources, settings, tickets, wakes } from "../src/db/schema.js";
 import { RUNNER_OFFLINE } from "../src/services/chat.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
@@ -28,7 +29,7 @@ afterEach(async () => {
   close = null;
 });
 
-async function setup(opts: { tickOnWake?: boolean; limits?: Record<string, number> } = {}) {
+async function setup(opts: { tickOnWake?: boolean; limits?: Record<string, number>; wakeModel?: boolean } = {}) {
   const { db, close: closeDb } = await openPglite();
   // Count every statement the app sends to the database.
   const client = (db as unknown as { $client: { query: (...a: unknown[]) => Promise<unknown> } }).$client;
@@ -50,6 +51,12 @@ async function setup(opts: { tickOnWake?: boolean; limits?: Record<string, numbe
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const workers: string[] = [];
   for (let i = 0; i < 12; i++) workers.push(((await req("POST", `/api/companies/${company.id}/agents`, { name: `Worker ${i}` })).json() as { id: string }).id);
+  if (opts.wakeModel) {
+    // A saved wake model for the burst's wake kind, with a funding source every worker's harness can use.
+    await db.update(agents).set({ agentKind: "opencode", model: "synthetic/own" }).where(eq(agents.companyId, company.id));
+    const [source] = await db.insert(fundingSources).values({ name: "Synthetic", kind: "subscription", provider: "synthetic" }).returning();
+    await db.insert(settings).values({ key: `wake_model:${company.id}`, value: { assigned: { model: "synthetic/cheap", provider: "synthetic", fundingSourceId: source!.id } } });
+  }
   // Nothing from the setup is left waiting.
   await built.scheduler.settled();
   await db.update(wakes).set({ status: "dropped", statusReason: "test setup" });
@@ -103,6 +110,20 @@ describe("scheduler: a burst of wakes (BOS-3815)", () => {
     const hundred = await ctx.count(() => ctx.scheduler.tickOnce());
     expect(await ctx.offline()).toHaveLength(100);
     console.log(`BOS-3815 one pass: 10 waiting wakes ${ten} statements, 100 waiting wakes ${hundred}`);
+    expect(hundred, `10 wakes: ${ten} statements, 100 wakes: ${hundred}`).toBeLessThanOrEqual(PASS_BOUND);
+    expect(hundred).toBe(ten);
+  });
+
+  it(`with a wake model saved, one pass over 100 waiting wakes still sends at most ${PASS_BOUND} statements, as many as over 10`, async () => {
+    const ctx = await setup({ wakeModel: true });
+    await ctx.assign(10);
+    await ctx.scheduler.tickOnce(); // marks each wake "runner offline"; the next pass has nothing to write
+    const ten = await ctx.count(() => ctx.scheduler.tickOnce());
+    await ctx.assign(90);
+    await ctx.scheduler.tickOnce();
+    const hundred = await ctx.count(() => ctx.scheduler.tickOnce());
+    expect(await ctx.offline()).toHaveLength(100);
+    console.log(`BOS-3815 one pass with a wake model: 10 waiting wakes ${ten} statements, 100 waiting wakes ${hundred}`);
     expect(hundred, `10 wakes: ${ten} statements, 100 wakes: ${hundred}`).toBeLessThanOrEqual(PASS_BOUND);
     expect(hundred).toBe(ten);
   });

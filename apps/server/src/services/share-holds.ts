@@ -124,7 +124,7 @@ export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) =>
           if (!views.has(source.id)) views.set(source.id, await readFundingShares(db, source.id));
           const view = views.get(source.id);
           if (!view?.shares.length) return null;
-          const counted = (await standingsOf(source, view)).filter((m) => windows.includes(m.window) && countsOnMeter(m.window, model)).flatMap((m) => (m.companies[companyId] ? [{ ...m.companies[companyId], until: m.weekEndsAt }] : []));
+          const counted = (await standingsOf(source, view)).filter((m) => windows.includes(m.window) && countsOnMeter(m.window, model, windows)).flatMap((m) => (m.companies[companyId] ? [{ ...m.companies[companyId], until: m.weekEndsAt }] : []));
           // Held on several weekly limits: the one that ends last decides.
           const held = counted.filter((c) => c.held).sort((a, b) => b.until.getTime() - a.until.getTime())[0];
           if (!held) return { share: counted.every((c) => c.inside) ? "inside" : "borrow" };

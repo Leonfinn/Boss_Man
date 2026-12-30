@@ -116,9 +116,27 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(text).toContain("be read here"); // apostrophes are HTML-escaped
     expect(text).toContain("OLLAMA_API_KEY");
     expect(text).toContain("Settings → Secrets");
-    expect(text).toContain("Ollama Cloud plan");
+    expect(text).toContain("attach the one this source uses).");
+    expect(text).not.toContain("preset signs in");
     expect(text).toContain("ollama.com");
     expect(text).not.toContain("left");
+  });
+
+  it("hides Hold settings on an Ollama plan card, while a Claude plan keeps them (BOS-4796)", () => {
+    const ollama = textOf(renderToStaticMarkup(<SourceCard s={status(withAccount)} />));
+    expect(ollama).not.toContain("Hold settings");
+    expect(ollama).not.toContain("Hold routine work at");
+    const claude = textOf(renderToStaticMarkup(<SourceCard s={status({ source: { id: "s9", name: "Claude Max", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null } })} />));
+    expect(claude).toContain("Hold settings");
+    expect(claude).toContain("Hold routine work at");
+  });
+
+  it("prices every Ollama token including included credit, not pay-as-you-go only (BOS-4796)", () => {
+    const text = textOf(renderToStaticMarkup(<SourceCard s={status(withAccount)} />));
+    expect(text).toContain("The estimate prices every token, including any your plan");
+    expect(text).toContain("s included credit covers.");
+    expect(text).toContain("Cached input has its own per-model price, and there is no separate cache-write price.");
+    expect(text).not.toContain("bills every token as pay-as-you-go");
   });
 
   it("with an API-credit source, no reading and no 1.x runs, keeps Boss Man's credit figure", () => {
@@ -148,6 +166,32 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(text).toContain("at least $1.46 spent (Boss Man counts low)");
     expect(text).toContain("Boss Man counts low while OpenCode 1.x is in use");
     expect(text).toContain("ollama.com");
+    expect(text).not.toContain("left");
+    expect(text).not.toContain("$56.77");
+  });
+
+  it("with a fallback-only week, the estimate says it reads low and is a lower bound (BOS-4618)", () => {
+    const text = textOf(renderToStaticMarkup(<SourceCard s={status({ ...withAccount, fallbackLowSince: "2026-12-08T09:00:00Z" })} />));
+    expect(text).toContain("Boss Man counts its own runs at $1.46 in the last 7 days");
+    expect(text).toContain("reads low while OpenCode 1.x is in use");
+    expect(text).toContain("at least $1.46");
+  });
+
+  it("with an API-credit source, no reading and only fallback runs, shows 'at least' spent and no credit balance (BOS-4618)", () => {
+    const text = textOf(
+      renderToStaticMarkup(
+        <SourceCard
+          s={status({
+            providerAccount: null,
+            credit: bossCredit,
+            fallbackLowSince: "2026-12-08T09:00:00Z",
+            source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: null },
+          })}
+        />,
+      ),
+    );
+    expect(text).toContain("at least $1.46 spent (Boss Man counts low)");
+    expect(text).toContain("Boss Man counts low while OpenCode 1.x is in use");
     expect(text).not.toContain("left");
     expect(text).not.toContain("$56.77");
   });
@@ -253,6 +297,7 @@ const devices = [
 
 const scenes = [
   { name: "subscription", s: status({ ...withAccount, incompleteSince: "2026-12-08T09:00:00Z", totalSpentMicros: 50_000_000 }), headline: "$56.77 of $60.00 left" },
+  { name: "fallback", s: status({ ...withAccount, fallbackLowSince: "2026-12-08T09:00:00Z", totalSpentMicros: 50_000_000 }), headline: "$56.77 of $60.00 left", atLeast: true },
   {
     name: "api-credit",
     s: status({ ...usedUpAccount, credit: bossCredit, source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: null } }),
@@ -289,6 +334,7 @@ for (const { name: engine, browser: b } of engines) {
             expect(got.inside).toBe(true);
             expect(got.overflow).toBeLessThanOrEqual(1);
             if (scene.estimate !== false) expect(got.text).toContain("Boss Man counts its own runs at $1.46");
+            if ("atLeast" in scene && scene.atLeast) expect(got.text).toContain("at least $1.46");
             const path = await shotPath(`${engine}-${d.name}${scene.name === "subscription" ? "" : `-${scene.name}`}`);
             if (path) await p.screenshot({ path, fullPage: true });
           }

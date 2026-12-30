@@ -38,12 +38,19 @@ describe("check ticket results: the rules", () => {
     expect(readVerdicts([BEFORE, LIVE], checkTicketLine("BOS-12", 2, "pass", LIVE.text, "Health check returns 200 fail")).map((r) => r.verdict)).toEqual([null, "pass"]);
   });
 
-  it("the check ticket's verdict: any fail fails, all pass passes, cancelled or unreported says nothing", () => {
+  it("the check ticket's verdict: any fail fails, all pass passes, unreported says nothing; cancelled says nothing unless the watch end closed it", () => {
     const crit = ["Banner waits", "Wording matches"];
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBe("pass");
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass; 2 fail: old text" })).toBe("fail");
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass" })).toBeNull();
+    // BOS-1794: a check cancelled by hand records nothing, even with a pass or fail written on its note.
     expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBeNull();
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass: saw it on the old build" })).toBeNull();
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 fail: old text" })).toBeNull();
+    // BOS-4626: a check closed cancelled by the watch end keeps verdicts already reported, so a fail is not lost.
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass", watchEndClosed: true })).toBe("pass");
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 fail: old text", watchEndClosed: true })).toBe("fail");
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: null, watchEndClosed: true })).toBeNull();
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: [], stateNote: "all pass" })).toBeNull();
   });
 
@@ -282,6 +289,8 @@ describe("check tickets: split out, then report back", () => {
     const check = await c.row(made.id!);
     expect([check.watchingFor, check.watchOutside]).toEqual(["the owner's own panel", "a panel only the owner can open"]);
     expect(check.monitorNote).toBe("Daily re-read of your watch: the owner's own panel");
+    // BOS-4173: the booked re-read carries the reason too, so its wake is not listed as one with no outside line.
+    expect(check.monitorOutside).toBe("a panel only the owner can open");
     expect(check.monitorAt).not.toBeNull();
     expect(check.monitorMax).toBe(WATCH_DAILY_CHECKS);
     // The file shares one database, and later tests count what the watch-end sweep closes.
@@ -688,7 +697,7 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       return { made, liveAt };
     }
     const sweep = (c: Awaited<ReturnType<typeof setup>>, at: Date, woken: Array<{ agentId: string; reason: string; ticketId: string }>) =>
-      eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id) => c.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+      eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome, detail) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
 
     it("the watch note says the check ends 7 days after go-live", async () => {
       const c = await setup();
@@ -734,6 +743,11 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       const duration = checks.find((x) => x.checksCriterion === 3)!;
       await c.db.update(tickets).set({ systemState: "watching", stateNote: "1 pass: saw it on the 3 Dec update" }).where(eq(tickets.id, event.id));
       await c.db.update(tickets).set({ systemState: "watching" }).where(eq(tickets.id, duration.id));
+      // BOS-4626: the event check's reading is already reported, so at its end Boss Man closes it and keeps its line.
+      expect(await sweep(c, new Date(liveAt.getTime() + 8 * DAY), [])).toEqual({ warned: 0, closed: 1 });
+      const eventClosed = await c.row(event.id);
+      expect([eventClosed.systemState, eventClosed.outcome]).toEqual(["done", "completed"]);
+      expect(eventClosed.stateNote).toBe("1 pass: saw it on the 3 Dec update");
       // "Over 3 days live": its own end is 4 days after go-live, but the 14-day floor holds it, so nothing at 12 days.
       expect(await sweep(c, new Date(liveAt.getTime() + 12 * DAY), [])).toEqual({ warned: 0, closed: 0 });
       // A day before the 14-day end: warned once; past it: closed with the duration line, which is not a fail.
@@ -742,9 +756,6 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       expect((await c.row(duration.id)).systemState).toBe("done");
       expect((await c.row(duration.id)).stateNote).toBe(`1 pass: ${DURATION_WATCH_NOT_OBSERVED}`);
       expect((await c.row(made.id!)).stateNote).toMatch(/reported: 3 pass/);
-      // The event check with a reading is left to its assignee.
-      expect((await c.row(event.id)).systemState).toBe("watching");
-      expect((await c.row(event.id)).stateNote).toBe("1 pass: saw it on the 3 Dec update");
     });
 
     // BOS-2934 changed this: a check from before BOS-2863 now gets an end too (it was never closed or warned before).
@@ -817,7 +828,7 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
 // merged build is marked no-code for its live checks), so BOS-2925 and BOS-2884 sat Blocked holding their features.
 describe("BOS-3016: a watch set after merge gets its own check, and builds left stuck get one once", () => {
   const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
-  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string) => c.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string, outcome?: "completed" | "cancelled", detail?: Record<string, unknown>) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
 
   it("update_ticket on a merged build opens the check, which waits for the build's close; the sweep closes the live build and frees it", async () => {
     const c = await setup();
@@ -1048,7 +1059,7 @@ describe("BOS-4278: replacing a check ticket's own criteria moves or drops its l
 });
 
 describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog, not Blocked", () => {
-  it("create_ticket checksCriterion with waitsOn on an unmerged ticket: Backlog with the link; a plain waitsOn ticket is still Blocked", async () => {
+  it("create_ticket checksCriterion with waitsOn on an unmerged ticket: Backlog with the link; a plain waitsOn ticket waits in Backlog too (BOS-3890)", async () => {
     const c = await setup();
     const [build] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unmerged build", systemState: "in_progress", assigneeAgentId: c.other.id }).returning();
     const made = await c.create(c.dev.id, { checksCriterion: { ticket: c.parent.id, criterion: 2 }, waitsOn: build!.id });
@@ -1056,10 +1067,10 @@ describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog
     const check = await c.row(made.id!);
     expect(check.systemState).toBe("backlog");
     expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[build!.id, "merged"]]);
-    // Not widened: any other ticket created waiting on an open ticket is held in Blocked as before.
+    // BOS-3890 widened it: any other ticket created waiting on an open ticket is work nobody started, so it waits in Backlog too.
     const plain = await c.create(c.dev.id, { title: "Plain follow-up after the build", noCode: false, waitsOn: build!.id });
     expect(plain.isError, plain.text).toBe(false);
-    expect((await c.row(plain.id!)).systemState).toBe("blocked");
+    expect((await c.row(plain.id!)).systemState).toBe("backlog");
   });
 
   it("the one-time pass moves a Blocked check that only waits on a ticket to Backlog, leaves the others, and never moves one twice", async () => {

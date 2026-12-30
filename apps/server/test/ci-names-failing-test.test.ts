@@ -21,7 +21,7 @@ function recursiveTestCommands(run: string): string[] {
   return run
     .split("\n")
     .filter((l) => !/^\s*#/.test(l))
-    .flatMap((l) => l.match(/pnpm -r(?: --[\w-]+)* test\b/g) ?? []);
+    .flatMap((l) => l.match(/pnpm -r(?: --[\w-]+(?:=\S+)?)* test\b/g) ?? []);
 }
 
 /** The faults that would leave a failing GitHub test unnamed, for one parsed workflow. */
@@ -61,7 +61,12 @@ describe("GitHub CI names every failing test (BOS-1721)", () => {
     const steps = Object.values(wf.jobs).flatMap((j) => j.steps ?? []);
     const worker = steps.filter((s) => /docker run[\s\S]*pnpm -r[\s\S]* test/.test(s.run ?? ""));
     expect(worker.length).toBeGreaterThan(0);
-    for (const s of worker) expect(recursiveTestCommands(s.run!).every((c) => c.includes("--reporter-hide-prefix"))).toBe(true);
+    for (const s of worker) {
+      const commands = recursiveTestCommands(s.run!);
+      // `every` passes on an empty list, so a command the pattern above can't read must not count as fine (BOS-4826).
+      expect(commands.length).toBeGreaterThan(0);
+      expect(commands.every((c) => c.includes("--reporter-hide-prefix"))).toBe(true);
+    }
   });
 
   it("the caddy-edge test runs through test-shell.sh", () => {
@@ -78,10 +83,12 @@ describe("GitHub CI names every failing test (BOS-1721)", () => {
         check: { steps: [{ if: "${{ !cancelled() }}", run: "pnpm -r --no-bail test" }] },
         images: { steps: [{ name: "edge", run: 'CADDY="$RUNNER_TEMP/caddy" scripts/caddy-edge.test.sh' }] },
         worker: { steps: [{ run: "docker run x -c '\n  pnpm -r --no-bail typecheck; tc=$?;\n  pnpm -r --no-bail test; ts=$?;'" }] },
+        part: { steps: [{ run: 'pnpm -r --no-bail --filter="$PACKAGES" test' }] },
       },
     };
     const faults = unnamedTestSteps(planted);
-    expect(faults).toHaveLength(3);
+    expect(faults).toHaveLength(4);
+    expect(faults[3]).toMatch(/^part step 1: .* lacks --reporter-hide-prefix/);
     expect(faults[0]).toMatch(/^check step 1: "pnpm -r --no-bail test" lacks --reporter-hide-prefix/);
     expect(faults[1]).toMatch(/^images step 1 \(edge\): .* runs a shell test bare/);
     expect(faults[2]).toMatch(/^worker step 1: "pnpm -r --no-bail test" lacks/);

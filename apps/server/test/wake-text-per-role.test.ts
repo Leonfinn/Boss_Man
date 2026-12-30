@@ -49,7 +49,7 @@ async function setup() {
     return c;
   };
   const starts = () => sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start");
-  return { ...built, db, company, ceo, writer, ticket, mcp, starts };
+  return { ...built, db, company, ceo, writer, ticket, mcp, starts, req };
 }
 
 const count = (text: string, part: string) => text.split(part).length - 1;
@@ -110,5 +110,30 @@ describe("the tools, the starter rules and the wake prompt use one text each (BO
     expect(start!.prompt).not.toContain(WORKER_REPORT_BACK);
     // BOS-3954: every review wake carries the three test shapes that passed the gate and failed on GitHub.
     expect(start!.prompt).toContain(TEST_SHAPES_REVIEW_LINE);
+  });
+
+  // BOS-3722 (review round 1): in a company with the code rules on, the starter rules and the log line used to tell a reviewer to
+  // commit, call request_check, move the ticket to review and run the check scripts.
+  it("with the code rules on, a reviewer's wake has no commit, check or move-to-review line and a developer's wake keeps them", async () => {
+    const c = await setup();
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { purpose: "code" })).statusCode).toBe(200);
+    // A developer's wake carries them.
+    await c.scheduler.wake({ agentId: c.writer.id, ticketId: c.ticket.id, reason: "assigned", note: "Go." });
+    await c.scheduler.tick();
+    const dev = c.starts().find((s) => s.agentId === c.writer.id)!;
+    expect(dev.prompt).toContain(HOW_TO_RUN_CHECK);
+    expect(dev.prompt).toContain("request_check");
+    expect(dev.prompt).toContain("scripts/check-quick.sh and scripts/check-all.sh write their logs");
+    expect(dev.prompt).toContain("move the ticket back to review so the CEO can retry");
+    expect(dev.prompt).toContain("Commit your work on the ticket's branch");
+    // A reviewer's does not.
+    await c.scheduler.wake({ agentId: c.ceo.id, ticketId: c.ticket.id, reason: REVIEW_REASON, priority: 3, note: `- ${c.ticket.id} "Write the March issue": ready\n  Your code review, round 1.` });
+    await c.scheduler.tick();
+    const rev = c.starts().find((s) => s.agentId === c.ceo.id && s.prompt.includes("These tickets are ready for review"))!;
+    expect(rev, "a reviewer's run started").toBeDefined();
+    for (const gone of [HOW_TO_RUN_CHECK, "request_check", "scripts/check-quick.sh", "scripts/check-all.sh", "move the ticket back to review", "Commit your work", "commit and"]) expect(rev.prompt, gone).not.toContain(gone);
+    // What a reviewer can use stays: the scratch-copy rule, and where proofs go.
+    expect(rev.prompt).toContain("Scratch copies of a repository");
+    expect(rev.prompt).toContain("Keep proofs and check logs");
   });
 });

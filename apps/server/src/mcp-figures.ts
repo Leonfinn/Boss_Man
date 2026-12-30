@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, runs, tickets } from "./db/schema.js";
+import { FIGURES_READING_DENIED } from "./mcp-audience.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 import { FIGURES_READING_CARDS, FiguresReadingError, figuresCardReading, figuresReadingFiles, type FiguresReadingCard, type FiguresReadingDeps } from "./services/figures-card-reading.js";
 
@@ -20,8 +21,14 @@ export const FIGURES_READING_DESCRIPTION =
   "Only your company's CEO, its Data & Analytics agent, or the assignee of a ticket whose branch changes that card's files may use it. " +
   "Only your company's figures are included; it never shows keys or account details. Give the line as figuresReading when you move to review.";
 
-export const FIGURES_READING_DENIED =
-  "Only your company's CEO, its Data & Analytics agent, or the assignee of a ticket whose branch changes that figures card's files can read it.";
+/** The caller's unfinished tickets that have a branch: only one of these can open a figures card to them. */
+const branchTickets = (db: Db, companyId: string, agentId: string) =>
+  db
+    .select({ id: tickets.id, diffFiles: tickets.diffFiles, systemState: tickets.systemState, mergedAt: tickets.mergedAt })
+    .from(tickets)
+    .where(and(eq(tickets.companyId, companyId), eq(tickets.assigneeAgentId, agentId), ne(tickets.systemState, "done"), isNotNull(tickets.branch)));
+
+export const holdsBranchTicket = async (db: Db, companyId: string, agentId: string): Promise<boolean> => (await branchTickets(db, companyId, agentId).limit(1)).length > 0;
 
 export type FiguresReadingToolDeps = {
   funding: FiguresReadingDeps;
@@ -42,10 +49,7 @@ export async function canReadFiguresReading(
   if (!me) return { ok: false, reason: FIGURES_READING_DENIED };
   if (me.role === "ceo" || me.template === "data-analytics") return { ok: true };
   const files = new Set(figuresReadingFiles(card));
-  const mine = await db
-    .select({ id: tickets.id, diffFiles: tickets.diffFiles, systemState: tickets.systemState, mergedAt: tickets.mergedAt })
-    .from(tickets)
-    .where(and(eq(tickets.companyId, scope.companyId), eq(tickets.assigneeAgentId, scope.agentId), ne(tickets.systemState, "done"), isNotNull(tickets.branch)));
+  const mine = await branchTickets(db, scope.companyId, scope.agentId);
   // Every ticket's recorded files are checked first: no runner call unless none of them matches.
   if (mine.some((t) => (t.diffFiles ?? []).some((f) => files.has(f)))) return { ok: true };
   if (!readDiff) return { ok: false, reason: FIGURES_READING_DENIED };

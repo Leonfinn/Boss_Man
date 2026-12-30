@@ -120,7 +120,8 @@ describe("pack install", () => {
     const d = docker({});
     await run(d);
     const create = d.calls.find((c) => c.path.startsWith("/containers/create"))!;
-    expect((create.body as { Image: string }).Image).toBe(RUNNER);
+    expect((create.body as { Image: string; Cmd: string[] }).Image).toBe(RUNNER);
+    expect((create.body as { Cmd: string[] }).Cmd).toEqual(["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"]);
     expect(d.calls.at(-1)).toMatchObject({ method: "DELETE" });
   });
 

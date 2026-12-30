@@ -20,6 +20,10 @@ const KEY = "launcher-key-".padEnd(43, "x");
 /** A stand-in launcher that records each allow list it is sent, and reports one hand .env entry for Penpot. */
 function fakeLauncher() {
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
+  let allowGate: Promise<void> | null = null;
+  let releaseAllow: (() => void) | null = null;
+  let allowArrivedResolve: (() => void) | null = null;
+  const allowArrived = new Promise<void>((r) => (allowArrivedResolve = r));
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -29,10 +33,24 @@ function fakeLauncher() {
     if (method === "GET" && url.pathname === "/netguard") return json(200, { mode: "auto", allow: ["penpot.example.lan:9001"] });
     if (method === "GET" && url.pathname === "/wanted") return json(200, []);
     if (method === "GET" && url.pathname === "/runners") return json(200, []);
+    if (method === "PUT" && url.pathname.endsWith("/allow") && allowGate) {
+      allowArrivedResolve?.();
+      await allowGate;
+    }
     if (method === "PUT") return json(200, { slug: url.pathname.split("/")[2], id: "abc" });
     return json(404, { error: "unknown" });
   }) as typeof globalThis.fetch;
-  return { fetch, calls };
+  return {
+    fetch,
+    calls,
+    allowArrived,
+    holdAllow() {
+      allowGate = new Promise<void>((r) => (releaseAllow = r));
+    },
+    releaseAllow() {
+      releaseAllow?.();
+    },
+  };
 }
 
 async function setup() {
@@ -106,6 +124,28 @@ describe("Penpot in Settings (BOS-1582)", () => {
     // An agent's run gets the four values (the runner side is unchanged).
     const env = await c.secrets.resolveCompanyEnv(c.co.id, "check");
     expect(env).toMatchObject({ PENPOT_URL: "http://192.168.1.50:9001", PENPOT_TOKEN: TOKEN, PENPOT_EMAIL: "agent@example.com", PENPOT_PASSWORD: PASSWORD });
+  });
+
+  it("answers a Penpot save without waiting for the launcher's allow reply (BOS-4729)", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.co.id}/penpot`;
+    await c.req("PUT", url, { url: "http://192.168.1.50:9001", token: TOKEN, agentIds: [], exportAgentIds: [] });
+    await vi.waitFor(() => expect(c.lastAllow()).toEqual({ allow: ["192.168.1.50:9001"], private: ["192.168.1.50:9001"] }));
+    c.fake.calls.length = 0;
+    c.fake.holdAllow();
+    const save = c.req("PUT", url, { url: "http://192.168.1.60:9001", agentIds: [], exportAgentIds: [] });
+    try {
+      await c.fake.allowArrived;
+      // The launcher has the request but has not replied yet; the save still answers.
+      const res = await save;
+      expect(res.statusCode).toBe(200);
+      expect((await c.req("GET", url)).json()).toMatchObject({ url: "http://192.168.1.60:9001" });
+      expect(c.fake.calls.filter((x) => x.method === "PUT" && x.path === "/runners/app-co/allow")).toHaveLength(1);
+    } finally {
+      c.fake.releaseAllow();
+    }
+    await save;
+    await vi.waitFor(() => expect(c.lastAllow()).toEqual({ allow: ["192.168.1.60:9001"], private: ["192.168.1.60:9001"] }));
   });
 
   it("shows an install set up by hand on the Secrets page as already set, with nothing to re-enter, and its .env line as one that can go", async () => {
@@ -245,6 +285,45 @@ describe("Penpot in Settings (BOS-1582)", () => {
     const env = await c.secrets.resolveCompanyEnv(c.co.id, "check");
     expect(env.PENPOT_TOKEN).toBe(TOKEN);
     expect(env.PENPOT_PASSWORD).toBeUndefined();
+  });
+
+  it("makes a new login with its agent list, so a failed second step can't leave every agent holding it (BOS-4444)", async () => {
+    const c = (ctx = await setup());
+    vi.spyOn(c.secrets, "setGrantAgents").mockRejectedValue(new Error("stopped part way"));
+    const r = await c.req("PUT", `/api/companies/${c.co.id}/penpot`, { url: "http://192.168.1.50:9001", token: TOKEN, email: "agent@example.com", password: PASSWORD, agentIds: [c.designer.id], everyAgent: false, exportAgentIds: [c.designer.id], exportEveryAgent: false });
+    expect(r.statusCode).toBe(200);
+    const grants = (await c.req("GET", `/api/companies/${c.co.id}/grants`)).json() as Array<{ envName: string; agentIds: string[] }>;
+    expect(grants).toHaveLength(4);
+    expect(grants.filter((g) => g.agentIds.join() !== c.designer.id)).toEqual([]);
+  });
+
+  it("narrows who holds a saved token before the new value is written (BOS-4444)", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.co.id}/penpot`;
+    await c.req("PUT", url, { url: "http://192.168.1.50:9001", token: TOKEN, agentIds: [], everyAgent: true, exportAgentIds: [] });
+    const rotate = c.secrets.rotate.bind(c.secrets);
+    const heldBy: string[][] = [];
+    vi.spyOn(c.secrets, "rotate").mockImplementation(async (...args) => {
+      heldBy.push((await c.secrets.grantsForCompany(c.co.id)).find((g) => g.secretId === args[0])!.agentIds);
+      return rotate(...args);
+    });
+    expect((await c.req("PUT", url, { token: `${TOKEN}-new`, agentIds: [c.designer.id], everyAgent: false, exportAgentIds: [] })).statusCode).toBe(200);
+    expect(heldBy).toEqual([[c.designer.id]]);
+  });
+
+  it("refuses a choice of agents that names nobody, or says both, and writes nothing (BOS-4444)", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.co.id}/penpot`;
+    const base = { url: "http://192.168.1.50:9001", token: TOKEN, agentIds: [], exportAgentIds: [] };
+    const login = { ...base, everyAgent: true, email: "agent@example.com", password: PASSWORD };
+    for (const bad of [{ ...base, everyAgent: false }, { ...base, everyAgent: true, agentIds: [c.designer.id] }, { ...login, exportEveryAgent: false }]) {
+      const r = await c.req("PUT", url, bad);
+      expect(r.statusCode, JSON.stringify(bad)).toBe(400);
+      expect(r.body, JSON.stringify(bad)).toContain("choose every agent");
+    }
+    expect((await c.req("GET", "/api/secrets")).json()).toEqual([]);
+    // With no export login to give, there is no export choice to make.
+    expect((await c.req("PUT", url, { ...base, everyAgent: true, exportEveryAgent: false })).statusCode).toBe(200);
   });
 
   it("penpotAddress opens only a plain http(s) host:port that isn't one of Boss Man's own services", () => {

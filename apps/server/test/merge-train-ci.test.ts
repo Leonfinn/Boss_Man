@@ -205,7 +205,7 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
   await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
   const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token-value" })).json();
   await req("POST", `/api/secrets/${ciSecret.id}/grants`, { companyId: company.id, envName: "GIT_CI_TOKEN" });
-  expect((await req("PUT", "/api/settings/wait-for-ci", { on: true })).json()).toEqual({ on: true });
+  expect((await req("PATCH", `/api/projects/${project.id}`, { githubCi: "every_merge" })).statusCode).toBe(200);
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const names = new Map<string, string>(); // ticket id -> A, B, C
   /** BOS-3192: the runner's next answer to this ticket's merge call of this phase is this error (a git host blip), once each. */
@@ -1136,7 +1136,9 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
   }, 60_000);
 });
 
-describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', () => {
+// BOS-4370: "unticking" now means changing the project's GitHub CI setting from "Every merge" to "Only before review of CI and
+// image changes" (what the migration maps an unticked switch to); the behaviour under test is the same.
+describe('moving a project off "Every merge" mid-flight (BOS-4325, BOS-4370)', () => {
   it("a ticket queued before untick takes its merge slot without pushing bossman-ci or entering GitHub CI wait", async () => {
     let releaseA = false;
     const c = await setup({ slots: 1, holdJobs: (who) => who === "A" && !releaseA });
@@ -1154,7 +1156,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length > 0)).toBe(true);
 
     // Owner unticks "Wait for GitHub CI before merging".
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
     releaseA = true;
 
     expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
@@ -1180,7 +1182,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "B")).toHaveLength(1);
 
     // Owner unticks "Wait for GitHub CI before merging".
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
     expect(await c.waitFor(async () => (await c.events(b, "ci_wait_ended")).length === 1)).toBe(true);
 
     // A leaves review, forcing B to restack onto main (the 17:18 scenario).
@@ -1207,7 +1209,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
 
     // Untick and immediately move A out of review without waiting for A's watch poll to notice wait_for_ci = false.
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a));
     expect(await c.outcome(a)).not.toBe("merged");
 
@@ -1228,7 +1230,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.pushes).toEqual([]);
 
     // Owner unticks "Wait for GitHub CI before merging": A's deferral and B's wait both clear without any push/cancel/unpublish.
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
 
     expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B"]);
@@ -1248,14 +1250,14 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.pushes).toEqual([]);
 
     // Owner unticks "Wait for GitHub CI before merging".
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
 
     expect(await c.outcome(a)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
     expect(c.gh.state.cancels).toEqual([]);
     expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
     expect(await c.events(a, "ci_wait_ended")).toEqual([expect.objectContaining({ outcome: "stopped" })]);
-    expect((await c.summaries(a)).some((s) => /"Wait for GitHub CI before merging" was turned off/.test(s))).toBe(true);
+    expect((await c.summaries(a)).some((s) => /this project's GitHub CI setting was changed away from "Every merge"/.test(s))).toBe(true);
   }, 60_000);
 
   it("in single-merge (alongsideCi) mode, unticking stops only the GitHub CI wait while Boss Man's own check keeps running and lands", async () => {
@@ -1268,7 +1270,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(await c.waitFor(async () => (await jobOf())?.state === "running" && (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
 
     // Owner unticks "Wait for GitHub CI before merging" while both the check and GitHub CI are running.
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
     expect(await c.waitFor(async () => (await c.events(a, "ci_wait_ended")).length === 1)).toBe(true);
 
     // Boss Man's own check was NOT stopped and nothing merged yet.
@@ -1295,9 +1297,8 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(await c.waitFor(async () => (await c.events(a, "check_ended")).some((e) => e.passed === true) && (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
     expect(c.git.pushes).toEqual([]);
 
-    // The owner changes the project's setting; the company switch is not touched.
+    // The owner changes the project's setting (the only control since BOS-4370).
     expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "off" })).statusCode).toBe(200);
-    expect((await c.req("GET", "/api/settings/wait-for-ci")).json()).toEqual({ on: true });
 
     expect(await c.outcome(a)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
@@ -1490,7 +1491,7 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "B")).toEqual([]);
 
     // Owner unticks "Wait for GitHub CI before merging" while A's own check is still running and B is still waiting in the queue.
-    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "review_only" })).statusCode).toBe(200);
     expect(await c.waitFor(async () => (await c.events(a, "ci_wait_ended")).length === 1)).toBe(true);
 
     // Server restarts partway through the wait: old instance stops, in-memory train resets, new instance boots on the same DB.

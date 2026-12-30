@@ -3,7 +3,7 @@
 // other programs, and on the runner as it was before BOS-4616 (so it uses nothing from src/agy-server-check.ts).
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { Antigravity } from "../src/antigravity.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 // @ts-expect-error a plain script with no types: it is also run as a program of its own
 import { tryAll } from "./agy-server-caller.mjs";
@@ -27,7 +28,7 @@ let root: string;
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "agy-real-"));
 });
-afterEach(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+afterEach(async () => retryRemoveFolder(root));
 
 type Refusal = { port: number; scheme: string; token: string; call: string; status: number; gotFile?: boolean; error?: string };
 type Caller = { calls: Refusal[]; env: Record<string, string> };

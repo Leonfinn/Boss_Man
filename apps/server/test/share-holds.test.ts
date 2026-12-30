@@ -60,7 +60,7 @@ async function setup(opts: { company?: number } = {}) {
   let built = await build();
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: randomBytes(12).toString("hex") } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = async (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => {
+  const req = async (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => {
     const res = await built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
     if (res.statusCode >= 300) throw new Error(`${method} ${url}: ${res.statusCode} ${res.body}`);
     return res.json();
@@ -168,6 +168,20 @@ async function overShare(opts: { lending?: boolean; shares?: boolean; acme?: num
 }
 
 describe("a company at its share (BOS-4676)", () => {
+  it("a stepped-down wake falls back to the agent's own model and account when the company is over its share of the step account (BOS-3726)", async () => {
+    const c = await overShare();
+    const own = await c.source("Own plan");
+    await c.db.update(agents).set({ fundingSourceId: own.id }).where(eq(agents.id, c.ada));
+    const saved = (await c.req("PUT", `/api/companies/${c.acme.id}/wake-models`, { kind: "assigned", choice: { model: "haiku", provider: "anthropic", fundingSourceId: c.max.id } })) as { kinds: Array<{ reason: string; choice: unknown }> };
+    expect(saved.kinds.find((k) => k.reason === "assigned")?.choice).not.toBeNull();
+    const t = await c.ticket(c.acme, "Tidy the list", c.ada);
+    await c.wake(c.ada, "assigned", { ticketId: t });
+    await c.tick();
+    const runs = await c.ran(c.ada);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ model: MODEL, fundingSourceId: own.id, steppedDown: false });
+  });
+
   it("holds its everyday ticket and says why, while the other company's starts", async () => {
     const c = await overShare();
     const mine = await c.ticket(c.acme, "Tidy the list", c.ada);

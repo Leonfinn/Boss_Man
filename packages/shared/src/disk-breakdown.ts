@@ -34,7 +34,8 @@ export function topParts(parts: readonly InsidePart[]): InsidePart[] {
 /** BOS-3475: summary of a runner's OpenCode databases as of its last clean-up pass (derived from BOS-4049's per-database report). */
 export type OpencodeDatabases = { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
 // BOS-3603: `insideKey` is the folder whose figure already holds this one (the runner judges it by path), so the card can say "of which".
-export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[] }[]; opencodeDatabases?: OpencodeDatabases };
+// BOS-4721: `foldersReadAt` is when the folder sizes were read; absent on a row saved before it was kept, and a report without folders does not move it.
+export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[] }[]; opencodeDatabases?: OpencodeDatabases; foldersReadAt?: string };
 /** `runners`: how many runners' folders are added up in `bytes`, when more than one (each keeps to the folder's ceiling on its own). */
 export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[]; runners?: number };
 /** The Docker figures the card adds (the server's DockerCategory carries more, such as reclaimableBytes; only these are read). */
@@ -98,11 +99,14 @@ const SAME_DISK_TOLERANCE = 0.02;
  * The runner folders that are on this server's data disk, added up per folder (two runners on this host add together), and the
  * size of the folders of runners on a different disk, which are not part of this disk's used space and are listed apart.
  */
-export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number; opencode?: OpencodeDatabases } {
+export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number; opencode?: OpencodeDatabases; foldersReadAt: string | null } {
   // not state: a local of this one call, built from the reports passed in and dropped when it returns.
   const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean; insideKey?: FolderKey | null; inside: Map<string, number>; runners: number }>();
   let elsewhereBytes = 0;
   let opencode: OpencodeDatabases | undefined;
+  let oldestReadAtMs: number | null = null;
+  let countedOnDisk = 0;
+  let missingReadTime = false;
   for (const r of runnerReports) {
     const same = r.totalBytes !== null && dataDiskTotal > 0 && Math.abs(r.totalBytes - dataDiskTotal) / dataDiskTotal <= SAME_DISK_TOLERANCE;
     if (!same) {
@@ -110,6 +114,12 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
       elsewhereBytes += r.folders.reduce((a, f) => a + f.bytes, 0);
       continue;
     }
+    countedOnDisk++;
+    // BOS-4721: the sum's read time is the oldest folder report counted here; if any counted row lacks its own time (saved before
+    // it was kept), the combined figure's time is unknown rather than the newer row's.
+    const readAtMs = r.foldersReadAt ? Date.parse(r.foldersReadAt) : NaN;
+    if (Number.isFinite(readAtMs)) oldestReadAtMs = oldestReadAtMs === null ? readAtMs : Math.min(oldestReadAtMs, readAtMs);
+    else missingReadTime = true;
     for (const f of r.folders) {
       const cur = sum.get(f.key);
       // Two runners' parts with the same name add up (the names are folder names and fixed descriptions, never one runner's ids or counts).
@@ -142,7 +152,12 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
     const inside = topParts([...s.inside].map(([name, bytes]) => ({ name, bytes })));
     return [{ key, bytes: s.bytes, inDockerVolume: s.inDockerVolume, ...(s.insideKey ? { insideKey: s.insideKey } : {}), ...(inside.length ? { inside } : {}), ...(s.runners > 1 ? { runners: s.runners } : {}) }];
   });
-  return { here, elsewhereBytes, ...(opencode ? { opencode } : {}) };
+  return {
+    here,
+    elsewhereBytes,
+    ...(opencode ? { opencode } : {}),
+    foldersReadAt: countedOnDisk > 0 && !missingReadTime && oldestReadAtMs !== null ? new Date(oldestReadAtMs).toISOString() : null,
+  };
 }
 
 export type DiskBreakdown = Breakdown;
@@ -195,6 +210,7 @@ export function diskBreakdown(input: DiskBreakdownInput): DiskBreakdown {
       weekAgo: input.weekAgoParts?.[f.key] ?? null,
       ceiling: ceilingFor(f.key, f.runners),
       ...(holder ? { insideKey: holder } : {}),
+      ...(f.inside?.length ? { inside: f.inside } : {}),
       note: f.inDockerVolume
         ? `${detail}; this host keeps it in a Docker volume, so it is inside Docker volumes above`
         : holder

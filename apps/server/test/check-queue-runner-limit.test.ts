@@ -62,7 +62,7 @@ function fakeLauncher() {
 function sharingLauncher() {
   const calls: string[] = [];
   const CEILING = 20 * GIB;
-  const st = { slots: 1, agents: 6 as number | null, companies: undefined as Record<string, { agents: number; checks: boolean }> | undefined, runnerBytes: 24 * GIB, runnerSlots: 1, bodies: [] as unknown[] };
+  const st = { slots: 1, agents: 6 as number | null, companies: undefined as Record<string, { agents: number; checks: boolean }> | undefined, runnerBytes: 24 * GIB, runnerSlots: 1, memoryLimitSupported: undefined as boolean | null | undefined, bodies: [] as unknown[] };
   const plan = () => {
     const need = st.companies?.["app-co"];
     if (!need) return { plannedBytes: st.runnerBytes, plannedSlots: st.runnerSlots, neededBytes: undefined };
@@ -80,7 +80,7 @@ function sharingLauncher() {
     const checks = () => {
       const p = plan();
       const budget = { hostBytes: 40 * GIB, reserveBytes: 6 * GIB, otherLimitedBytes: 8 * GIB, guardBytes: 0, others: [{ name: "some-tool", memoryBytes: 8 * GIB }], unlimited: [], budgetBytes: 26 * GIB, peerIdleBytes: GIB, short: [], needBytes: p.neededBytes ?? p.plannedBytes, runnersBytes: p.plannedBytes, scaled: false, over: false };
-      return { requested: st.slots, slots: p.plannedSlots, memoryBytes: p.plannedBytes, reason: null, agents: st.agents, why: `${p.plannedBytes / GIB} GB.`, ceilingBytes: CEILING, budget, companies: st.companies, runners: [{ slug: "app-co", slots: st.runnerSlots, memoryBytes: st.runnerBytes, ...p }] };
+      return { requested: st.slots, slots: p.plannedSlots, memoryBytes: p.plannedBytes, reason: null, agents: st.agents, why: `${p.plannedBytes / GIB} GB.`, ceilingBytes: CEILING, budget, companies: st.companies, ...(st.memoryLimitSupported === undefined ? {} : { memoryLimitSupported: st.memoryLimitSupported }), runners: [{ slug: "app-co", slots: st.runnerSlots, memoryBytes: st.runnerBytes, ...p }] };
     };
     if (method === "GET" && url.pathname === "/runners") return json(200, [{ slug: "app-co", state: "running", status: "Up", image: "boss-man-runner:current", current: true }]);
     if (method === "GET" && url.pathname === "/checks") return json(200, checks());
@@ -182,12 +182,19 @@ describe("Agents at once sizes the runners (BOS-1498)", () => {
     expect((await c.req("GET", "/api/settings/check-queue")).json()).toMatchObject({ runner: { pending: 0, memoryLine: "7 GB: 2 agents at once and 1 check." } });
   });
 
-  it("the wizard's runner view carries the same line", async () => {
+  it("BOS-5070: Settings carries the launcher's say that Docker can't limit memory", async () => {
+    const c = (ctx = await setupWith(sharingLauncher));
+    c.fake.st.memoryLimitSupported = false;
+    const view = (await c.req("GET", "/api/settings/check-queue")).json() as { runner: { memoryLine: string } };
+    expect(view.runner.memoryLine).toContain("This machine's Docker can't limit memory, so app-co's runner can use as much as is free.");
+  });
+
+  it("BOS-5070: the wizard's runner view shows nothing from a launcher that sends no budget", async () => {
     const c = (ctx = await setup());
     c.fake.st.sized = true;
     c.fake.st.agents = 3;
     const companyId = ((await c.req("GET", "/api/companies")).json() as { id: string }[])[0]!.id;
-    expect((await c.req("GET", `/api/companies/${companyId}/runner`)).json()).toMatchObject({ memoryLine: "8 GB: 3 agents at once and 1 check." });
+    expect((await c.req("GET", `/api/companies/${companyId}/runner`)).json()).toMatchObject({ memoryLine: null });
   });
 
   it("a lowered setting with a check worker taking both kinds keeps the runner's check memory, and Settings says why it is under its need (BOS-4348)", async () => {
@@ -204,8 +211,8 @@ describe("Agents at once sizes the runners (BOS-1498)", () => {
     expect(c.fake.st.bodies.at(-1)).toMatchObject({ slots: 3, companies: { "app-co": { agents: 5, checks: true } } });
     // 2 + 5 + 3 x 5 = 22 GB needed; 20 GB is the most one runner may have here, and Settings says so (not 7 GB for agents alone).
     const view = (await c.req("GET", "/api/settings/check-queue")).json() as { runner: { memoryLine: string; pending: number } };
-    expect(view.runner.memoryLine).toContain("app-co 20 GB (less than the 22 GB it needs) (has 24 GB until its next restart)");
-    expect(view.runner.memoryLine).toContain("app-co got less memory than its settings need, so fewer agents or checks fit at once.");
+    expect(view.runner.memoryLine).toContain("app-co's runner can use up to 24 GB now, and up to 20 GB after its next restart. With its settings it needs 22 GB, so its agents may be slow or stop part-way.");
+    expect(view.runner.memoryLine).toContain("To give it more memory, give some-tool a smaller memory limit, lower Agents at once or add memory to this machine.");
     expect(view.runner.pending).toBe(1);
     // Once recreated it runs at 20 GB with 2 checks, and still says why it is under its need.
     await c.maintenance.step();
@@ -213,7 +220,7 @@ describe("Agents at once sizes the runners (BOS-1498)", () => {
     expect(c.fake.st).toMatchObject({ runnerBytes: 20 * GIB, runnerSlots: 2 });
     const after = (await c.req("GET", "/api/settings/check-queue")).json() as { runner: { memoryLine: string; pending: number } };
     expect(after.runner).toMatchObject({ pending: 0 });
-    expect(after.runner.memoryLine).toContain("app-co 20 GB (less than the 22 GB it needs).");
+    expect(after.runner.memoryLine).toContain("app-co's runner can use up to 20 GB. With its settings it needs 22 GB, so its agents may be slow or stop part-way.");
   });
 
   it("an older launcher that refuses the agents number still gets Checks at once", async () => {

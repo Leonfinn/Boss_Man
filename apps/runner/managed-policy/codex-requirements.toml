@@ -1,0 +1,10 @@
+# BOS-4417: root-owned managed policy for Codex (/etc/codex/requirements.toml).
+# Blocks approval_policy = "never", guardian_subagent, danger-full-access,
+# login shells (bash -lc sourcing ~/.profile), and codex_hooks (hooks.json).
+allowed_approval_policies = ["untrusted", "on-failure", "on-request"]
+allowed_approvals_reviewers = ["user"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]
+allow_login_shell = false
+
+[feature_requirements]
+codex_hooks = false

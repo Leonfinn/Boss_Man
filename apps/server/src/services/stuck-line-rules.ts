@@ -10,7 +10,7 @@
  *    ledger's `found`, which keeps one card per key. Their `met` is only a stub for the closer: the card closes by its own
  *    `clearWhen`, so nothing reads `met` for them except the guard test, which expects a truthy answer on a stray row.
  */
-import { and, desc, eq, gt, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { ticketRef } from "@boss-man/shared";
 import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, settings, tickets } from "../db/schema.js";
@@ -27,12 +27,14 @@ import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedChe
 import { overdueQuickChecks, queueGrowthOverReason } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
+import { usualFullMergeCheck } from "./landing-turn-eta.js";
 
 export const LINE_KINDS = [
   "seat-no-check",
   "passed-not-landed",
   "check-over-limit",
   "no-landing",
+  "merge-slot-stalled",
   "queue-growing",
   "quick-check-overdue",
   "shared-check-failure",
@@ -186,6 +188,65 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
   return t ? `"${t.title}"` : "a ticket";
 }
 
+/** BOS-4499: until recorded check durations exist, the old 45-minute threshold is the fallback. */
+const SLOT_EXPECTED_FALLBACK_MS = NO_LANDING_MIN * 60_000;
+/** BOS-4499: an empty merge slot with tickets waiting this long is a real stall (criterion 3). */
+export const EMPTY_MERGE_SLOT_MIN = 10;
+/** BOS-4499: a merge check is allowed this many times the usual full-check time before the slot is called stalled. */
+export const MERGE_SLOT_STALL_FACTOR = 1.5;
+/** Merge-line rows that show the line moved while no check was running; a new arrival (`check_queued`) is not progress. */
+const EMPTY_SLOT_PROGRESS_EVENTS = ["check_started", "check_ended", "restacked", "rerun", "ci_wait_started", "ci_wait_ended", "ci_covered", "rebuilt", "refreshed", "carried_across", "landing_turn", "attempt_failed", "merged", "left"];
+
+/** BOS-4499: the expected length of a really-full merge check, from passed merge checks already recorded. */
+export async function expectedMergeCheckMs(db: Db, companyId: string, now: Date): Promise<number> {
+  const usual = await usualFullMergeCheck(db, companyId, now).catch(() => null);
+  return usual?.ms ?? SLOT_EXPECTED_FALLBACK_MS;
+}
+
+/** BOS-4499: the newest merge-line progress event of any ticket in this project (up to now), or null. */
+async function lastProjectMergeProgress(db: Db, projectId: string, now: Date): Promise<Date | null> {
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+    .where(and(eq(tickets.projectId, projectId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, EMPTY_SLOT_PROGRESS_EVENTS), lte(activity.at, now)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  return row?.at ?? null;
+}
+
+/**
+ * BOS-4499: when the project's merge slot last emptied (or the line last moved): the newer of the last merge check end,
+ * the latest merge-line progress and the no-landing row's own start. A brief gap between a check ending and the landing or
+ * next start therefore never counts as an empty slot.
+ */
+async function emptyMergeSlotSince(db: Db, projectId: string, rowStartedAt: Date, now: Date): Promise<Date> {
+  const [checkEnd, progress] = await Promise.all([lastProjectCheckEnd(db, projectId), lastProjectMergeProgress(db, projectId, now)]);
+  return new Date(Math.max(rowStartedAt.getTime(), checkEnd?.getTime() ?? 0, progress?.getTime() ?? 0));
+}
+
+/** BOS-4499: the project's open merge-line-stalled card (empty seat or thrash), if one is open now. */
+async function openStallCard(db: Db, companyId: string, projectId: string): Promise<string | null> {
+  const [stall] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'kind' = 'merge-line-stalled'`, sql`${decisions.context}->'fault'->>'key' = ${`merge-stall:${projectId}`}`))
+    .limit(1);
+  return stall?.id ?? null;
+}
+
+async function slotTicketName(db: Db, id: string): Promise<string> {
+  const [t] = await db
+    .select({ title: tickets.title, number: tickets.number, prefix: companies.ticketPrefix })
+    .from(tickets)
+    .leftJoin(companies, eq(companies.id, tickets.companyId))
+    .where(eq(tickets.id, id))
+    .limit(1);
+  if (!t) return "a ticket";
+  const ref = ticketRef(t.prefix, t.number);
+  return ref ? `${ref} ("${t.title}")` : `"${t.title}"`;
+}
+
 /**
  * BOS-3992: whether a runner update or wrap-up hold is stopping new merge/quick/full checks right now. `WAIT_RULES` marks every
  * maintenance hold kind (runner building, drain, owner-force, wrap-up) as blocking "merge-check", but this file imports no runtime
@@ -209,11 +270,13 @@ export async function lineIsPaused(db: Db, projectId: string | null, now: Date):
 }
 
 /** An event kind: raised through `found`, closed by its own `clearWhen`. `ref.key` (or the builder) names the one card; `ref.words` is its evidence. */
-function eventRule(o: { actByMin: number; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
+function eventRule(o: { actByMin: number; closesWhen: string; settlesLater?: true; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
   return {
     dueAfterMin: 0,
     actByMin: o.actByMin,
     source: "adapter",
+    closesWhen: o.closesWhen,
+    settlesLater: o.settlesLater,
     met: async () => stray,
     fixer: async (db, row) => (o.fixer === "infra" ? ((await infraEngineer(db, row.companyId))?.id ?? null) : null),
     blocksOwner: async (_db, row, _now, ctx) => (o.owner ? o.owner(row, refOf(row), ctx) : false),
@@ -233,6 +296,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: SEAT_NO_CHECK_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "a merge check is queued or running for the ticket, or the ticket has moved on in the merge queue, merged or left Review",
     async met(db, row, { now }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
       if (!t) return "the ticket is gone";
@@ -288,6 +352,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: PASSED_NOT_LANDED_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "the ticket has merged, a new merge check is queued or running for it, or it has moved on in the merge queue or left Review",
     async met(db, row, { now }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
       if (!t) return "the ticket is gone";
@@ -341,6 +406,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 30,
     source: "table",
+    closesWhen: "that check has ended or been restarted",
     async met(db, row) {
       const [j] = await db.select({ state: checkJobs.state, startedAt: checkJobs.startedAt }).from(checkJobs).where(eq(checkJobs.id, row.subject));
       if (!j) return "the check is gone";
@@ -370,6 +436,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: NO_LANDING_MIN,
     actByMin: 60,
     source: "table",
+    closesWhen: "a ticket has merged or none waits in the merge queue (or, where the alert names a GitHub CI wait, once that wait has ended)",
     async met(db, row, { now }) {
       const [p] = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, noLandingProject(row)), eq(projects.companyId, row.companyId)));
       if (!p) return "the project is gone";
@@ -406,8 +473,27 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     // also stays quiet for it; once no wait is open, a line with no landing raises as before.
     async knownCause(db, row, { now }) {
       if (str(refOf(row).ciTicketId)) return null;
-      const waits = await ciWaitsOf(db, now, noLandingProject(row));
-      return waits.length ? { cause: `${waits.length} seat${waits.length === 1 ? " waits" : "s wait"} on GitHub CI`, until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) } : null;
+      const projectId = noLandingProject(row);
+      const waits = await ciWaitsOf(db, now, projectId);
+      if (waits.length) return { cause: `${waits.length} seat${waits.length === 1 ? " waits" : "s wait"} on GitHub CI`, until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) };
+      // BOS-4499: one fault per real cause. An open merge-line-stalled card (an empty train seat or thrash) covers this
+      // stall, so the row stays open and is judged again later instead of closing for good.
+      if (await openStallCard(db, row.companyId, projectId)) return { cause: "the merge queue's own stall fault covers it", until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) };
+      // A running merge check holds a merge slot: judge it by its own run time (merge-slot-stalled), never this fixed clock.
+      // The row stays open so it can raise if the slot is then left empty with tickets waiting.
+      const [slot] = await db
+        .select({ id: checkJobs.id })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))
+        .limit(1);
+      if (slot) return { cause: "a merge check holds a merge slot and is judged by its own progress", until: new Date(now.getTime() + 60_000) };
+      // An empty merge slot counts from when it emptied (its last merge check end or merge-line progress), so the brief
+      // gap before the landing or next check starts never raises; past EMPTY_MERGE_SLOT_MIN with tickets waiting it does.
+      const emptySince = await emptyMergeSlotSince(db, projectId, row.startedAt, now);
+      if (now.getTime() - emptySince.getTime() <= EMPTY_MERGE_SLOT_MIN * 60_000) {
+        return { cause: "the merge slot has only just emptied", until: new Date(emptySince.getTime() + (EMPTY_MERGE_SLOT_MIN + 1) * 60_000) };
+      }
+      return null;
     },
     fixer: async () => null,
     blocksOwner: async (_db, row, _now, ctx) => (ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, noLandingProject(row)) : false),
@@ -431,6 +517,61 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     ticketOf: async (_db, row) => str(refOf(row).ciTicketId) ?? null,
   },
 
+  // BOS-4499: a ticket in a merge slot (its merge check holds a check slot) has been running longer than a full merge
+  // check is allowed: the usual really-full check time from recorded passed runs, times MERGE_SLOT_STALL_FACTOR. The
+  // clock is the job's start (floored at a pause), never its output: a check that keeps printing but never ends is still
+  // stalled, and one that falls silent is swept by the check queue. One row per ticket and start, raised by the reconcile
+  // once overdue; it closes the moment the check ends. The fixed 45-minute no-landing clock stands down while a merge
+  // slot is occupied, so a slow full check inside its allowed time raises nothing.
+  "merge-slot-stalled": {
+    dueAfterMin: 0,
+    actByMin: 30,
+    source: "table",
+    closesWhen: "its merge check has ended, or the ticket has merged or left Review",
+    async met(db, row, { now }) {
+      const ref = refOf(row);
+      const ticketId = str(ref.slotTicketId) ?? row.subject;
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      if (!t) return "the ticket is gone";
+      if (t.mergedAt || t.mergeCommit) return "the ticket has merged";
+      if (t.systemState !== "review") return `the ticket left review (${t.systemState})`;
+      const paused = await lineIsPaused(db, str(ref.projectId) ?? t.projectId, now);
+      if (paused) return paused;
+      const jobId = str(ref.jobId);
+      const [j] = await db
+        .select()
+        .from(checkJobs)
+        .where(jobId ? and(eq(checkJobs.id, jobId), eq(checkJobs.kind, "merge")) : and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))
+        .limit(1);
+      if (!j) return "its merge check is gone";
+      if (j.state !== "running") return `its merge check ended (${j.state})`;
+      // A pause's time never counts: the same stored floor the reconcile uses for the row's start.
+      const projectId = str(ref.projectId) ?? t.projectId;
+      const [floor] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `line_pause_floor:${projectId}`));
+      const floorAt = Date.parse((floor?.value as { at?: string } | undefined)?.at ?? "");
+      const from = new Date(Math.max(row.startedAt.getTime(), Number.isFinite(floorAt) ? floorAt : 0));
+      const expectedMs = await expectedMergeCheckMs(db, row.companyId, now);
+      return now.getTime() - from.getTime() <= expectedMs * MERGE_SLOT_STALL_FACTOR ? "it is within the allowed full-check time" : null;
+    },
+    fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `merge-slot-stalled:${str(refOf(row).slotTicketId) ?? row.subject}`,
+    async words(db, row, now) {
+      const ref = refOf(row);
+      const ticketId = str(ref.slotTicketId) ?? row.subject;
+      const who = await slotTicketName(db, ticketId);
+      const phase = str(ref.phase) ?? "merge check";
+      const expectedMs = typeof ref.expectedMin === "number" ? ref.expectedMin * 60_000 : await expectedMergeCheckMs(db, row.companyId, now ?? row.dueAt);
+      const expectedMin = Math.round(expectedMs / 60_000);
+      const at = now ?? row.dueAt;
+      const ran = Math.max(0, Math.round((at.getTime() - row.startedAt.getTime()) / 60_000));
+      const allowedMin = Math.round((expectedMs * MERGE_SLOT_STALL_FACTOR) / 60_000);
+      return `${who} is in a merge slot in phase "${phase}" and its merge check has been running for ${ran} minutes, past the ${allowedMin} minutes allowed; a full merge check usually takes about ${expectedMin} minutes. Look at its check output, its runner and server_status before anything is moved.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    ticketOf: async (_db, row) => str(refOf(row).slotTicketId) ?? row.subject,
+  },
+
   // Section 10 row 1: the stored queue length has been higher than 3 passes before on 3 passes in a row and the oldest waiting
   // check has waited over 60 minutes, whatever the slots are doing. While an update wait is the stated cause it folds into that
   // wait's fault (same key, never the owner), so one cause is one card.
@@ -438,6 +579,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 30,
     source: "adapter",
+    closesWhen: "the check queue has stopped growing (or, where the alert names an update wait, once that wait is over)",
+    settlesLater: true, // the queue has to drain
     async met(db, row, { now }) {
       return queueGrowthOverReason(db, row.companyId, now);
     },
@@ -461,6 +604,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "quick-check-overdue": eventRule({
     actByMin: 30,
     fixer: "infra",
+    closesWhen: "no queued quick check has waited past the longest wait the check queue promises",
+    settlesLater: true, // the overdue checks have to get their turn
     key: (row) => `quick-check-overdue:${row.companyId}`,
     clearWhen: (row) => ({ kind: "quickChecksWithinCeiling", companyId: row.companyId }),
     fallback: "A quick check has waited past the longest wait the check line promises.",
@@ -471,6 +616,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "shared-check-failure": eventRule({
     actByMin: 60,
     fixer: "infra",
+    closesWhen: "no check has failed with that line for 30 minutes and no ticket is still held on this fault",
+    settlesLater: true, // 30 quiet minutes after the fix
     key: (row, ref) => str(ref.key) ?? `shared-check-failure:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "checkFailureQuiet", companyId: row.companyId, key: str(ref.key) ?? row.subject }),
     owner: async (row, ref, ctx) => (ref.signedOffHeld === true && ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
@@ -481,6 +628,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "main-red": eventRule({
     actByMin: 30,
     fixer: "infra",
+    closesWhen: "main passes its own check again",
+    settlesLater: true, // the fix has to merge and main's check run again
     key: (row) => `main-red:${row.subject}`,
     clearWhen: (row) => ({ kind: "mainGreen", projectId: row.subject }),
     fallback: "Main failed its own check.",
@@ -490,6 +639,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "merge-failures": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "no merge has failed for that reason for 30 minutes",
     key: (row) => `merge:${row.subject}`,
     clearWhen: (row) => ({ kind: "mergeFailuresCalm", companyId: row.companyId, reason: row.subject }),
     fallback: "Merges keep failing for the same reason.",
@@ -497,6 +647,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "merge-line-stalled": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "the merge queue is moving again",
     key: (row) => `merge-stall:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "mergeStallGone", projectId: str(ref.projectId) ?? row.subject, cause: str(ref.cause) ?? "" }),
     fallback: "The merge line has stalled.",
@@ -504,6 +655,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "landing-turn-late": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "the ticket no longer holds the turn to merge",
     key: (row) => `landing-turn:${row.subject}`,
     clearWhen: (row) => ({ kind: "landingTurnEnded", companyId: row.companyId, ticketId: row.subject }),
     fallback: "A landing turn is taking much longer than usual.",
@@ -511,6 +663,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "idle-check-slot": eventRule({
     actByMin: 30,
     fixer: "infra",
+    closesWhen: "the queued check has been taken",
     key: (row, ref) => `idle-slot:${str(ref.machine) ?? "machine"}:${row.subject}`,
     clearWhen: (row) => ({ kind: "checkJobTaken", jobId: row.subject }),
     fallback: "A check slot is free and not taking a queued check.",
@@ -518,6 +671,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "line-holder-sent-back": eventRule({
     actByMin: 60,
     fixer: "ceo",
+    closesWhen: "the ticket has merged",
     key: (row) => `line-holder:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "The ticket that holds the merge line was sent back.",
@@ -530,6 +684,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "restart-cap-held": eventRule({
     actByMin: 60,
     fixer: "infra",
+    closesWhen: "the ticket has merged",
+    settlesLater: true, // the merge Boss Man started has to finish
     key: (row) => `restart-cap:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "A merge waited over an hour to restart after a server update.",

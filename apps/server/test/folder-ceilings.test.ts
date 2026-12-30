@@ -310,4 +310,19 @@ describe("the CEO fault (BOS-3548)", () => {
     advance(1);
     expect(await ctx.closer().check()).toBe(1);
   });
+
+  it("Claude's run history over 3 GB raises the fault against the ceiling in code, and closes it when it is back under (BOS-4102)", async () => {
+    // No stand-in ceiling here: this is the one the server uses.
+    const reading = (gb: number) => trackFolders(ctx.db, [{ key: "claude", bytes: gb * GB }], [], clock);
+    await reading(5.7);
+    advance(24);
+    await reading(5.7);
+    expect((await ctx.built.ledger.pass()).raised).toBe(1);
+    const [card] = await ctx.faultCards();
+    expect(card!.question).toContain('"Claude run history"');
+    expect(card!.question).toContain("ceiling of 3.0 GB");
+    advance(1);
+    await reading(2.9);
+    expect(await ctx.closer().check()).toBe(1);
+  });
 });

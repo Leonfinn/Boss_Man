@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
@@ -243,11 +244,17 @@ describe("git workspaces (R38)", () => {
     expect(d.commits.map((c) => c.subject)).toEqual(["Add a line"]);
     expect(d.files).toEqual(expect.arrayContaining([{ path: "README.md", added: 2, removed: 0 }, { path: "src.ts", added: 1, removed: 0 }]));
     expect(d.files.map((f) => f.path)).not.toContain(".env");
+    // BOS-4619: the diff names the tracked change and the untracked file, and leaves out the ignored one.
+    expect(d.uncommitted).toEqual({ files: ["README.md", "src.ts"] });
     expect(d.diff).toContain("+and more");
     expect(d.truncated).toBe(false);
     // The agent's own staging area is exactly as it was.
     expect(git(w.path, "diff", "--cached", "--name-only")).toBe(stagedBefore);
     expect((await ws.diff(spec, 50)).truncated).toBe(true);
+    // BOS-4619: files in an untracked folder are named one by one, not just the folder.
+    mkdirSync(path.join(w.path, "notes"), { recursive: true });
+    writeFileSync(path.join(w.path, "notes", "plan.txt"), "note\n");
+    expect((await ws.diff(spec)).uncommitted).toEqual({ files: ["README.md", "notes/plan.txt", "src.ts"] });
   });
 
   // BOS-1647: a push that landed but was never recorded shows in the diff as `mergedInto`, with the commit that brought the head in.
@@ -597,7 +604,7 @@ describe("workspace clean-up (R54)", () => {
     const b = await ws.ensure({ projectId: ids.project, ticketId: ids.b, repoUrl: r.dir, baseRef: "main" });
     writeFileSync(path.join(a.path, "big.bin"), Buffer.alloc(256 * 1024, 1));
     // b's folder vanishes behind git's back, then something unrelated appears in tickets/.
-    rmSync(b.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await retryRemoveFolder(b.path);
     const stray = path.join(root, "tickets", "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
     mkdirSync(stray, { recursive: true });
     writeFileSync(path.join(stray, "leftover.txt"), "x");
@@ -712,6 +719,27 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(existsSync(dir)).toBe(false);
     // The name has to be an id: nothing can make a folder outside the scratch root.
     expect(() => ws.openNoCheckoutScratch("../../etc")).toThrow();
+  });
+
+  it("lets a released no-checkout scratch go after the quiet hours, with no code repo to release (BOS-5007)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    const dir = ws.openNoCheckoutScratch(ids.a);
+    writeFileSync(path.join(dir, "payload.bin"), "x");
+    expect((await ws.housekeeping()).scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number), noCheckout: true }]);
+    const lastWrite = new Date(Date.now() - 3600_000);
+    utimesSync(dir, lastWrite, lastWrite);
+
+    expect(await ws.release({ projectId: ids.project, ticketId: ids.a })).toEqual({ savedPatch: false });
+    // Releasing it is not a write: the folder's quiet time still counts from the last one.
+    // test-lines-ok: compares two stored file times, not how long anything took
+    expect(Math.abs(statSync(dir).mtimeMs - lastWrite.getTime())).toBeLessThan(2000);
+    const soon = await ws.housekeeping(lastWrite.getTime() + RELEASED_SCRATCH_KEEP_MS - 1000);
+    expect(soon.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
+    expect(soon.releaseFailures).toEqual([]);
+    const later = await ws.housekeeping(lastWrite.getTime() + RELEASED_SCRATCH_KEEP_MS + 2000);
+    expect(later.removed).toContain(ids.a);
+    expect(existsSync(dir)).toBe(false);
   });
 
   it("only ever touches per-ticket folders of its own scratch, and counts them as used disk", async () => {

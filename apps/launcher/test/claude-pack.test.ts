@@ -6,14 +6,15 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
-import { clearPackFault, ensurePack, ensurePackResult, PACK_FAULT_FILE, packContainerName, readPackFault, writePackFault, packInstallerSpec, packVolume } from "../src/claude-pack.js";
+import { classifyPackFailure, clearPackFault, ensurePack, ensurePackResult, PACK_FAULT_FILE, PACK_MAX_AUTO_RETRIES, packContainerName, packNextRetry, readPackFault, writePackFault, packInstallerSpec, packVolume } from "../src/claude-pack.js";
+import { demuxDockerLogs } from "../src/docker.js";
 import { launcher } from "../src/launcher.js";
-import { containerSpec, netguardSpec, type LauncherConfig } from "../src/spec.js";
+import { companyDir, containerSpec, netguardSpec, type LauncherConfig } from "../src/spec.js";
 
 const TOKEN = `bmr_${"t".repeat(43)}`;
 const config = (): LauncherConfig => ({ dataRoot: mkdtempSync(path.join(tmpdir(), "bm-cpack-")), network: "boss-man_default", serverUrl: "ws://server:3100/api/runner/connect", memoryBytes: 4 * 1024 ** 3, pidsLimit: 4096 });
 
-type Spec = { Cmd?: string[]; Labels: Record<string, string>; HostConfig: { Binds?: string[]; Mounts?: Array<{ Type: string; Source: string; Target: string }>; NetworkMode: string } };
+type Spec = { Image?: string; Cmd?: string[]; Labels: Record<string, string>; HostConfig: { Binds?: string[]; Mounts?: Array<{ Type: string; Source: string; Target: string }>; NetworkMode: string } };
 
 /** A stand-in Docker that records calls and reports the installer exiting with `exitCode`. */
 function fakeDocker(exitCode = 0) {
@@ -32,7 +33,7 @@ function fakeDocker(exitCode = 0) {
       calls.push(`inspect ${name}`);
       const c = containers.get(name);
       if (!c) return null;
-      return { Id: c.id, Name: `/${name}`, Config: { Labels: c.labels }, State: { Status: c.state, ...(c.health ? { Health: { Status: c.health } } : {}) } } as ContainerInfo;
+      return { Id: c.id, Name: `/${name}`, Config: { Image: (c.spec as { Image?: string }).Image, Labels: c.labels }, State: { Status: c.state, ...(c.health ? { Health: { Status: c.health } } : {}) } } as ContainerInfo;
     },
     async hostInfo() {
       return { dockerVersion: "27.0.1", osType: "linux" };
@@ -94,7 +95,7 @@ function fakeDocker(exitCode = 0) {
 describe("the pack installer spec (DR-050)", () => {
   it("mounts the pack volume read-write and no company data, and runs the installer command", () => {
     const spec = packInstallerSpec(config(), "app-co");
-    expect(spec.Cmd).toEqual(["node_modules/.bin/tsx", "src/claude-pack-main.ts"]);
+    expect(spec.Cmd).toEqual(["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"]);
     expect(spec.HostConfig.Mounts).toEqual([{ Type: "volume", Source: "boss-man-claude-pack", Target: "/opt/bossman-claude" }]);
     expect(spec.HostConfig.CapDrop).toEqual(["ALL"]);
     expect((spec.HostConfig as { LogConfig?: unknown }).LogConfig).toEqual({ Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } });
@@ -110,6 +111,71 @@ describe("the pack installer spec (DR-050)", () => {
     expect(packInstallerSpec(config(), "app-co").HostConfig.Mounts![0]).toMatchObject({ Type: "volume", Target: "/opt/bossman-claude" });
     // The installer's volume is not read-only: it writes the pack into it.
     expect((packInstallerSpec(config(), "app-co").HostConfig.Mounts![0] as { ReadOnly?: boolean }).ReadOnly).toBeUndefined();
+  });
+});
+
+/** A host holding only the named images, as Docker does: a create from any other image is refused. */
+function onlyImages(fake: ReturnType<typeof fakeDocker>, ...have: string[]) {
+  const made: string[] = [];
+  const create = fake.docker.create.bind(fake.docker);
+  fake.docker.create = async (name: string, spec: object) => {
+    const image = (spec as { Image: string }).Image;
+    if (name.includes("-claude-pack-")) made.push(image);
+    if (name.includes("-netguard-")) return create(name, spec);
+    if (!have.includes(image)) throw new Error(`No such image: ${image}`);
+    return create(name, spec);
+  };
+  return made;
+}
+
+describe("BOS-5082: the installer runs from the image the runner starts from", () => {
+  const released = `registry.example.com/boss-man/boss-man-runner@sha256:${"a".repeat(64)}`;
+  const set = `registry.example.com/boss-man/boss-man-runner@sha256:${"b".repeat(64)}`;
+  const cases: Array<[string, () => LauncherConfig, string]> = [
+    ["an image install's release file", () => ({ ...config(), runnerImage: set, release: () => ({ runner: released }) }), released],
+    ["an image install's image setting", () => ({ ...config(), runnerImage: set }), set],
+    ["a build from source", config, "boss-man-runner:current"],
+    ["a named stack built from source", () => ({ ...config(), stack: "staging" }), "boss-man-staging-runner:current"],
+  ];
+  it.each(cases)("%s", async (_what, make, image) => {
+    const cfg = make();
+    const fake = fakeDocker(0);
+    const made = onlyImages(fake, image);
+    await launcher(cfg, fake.docker).put("app-co", TOKEN);
+    expect(made).toEqual([image]);
+    expect(containerSpec(cfg, "app-co").Image).toBe(image);
+    expect(readPackFault(companyDir(cfg, "app-co"))).toBeNull();
+  });
+
+  it("a runner put back on the previous image gets its pack from that image", async () => {
+    const fake = fakeDocker(0);
+    const made = onlyImages(fake, "boss-man-runner:current", "boss-man-runner:previous");
+    fake.docker.imageId = async () => "img";
+    const api = launcher(config(), fake.docker);
+    await api.put("app-co", TOKEN);
+    await api.rollback("app-co");
+    expect(made).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
+  });
+
+  it("an install from another image waits its turn instead of sharing the result", async () => {
+    const fake = fakeDocker(0);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const wait = fake.docker.wait.bind(fake.docker);
+    fake.docker.wait = async (id: string, ms: number) => {
+      await gate;
+      return wait(id, ms);
+    };
+    const made = onlyImages(fake, "boss-man-runner:current", "boss-man-runner:previous");
+    const cfg = config();
+    const first = ensurePackResult(fake.docker, cfg, "app-co", () => {});
+    const second = ensurePackResult(fake.docker, cfg, "other-co", () => {}, "boss-man-runner:previous");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(made).toEqual(["boss-man-runner:current"]);
+    release();
+    expect(await first).toEqual({ ok: true });
+    expect(await second).toEqual({ ok: true });
+    expect(made).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
   });
 });
 
@@ -157,28 +223,70 @@ describe("ensurePack", () => {
 
   it("BOS-3777: says why in plain words: an error exit, a start that failed, a timeout; and shares the reason with a company that waited", async () => {
     const stopped = fakeDocker(2);
-    expect(await ensurePackResult(stopped.docker, config(), "app-co", () => {})).toEqual({ ok: false, reason: "the install stopped with an error" });
+    expect(await ensurePackResult(stopped.docker, config(), "app-co", () => {})).toEqual({ ok: false, kind: "error", reason: "the install stopped with an error" });
     const noStart = fakeDocker(0);
     noStart.docker.create = async () => {
       throw new Error("no such image: boss-man-runner:current");
     };
     const lines: string[] = [];
     const bad = await ensurePackResult(noStart.docker, config(), "app-co", (m) => lines.push(m));
-    expect(bad).toEqual({ ok: false, reason: "the installer couldn't start" });
+    expect(bad).toEqual({ ok: false, kind: "installer", reason: "the installer couldn't start" });
     // The owner's words carry none of Docker's: the technical line stays in the log.
     expect(JSON.stringify(bad)).not.toMatch(/no such image/);
     expect(lines.join("\n")).toMatch(/no such image/);
     const late = fakeDocker(0);
     late.docker.wait = async () => ({ stopped: false, exitCode: null });
-    expect(await ensurePackResult(late.docker, config(), "app-co", () => {})).toEqual({ ok: false, reason: "the install didn't finish in 15 minutes" });
+    expect(await ensurePackResult(late.docker, config(), "app-co", () => {})).toEqual({ ok: false, kind: "timeout", reason: "the install didn't finish in 15 minutes" });
     const ok = fakeDocker(0);
     expect(await ensurePackResult(ok.docker, config(), "app-co", () => {})).toEqual({ ok: true });
     // Two companies starting together share one install, so the second gets the first's reason too.
     const shared = fakeDocker(1);
     const cfg = config();
     const [a, b] = await Promise.all([ensurePackResult(shared.docker, cfg, "app-co", () => {}), ensurePackResult(shared.docker, cfg, "other-co", () => {})]);
-    expect(a).toEqual({ ok: false, reason: "the install stopped with an error" });
+    expect(a).toEqual({ ok: false, kind: "error", reason: "the install stopped with an error" });
     expect(b).toEqual(a);
+  });
+
+  it("BOS-5077: a failed install is classified from the installer's marker or its log, so the owner's reason can be acted on", async () => {
+    const marker = (kind: string) => `[claude-pack] installing\nPACK_FAULT ${JSON.stringify({ kind, detail: "npm error" })}\n[claude-pack] the Claude pack couldn't be installed`;
+    expect(classifyPackFailure(marker("network"), 1)).toBe("network");
+    expect(classifyPackFailure(marker("memory"), 1)).toBe("memory");
+    expect(classifyPackFailure(marker("canary"), 1)).toBe("canary");
+    expect(classifyPackFailure("[claude-pack] npm error code ENOTFOUND", 1)).toBe("network");
+    expect(classifyPackFailure("[claude-pack] npm error code ENOTCACHED", 1)).toBe("network");
+    expect(classifyPackFailure("JavaScript heap out of memory", 1)).toBe("memory");
+    expect(classifyPackFailure("", 137)).toBe("memory");
+    expect(classifyPackFailure("[claude-pack] canary: failed (timeout)", 1)).toBe("canary");
+    expect(classifyPackFailure("[claude-pack] the pack installed Claude Code 0.0.1, but 2.1.316 is pinned", 1)).toBe("version");
+    expect(classifyPackFailure("something odd", 1)).toBe("error");
+    // Read before the installer container is removed: a network failure carries the network reason, not "an error".
+    const net = fakeDocker(1);
+    net.docker.logs = async () => marker("network");
+    expect(await ensurePackResult(net.docker, config(), "app-co", () => {})).toEqual({ ok: false, kind: "network", reason: "the installer couldn't download Claude Code (no internet, or the package registry couldn't be reached)" });
+    // Docker's multiplexed log stream (8-byte header per frame) and a plain-text log both read as text.
+    const frame = (text: string) => {
+      const body = Buffer.from(text);
+      const head = Buffer.alloc(8);
+      head[0] = 1;
+      head.writeUInt32BE(body.length, 4);
+      return Buffer.concat([head, body]);
+    };
+    expect(demuxDockerLogs(Buffer.concat([frame("line one\n"), frame("PACK_FAULT {\"kind\":\"canary\"}\n")]))).toBe("line one\nPACK_FAULT {\"kind\":\"canary\"}\n");
+    expect(demuxDockerLogs(Buffer.from("plain text\n"))).toBe("plain text\n");
+  });
+
+  it("BOS-5077: the retry schedule has a growing gap and a limit, and the fault note keeps the retry state", () => {
+    const start = new Date("2026-12-28T12:00:00Z");
+    const at = (attempt: number) => packNextRetry(attempt, start)?.getTime();
+    expect(at(1)).toBe(start.getTime() + 60_000);
+    expect(at(2)).toBe(start.getTime() + 5 * 60_000);
+    expect(at(PACK_MAX_AUTO_RETRIES)).toBe(start.getTime() + 30 * 60_000);
+    expect(at(PACK_MAX_AUTO_RETRIES + 1)).toBeUndefined();
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-cfault2-"));
+    writePackFault(dir, { reason: "the install stopped with an error", kind: "error", attempt: 2, nextTryAt: "2026-12-28T12:05:00.000Z" }, start);
+    expect(readPackFault(dir)).toEqual({ reason: "the install stopped with an error", since: start.toISOString(), kind: "error", attempt: 2, nextTryAt: "2026-12-28T12:05:00.000Z" });
+    writePackFault(dir, { reason: "the installer ran out of memory", kind: "memory", attempt: 5, gaveUp: true }, start);
+    expect(readPackFault(dir)).toMatchObject({ kind: "memory", attempt: 5, gaveUp: true });
   });
 
   it("BOS-3777: the fault note is written, read back, cleared, and a bad file reads as none", () => {
@@ -243,6 +351,13 @@ describe("the launcher runs the installer before a runner, and a failed pack nev
     const created = fake.calls.filter((c) => c.startsWith("create"));
     expect(created[0]).toBe("create boss-man-claude-pack-app-co");
     expect(created).toContain("create boss-man-runner-app-co");
+    // BOS-4449 (Dougal, condition 1): the installer has finished (it makes an existing pack's claude program execute-only and
+    // runs its canary again) before the new runner is even made, so no new runner takes a Claude run on a readable program.
+    const installerId = `id${created.indexOf("create boss-man-claude-pack-app-co") + 1}`;
+    const installerDone = fake.calls.indexOf(`wait ${installerId}`);
+    const runnerMade = fake.calls.indexOf("create boss-man-runner-app-co");
+    expect(installerDone).toBeGreaterThanOrEqual(0);
+    expect(installerDone).toBeLessThan(runnerMade);
     // The installer's own container is gone afterwards; the runner stays.
     expect(fake.containers.has("boss-man-claude-pack-app-co")).toBe(false);
     expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);

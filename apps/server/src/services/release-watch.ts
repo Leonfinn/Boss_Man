@@ -8,6 +8,7 @@ import { safeLoop } from "../background.js";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
+import type { ImageContainerEntry, ImageContainersReport } from "./host-facts.js";
 import type { NotifyInput } from "./notifications.js";
 
 const KEY = "release-watch";
@@ -15,13 +16,15 @@ const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
 const UPDATER_LOG_CAP_NOTICE_SEEN_KEY = "updater_log_cap_notice_seen";
 export const COMPOSE_LOG_CAP_COMMAND = "docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy";
 const VALID_COMPOSE_LOG_CAP_SERVICES = new Set(["db", "backup", "proxy", "setup"]);
-const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 24 * 3_600_000;
 /** After a failed check, try again this soon, and say nothing. */
 const RETRY_MS = 3_600_000;
 const FETCH_TIMEOUT_MS = 15_000;
 const SUMMARY_CHARS = 280;
+/** BOS-4655: container readings older than this (updater down, rolled back, or Docker reads failing) are never shown as current. */
+export const CONTAINER_READINGS_MAX_AGE_MS = 15 * 60_000;
 
 /** Compares two release numbers; a pre-release is older than its release (0.1.0-beta.1 < 0.1.0). Same rule as the updater's. */
 export function compareVersions(a: string, b: string): number {
@@ -116,6 +119,8 @@ export type UpdaterProgress = {
   watch?: UpdaterWatchStatus | null;
   /** BOS-4126: compose-owned container log-cap check; null or absent on older updaters. */
   composeLogCaps?: ComposeLogCaps | null;
+  /** BOS-4655: per-container memory and log-limit readings; null or absent on older updaters. */
+  containers?: ImageContainersReport | null;
 };
 
 export type WatchNtfyRoute = { url: string; topic: string; token: string | null };
@@ -170,6 +175,8 @@ export type ReleaseWatchDeps = {
   readNtfyRoute?: () => Promise<WatchNtfyRoute | null>;
   /** BOS-4040: wakes the CEO once when the updater watchman records an outage incident. */
   wakeCeo?: (note: string, reason: string) => Promise<unknown>;
+  /** BOS-4655: called when the background updater poll reads fresh per-container readings. */
+  onContainers?: (readings: ImageContainersReport) => Promise<unknown>;
 };
 
 /** The first plain sentence or two of a release's notes, with Markdown marks and links removed. */
@@ -207,6 +214,14 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   // Where a release's signed files are downloaded from (the same host the updater uses); another host stands in for it in tests.
   const downloadBase = (env.BOSSMAN_RELEASE_DOWNLOAD?.trim() || "https://github.com").replace(/\/$/, "");
   const readKey = deps.readKey ?? ((f: string) => readFileSync(f, "utf8"));
+  let lastContainers: ImageContainersReport | null = null;
+  let lastContainersCheckedAt: string | null = null;
+
+  function isFreshContainers(rep: ImageContainersReport | null): boolean {
+    if (!rep) return false;
+    const at = Date.parse(rep.checkedAt);
+    return Number.isFinite(at) && now().getTime() - at <= CONTAINER_READINGS_MAX_AGE_MS;
+  }
 
   /** One call to the updater. Throws InstallError with a plain sentence when it cannot be reached or refuses. */
   async function callUpdater(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -298,11 +313,44 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     return { uncapped, ceilingMb, checkedAt };
   }
 
+  function parseUpdaterContainers(raw: unknown): ImageContainersReport | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const r = raw as Record<string, unknown>;
+    if (!r.containers || typeof r.containers !== "object" || Array.isArray(r.containers)) return null;
+    const checkedAt = typeof r.checkedAt === "string" && r.checkedAt.trim() ? r.checkedAt.trim().slice(0, 64) : "";
+    if (!checkedAt) return null;
+    const install = typeof r.install === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(r.install) ? r.install : "";
+    const containers: Record<string, ImageContainerEntry> = {};
+    for (const [name, val] of Object.entries(r.containers as Record<string, unknown>)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)) continue;
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const v = val as Record<string, unknown>;
+      const entry: ImageContainerEntry = {};
+      if (typeof v.memoryBytes === "number" && Number.isSafeInteger(v.memoryBytes) && v.memoryBytes >= 0) entry.memoryBytes = v.memoryBytes;
+      if (typeof v.memoryLimitBytes === "number" && Number.isSafeInteger(v.memoryLimitBytes) && v.memoryLimitBytes > 0) entry.memoryLimitBytes = v.memoryLimitBytes;
+      if (typeof v.logDriver === "string" && /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(v.logDriver)) entry.logDriver = v.logDriver;
+      if (typeof v.logLimitBytes === "number" && Number.isSafeInteger(v.logLimitBytes) && v.logLimitBytes > 0) entry.logLimitBytes = v.logLimitBytes;
+      if (typeof v.logLimited === "boolean") entry.logLimited = v.logLimited;
+      if (typeof v.project === "string" && /^[a-z0-9][a-z0-9_.-]{0,100}$/.test(v.project)) entry.project = v.project;
+      if (typeof v.service === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(v.service)) entry.service = v.service;
+      if (typeof v.stack === "string" && /^[a-z0-9][a-z0-9]{0,15}$/.test(v.stack)) entry.stack = v.stack;
+      if (typeof v.install === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(v.install)) entry.install = v.install;
+      if (v.launcher === true) entry.launcher = true;
+      containers[name] = entry;
+    }
+    return { install, checkedAt, containers };
+  }
+
   function progressOf(j: Record<string, unknown>): UpdaterProgress {
     const rep = j.report as { level?: unknown; text?: unknown; acknowledged?: unknown } | null | undefined;
     const err = j.error as { code?: unknown; message?: unknown } | null | undefined;
     const watch = parseWatchStatus(j.watch);
     const composeLogCaps = parseComposeLogCaps(j.composeLogCaps);
+    const containers = parseUpdaterContainers(j.containers);
+    if (containers) {
+      lastContainers = containers;
+      lastContainersCheckedAt = containers.checkedAt;
+    }
     return {
       stage: typeof j.stage === "string" ? j.stage : "idle",
       version: typeof j.version === "string" ? j.version : null,
@@ -310,6 +358,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
       report: rep && typeof rep.text === "string" ? { level: rep.level === "problem" ? "problem" : "info", text: rep.text, acknowledged: rep.acknowledged === true } : null,
       ...(watch ? { watch } : {}),
       ...(composeLogCaps ? { composeLogCaps } : {}),
+      ...(containers ? { containers } : {}),
     };
   }
 
@@ -322,6 +371,21 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     } catch {
       return null;
     }
+  }
+
+  /** BOS-4655: per-container memory and log-limit readings from the updater, keeping the last reading across a brief updater
+   * restart, but returning null once checkedAt is older than CONTAINER_READINGS_MAX_AGE_MS so old figures are never shown as current. */
+  async function containerReadings(): Promise<ImageContainersReport | null> {
+    if (!linked) return null;
+    const up = await updaterProgress();
+    const rep = up?.containers ?? lastContainers;
+    if (rep) lastContainersCheckedAt = rep.checkedAt;
+    return isFreshContainers(rep) ? rep : null;
+  }
+
+  /** BOS-4655: ISO timestamp of the last container reading seen from the updater (even when now stale), for "not read since <time>". */
+  function lastContainerReadingsAt(): string | null {
+    return lastContainersCheckedAt;
   }
 
   /** BOS-4040: secret-free watchman status from the updater, or null when unlinked/unavailable/older updater. */
@@ -611,6 +675,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
             const up = await updaterProgress();
             await syncWatchIncident(up?.watch ?? null);
             await syncLogCapNotice(up?.composeLogCaps ?? null);
+            if (up?.containers && isFreshContainers(up.containers)) await deps.onContainers?.(up.containers).catch(() => undefined);
           },
           onError: (err, name, wait) => deps.log?.(`${name} failed: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`),
         })
@@ -629,5 +694,5 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     };
   }
 
-  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, syncAlertRoute, syncWatchIncident, syncLogCapNotice };
+  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, containerReadings, lastContainerReadingsAt, syncAlertRoute, syncWatchIncident, syncLogCapNotice };
 }

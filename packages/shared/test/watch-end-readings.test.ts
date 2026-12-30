@@ -14,6 +14,9 @@ describe("BOS-4269: needsOwnerReading", () => {
       "The owner's figures for the month are quoted on the ticket",
       "The readout the owner pastes shows November's totals",
       "The owner's own readout shows the January figure",
+      // BOS-4626: a measured count or a figure the watch must see, not a fault that never came.
+      "A week after go-live, the stuck-work check's in-progress-no-run count stays at 3 or fewer",
+      "A week after the fixes are live, the disk growth per day is low enough that the disk does not fill within 60 days",
     ]) expect(needsOwnerReading(t), t).toBe(true);
   });
 
@@ -24,6 +27,15 @@ describe("BOS-4269: needsOwnerReading", () => {
       "The board shows the new lane wording",
       "For 7 days live, no new stuck alerts appear",
       "Over 3 days live, nothing fails",
+      // BOS-4626: ordinary operational wording that merely mentions a number, count or "under" is not a measured reading.
+      "The update card names the PR number and closes by itself",
+      "The footer shows the new version number",
+      "The Board's count badge matches the lane",
+      "No run is stopped for memory while the runner is under its limit",
+      "The note names the ticket number",
+      "The release note shows the version number",
+      "The merge queue page counts no ticket twice",
+      "No number is missing from the ticket list after the next update",
     ]) expect(needsOwnerReading(t), t).toBe(false);
   });
 });

@@ -1,6 +1,7 @@
 // Downloads release.json and its signature for one version from this install's GitHub repository, then checks them (design
 // section 3). The URL is built from the install's configuration and the version; the instruction cannot name another place.
 import path from "node:path";
+import { causeCode, kindOf, logCause } from "./cause.js";
 import { UpdaterError, type Config } from "./config.js";
 import { parseRelease, type Release } from "./schema.js";
 import { verifyRelease, type VerifyFn } from "./verify.js";
@@ -8,6 +9,17 @@ import { verifyRelease, type VerifyFn } from "./verify.js";
 export type Fetch = typeof fetch;
 
 const MAX_REDIRECTS = 5;
+
+/** BOS-4805: trying later never helps an install with no way out, so that case says what to look at instead. */
+export const NO_ROUTE_MESSAGE =
+  "The updater can't reach GitHub from this install, so nothing was changed. Check this machine's internet connection. If it is working, the install file may be too old: follow \"Updating\" in the update guide.";
+
+function downloadProblem(e: unknown, host: string): UpdaterError {
+  logCause("could not download the release", e, host);
+  const kind = kindOf(causeCode(e) ?? "");
+  if (kind === "no-route") return new UpdaterError("no_route", NO_ROUTE_MESSAGE);
+  return new UpdaterError("fetch_failed", `The updater could not download the release from GitHub (${kind === "timeout" ? "no answer in time" : "the connection failed"}). Nothing was changed; try again later.`);
+}
 
 /**
  * GET with a size cap, a timeout, and no redirect off the allowed GitHub hosts. Redirects are followed by hand so each hop is
@@ -21,8 +33,8 @@ export async function fetchLimited(url: string, cfg: Pick<Config, "allowedHosts"
     let res: Response;
     try {
       res = await doFetch(current, { redirect: "manual", signal: AbortSignal.timeout(cfg.fetchTimeoutMs), headers: { "user-agent": "boss-man-updater" } });
-    } catch {
-      throw new UpdaterError("fetch_failed", "The updater could not download the release from GitHub (no answer in time). Nothing was changed; try again later.");
+    } catch (e) {
+      throw downloadProblem(e, u.hostname);
     }
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
@@ -45,7 +57,8 @@ export async function fetchLimited(url: string, cfg: Pick<Config, "allowedHosts"
       let step: ReadableStreamReadResult<Uint8Array>;
       try {
         step = await reader.read();
-      } catch {
+      } catch (e) {
+        logCause("the download from GitHub broke off", e, u.hostname);
         throw new UpdaterError("fetch_failed", "The download from GitHub broke off. Nothing was changed; try again later.");
       }
       if (step.done) break;

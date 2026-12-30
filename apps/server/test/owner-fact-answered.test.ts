@@ -67,6 +67,21 @@ describe("which questions the record answers (pure)", () => {
     expect(bad!.line).toContain("failing: check.standby.health = failing");
     expect(answerFromRecord(texts(CARD2), rec({ host: hostRecord(45 * 60_000, { "repo.probe": "ok" }) }))?.kind).toBe("stale");
     expect(answerFromRecord(texts(CARD2), rec({ host: { facts: {}, hostName: null, reportedAt: null } }))).toBeNull();
+    // BOS-4655: an image install has container-only readings (hostName: null, fresh reportedAt) and no host deployer;
+    // it must never answer host.checks as "no failing check".
+    const freshAt = ago(60_000);
+    expect(
+      answerFromRecord(
+        texts(CARD2),
+        rec({
+          host: {
+            hostName: null,
+            reportedAt: freshAt,
+            facts: { "container.acme-db-1.memoryBytes": { value: "1000", source: "host", at: freshAt } },
+          },
+        }),
+      ),
+    ).toBeNull();
     expect(answerFromRecord(texts(CARD2), rec())).toBeNull();
   });
 

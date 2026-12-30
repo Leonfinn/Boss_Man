@@ -1,5 +1,5 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { checkSecretFormat, isDaemonOnlySecret, isInfiniteModel, normaliseSecret, parseEndsOn, secretHint, type SecretKind } from "@boss-man/shared";
+import { checkSecretFormat, isDaemonOnlySecret, isInfiniteModel, normaliseSecret, parseEndsOn, secretHint, SERVER_ONLY_SECRET_ENV_NAMES, type SecretKind } from "@boss-man/shared";
 import { decryptSecret, encryptSecret, type MasterKey } from "../crypto.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -41,11 +41,31 @@ async function prepare(kind: SecretKind, raw: string, opts: { acceptUnusualForma
 }
 
 /** Env names only the server may read, and the one purpose that may read them. Agent runs and runner jobs never get them. */
-const SERVER_ONLY_ENV_NAMES = new Set(["GITHUB_WATCH_TOKEN"]);
+const SERVER_ONLY_ENV_NAMES = new Set(SERVER_ONLY_SECRET_ENV_NAMES);
 const SERVER_ONLY_PURPOSES = new Set(["github_watch"]);
 
 /** Told which company grants changed (granted, revoked, re-valued or deleted with their secret), by env name. */
-export type GrantChangeListener = (change: { companyId: string; envName: string }) => void;
+export type GrantChange = {
+  companyId: string;
+  envName: string;
+  secretId?: string;
+  deployTargetId?: string | null;
+  action?: "grant" | "revoke" | "rotate" | "remove";
+};
+export type GrantChangeListener = (change: GrantChange) => void | Promise<void>;
+
+/**
+ * BOS-4729: told when a secret's value is replaced or the secret is deleted, so anything that keeps readings or
+ * caches from that account can forget them. `grants` and `sourceIds` are the rows read before a delete (the FK
+ * has already nulled them when the listener runs).
+ */
+export type SecretChange = {
+  secretId: string;
+  removed?: boolean;
+  grants?: Array<{ envName: string; deployTargetId?: string | null; companyId?: string; secretId?: string }>;
+  sourceIds?: string[];
+};
+export type SecretChangeListener = (change: SecretChange) => void | Promise<void>;
 
 const USE_DAYS = 30;
 
@@ -80,10 +100,21 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
   // BOS-1582: the network guard opens the address in a company's PENPOT_URL grant, so it must hear when that grant or its
   // value changes, from whichever route made the change (the Secrets page, the Penpot form, a grant revoke).
   const listeners: GrantChangeListener[] = [];
-  const changed = (rows: { companyId: string; envName: string }[]) => {
-    for (const r of rows) for (const l of listeners) l({ companyId: r.companyId, envName: r.envName });
+  const secretListeners: SecretChangeListener[] = [];
+  const changed = async (
+    rows: Array<{ companyId: string; envName: string; secretId?: string; deployTargetId?: string | null }>,
+    action?: GrantChange["action"],
+  ) => {
+    for (const r of rows) for (const l of listeners) await l({ ...r, action });
   };
-  const grantsOf = (secretId: string) => db.select({ companyId: secretGrants.companyId, envName: secretGrants.envName }).from(secretGrants).where(eq(secretGrants.secretId, secretId));
+  const notifySecretChange = async (change: SecretChange) => {
+    for (const l of secretListeners) await l(change);
+  };
+  const grantsOf = (secretId: string) =>
+    db
+      .select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId, envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId })
+      .from(secretGrants)
+      .where(eq(secretGrants.secretId, secretId));
   /** grantId -> the agents it is limited to; a grant missing from the map goes to every agent. */
   const agentsByGrant = async (grantIds: string[]) => {
     const map = new Map<string, string[]>();
@@ -145,7 +176,10 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
         .set({ ...sealed, hint: secretHint(value), version: existing.version + 1, updatedAt: new Date(), ...(endsOn !== undefined ? { expiresAt: endsOn } : {}) })
         .where(eq(secrets.id, id))
         .returning(publicFields);
-      changed(await grantsOf(id));
+      const grants = await grantsOf(id);
+      await changed(grants, "rotate");
+      // BOS-4729: the value now belongs to a different account; sources using it must forget the old account's state.
+      await notifySecretChange({ secretId: id, grants });
       return { secret: row!, warnings, verified };
     },
 
@@ -177,16 +211,26 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
     },
 
     async remove(id: string) {
-      // Read the grants first: deleting the secret cascades them away.
+      // Read the grants and attached sources first: deleting the secret cascades the grants and nulls secretId.
       const grants = await grantsOf(id);
+      const using = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.secretId, id));
       const rows = await db.delete(secrets).where(eq(secrets.id, id)).returning({ id: secrets.id });
-      if (rows.length) changed(grants);
+      if (rows.length) {
+        await changed(grants, "remove");
+        // BOS-4729: every source that used this key now has no key (or falls back to a grant): forget its old account.
+        await notifySecretChange({ secretId: id, removed: true, grants, sourceIds: using.map((r) => r.id) });
+      }
       return rows.length > 0;
     },
 
     /** Hears every grant change (see GrantChangeListener). */
     onGrantChange(listener: GrantChangeListener) {
       listeners.push(listener);
+    },
+
+    /** Hears every secret value replacement or deletion (see SecretChangeListener). */
+    onSecretChange(listener: SecretChangeListener) {
+      secretListeners.push(listener);
     },
 
     /**
@@ -204,23 +248,41 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
     },
 
     /** A grant tied to a deploy target is only handed to runs carrying out an approved deploy there. */
-    async grant(secretId: string, companyId: string, envName: string, deployTargetId?: string) {
+    /**
+     * BOS-4444: `agentIds` (a non-empty list) makes the grant and its agent list in one step, so a key the owner
+     * limited to named agents is never held by every agent for even a moment. Left out, the grant goes to every
+     * agent of the company, as it always did (the stored meaning of "no agent rows").
+     */
+    async grant(secretId: string, companyId: string, envName: string, deployTargetId?: string, agentIds?: string[]) {
       if (deployTargetId) {
         const [t] = await db.select({ id: deployTargets.id }).from(deployTargets).where(and(eq(deployTargets.id, deployTargetId), eq(deployTargets.companyId, companyId)));
         if (!t) throw new Error("That deploy target isn't in this company.");
       }
-      const [row] = await db.insert(secretGrants).values({ secretId, companyId, envName, deployTargetId: deployTargetId ?? null }).returning();
-      changed([row!]);
+      const ids = [...new Set(agentIds ?? [])];
+      if (ids.length) {
+        const mine = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, ids)));
+        if (mine.length !== ids.length) throw new Error("Every agent must belong to this company.");
+      }
+      const row = await db.transaction(async (tx) => {
+        const [made] = await tx.insert(secretGrants).values({ secretId, companyId, envName, deployTargetId: deployTargetId ?? null }).returning();
+        if (ids.length) await tx.insert(secretGrantAgents).values(ids.map((agentId) => ({ grantId: made!.id, agentId })));
+        return made!;
+      });
+      await changed([row], "grant");
       // The line names the secret's label and the variable name only, never the value (BOS-2062).
       const [s] = await db.select({ name: secrets.name }).from(secrets).where(eq(secrets.id, secretId));
       const [co] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, companyId));
       await record(db, { companyId, kind: "settings", summary: `Owner gave ${co?.name ?? "the company"} the secret ${s?.name ?? "(unnamed)"} as ${envName}` });
-      return row!;
+      if (ids.length) await record(db, { companyId, kind: "settings", summary: `Owner limited ${envName} to ${ids.length} agent${ids.length === 1 ? "" : "s"}` });
+      return row;
     },
 
     async revoke(grantId: string) {
-      const rows = await db.delete(secretGrants).where(eq(secretGrants.id, grantId)).returning({ id: secretGrants.id, companyId: secretGrants.companyId, envName: secretGrants.envName });
-      changed(rows);
+      const rows = await db
+        .delete(secretGrants)
+        .where(eq(secretGrants.id, grantId))
+        .returning({ id: secretGrants.id, secretId: secretGrants.secretId, companyId: secretGrants.companyId, envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId });
+      await changed(rows, "revoke");
       for (const r of rows) {
         const [co] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, r.companyId));
         await record(db, { companyId: r.companyId, kind: "settings", summary: `Owner took ${r.envName} away from ${co?.name ?? "the company"}` });

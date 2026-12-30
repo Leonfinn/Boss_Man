@@ -77,7 +77,10 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
           const hBox = hint.getBoundingClientRect();
           const aBox = again.getBoundingClientRect();
           const bBox = btn.getBoundingClientRect();
+          const truenas = [...document.querySelectorAll("details p")].find((p) => p.textContent!.includes("View Logs")) as HTMLElement;
+          const tBox = truenas.getBoundingClientRect();
           return {
+            truenas: { shown: truenas.checkVisibility(), fits: tBox.left >= fBox.left - 0.5 && tBox.right <= fBox.right + 0.5 && truenas.scrollWidth <= truenas.clientWidth, above: tBox.bottom < bBox.top },
             overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             codeHeight: cBox.height,
             codeInsideForm: cBox.left >= fBox.left - 0.5 && cBox.right <= fBox.right + 0.5,
@@ -100,6 +103,7 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
         expect(metrics.belowAgain).toBe(true);
         expect(metrics.aboveSubmit).toBe(true);
         expect(metrics.commands.map((c) => c.shown)).toEqual([false, false]);
+        expect(metrics.truenas.shown).toBe(false);
 
         const out = shotPath(d.name);
         if (out) await page.screenshot({ path: out, fullPage: true });
@@ -107,6 +111,7 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
         await page.evaluate(() => document.querySelector("details")!.setAttribute("open", ""));
         const opened = await page.evaluate(measure);
         expect(opened.overflowX).toBe(false);
+        expect(opened.truenas).toEqual({ shown: true, fits: true, above: true });
         expect(opened.commands).toEqual([
           { shown: true, fits: true, above: true },
           { shown: true, fits: true, above: true },
@@ -129,4 +134,67 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
       await page.close();
     }
   });
+});
+
+describe.skipIf(!browser)("Auth sign-in Forgot your password layout (BOS-4985)", () => {
+  for (const d of devices) {
+    it(`fits cleanly on ${d.name} closed and open without horizontal overflow`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(pageHtml(false), { waitUntil: "load" });
+        expect(await page.evaluate(() => window.innerWidth)).toBe(d.viewport.width);
+        const measure = () => {
+          const form = document.querySelector("form") as HTMLElement;
+          const pw = document.getElementById("password") as HTMLElement;
+          const btn = document.querySelector('button[type="submit"]') as HTMLElement;
+          const details = document.querySelector("details") as HTMLElement;
+          const summary = details.querySelector("summary") as HTMLElement;
+          const fBox = form.getBoundingClientRect();
+          const pBox = pw.getBoundingClientRect();
+          const bBox = btn.getBoundingClientRect();
+          const sBox = summary.getBoundingClientRect();
+          return {
+            overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            summaryText: summary.textContent,
+            summaryInsideForm: sBox.left >= fBox.left - 0.5 && sBox.right <= fBox.right + 0.5,
+            belowPassword: sBox.top >= pBox.bottom - 0.5,
+            aboveSubmit: sBox.bottom < bBox.top,
+            commands: [...details.querySelectorAll("pre")].map((el) => {
+              const p = el as HTMLElement;
+              const b = p.getBoundingClientRect();
+              return {
+                shown: p.checkVisibility(),
+                fits: b.left >= fBox.left - 0.5 && b.right <= fBox.right + 0.5 && p.scrollWidth <= p.clientWidth && p.scrollHeight <= p.clientHeight + 1,
+                above: b.bottom < bBox.top,
+              };
+            }),
+          };
+        };
+        const closed = await page.evaluate(measure);
+        expect(closed.overflowX).toBe(false);
+        expect(closed.summaryText).toBe("Forgot your password?");
+        expect(closed.summaryInsideForm).toBe(true);
+        expect(closed.belowPassword).toBe(true);
+        expect(closed.aboveSubmit).toBe(true);
+        expect(closed.commands.map((c) => c.shown)).toEqual([false, false, false]);
+
+        const out = shotPath(`signin-${d.name}`);
+        if (out) await page.screenshot({ path: out, fullPage: true });
+
+        await page.evaluate(() => document.querySelector("details")!.setAttribute("open", ""));
+        const opened = await page.evaluate(measure);
+        expect(opened.overflowX).toBe(false);
+        expect(opened.commands).toEqual([
+          { shown: true, fits: true, above: true },
+          { shown: true, fits: true, above: true },
+          { shown: true, fits: true, above: true },
+        ]);
+
+        const openOut = shotPath(`signin-${d.name}-open`);
+        if (openOut) await page.screenshot({ path: openOut, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+  }
 });

@@ -294,7 +294,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- Gather the tickets that were merged since the last release and write plain release notes: what changed for users, anything they must do, and known issues. Leave out internal detail.",
       "- Before asking for a production deploy, check that the work is on staging and working, the checks are green, no ticket in the release is still waiting on a review or a decision, and a rollback plan exists.",
       "- Request the deploy with deploy (targets to see where, request to ask). Production waits for the owner's approval, so say in the request what ships and what the rollback is.",
-      "- Where the project releases through a Release workflow with a rehearsal (docs/25-published-images.md), never raise a release card without quoting the newest green rehearsal for that exact commit and version: the line \"Release rehearsal PASSED: version ..., commit ...\" copied from its run. The card tells the owner to type that version and commit. No such line, or a red rehearsal: the card is not ready, so hold it and find out why.",
+      "- Where the project releases through a Release workflow with a rehearsal (docs/25-published-images.md), never raise a release card without quoting the newest green rehearsal for that exact commit and version: the line \"Release rehearsal PASSED: version ..., commit ...\" copied from its run. The card tells the owner to type that version and commit. No such line, or a red rehearsal: the card is not ready, so hold it and find out why. Where the release has a QA gate (scripts/release-qa-gate.sh), first have QA walk that version and commit and record the pass, or the release is refused.",
       "- After the deploy, check that the thing users depend on works, and report the outcome with deploy report. If it fails, roll back first and investigate second.",
       "- Keep the release notes in the wiki so the history is in one place. Add each release as one entry with the wiki tool's append (under the date heading, newest first) and never send only the new entry to write: write replaces the whole page.",
       "- If a ticket is not ready, hold it out of the release and say why. Do not rush a risky change to meet a date.",
@@ -374,7 +374,7 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
     // BOS-3259 (I23): the four working rules that came from the CEO's own mistakes.
     "- When you ask the owner to press, click or run something, give the exact steps: the button path or the command, one step each.",
     "- Read the whole permission card before you advise on it: the full request, not its title.",
-    "- When one agent gets a queue of tickets, only the next one is Ready; the rest are Blocked with a waits-on link.",
+    "- When one agent gets a queue of tickets, only the next one is Ready; the rest wait in Backlog with a waits-on link (nobody has started them, so they are not Blocked).",
     "- Never make an instruction change or an owner approval the acceptance criterion of a build ticket: the builder can't do it.",
     "Hand off to: Engineer for building, Researcher for facts, Product Manager for specs, the reviewers for review, Release Manager for releases.",
   ].join("\n"),

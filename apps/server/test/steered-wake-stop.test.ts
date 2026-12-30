@@ -125,6 +125,23 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
     expect(c.starts()[1]!.prompt).toContain(fullNote);
   });
 
+  it.each([
+    { reason: "check due", waitKind: "time-only" as const, waitOutside: "The registry's review queue" },
+    { reason: "event arrived", waitKind: "event" as const, waitOutside: null },
+  ])("a requeued $waitKind check keeps its wait kind and outside reason (BOS-4173)", async (wait) => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Unreceived check");
+    const steered = await c.scheduler.notify(c.worker.id, { ticketId: ticket.id, note: "Look again.", ...wait });
+    expect(steered.outcome).toBe("steered");
+    await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
+    const again = await vi.waitFor(async () => {
+      const rows = (await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, wait.reason)))).filter((w) => w.id !== steered.id);
+      expect(rows).toHaveLength(1);
+      return rows[0]!;
+    }, WAIT);
+    expect(again).toMatchObject(wait);
+  });
+
   it("does not requeue a steered wake when the run received it before ending", async () => {
     const c = (ctx = await setup());
     const { ticket, runId } = await c.startRunOn("Received steer");

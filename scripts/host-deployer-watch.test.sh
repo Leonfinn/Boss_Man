@@ -62,6 +62,11 @@ const srv = http.createServer((req, res) => {
       } else if (mode === "standby") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, role: "standby", commit: "a".repeat(40) }));
+      } else if (mode === "held" || mode === "held-null" || mode === "held-empty") {
+        // The server's real reason quotes a section name, so the JSON holds escaped quotes.
+        const reason = { "held": 'this copy was moved away: run the "Clearing the mark" command', "held-null": null, "held-empty": "" }[mode];
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, role: "standby", commit: "a".repeat(40), standbyReason: reason }));
       } else if (mode === "502") {
         res.writeHead(502, { "Content-Type": "text/plain" });
         res.end("no upstreams available");
@@ -218,7 +223,10 @@ case "${1:-}" in
         svc="${!#}"
         if [[ -f $W/recover.fail ]]; then exit 0; fi
         echo true >"$W/run.$svc"
-        if [[ $svc == server-green ]]; then
+        if [[ -f $W/boot.held ]]; then
+          echo held >"$W/role.$svc"
+          echo held >"$W/ready.mode"
+        elif [[ $svc == server-green ]]; then
           echo standby >"$W/role.server-green"
           echo standby >"$W/ready.mode"
         elif [[ $svc == server-blue ]]; then
@@ -256,6 +264,10 @@ case "${1:-}" in
         # compose exec -T <svc> ...
         svc="$3"
         role="$(rd "$W/role.$svc")"
+        if [[ $role == held ]]; then
+          printf '%s\n' '{"ok":true,"role":"standby","standbyReason":"this copy was moved away: run the \"Clearing the mark\" command"}'
+          exit 0
+        fi
         if [[ -n $role ]]; then
           printf '{"ok":true,"role":"%s","commit":"%s"}\n' "$role" "$(printf 'a%.0s' $(seq 1 40))"
           exit 0
@@ -296,7 +308,7 @@ reset_state() {
   rm -rf "$D/state" "$D/outbox" "$D/inbox" "$D/deployer.log" "$D/watch.lock" "$D/lock"
   mkdir -p "$D/state" "$D/outbox" "$D/inbox"
   chmod 700 "$D/state"
-  rm -f "$W/docker.stuck" "$W/recover.fail" "$W/restart.hang" "$W/hook.fail" "$W/ntfy.require_token" "$W/hook.log" "$W/ntfy.log" "$W/heartbeat.log" "$W/exec-ntfy.log" "$W/ntfy.cid" "$W/ntfy.ip"
+  rm -f "$W/docker.stuck" "$W/recover.fail" "$W/restart.hang" "$W/hook.fail" "$W/ntfy.require_token" "$W/hook.log" "$W/ntfy.log" "$W/heartbeat.log" "$W/exec-ntfy.log" "$W/ntfy.cid" "$W/ntfy.ip" "$W/boot.held"
   rm -f "$W"/cid.* "$W"/svc.* "$W"/run.* "$W"/health.* "$W"/exit.* "$W"/oom.* "$W"/role.*
   : >"$DL"
   echo 111111111111 >"$W/cid.db"; echo db >"$W/svc.111111111111"; echo true >"$W/run.db"; echo healthy >"$W/health.db"
@@ -923,4 +935,168 @@ tick
 [[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15d tick6 sent duplicate alert"
 echo "ok: S15 post-page recovery after transient Docker/db/split-brain clears"
 
-echo "PASS: all 15 host-deployer watchman scenarios passed"
+# ==============================================================================
+# Scenario 16: a moved-away copy is held on purpose (BOS-4711), blue/green and single server
+# ==============================================================================
+HELD_CONF="WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+HEARTBEAT_URL='http://127.0.0.1:$PORT/heartbeat'"
+hold_server() { # bluegreen|single
+  reset_state
+  if [[ $1 == single ]]; then
+    set_single; echo held >"$W/role.server"
+  else
+    set_bluegreen blue; echo held >"$W/role.server-blue"
+  fi
+  echo held >"$W/ready.mode"
+  write_conf "$HELD_CONF"
+}
+quiet() { # label: nothing was done to the host and nothing was sent
+  [[ ! -s $W/hook.log ]] || fail "$1 sent a webhook: $(cat "$W/hook.log")"
+  [[ ! -s $W/ntfy.log && ! -s $W/exec-ntfy.log ]] || fail "$1 sent an ntfy notice"
+  [[ ! -s $W/heartbeat.log ]] || fail "$1 pinged the heartbeat"
+  [[ ! -e $D/state/watch-evidence.log ]] || fail "$1 captured evidence"
+  hasnt "$DL" "compose restart"
+  hasnt "$DL" "compose kill"
+}
+held_log_lines() { grep -cF "Watch: This copy was moved away and is held on purpose" "$D/deployer.log"; }
+
+for mode in bluegreen single; do
+  hold_server "$mode"
+  tick; tick; tick; tick; tick
+  [[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S16 $mode state: $(cat "$D/outbox/watch.json")"
+  [[ $(jget "$D/outbox/watch.json" consecutiveFails) == 0 ]] || fail "S16 $mode counted a failure"
+  [[ $(jget "$D/outbox/watch.json" downSince) == null ]] || fail "S16 $mode is shown as down"
+  has "$D/outbox/watch.json" '"heldOnPurpose": "This copy was moved away and is held on purpose'
+  [[ $(held_log_lines) == 1 ]] || fail "S16 $mode expected the hold to be logged once, got $(held_log_lines)"
+  quiet "S16 $mode"
+  hasnt "$DL" "compose up"
+
+  # Mark cleared: the next tick watches normally again, from a fresh count.
+  if [[ $mode == single ]]; then
+    echo single >"$W/role.server"; echo single >"$W/ready.mode"
+  else
+    echo leader >"$W/role.server-blue"; echo leader >"$W/ready.mode"
+  fi
+  tick
+  has "$D/deployer.log" "no longer held on purpose"
+  hasnt "$D/outbox/watch.json" "heldOnPurpose"
+  [[ $(grep -c . "$W/heartbeat.log") == 1 ]] || fail "S16 $mode healthy tick after clearing did not ping"
+  echo 502 >"$W/ready.mode"
+  tick
+  [[ $(jget "$D/outbox/watch.json" consecutiveFails) == 1 ]] || fail "S16 $mode failure count after clearing"
+done
+echo "ok: S16 a held copy is left alone and watching resumes when the mark is cleared"
+
+# ==============================================================================
+# Scenario 17: standby with no real reason is still a failure
+# ==============================================================================
+ONE_TRY="$HELD_CONF
+WATCH_MAX_ATTEMPTS=1"
+for reason in standby held-null held-empty; do
+  reset_state
+  set_bluegreen blue
+  write_conf "$ONE_TRY"
+  echo standby >"$W/role.server-blue"; echo "$reason" >"$W/ready.mode"
+  touch "$W/recover.fail"
+  tick; tick; tick
+  [[ $(jget "$D/outbox/watch.json" lastIncident.cause) == stuck_in_standby ]] || fail "S17 $reason cause: $(cat "$D/outbox/watch.json")"
+  has "$DL" "docker compose kill -s USR2 server-blue"
+  [[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S17 $reason expected 1 alert"
+  [[ ! -s $W/heartbeat.log ]] || fail "S17 $reason pinged the heartbeat"
+  hasnt "$D/outbox/watch.json" "heldOnPurpose"
+
+  reset_state
+  set_single
+  write_conf "$ONE_TRY"
+  echo standby >"$W/role.server"; echo "$reason" >"$W/ready.mode"
+  touch "$W/recover.fail"
+  tick; tick; tick
+  has "$DL" "docker compose restart"
+  [[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S17 single $reason expected 1 alert"
+  [[ ! -s $W/heartbeat.log ]] || fail "S17 single $reason pinged the heartbeat"
+  hasnt "$D/outbox/watch.json" "heldOnPurpose"
+done
+echo "ok: S17 standby without a reason still recovers and alerts"
+
+# ==============================================================================
+# Scenario 18: an open outage closes quietly when the copy turns out to be held
+# ==============================================================================
+reset_state
+set_bluegreen blue
+write_conf "$ONE_TRY"
+echo false >"$W/run.server-blue"; echo 502 >"$W/ready.mode"
+touch "$W/recover.fail"
+tick; tick; tick
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S18 expected the outage to be alerted first"
+rm -f "$W/recover.fail"
+echo true >"$W/run.server-blue"; echo held >"$W/role.server-blue"; echo held >"$W/ready.mode"
+tick; tick
+hasnt "$W/hook.log" "watch_recovered"
+[[ $(grep -c . "$W/hook.log") == 1 ]] || fail "S18 sent a second notice"
+[[ ! -s $W/heartbeat.log ]] || fail "S18 pinged the heartbeat"
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S18 outage left open"
+[[ $(jget "$D/outbox/watch.json" downSince) == null ]] || fail "S18 downSince left set"
+echo "ok: S18 an open outage closes with no back-up notice"
+
+# ==============================================================================
+# Scenario 19: recovery that turns up a held copy goes quiet
+# ==============================================================================
+for mode in bluegreen single; do
+  reset_state
+  if [[ $mode == single ]]; then
+    set_single; svc=server
+  else
+    set_bluegreen blue; svc=server-blue
+  fi
+  write_conf "$HELD_CONF"
+  echo false >"$W/run.$svc"; echo 502 >"$W/ready.mode"
+  touch "$W/boot.held"
+  tick; tick; tick
+  has "$DL" "docker compose up -d --no-deps $svc"
+  [[ ! -s $W/hook.log && ! -s $W/heartbeat.log ]] || fail "S19 $mode sent something"
+  has "$D/outbox/watch.json" '"heldOnPurpose"'
+  [[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S19 $mode state: $(cat "$D/outbox/watch.json")"
+  # Evidence was saved before the copy could say it was held; nothing new may follow.
+  : >"$DL"; rm -f "$D/state/watch-evidence.log"
+  tick; tick; tick
+  hasnt "$DL" "compose up"
+  quiet "S19 $mode later"
+done
+
+# Standby promotion is not tried on a held colour, even when the host port does not answer.
+reset_state
+set_bluegreen blue
+write_conf "$HELD_CONF"
+echo held >"$W/role.server-blue"; echo 502 >"$W/ready.mode"
+tick; tick; tick
+rm -f "$D/state/watch-evidence.log"
+tick
+quiet "S19 proxy down"
+hasnt "$DL" "compose up"
+has "$D/outbox/watch.json" '"heldOnPurpose"'
+echo "ok: S19 recovery stops as soon as the copy says it is held"
+
+# ==============================================================================
+# Scenario 20: once held, a stopped proxy is no outage until the server stops saying so
+# ==============================================================================
+for mode in bluegreen single; do
+  hold_server "$mode"
+  tick
+  echo 502 >"$W/ready.mode"; echo false >"$W/run.proxy"
+  tick; tick; tick
+  quiet "S20 $mode"
+  hasnt "$DL" "compose up"
+  [[ $(held_log_lines) == 1 ]] || fail "S20 $mode logged the hold more than once"
+  # The server goes too: that is an outage like any other.
+  if [[ $mode == single ]]; then
+    echo false >"$W/run.server"; rm -f "$W/role.server"
+  else
+    echo false >"$W/run.server-blue"; rm -f "$W/role.server-blue"
+  fi
+  tick
+  [[ $(jget "$D/outbox/watch.json" consecutiveFails) == 1 ]] || fail "S20 $mode did not count the failure"
+  hasnt "$D/outbox/watch.json" "heldOnPurpose"
+done
+echo "ok: S20 a held copy with its proxy stopped stays quiet"
+
+echo "PASS: all 20 host-deployer watchman scenarios passed"

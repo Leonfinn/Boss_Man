@@ -8,6 +8,7 @@ import { inV4Ranges, inV6Ranges, NON_PUBLIC_V4, NON_PUBLIC_V6 } from "@boss-man/
 import { and, eq, isNotNull, isNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { companies, companyNetworkExtras, mcpServers, projects, runners, settings } from "../db/schema.js";
+import { DELETE_MARK } from "./company-delete.js";
 import { DROPPED_PRIVATE, DROPPED_TIED_TO_SERVER, type AutomaticEntry, type ExtraEntry } from "./netguard-allow.js";
 import { markStopped } from "./runner-connections.js";
 import { expectRestart } from "./runner-restarts.js";
@@ -15,12 +16,16 @@ import type { runnersService } from "./runners.js";
 
 export type LauncherOptions = { url: string; keyFile: string };
 /** `current`: running the image `boss-man-runner:current` points at now (absent from a launcher older than the server). */
-export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. */ packFault?: { reason: string; since: string } };
+export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. BOS-5077 adds its kind and automatic retry state. */ packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean }; /** BOS-5077: an install (automatic retry or Try again) is running beside the runner now (absent from an older launcher). */ packInstalling?: boolean; /** BOS-5077 (review): the launcher's last install on this stack succeeded, so a ready pack is on the shared volume (absent from an older launcher). */ packInstalled?: boolean };
+/** BOS-5077: the launcher's answer to "Try again" for the Claude Code install (runs the installer beside the runner, never recreates it). */
+export type PackRetryResult = { ok: true; installing?: true; /** BOS-5077 (review): this runner image needs a restart to use the newly installed pack. */ restartNeeded?: true } | { ok: false; reason: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
 
 export class LauncherError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The request was aborted by the 90 s call timeout (the launcher may still be working on it). */
+    readonly timedOut = false,
   ) {
     super(message);
   }
@@ -44,6 +49,8 @@ export type LauncherChecks = {
   why?: string;
   /** BOS-2802: the most memory a runner can be given here; null when nothing limits it. Absent from an older launcher. */
   ceilingBytes?: number | null;
+  /** BOS-5070: whether Docker on this host can apply memory limits (false on a kernel with them turned off); null when unknown or from an older launcher. */
+  memoryLimitSupported?: boolean | null;
 };
 
 /** BOS-4032: the launcher's GET /checks `budget` (apps/launcher/src/spec.ts MemoryBudget). */
@@ -64,8 +71,12 @@ export type LauncherBudget = {
    * (one busy runner beside idle others fits), not a share that adds up to the budget. Absent from an older launcher.
    */
   peerIdleBytes?: number;
+  /** BOS-5070: how many this launcher's runners it plans for. Absent from an older launcher. */
+  runnerCount?: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent). Absent from an older launcher. */
   short?: string[];
+  /** BOS-5070: true when a short company can run 2 or more agents at once, so lowering Agents at once can help. Absent from an older launcher. */
+  shortCanLowerAgents?: boolean;
   /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), null when not set; absent from an older launcher that doesn't report it. */
   envMemoryCap?: number | null;
   needBytes: number;
@@ -291,13 +302,24 @@ export function launcherService(
     lookup?: HostLookup;
     /** The company's PENPOT_URL grant value (BOS-1582), or null when it has none. Without it Penpot is not opened. */
     penpotUrl?: (companyId: string) => Promise<string | null>;
+    /** BOS-3869: how often to ask a launcher whether a long purge is still running (tests shorten it). */
+    purgePollMs?: number;
+    /** BOS-3869: how long a purge may run before it is recorded as failed and retried later (tests shorten it). */
+    purgeDeadlineMs?: number;
+    /** BOS-5077: how long one launcher request may wait before it is treated as timed out (tests shorten it; default 90 s). */
+    callTimeoutMs?: number;
   },
 ) {
   const http = deps.fetch ?? fetch;
   const lookup = deps.lookup ?? systemLookup;
   const opts = deps.options;
+  const callTimeoutMs = deps.callTimeoutMs ?? 90_000;
 
-  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  /**
+   * One launcher request, reporting a timeout as a value instead of an error so a caller that knows the launcher may
+   * still be working (a Claude Code install takes up to 15 minutes, BOS-5077) can carry on rather than call it a failure.
+   */
+  async function attempt<T>(method: string, path: string, body?: unknown): Promise<{ timedOut: false; value: T } | { timedOut: true; message: string }> {
     if (!opts) throw new LauncherError(409, "The launcher isn't turned on (BOSSMAN_LAUNCHER=1).");
     let key: string;
     try {
@@ -311,14 +333,29 @@ export function launcherService(
         method,
         headers: { authorization: `Bearer ${key}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(90_000),
+        signal: AbortSignal.timeout(callTimeoutMs),
       });
     } catch (err) {
-      throw new LauncherError(503, `Couldn't reach the launcher: ${(err as Error).message}`);
+      const name = (err as { name?: string })?.name;
+      const message = `Couldn't reach the launcher: ${(err as Error).message}`;
+      if (name === "TimeoutError" || name === "AbortError") return { timedOut: true, message };
+      throw new LauncherError(503, message);
     }
     const json = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
     if (!res.ok) throw new LauncherError(res.status === 404 ? 404 : 502, json?.error ?? `The launcher answered ${res.status}.`);
-    return json as T;
+    return { timedOut: false, value: json as T };
+  }
+
+  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const r = await attempt<T>(method, path, body);
+    if (r.timedOut) throw new LauncherError(503, r.message, true);
+    return r.value;
+  }
+
+  /** BOS-3869: a company with a delete marker is being deleted (or stopped halfway); its runner must not be started and its allow list must not be pushed. */
+  async function deleteMarked(companyId: string): Promise<boolean> {
+    const [m] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, `${DELETE_MARK}${companyId}`));
+    return !!m;
   }
 
   /** The company's slug, chosen once (from its name, made unique) and kept if it's renamed. */
@@ -334,6 +371,56 @@ export function launcherService(
     await db.insert(settings).values({ key: `${SLUG_KEY}${companyId}`, value: slug }).onConflictDoNothing();
     const [now] = await db.select().from(settings).where(eq(settings.key, `${SLUG_KEY}${companyId}`));
     return now!.value as string;
+  }
+
+  /**
+   * BOS-3869: removes everything the launcher keeps for a slug (runner, guard, token, the whole company folder). An older
+   * launcher answers "Unknown call." (404) to purge: then only its runner and guard are removed (`DELETE /runners/<slug>`) and
+   * `folderRemoved` is false, so the caller keeps the slug and tries again later. Any other failure throws.
+   */
+  async function purgeSlug(slug: string): Promise<{ folderRemoved: boolean; freedBytes: number }> {
+    const oldLauncher = async () => {
+      await call("DELETE", `/runners/${slug}`);
+      return { folderRemoved: false, freedBytes: 0 };
+    };
+    const poll = async (): Promise<{ folderRemoved: boolean; freedBytes: number }> => {
+      const deadline = Date.now() + (deps.purgeDeadlineMs ?? 10 * 60_000);
+      const pollMs = deps.purgePollMs ?? 2_000;
+      for (;;) {
+        if (Date.now() >= deadline) throw new LauncherError(502, "Removing the company's folder on the server is taking too long, so Boss Man will try again later.");
+        let s: { state?: string; freedBytes?: number; error?: string };
+        try {
+          s = await call<{ state?: string; freedBytes?: number; error?: string }>("GET", `/runners/${slug}/purge`);
+        } catch (e) {
+          if (e instanceof LauncherError && e.status === 404) return oldLauncher();
+          throw e;
+        }
+        if (s.state === "done") return { folderRemoved: true, freedBytes: Number(s.freedBytes ?? 0) };
+        if (s.state === "failed") throw new LauncherError(502, s.error ?? "The launcher failed to remove the company's folder.");
+        if (s.state === "idle") {
+          // The launcher lost the job (it restarted): start it again.
+          try {
+            const r = await call<{ freedBytes?: number }>("POST", `/runners/${slug}/purge`);
+            return { folderRemoved: true, freedBytes: Number(r?.freedBytes ?? 0) };
+          } catch (e) {
+            if (e instanceof LauncherError && e.timedOut) continue;
+            if (e instanceof LauncherError && e.status === 404) return oldLauncher();
+            throw e;
+          }
+        }
+        await new Promise((r) => setTimeout(r, Math.max(0, Math.min(pollMs, deadline - Date.now()))));
+      }
+    };
+    try {
+      const r = await call<{ freedBytes?: number }>("POST", `/runners/${slug}/purge`);
+      return { folderRemoved: true, freedBytes: Number(r?.freedBytes ?? 0) };
+    } catch (err) {
+      // A large folder may still be removing after the 90 s request limit: ask the launcher how it is going instead of
+      // calling it a failure. Any other failure (launcher down, its own error) is a real failure.
+      if (err instanceof LauncherError && err.timedOut) return poll();
+      if (!(err instanceof LauncherError) || err.status !== 404) throw err;
+      return oldLauncher();
+    }
   }
 
   /** The company's slug if it has one, else the one it would get; never saves one, so looking doesn't make a company launcher-run (BOS-497). */
@@ -465,6 +552,7 @@ export function launcherService(
           ...(typeof r.agents === "number" || r.agents === null ? { agents: r.agents } : {}),
           ...(typeof r.why === "string" ? { why: r.why } : {}),
           ...(typeof r.ceilingBytes === "number" || r.ceilingBytes === null ? { ceilingBytes: r.ceilingBytes } : {}),
+          ...(typeof r.memoryLimitSupported === "boolean" || r.memoryLimitSupported === null ? { memoryLimitSupported: r.memoryLimitSupported } : {}),
           ...(r.budget === null || (r.budget && typeof r.budget === "object" && typeof r.budget.hostBytes === "number") ? { budget: r.budget } : {}),
           ...(r.companies && typeof r.companies === "object" ? { companies: r.companies } : {}),
         };
@@ -549,6 +637,7 @@ export function launcherService(
       // Read and send as one step, in order per company: the list a later call reads can't be overtaken by an earlier, slower send.
       return inAllowOrder(companyId, async () => {
         try {
+          if (await deleteMarked(companyId)) return "later";
           await call("PUT", `/runners/${await slugFor(companyId)}/allow`, await allowBody(companyId));
           return "sent";
         } catch {
@@ -577,14 +666,20 @@ export function launcherService(
       if (!opts) return;
       const rows = await db.select().from(settings).where(like(settings.key, `${SLUG_KEY}%`)).catch(() => []);
       const live = new Set((await db.select({ id: companies.id }).from(companies).catch(() => null))?.map((c) => c.id) ?? rows.map((r) => r.key.slice(SLUG_KEY.length)));
+      const marked = new Set((await db.select({ key: settings.key }).from(settings).where(like(settings.key, `${DELETE_MARK}%`)).catch(() => [])).map((r) => r.key.slice(DELETE_MARK.length)));
       for (const row of rows) {
         const companyId = row.key.slice(SLUG_KEY.length);
         const gone = !live.has(companyId);
+        // BOS-3869: a company being deleted (or stopped halfway) gets no allow-list push; otherwise a late PUT could make its
+        // netguard folder again behind the purge. A gone company's slug is purged below, as before.
+        if (!gone && marked.has(companyId)) continue;
         for (let i = 0; i < attempts; i++) {
           try {
             if (gone) {
-              await call("DELETE", `/runners/${row.value as string}`);
-              await db.delete(settings).where(eq(settings.key, row.key));
+              // BOS-3869: a gone company's folder goes too. An older launcher (no purge) only removes the runner, so the slug
+              // is kept and the purge is tried again at the next start, once the launcher is updated.
+              const r = await purgeSlug(row.value as string);
+              if (r.folderRemoved) await db.delete(settings).where(eq(settings.key, row.key));
             } else await inAllowOrder(companyId, async () => call("PUT", `/runners/${row.value as string}/allow`, await allowBody(companyId)));
             break;
           } catch (err) {
@@ -595,29 +690,68 @@ export function launcherService(
       }
     },
 
-    /** Starts the runner, or reconnects it: a new token, written by the launcher, and a fresh container. */
+    /**
+     * Starts the runner, or reconnects it: a new token, written by the launcher, and a fresh container.
+     * BOS-5077: the launcher answers the first call only once a Claude Code install ends (up to 15 minutes), past the
+     * call limit. That is still work in progress, not a failure: the allow list is sent anyway, and the launcher
+     * finishes the runner beside the install.
+     */
     async start(companyId: string) {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its runner can't be started.");
       const slug = await slugFor(companyId);
       // The launcher must answer before the token changes, or a working runner would be cut off for nothing.
       await call("GET", "/runners");
       await expectRestart(db, companyId, "owner restart");
       const { token } = await deps.runners.register(companyId);
+      let installing = false;
       await inAllowOrder(companyId, async () => {
         const body = await allowBody(companyId);
         // Keep the token body to { token, allow }: an older launcher refuses the unknown `private` key with a 400, and the
         // token was already rotated, which would cut the runner off until the launcher is rebuilt (BOS-708). The private list
         // goes in a second call that an older launcher accepts, so a refusal there does no harm.
-        await call("PUT", `/runners/${slug}`, { token, allow: body.allow });
+        const put = await attempt("PUT", `/runners/${slug}`, { token, allow: body.allow });
+        if (put.timedOut) {
+          // BOS-5077: the launcher is still installing Claude Code (or making the runner); the token body already wrote
+          // the token and allow list before it began. Send the private-list call too; if it waits on the install past the
+          // limit, the launcher still applies it when the install ends, and the next sync sends it again.
+          installing = true;
+          await attempt("PUT", `/runners/${slug}/allow`, body).catch(() => undefined);
+          return;
+        }
         await call("PUT", `/runners/${slug}/allow`, body);
       });
-      return { slug };
+      return { slug, ...(installing ? { installing: true as const } : {}) };
     },
 
     async restart(companyId: string) {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its runner can't be restarted.");
       const slug = await slugFor(companyId);
       await expectRestart(db, companyId, "owner restart");
       await call("POST", `/runners/${slug}/restart`);
       return { slug };
+    },
+
+    /** BOS-5077: runs the Claude Code installer again now, beside the running runner (no recreate and no restart). */
+    async retryPack(companyId: string): Promise<PackRetryResult> {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its Claude Code install can't be retried.");
+      const slug = await slugFor(companyId);
+      const r = await attempt<PackRetryResult>("POST", `/runners/${slug}/pack/retry`);
+      // BOS-5077: an install can run past the call limit (up to 15 minutes). It is still going, not a failure; the
+      // launcher records the outcome and the runner list carries it to Settings and the start check.
+      if (r.timedOut) return { ok: true, installing: true };
+      return r.value;
+    },
+
+    /**
+     * BOS-3869: for a company being deleted. "none": this install has no launcher, or the company never had a launcher-run
+     * runner (no slug saved), so there is nothing on the host to remove. Otherwise see purgeSlug. Never saves a slug.
+     */
+    async purge(companyId: string): Promise<{ slug: string | null; folderRemoved: boolean; freedBytes: number; launcher: boolean }> {
+      if (!opts) return { slug: null, folderRemoved: true, freedBytes: 0, launcher: false };
+      const [kept] = await db.select().from(settings).where(eq(settings.key, `${SLUG_KEY}${companyId}`));
+      if (!kept) return { slug: null, folderRemoved: true, freedBytes: 0, launcher: true };
+      const slug = kept.value as string;
+      return { slug, launcher: true, ...(await purgeSlug(slug)) };
     },
 
     /** Stops and removes the container; the company's workspaces and sessions stay on disk. */

@@ -64,7 +64,7 @@ describe.skipIf(!can)("new-company first screen after Hire (BOS-4646)", () => {
               body = { hired: roles.map((r) => r.name), skipped: [] };
             } else body = { purpose: "code", roles, hired };
           } else if (p === "/api/companies/c1/projects") body = [];
-          else if (p === "/api/funding-sources") body = [{ id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" }];
+          else if (p === "/api/funding-sources" || p === "/api/companies/c1/funding-sources") body = [{ id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" }];
           else if (p in API) body = API[p];
           else body = {};
           return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) }).catch((e: unknown) => {

@@ -87,6 +87,8 @@ This is the VM's address, not the Proxmox server's.
 
 {{> install/after-the-install}}
 
+{{> install/forgot-password}}
+
 ### If something goes wrong
 
 {{> install/if-something-goes-wrong}}

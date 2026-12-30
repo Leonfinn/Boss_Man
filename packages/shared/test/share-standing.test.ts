@@ -10,7 +10,7 @@ const GONE = 168 - LEFT;
 const ago = (hours: number) => new Date(NOW.getTime() - hours * HOUR);
 const reading = (points: number, hoursAgo: number, resetsIn = LEFT, lastHoursAgo = hoursAgo): PlanReading => ({ utilization: points / 100, resetsAt: ago(-resetsIn), at: ago(hoursAgo), lastAt: ago(lastHoursAgo) });
 const use = (companyId: string | null, dollars: number, hoursAgo: number, model = "claude-opus-5-5"): PlanUse => ({ at: ago(hoursAgo), companyId, model, weight: dollars * 1e6 });
-const meter = (over: Partial<MeterInput>): MeterInput => ({ window: "seven_day", provider: "anthropic", readings: [], use: [], since: ago(30 * 24), now: NOW, ...over });
+const meter = (over: Partial<MeterInput>): MeterInput => ({ window: "seven_day", provider: "anthropic", readings: [], use: [], since: ago(30 * 24), now: NOW, reported: [over.window ?? "seven_day"], ...over });
 const plan = (shares: Record<string, number>, over: Partial<SharePlan> = {}): SharePlan => ({ holdAt: 95, lending: true, shares, companies: ["a", "b", "c"], ...over });
 
 /** Three full weeks before this one at $10 a point, so the plan's rate is known: normal 1, slow 1/1.6. */

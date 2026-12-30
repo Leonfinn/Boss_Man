@@ -73,9 +73,9 @@ describe("heldWords", () => {
     );
   });
 
-  it("states the 30-minute probe cadence and omits resetAt when the reset is unknown", () => {
+  it("gives the next try time, not a fixed cadence, when the reset is unknown (BOS-4630)", () => {
     const words = heldWords(makeHold("Ollama Cloud", new Date("2026-12-07T00:05:00Z"), false));
-    expect(words).toBe("Ollama Cloud is used up (no reset time given; Boss Man tries it every 30 minutes)");
-    expect(words).not.toContain("Mon 7 Dec");
+    expect(words).toBe("Ollama Cloud is used up (no reset time given; Boss Man next tries it at Mon 7 Dec 00:05 UTC)");
+    expect(words).not.toContain("every 30 minutes");
   });
 });

@@ -376,6 +376,23 @@ describe("interrupted runs (R42)", () => {
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toEqual({ runs: [] });
     expect(new SessionManager({ mcpUrl: "x", emit: (e) => events.push(e), resolveEnv: async () => ({}), stateFile }).recoverInterrupted()).toEqual([]);
   });
+
+  it("marks an OpenCode run cut off by a restart as not store-counted, leaving other agents unmarked (BOS-4618)", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-state-"));
+    const stateFile = path.join(dir, "active-runs.json");
+    const oc = "11111111-1111-4111-8111-111111111111";
+    const cl = "22222222-2222-4222-8222-222222222222";
+    const old = "33333333-3333-4333-8333-333333333333";
+    writeFileSync(stateFile, JSON.stringify({ runs: [oc, cl, old], kinds: { [oc]: "opencode", [cl]: "claude" } }));
+    const events: RunnerEvent[] = [];
+    const m = new SessionManager({ mcpUrl: "http://127.0.0.1:1/mcp", emit: (e) => events.push(e), resolveEnv: async () => ({}), stateFile });
+    m.recoverInterrupted();
+    expect(events.find((e) => e.type === "run.ended" && e.runId === oc)).toMatchObject({ interrupted: true, storeCounted: false });
+    expect(events.find((e) => e.type === "run.ended" && e.runId === cl)).not.toHaveProperty("storeCounted");
+    // A run saved by an older runner has no kind, so it keeps the old unmarked shape.
+    expect(events.find((e) => e.type === "run.ended" && e.runId === old)).not.toHaveProperty("storeCounted");
+    expect(JSON.parse(readFileSync(stateFile, "utf8"))).toEqual({ runs: [] });
+  });
 });
 
 describe("a coding tool that won't start", () => {

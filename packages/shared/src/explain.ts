@@ -99,16 +99,16 @@ const friendly = (p: string) => FRIENDLY.find(([re]) => re.test(p))?.[1] ?? p;
 const HEREDOC_START = /<<-?\s*(['"]?)(\w+)\1/y;
 
 /** Splits on ; && || | and newlines outside quotes, leaving out heredoc bodies (text fed to a program, not commands). shortcut: no escapes or subshells; commands that use $( ) or backticks are flagged unknown instead. */
-function segments(command: string): string[] {
+function segments(command: string, joinContinuations = false): string[] {
   const out: string[] = [];
   let cur = "";
   let quote = "";
   const heredocs: string[] = [];
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
-    // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next (BOS-752).
+    // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next (BOS-752, BOS-4783).
     if (c === "\\" && quote !== "'" && i + 1 < command.length) {
-      cur += command[i + 1] === "\n" ? " " : c + command[i + 1];
+      cur += command[i + 1] === "\n" ? (joinContinuations ? "" : " ") : c + command[i + 1];
       i++;
       continue;
     }
@@ -488,6 +488,8 @@ export type CleanupScope = { tmp: string[]; workingCopy: string[] };
  */
 export function cleanupScope(command: string): CleanupScope | null {
   if (!PLAIN.test(command)) return null;
+  // PLAIN rules out quotes and escapes, so no segment can match DELETE without one of these words (BOS-4995).
+  if (!/\b(?:rm|rmdir|unlink)\b/.test(command)) return null;
   if (/\(\)\s*\{|\bfunction\s|\balias\b|\bPATH\+?=/.test(command)) return null;
   if (new RegExp(PUSHING, "i").test(command)) return null;
   // PLAIN rules out quotes and heredocs, so this splits exactly where segments() does, keeping the separators.
@@ -573,7 +575,7 @@ function mayBeReservedName(name: string): boolean {
 const REMOVER = /(?<![\w.-])(?:rm|unlink|rmdir)(?![\w-])|unlinkSync|rmSync|rmtree|os\.(?:remove|unlink)/;
 /** A path under /tmp (or $TMPDIR, or a relative ../tmp) with the first component after it captured. */
 const TMP_CHILD = /(?:^|[\s=:(,])(?:\/tmp|\$\{?TMPDIR\}?|(?:\.\.\/)+tmp)\/([^\s/;|&)]*)/g;
-const CD_TMP = /(?:^|[\s;&|])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|])/;
+const CD_TMP = /(?:^|[\s;&|(])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|)])/;
 
 /** Quotes, escapes, "//", "/./" and "/x/../" removed, so a lookalike spelling reads as the path it is. Linear pass (BOS-4567). */
 function plainPaths(s: string): string {
@@ -603,12 +605,8 @@ function plainPaths(s: string): string {
  * path elsewhere in the command all count. Plain removes of other paths are untouched. Shortcut: a symlink in /tmp
  * that points at a reserved entry isn't followed, and a bare name is judged only after a `cd /tmp` (cwd is unknown).
  */
-export function removesReservedTmpEntry(command: string): boolean {
-  // Every REMOVER word holds one of these, and reading the segments only drops quotes and backslashes from inside a word:
-  // without one there is nothing to split up (BOS-4780). Keep in step with REMOVER.
-  if (!/rm|unlink|remove/.test(command.replace(/["'\\]/g, ""))) return false;
-  const segs = segments(command).map(plainPaths);
-  const cdTmp = CD_TMP.test(plainPaths(command));
+function removesReservedInSegments(segs: string[], rawCdTmp: boolean): boolean {
+  const cdTmp = rawCdTmp || segs.some((s) => CD_TMP.test(s));
   const reservedNamed = (s: string) => [...s.matchAll(TMP_CHILD)].some((m) => mayBeReservedName(m[1] ?? ""));
   const mentionsReserved = segs.some(reservedNamed);
   for (const s of segs) {
@@ -618,6 +616,21 @@ export function removesReservedTmpEntry(command: string): boolean {
     if (mentionsReserved && (/\bxargs\b/.test(s) || /[$`]/.test(s.replace(/\$\{?TMPDIR\}?/g, "")))) return true;
   }
   return false;
+}
+
+export function removesReservedTmpEntry(command: string): boolean {
+  // Every REMOVER word holds one of these, and reading the segments only joins \<newline> continuations and drops quotes and backslashes from inside a word:
+  // without one there is nothing to split up (BOS-4780, BOS-4783). Keep in step with REMOVER.
+  if (!/rm|unlink|remove/.test(command.replace(/\\\n|["'\\]/g, ""))) return false;
+  // Judge both main's spaced reading and a plain joined reading (removing \<newline> with no space) with no comment handling.
+  // Checking raw plainPaths(command) for cd /tmp preserves main's handling of sourced heredocs, and checking both readings ensures nothing main caught can slip through (BOS-4783).
+  const rawCdTmp = CD_TMP.test(plainPaths(command));
+  if (removesReservedInSegments(segments(command).map(plainPaths), rawCdTmp)) return true;
+  if (!command.includes("\\\n")) return false;
+  return removesReservedInSegments(
+    segments(command, true).map(plainPaths),
+    rawCdTmp || CD_TMP.test(plainPaths(command.replace(/\\\n/g, ""))),
+  );
 }
 
 /**
@@ -706,6 +719,7 @@ const PUSH_VALUE_OPTS = new Set(["-o", "--push-option", "--repo"]);
 
 /** A bare word scan, ignoring quoted text (a commit message mentioning git push is not a push). */
 function mentionsPush(command: string): boolean {
+  if (!command.includes("'") && !command.includes('"')) return /\bgit\s+push\b/.test(command);
   let outside = "";
   let quote = "";
   for (const c of command) {

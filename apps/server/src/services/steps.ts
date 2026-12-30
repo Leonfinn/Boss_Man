@@ -7,7 +7,7 @@
 // ```sh host="nas01" as="login". That line is not part of what the owner pastes; the web app reads it and shows
 // "On nas01, as the logged-in account." above the command. A block with neither is refused (R6).
 
-import { HOST_NAME, OWNER_CONTROLS, READBACK_MARKER, parseStep, recurringDutyHits, strayFence,type OwnerScreen, type StepPiece, type Where } from "@boss-man/shared";
+import { HOST_NAME, OWNER_CONTROLS, OWNER_FIELDS, OWNER_SECTIONS, READBACK_MARKER, parseStep, recurringDutyHits, strayFence,type OwnerScreen, type StepPiece, type Where } from "@boss-man/shared";
 import { ADDONS, type Addon, type AddonFacts, type AddonState } from "./addons.js";
 import { type ComposeFacts, type ComposeStep, composeFindings } from "./compose-steps.js";
 import { BRANCH_MARKER, formStepFindings } from "./owner-form-steps.js";
@@ -62,7 +62,7 @@ export function step(sentence: string, ...rest: Array<string | Command>): string
 }
 
 /** One thing the owner-step lint found (BOS-417, DR-008 Q1). `step` counts from 1. */
-export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R20" | "R21" | "R31" | "R32" | "R33" | "R88" | "warn"; problem: string };
+export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R19d" | "R20" | "R21" | "R31" | "R32" | "R33" | "R34" | "R88" | "warn"; problem: string };
 
 /**
  * The words that mean a step relies on an add-on (R9, DR-023). A fixed table, so what triggers the rule
@@ -79,7 +79,7 @@ const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up"
  * up and that Boss Man has no record for yet (`newHost`, DR-046), the card's options, and the machine's own update
  * card for R15 (DR-036) with the drain in progress (`selfDeploy.hold`, for R16, DR-046 part 2). Each may be absent,
  * and then that rule only checks what it can without them. */
-export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[]; /** BOS-3680: the company's real project names (projectNames); a path "Projects → X" must name one of them (R8). Absent: any word under Projects passes as a project. */ projects?: readonly string[]; /** BOS-3680: override OWNER_SECTIONS; tests set it. */ sections?: Record<string, readonly string[]> };
+export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; /** BOS-4483: who is calling a tool that accepts newHost ("agent" or "ceo"); absent when the caller has no newHost input (ownerSetup, escalate). */ newHostMode?: "agent" | "ceo"; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[]; /** BOS-3680: the company's real project names (projectNames); a path "Projects → X" must name one of them (R8). Absent: any word under Projects passes as a project. */ projects?: readonly string[]; /** BOS-3680: override OWNER_SECTIONS; tests set it. */ sections?: Record<string, readonly string[]>; /** BOS-4557: the card's question text, so R19d can check its first line when nobody on our side can open the page. */ question?: string; /** BOS-4557: what the writer tried first, so R19d catches an unopenable page mentioned only there. */ triedFirst?: string };
 
 /**
  * BOS-3262: whether a step's sentences name one of the company's own products (its name or a project's, as a whole word,
@@ -661,6 +661,337 @@ function outsideSiteFindings(step: number, prose: string, facts: LintFacts, refu
   return false;
 }
 
+// R19d (BOS-4557): a step naming a button, link or field on an outside site, or citing a screenshot, must quote the
+// exact words seen on the page or image with that date. If nobody on our side can open the page (needs a sign-in or
+// the browser fails), the card's first line says so, step 1 asks the owner for a screenshot of the first screen, and
+// steps for later screens are refused until then. The check sees only that a quote and date are present, not that
+// they are true.
+const STOP_OPTION_TEXT = /["“']?my screen looks different(?:\s*\([^)]*\))?["”']?/gi;
+/** Prose stripped of checker tags and the "My screen looks different" stop option, so neither satisfies R19d. */
+function cleanOutsideProse(prose: string): string {
+  return prose
+    .replace(new RegExp(NOT_SEEN_MARK.source, "gi"), " ")
+    .replace(new RegExp(SEEN_MARK.source, "gi"), " ")
+    .replace(STOP_OPTION_TEXT, " ");
+}
+
+/** A phrase asking the owner to send or attach a screenshot (not citing an existing one). */
+const SCREENSHOT_ASK_PHRASE = /\b(?:send|attach|take|share|upload|post|give|provide|reply\s+with|capture|grab|include|add)\s+(?:me\s+|us\s+)?(?:a|the|your|one)\s+(?:screenshots?|screen ?grabs?|pictures?|photos?|snap(?:shot)?s?)(?:\s+of\b[^.;\n]*)?/gi;
+const ASKS_FOR_FIRST_SCREENSHOT = /\b(?:send|attach|take|share|upload|post|give|provide|reply\s+with|capture|grab|include|add)\b[^.;\n]{0,40}\b(?:screenshots?|screen ?grabs?|pictures?|photos?|snap(?:shot)?s?)\b|\b(?:screenshots?|screen ?grabs?|pictures?|photos?|snap(?:shot)?s?)\b[^.;\n]{0,35}\b(?:of\s+(?:the\s+|what\s+|your\s+)?(?:first|starting|opening|initial|landing|sign-?in|log-?in|that|this)?\s*(?:screen|page|window|you see)|first|please|and\s+(?:send|attach|reply|share|upload))\b/i;
+
+function asksForFirstScreenScreenshot(prose: string): boolean {
+  return ASKS_FOR_FIRST_SCREENSHOT.test(cleanOutsideProse(prose));
+}
+
+const CITES_SCREENSHOT_PATTERNS: readonly RegExp[] = [
+  /\b(?:from|in|on|per|according to|shown in|seen in|see)\s+(?:the\s+|your\s+|that\s+|this\s+|earlier\s+|attached\s+|owner'?s\s+)?(?:screenshot|screen ?grab|image)\b/i,
+  /\b(?:the|your|that|this|earlier|attached|owner'?s)\s+(?:screenshot|screen ?grab)\b/i,
+  /\b(?:screenshot|screen ?grab|image)\s+(?:id\s+)?[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b/i,
+  /\b(?:screenshot|screen ?grab)[^.;\n]{0,40}\b(?:shows?|says?|reads?|has|lists?|mentions?|confirms?|contains?|displays?)\b/i,
+  /\bciting\s+(?:the\s+|a\s+|your\s+)?(?:screenshot|screen ?grab|image)\b/i,
+  /\b(?:attached|ticket)\s+image\b/i,
+];
+
+function citesScreenshot(prose: string): boolean {
+  if (SEEN_MARK.test(prose)) return true;
+  const cleaned = cleanOutsideProse(prose).replace(SCREENSHOT_ASK_PHRASE, " ");
+  return CITES_SCREENSHOT_PATTERNS.some((re) => re.test(cleaned));
+}
+
+/** UI element nouns, action verbs and field-entry phrases on an outside site. */
+const OUTSIDE_UI_NOUN = /(?:"[^"\n]+"|“[^”\n]+”|'[^'\n]+'|\*\*[^*\n]+\*\*|`[^`\n]+`)\s+(?:button|link|field|box|input|tab|drop-?down|menu|checkbox|toggle|text\s*area|picker|option)\b|\b(?:the|a|an)\s+(?:[\w/'-]+\s+){1,4}(?:button|link|field|box|input|tab|drop-?down|menu|checkbox|toggle|text\s*area)\b|\b(?:button|link|field|box|input|tab|option)\s+(?:(?:labelled|labeled|called|named|marked|titled)\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+')/i;
+// Any case ("Press Generate.", "click continue"): on an outside site every word after these verbs is taken as a
+// control there, except a key ("press Enter"), a pronoun ("click it") or one of the card's own options.
+const OUTSIDE_UI_VERB = /\b(?:press|click|tap|hit|select|choose|pick|tick|untick|uncheck)\s+(?:on\s+)?(?:the\s+)?(?:"([^"\n]+)"|“([^”\n]+)”|\*\*([^*\n]+)\*\*|`([^`\n]+)`|'([^'\n]+)'(?!\w)|([\p{L}\p{N}][\p{L}\p{N}_'-]*(?:\s+[\p{L}\p{N}_'-]+){0,3}))/giu;
+const NOT_A_CONTROL_WORD = new Set(["it", "them", "this", "that", "these", "those", "one", "either", "each"]);
+const OUTSIDE_UI_ACTION_NOUN = /\b(?:press|click|tap|hit|follow)\s+(?:on\s+)?(?:the\s+)?(?:[\w/'-]+\s+){0,3}(?:button|link|tab|option|menu|checkbox|toggle)\b/i;
+const OUTSIDE_FIELD_ENTRY = /\b(?:fill(?:\s+in|\s+out)?|enter|type|paste|write|put)\b[^.;\n]{0,60}?\b(?:in|into)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*|[\w/'-]+\s+(?:field|box|input|text\s*area))|\bfill\s+(?:in|out)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*)/iu;
+const OUTSIDE_ARROW_PATH = /\S\s*(?:→|->|⟶|»)\s*\S/;
+/** What follows a name that is a line of a settings file ("the TUNNEL_TOKEN line", "TUNNEL_TOKEN="), not a web field. */
+const FILE_LINE_NAME = /\b[A-Z][A-Z0-9_]{2,}[`"”*']*$/;
+const FILE_LINE_AFTER = /^[`"”*']*(?:=|\s+line\b)/;
+
+/** Whether the step has the owner type something into a web page's field, not into a line of a settings file. */
+function entersOutsideField(prose: string): boolean {
+  for (const m of prose.matchAll(new RegExp(OUTSIDE_FIELD_ENTRY.source, "giu"))) {
+    if (!(FILE_LINE_NAME.test(m[0]) && FILE_LINE_AFTER.test(prose.slice(m.index + m[0].length, m.index + m[0].length + 12)))) return true;
+  }
+  return false;
+}
+
+// A key on the keyboard, not a button whose name starts with the same word ("Delete repository", "Command palette";
+// Rex, round 2): after press or hit, unquoted, and the key stands alone, is followed by "key", or is a combination.
+// "Delete" alone is taken as a button, since on a website it nearly always is; "the Delete key" is the key. Key presses
+// are taken out of the text before looking for controls, so "press Enter then click Archive" still shows its button.
+const KEY_ALONE = /\b(?:press|hit)\s+(?:(?:the\s+)?(?:enter|return|esc|escape|tab|space|spacebar|ctrl|control|cmd|command|shift|alt|option|delete|del|backspace|f\d{1,2}|[ynq])\s+(?:key|bar)\b|(?:enter|return(?!\s+to\b)|esc|escape|tab|space|spacebar|ctrl|control|cmd|command|shift|alt|option|backspace|f\d{1,2}|[ynq])(?=\s*(?:$|[.,;:!?()/\n–—]|(?:on|in|at|to|for|from|when|once|if|so|or|and|then|until|again|now|first|twice)\b)))/gi;
+const KEY_COMBINATION = /\b(?:press|hit)\s+(?:the\s+)?[`"“*']*(?:ctrl|control|cmd|command|shift|alt|option)(?:\s*\+\s*|-)(?:[a-z0-9]|f\d{1,2}|enter|return|esc|escape|tab|space|shift|alt|option|delete|del|backspace)\b/gi;
+const withoutKeyPresses = (text: string) => text.replace(KEY_COMBINATION, " ").replace(KEY_ALONE, " ");
+
+/**
+ * Whether a step on an outside site names a control there. `carried` is a step that names no site of its own but
+ * follows a step on one (Rex, round 1: "Press the Create Token button." after "Open https://dash.cloudflare.com"):
+ * a Boss Man control named there ("press Approve on the card") is Boss Man's, so it doesn't count.
+ */
+function namesOutsideUiElement(prose: string, site: string | null, options: readonly string[] | undefined, carried = false): boolean {
+  if (!site) return false;
+  const cleaned = withoutKeyPresses(cleanOutsideProse(prose));
+  if (OUTSIDE_UI_NOUN.test(cleaned) || OUTSIDE_UI_ACTION_NOUN.test(cleaned) || entersOutsideField(cleaned) || OUTSIDE_ARROW_PATH.test(cleaned)) return true;
+  const ownList = (options ?? []).map(norm);
+  const own = new Set(ownList);
+  for (const m of cleaned.matchAll(OUTSIDE_UI_VERB)) {
+    const raw = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? "").trim();
+    const n = norm(raw);
+    const first = n.split(" ")[0]!;
+    if (!n || NOT_A_CONTROL_WORD.has(first) || own.has(n) || ownList.some((o) => o && n.startsWith(`${o} `))) continue;
+    // Boss Man's controls are written as the screen shows them (quoted or capitalised); "click continue" is not one.
+    if (carried && (m[6] === undefined || /^\p{Lu}/u.test(raw)) && listedLabel(raw, m[6] === undefined, own) !== null) continue;
+    return true;
+  }
+  return false;
+}
+
+/** The step sends the owner to a named site: "On GitHub, …", "… then in your Cloudflare account". Not a vendor's name
+ * inside a control ("GitHub CI"). */
+const VENDOR_AS_PLACE = new RegExp(String.raw`(?:^|[.;:!?,(\n]\s*|\b(?:then|and)\s+)(?:on|in|at|open|visit|go\s+to|from)\s+(?![^.,;:\n"“→>]*\bboss man\b)[^.,;:\n"“→>]*(?:${OUTSIDE_VENDORS.source})`, "i");
+
+/**
+ * More ways a step says its "Settings → …" is the vendor's (Dougal, round 3: GitHub has Settings → Secrets too), each
+ * told apart from a vendor's name on something the owner carries or ticks in Boss Man ("paste the token you made on
+ * GitHub", "the GitHub token row", "so agents can sign in to GitHub").
+ */
+const VENDOR_OWNS_PATH: readonly RegExp[] = (() => {
+  const vendor = String.raw`\*{0,2}${OUTSIDE_VENDORS.source}`;
+  const place = String.raw`(?:repo(?:sitory)?|account|organi[sz]ation|org|project|profile|page|(?:web)?site|app|dashboard|workspace|team)\b`;
+  // A vendor's name in front of one of these is Boss Man's own wording, or the thing being carried.
+  const notAThing = String.raw`(?!\*{0,2}\s+(?:(?:api|access|personal|deploy)\s+)*(?:ci|tokens?|keys?|secrets?|logins?|passwords?|credentials?|webhooks?|section|card|row|panel|heading|field|box|toggle|feedback|link)\b)`;
+  const arrow = String.raw`(?:→|->|⟶|»)`;
+  const at = String.raw`(?:in|on|at|of|under|inside|within)`;
+  // The statement moves on to something else here. "and" doesn't end it inside a name ("Secrets and variables → …").
+  const movesOn = String.raw`\b(?:and(?!\s+[\w-]+(?:\s+[\w-]+)?\s*(?:${arrow}|${at}\b))|or|but|then|you|that|which|to|so|where|when|if|with|because|while|until|once|after|before|for|from|into|by|made|created|generated|copied|boss\s+man)\b`;
+  const words = String.raw`(?:(?!${movesOn})[\w'’*-]+\s+){0,3}`;
+  const lead = String.raw`(?:^|[.;:!?,(\n]\s*|\b(?:then|and)\s+)(?:(?:first|now|next|please|once|when|while|after|still|back|you(?:['’]re|\s+are)?|be)\s+)*`;
+  return [
+    // "Settings → Secrets … in your GitHub repository", "Settings → Secrets (GitHub)", "… for your GitHub repository".
+    String.raw`${arrow}(?:(?!${movesOn})[^.,;:()\n]){0,120}?(?:\b${at}\s+${words}${vendor}${notAThing}|\(\s*${vendor}\s*\)|\bfor\s+${words}${vendor}\s+${place})`,
+    // "Sign in to GitHub and open Settings → …", "Go back to GitHub …", "Still on GitHub, …", "First open GitHub …".
+    String.raw`${lead}(?:(?:sign|log)(?:ged|ging|ed|ing)?[\s-]*(?:in\s*to|in\s+(?:at|on)|on\s*to)|(?:go|head|switch|move|return|navigate|browse)\s+(?:back\s+|over\s+)?to|(?:back|over)\s+to|on|in|open|visit)\s+${words}${vendor}${notAThing}`,
+    // "GitHub: open Settings → …", "the GitHub repository's Settings → …".
+    String.raw`${lead}(?:the\s+|your\s+)?${vendor}(?:\s+${place})?\s*:`,
+    String.raw`${vendor}(?:['’]s)?\s+(?:${place}(?:['’]s)?\s+){0,2}settings\s*${arrow}`,
+  ].map((s) => new RegExp(s, "i"));
+})();
+
+/** The project settings, by either way in: "Projects → Edit settings", "Projects → (the project) → Config". */
+const PROJECT_SETTINGS_PLACE = /\bProjects\b[\s\S]*\b(?:Edit settings|Config)\b/;
+/** The labels there that hold a vendor's name ("GitHub CI"), whole: "GitHub repo (owner/name)" cut short is GitHub's own repo. */
+const PROJECT_VENDOR_LABELS = [...OWNER_FIELDS.Projects, ...OWNER_FIELDS.Config, ...OWNER_SECTIONS["Projects → Edit settings"]]
+  .filter((l) => OUTSIDE_VENDORS.test(l))
+  .sort((a, b) => b.length - a.length);
+
+/** A step in a project's settings that names no outside site once those labels are taken out of it. */
+function onlyProjectLabelsNameVendor(prose: string, serverHost: string | null | undefined): boolean {
+  if (!PROJECT_SETTINGS_PLACE.test(prose)) return false;
+  return outsideSite(PROJECT_VENDOR_LABELS.reduce((text, label) => text.replaceAll(label, " "), prose), serverHost) === null;
+}
+
+/**
+ * The outside site R19d judges a step on, or null. As `outsideSite`, but a vendor's name on a real Boss Man path is a
+ * Boss Man control's own wording or the thing being carried, not a place (Dougal, round 2): "Open Projects → Edit
+ * settings and set GitHub CI to Off", "Open Settings → Secrets and paste the GitHub token". "On GitHub, open
+ * Settings → …" stays GitHub's, however the step names it.
+ */
+function quoteSite(prose: string, serverHost: string | null | undefined): string | null {
+  const site = outsideSite(prose, serverHost);
+  if (site && onlyProjectLabelsNameVendor(prose, serverHost)) return null;
+  if (!site || site.includes(".") || !hasWalkingSettingsPath(prose) || VENDOR_AS_PLACE.test(prose) || VENDOR_OWNS_PATH.some((re) => re.test(prose))) return site;
+  return null;
+}
+
+/** A file on a server: an absolute path in one of the folders a host keeps, or a host token still to be filled in. */
+const HOST_PATH = /(?:^|[\s`"“'(=])\/(?:srv|etc|opt|home|root|var|usr|mnt|data|volume\d*|Users)\/[\w./-]*\w|\{\{\s*host\.(?:env|paths|compose)\b/;
+
+/**
+ * A step done on the owner's server: it has a command block saying which host it runs on, or works on a file there, and
+ * names no outside site. It isn't on the site of the step before it, and ends that run (Dougal, round 2).
+ */
+function onServerStep(text: string, serverHost: string | null | undefined): boolean {
+  const { blockPieces, prose } = pieces(text);
+  if (outsideSite(prose, serverHost)) return false;
+  return blockPieces.some((b) => b.where) || (FILE_VERB.test(prose) && HOST_PATH.test(prose));
+}
+
+/** A step on Boss Man's own screens: it names one of them, or links only to this server. Such a step ends a run of
+ * steps carried over from an outside site, and R19d leaves it as it was before. */
+// A screen name alone is too common a word ("Run the workflow", "Account"), so it counts as Boss Man's only written as
+// a place: "Open Settings", "the Board", "Settings → …", "the Runs page".
+// Built on first use: SCREENS is declared further down this file.
+let ownScreenPlace: RegExp | null = null; // not state: a lazily built constant regex
+function onOwnScreen(prose: string, serverHost: string | null | undefined): boolean {
+  if (!ownScreenPlace) {
+    const names = SCREENS.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    ownScreenPlace = new RegExp(String.raw`\b(?:[Oo]pen|[Tt]he|[Oo]n|[Ii]n)\s+(?:${names})\b|\b(?:${names})\s*(?:→|->|\s(?:page|screen)\b)`);
+  }
+  if (ownScreenPlace.test(prose)) return true;
+  if (/\bboss man\b/i.test(prose)) return true;
+  return [...prose.matchAll(/https?:\/\/([^\s/?#)>\]`'"]+)/gi)].some((m) => ownHost(m[1]!, serverHost));
+}
+
+const QUOTED_WORDS = /"([^"\n]{2,})"|“([^”\n]{2,})”|(?:^|[\s(:])'([^'\n]{2,})'(?=[\s.,;:!?)—–-]|$)/g;
+
+function hasOutsideQuote(prose: string, options: readonly string[] | undefined): boolean {
+  const cleaned = cleanOutsideProse(prose);
+  const own = new Set((options ?? []).map(norm));
+  for (const m of cleaned.matchAll(QUOTED_WORDS)) {
+    const text = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!/\S.*\S/.test(text)) continue;
+    if (own.has(norm(text))) continue;
+    return true;
+  }
+  return false;
+}
+
+function parseReadableDate(raw: string, now: Date): boolean {
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+  const t = Date.parse(`${raw.replace(/(\d)(?:st|nd|rd|th)\b/i, "$1").replace(/\.(?=,|\s)/, "")} UTC`);
+  if (Number.isNaN(t) || t > now.getTime() + 86_400_000) return false;
+  if (iso && new Date(t).toISOString().slice(0, 10) !== raw) return false;
+  return true;
+}
+
+function hasValidDate(prose: string, now: Date): boolean {
+  const cleaned = cleanOutsideProse(prose);
+  for (const m of cleaned.matchAll(new RegExp(DATE_FORMS.source, "g"))) {
+    if (parseReadableDate(m[0], now)) return true;
+  }
+  return false;
+}
+
+/** Card wording saying nobody on our side could open an outside web page (needs a sign-in or the browser fails). */
+const WEB_TARGET = String.raw`(?:the|this|that|their|those|a|an|its)?\s*(?:[\w'-]+\s+){0,3}(?:page|site|website|screen|form|url|link|portal|dashboard)\b|https?:\/\/\S+`;
+const CANNOT_OPEN_PAGE = new RegExp(
+  [
+    String.raw`\b(?<nobodyOurs>nobody|no one)\s+on\s+our\s+side\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
+    String.raw`\b(?<nobody>nobody|no one)\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
+    String.raw`\b(?<ours>we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:n't| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
+    // Not "if you can't see the link": that is the owner's screen, not ours (Rex, round 1).
+    String.raw`(?<!\b(?:you|owner|they)\s+)(?<!\b(?:you|owner|they)\s+are\s+)\b(?<bare>can(?:'t|not)|could(?:n't| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
+    String.raw`\b(?:page|site|website|screen|form|url|portal|dashboard)\s+(?:needs?|requires?)\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
+    String.raw`\bbehind\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
+    String.raw`\b(?:headless\s+)?browser\s+(?:failed|fails|wouldn'?t\s+start|could(?:n'?t|\s+not)\s+(?:start|open|load)|is\s+(?:broken|down|unavailable)|crashed)\b`,
+    String.raw`\bwithout\s+(?:a\s+|signing\s+in|logging\s+in|log-?in)[^.\n]{0,40}\b(?:only\s+shows?\s+["“]?loading|blank|can'?t|cannot|won'?t)\b`,
+    String.raw`\b(?<unopened>haven'?t|have\s+not|hasn'?t|has\s+not)\s+(?:opened|seen)\s+(?:the|this|that)\s+(?:[\w'-]+\s+){0,2}(?:page|screen|form|site|website)\b`,
+  ].join("|"),
+  "gi",
+);
+/** Someone other than us as the subject just before "can't open the page": an outage, not a page we couldn't read. */
+const OTHER_PEOPLE_BEFORE = /\b(?:visitors?|users?|customers?|clients?|people|readers?|guests?|shoppers?|members?|everyone|everybody|anyone|someone|somebody|staff)(?:\s+(?!(?:but|and|so|then)\b)[\w'-]+){0,4}\s+$/i;
+/** Where one statement ends and the next begins, for reading which page a "can't open" is about. */
+const CLAUSE_BREAK = /[.,;:!?](?=\s|$)|[\n()]|\s(?:so|and|but|then|because|since|—|–|-)\s/g;
+
+/** The statement around `from`..`to` in a text. */
+function clauseAround(text: string, from: number, to: number): string {
+  let start = 0;
+  let end = text.length;
+  for (const m of text.matchAll(CLAUSE_BREAK)) {
+    if (m.index + m[0].length <= from) start = m.index + m[0].length;
+    else if (m.index >= to) { end = m.index; break; }
+  }
+  return text.slice(start, end);
+}
+
+/** Whether a text names a Boss Man screen as the place, and no outside site. "Boss Man" on its own is not enough here:
+ * "Boss Man can't open the appeal page" is about the appeal page. */
+function namesBossManScreen(text: string, serverHost: string | null | undefined): boolean {
+  if (quoteSite(text, serverHost)) return false;
+  return /\b(?:in|on|of)\s+boss man\b(?!')|\bboss man(?:'s)?\s+(?:own\s+)?(?:page|screen|app|site)s?\b/i.test(text) || onOwnScreen(text.replace(/\bboss man\b/gi, " "), serverHost);
+}
+
+/**
+ * How a text says an outside page could not be opened, or null. "ours": it says so of us ("nobody on our side can
+ * open", "we can't open"). "indirect": the page needs a sign-in, a browser failed, or it doesn't say who couldn't.
+ * Not counted: other people's trouble (visitors can't reach the site, an outage; Dougal, round 2) and, with
+ * `skipOwnScreens`, a statement about one of Boss Man's own screens ("Agents can't open the Settings page"; Jane, round 2).
+ */
+function saysCannotOpen(raw: string, serverHost: string | null | undefined, skipOwnScreens: boolean): "ours" | "indirect" | null {
+  const text = raw.replace(/’/g, "'");
+  let found: "indirect" | null = null;
+  for (const m of text.matchAll(CANNOT_OPEN_PAGE)) {
+    const who = m.groups!;
+    const end = m.index + m[0].length;
+    if ((who.bare || who.unopened) && OTHER_PEOPLE_BEFORE.test(text.slice(Math.max(0, m.index - 80), m.index))) continue;
+    // "Can't reach the site", with no vendor's name, is the company's own site being down, unless it says "on our side".
+    const plainSite = /\b(?:web)?site$/i.test(m[0]) && !OUTSIDE_VENDORS.test(m[0]);
+    if (plainSite && (who.nobody || ((who.ours || who.bare) && /\b(?:reach|load|see|access)\s/i.test(m[0])))) continue;
+    if (skipOwnScreens && namesBossManScreen(clauseAround(text, m.index, end), serverHost)) continue;
+    if (who.nobodyOurs || who.unopened || who.ours) return "ours";
+    found = "indirect";
+  }
+  return found;
+}
+
+/** Wording in step 1 of an unopenable-page card that reaches past the first screen. */
+const LATER_SCREEN_HINT = /\b(?:next|second|third|later|following|final|confirmation)\s+(?:screen|page|step)\b|\bafter\s+(?:you\s+)?(?:submit|click|press|fill|enter|choose|select)\b|\bonce\s+(?:you\s+)?(?:submit|click|press|fill|enter)\b/i;
+
+type UnopenableState = { active: boolean; saidFirstLine: boolean; firstAsksShot: boolean; firstHasLaterAction: boolean; firstIsCleanShotAsk: boolean };
+
+function unopenablePageState(steps: readonly string[], facts: LintFacts, now: Date): UnopenableState {
+  const firstProse = steps.length ? pieces(steps[0]!).prose : "";
+  const firstLine = facts.question !== undefined ? (facts.question.split(/\r?\n/).find((l) => l.trim()) ?? "") : firstProse;
+  // R19d is about outside pages only: a card whose steps are all on Boss Man's own screens is judged as before, even
+  // when its text says an agent "can't open the Settings page" (Jane, round 1).
+  const host = facts.serverHost;
+  const inactive: UnopenableState = { active: false, saidFirstLine: false, firstAsksShot: false, firstHasLaterAction: false, firstIsCleanShotAsk: false };
+  const proses = steps.map((s) => pieces(s).prose);
+  if (!proses.some((p) => quoteSite(p, host))) return inactive;
+  const firstAsksShot = asksForFirstScreenScreenshot(firstProse);
+  const firstHasLaterAction = namesOutsideUiElement(firstProse, quoteSite(firstProse, host), facts.options) || LATER_SCREEN_HINT.test(cleanOutsideProse(firstProse));
+  const firstIsCleanShotAsk = firstAsksShot && !firstHasLaterAction && !citesScreenshot(firstProse);
+  // A card whose outside steps already quote dated words was written from the page or a screenshot of it, so "the page
+  // needs a sign-in" only tells how it was reached (Rex, rounds 1 and 2). Saying outright that we can't open the page
+  // still counts, except in triedFirst, and a card whose first step only asks for the screenshot is still held to it.
+  const quoted =
+    !firstIsCleanShotAsk &&
+    proses.some((p) => (citesScreenshot(p) || quoteSite(p, host)) && hasOutsideQuote(p, facts.options) && hasValidDate(p, now));
+  // A Boss Man screen's name can be an outside page's too (GitHub has a Settings page), so it is read as Boss Man's only
+  // on a card that goes there, or whose outside steps are quoted anyway.
+  const ownStep = proses.map((p) => namesBossManScreen(p, host));
+  const skipOwn = quoted || ownStep.some(Boolean);
+  const counts = (text: string) => {
+    const said = saysCannotOpen(text, host, skipOwn);
+    return said === "ours" || (said === "indirect" && !quoted);
+  };
+  const active =
+    (facts.question !== undefined && counts(facts.question)) ||
+    proses.some((p, i) => !ownStep[i] && !onServerStep(steps[i]!, host) && counts(p)) ||
+    (!!facts.triedFirst && !quoted && saysCannotOpen(facts.triedFirst, host, skipOwn) !== null);
+  if (!active) return inactive;
+  return { active: true, saidFirstLine: saysCannotOpen(firstLine, host, skipOwn) !== null, firstAsksShot, firstHasLaterAction, firstIsCleanShotAsk };
+}
+
+/**
+ * `carriedSite` is the outside site of the step before, for a step that names none of its own and isn't on Boss Man's
+ * screens. A step on Boss Man's own screens is left as before, screenshot wording included (Rex, round 1).
+ */
+function outsideQuoteFindings(step: number, prose: string, facts: LintFacts, now: Date, refuse: LintFinding[], carriedSite: string | null): void {
+  const own = quoteSite(prose, facts.serverHost);
+  const ownScreen = !own && onOwnScreen(prose, facts.serverHost);
+  if (ownScreen && !SEEN_MARK.test(prose)) return;
+  const site = own ?? (ownScreen ? null : carriedSite);
+  const namesUi = namesOutsideUiElement(prose, site, facts.options, !own);
+  const citesShot = citesScreenshot(prose);
+  if (!namesUi && !citesShot) return;
+  const hasQuote = hasOutsideQuote(prose, facts.options);
+  const hasDate = hasValidDate(prose, now);
+  if (hasQuote && hasDate) return;
+  const why = namesUi && citesShot ? `names a button, link or field on ${site} and cites a screenshot` : namesUi ? `names a button, link or field on ${site}` : "cites a screenshot";
+  const missing = !hasQuote && !hasDate ? "doesn't quote the exact words from the page or screenshot with the date you opened it" : !hasQuote ? "doesn't quote the exact words from the page or screenshot" : "quotes words but gives no date for when you opened the page or screenshot";
+  refuse.push({
+    step,
+    rule: "R19d",
+    problem: `${why}, but ${missing}. Open the page or screenshot yourself and add the exact words you saw in quotes with that date (for example: opened 2026-12-22, shows "Exact label"). If nobody on our side can open the page (it needs a sign-in or the browser fails), say so on the card's first line, make step 1 ask the owner for a screenshot of the first screen, and leave out steps for later screens until then`,
+  });
+}
+
 // R32 (BOS-2730, the standing rule "Owner steps outside our code"): a step on an outside site, vendor image or host
 // tool says whether its claim was confirmed on the real thing: "confirmed on <host kind>, <date>" or "not yet confirmed".
 const NOT_YET_CONFIRMED = /\bnot yet confirmed\b/i;
@@ -750,7 +1081,14 @@ const SCREENS = (Object.keys(OWNER_CONTROLS) as OwnerScreen[]).filter((k) => k !
  */
 function controlLabel(name: string, quoted: boolean, options: Set<string>): string | null {
   const n = norm(name);
-  if (!n || KEYS.has(n.split(" ")[0]!) || options.has(n)) return "";
+  if (!n || KEYS.has(n.split(" ")[0]!)) return "";
+  return listedLabel(name, quoted, options);
+}
+
+/** `controlLabel` without the keyboard keys: only what the app's lists, or the card's options, name. */
+function listedLabel(name: string, quoted: boolean, options: Set<string>): string | null {
+  const n = norm(name);
+  if (options.has(n)) return "";
   if (CONTROLS.exact.has(n)) return n;
   for (const p of CONTROLS.prefix) if (n === p || n.startsWith(`${p} `)) return p;
   if (quoted) return null;
@@ -999,7 +1337,20 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
   const seenSites = new Set<string>();
   // not state: scratch for one call over one card; nothing is kept between calls.
   const composeSteps: ComposeStep[] = [];
+  const now = given.now ?? new Date();
+  const unopenable = unopenablePageState(steps, given, now);
+  let carriedSite: string | null = null; // not state: scratch for one call over one card
   if (steps.length > STEP_LIMIT) warn.push({ step: STEP_LIMIT + 1, rule: "warn", problem: `has ${steps.length} steps, which suggests one card doing several stages' work` });
+  if (unopenable.active) {
+    if (!unopenable.saidFirstLine) {
+      refuse.push({ step: 1, rule: "R19d", problem: "says nobody on our side can open the page, but not on the card's first line. Put it on the card's first line (for example, that it needs a sign-in or the browser failed), make step 1 ask the owner for a screenshot of the first screen, and leave out steps for later screens until then" });
+    }
+    if (!unopenable.firstAsksShot) {
+      refuse.push({ step: 1, rule: "R19d", problem: `is on a card saying nobody on our side can open the page, so step 1 must ask the owner for a screenshot of the first screen (for example: "Open <URL> and send a screenshot of the first screen") before giving any other steps` });
+    } else if (unopenable.firstHasLaterAction) {
+      refuse.push({ step: 1, rule: "R19d", problem: "asks the owner to use a button, link, field or later screen on a page nobody on our side could open. Step 1 should only open the page and ask for a screenshot of the first screen; leave buttons and later steps out until the owner sends that screenshot" });
+    }
+  }
   steps.forEach((text, i) => {
     const step = i + 1;
     const { blocks, blockPieces, inline, prose, stray } = pieces(text);
@@ -1050,7 +1401,7 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     }
     for (const problem of screens.r8) refuse.push({ step, rule: "R8", problem });
     for (const problem of screens.r13) refuse.push({ step, rule: "R13", problem });
-    const host = lintHost(blockPieces, step, given.hosts, given.serverHost, given.newHost, staged, step === 1);
+    const host = lintHost(blockPieces, step, given.hosts, given.serverHost, given.newHost, given.newHostMode, staged, step === 1);
     refuse.push(...host.refuse);
     warn.push(...host.warn);
     for (const c of code) refuse.push(...gitUmaskFindings(step, c));
@@ -1058,12 +1409,24 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     runnerUpdateFindings(step, text, code, given, refuse, warn);
     if (given.addons) addonFindings(step, text, given.addons, given.setsUp, refuse, warn);
     vagueHostFindings(step, prose, blocks, refuse);
-    if (outsideSiteFindings(step, prose, given, refuse, seenSites) && !notSeenStep) notSeenStep = step;
-    confirmedMarkFindings(step, prose, given, refuse);
+    if (onServerStep(text, given.serverHost)) carriedSite = null;
+    const cleanShotAsk = step === 1 && unopenable.firstIsCleanShotAsk;
+    if (!cleanShotAsk) {
+      if (outsideSiteFindings(step, prose, given, refuse, seenSites) && !notSeenStep) notSeenStep = step;
+      confirmedMarkFindings(step, prose, given, refuse);
+    }
+    if (unopenable.active && step > 1) {
+      refuse.push({ step, rule: "R19d", problem: "gives a step for a later screen even though nobody on our side could open the page. Leave out steps after step 1 until the owner sends a screenshot of the first screen" });
+    } else if (!(unopenable.active && step === 1 && unopenable.firstHasLaterAction)) {
+      outsideQuoteFindings(step, prose, given, now, refuse, carriedSite);
+    }
+    // The site a following step is on when it names none: this step's own, else the one carried, until a step on
+    // Boss Man's own screens or the owner's server.
+    carriedSite = quoteSite(prose, given.serverHost) ?? (onOwnScreen(prose, given.serverHost) ? null : carriedSite);
     apiAddressFindings(step, prose, refuse);
     const secret = secretScreenshotFinding(step, prose, i > 0 ? pieces(steps[i - 1]!).prose : undefined, given.serverHost);
     if (secret) refuse.push(secret);
-    if (!anyOutside && outsideSite(prose, given.serverHost)) anyOutside = true;
+    if (!cleanShotAsk && !anyOutside && outsideSite(prose, given.serverHost)) anyOutside = true;
     for (const c of code) {
       const hit = INTERACTIVE.find(([re]) => re.test(c));
       if (hit) refuse.push({ step, rule: "R10", problem: `has a command that ${hit[1]}, which the owner would have to answer by typing: ${c.slice(0, 120)}. Give the value in the command, or for a secret an editor step naming the exact line (TS_AUTHKEY= in .env) or Boss Man's Secrets screen` });
@@ -1360,7 +1723,7 @@ function modeOpensUp(p: Prog): boolean {
  * `cp`/`rsync` by the login); and a block that opens a backup folder to everyone is refused.
  * `staged` carries the folders earlier blocks made readable, so the check runs across the whole card.
  */
-function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, step: number, hosts: HostFacts[] | undefined, serverHost: string | null | undefined, newHost: string | undefined, staged: Map<string, Set<string>>, first: boolean): { refuse: LintFinding[]; warn: LintFinding[] } {
+function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, step: number, hosts: HostFacts[] | undefined, serverHost: string | null | undefined, newHost: string | undefined, newHostMode: "agent" | "ceo" | undefined, staged: Map<string, Set<string>>, first: boolean): { refuse: LintFinding[]; warn: LintFinding[] } {
   const refuse: LintFinding[] = [];
   const warn: LintFinding[] = [];
   // R6 runs only when the caller has the host facts (BOS-427): `checkAsk` always passes them, so every card is
@@ -1380,9 +1743,19 @@ function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, s
    * new host match case-insensitively. */
   const named = blockPieces.find((p) => p.where !== undefined && !hosts.some((h) => h.name === p.where!.host) && !(ownName !== null && p.where.host.toLowerCase() === ownName.toLowerCase()) && !isSetUp(p.where.host))?.where?.host;
   if (named !== undefined) {
-    if (ownName) return { refuse: [{ step, rule: "R6", problem: `runs on "${named}", but Boss Man runs on "${ownName}" (what the host deployer reports). Use host="${ownName}" in the block` }], warn };
+    // BOS-4483: don't point a new machine at the server's own host. Tailor the newHost hint to callers that accept it.
+    const newHostHint = setUpName
+      ? ""
+      : newHostMode === "agent"
+        ? ` If this is a new machine, pass newHost; the card goes to the CEO to confirm.`
+        : newHostMode === "ceo"
+          ? ` If this is a new machine, pass newHost.`
+          : "";
+    if (ownName) {
+      return { refuse: [{ step, rule: "R6", problem: `runs on "${named}", but Boss Man runs on "${ownName}"${setUpName ? "" : ` and has no record of "${named}"`}.${newHostHint} For the server itself, use host="${ownName}" in the block` }], warn };
+    }
     // No report yet (no deployer, or it hasn't ticked): the name can't be confirmed, so the card says so instead.
-    return { refuse, warn: [...warn, { step, rule: "warn" as const, problem: `runs on "${named}", but Boss Man has no host report yet, so it can't confirm that is the server it runs on. Check it is, then go on` }] };
+    return { refuse, warn: [...warn, { step, rule: "warn" as const, problem: `runs on "${named}", but Boss Man has no host report yet, so it can't confirm that is the server it runs on. Check it is, then go on.${newHostHint}` }] };
   }
   // A block on the host this card is setting up (DR-046): said plainly on the card, and the first step must only
   // look, because R6 has no record to check what the owner's login can read there.
@@ -1735,7 +2108,7 @@ export function runnerUpdateFindings(step: number, text: string, commands: strin
 // R15 too (DR-036): the fix is to leave the update to Boss Man's own card, never to hand-write it.
 // R10 too (DR-024 D and its amendment): an override can't bypass a command that waits for typed input, pages
 // or never returns. R12 (prints nothing) and R21 (step location, BOS-4093) stay overridable: both are prose checks.
-export const NOT_OVERRIDABLE: ReadonlySet<LintFinding["rule"]> = new Set(["R3", "R4", "R10", "R14", "R15"]);
+export const NOT_OVERRIDABLE: ReadonlySet<LintFinding["rule"]> = new Set(["R3", "R4", "R10", "R14", "R15", "R34"]);
 
 /** One line per finding, for the agent's refusal or the CEO's list. */
 export const lintLines = (fs: LintFinding[]) => fs.map((f) => `- ${f.step > 0 ? `Step ${f.step}` : "The setup text"}: ${f.problem}.`).join("\n");

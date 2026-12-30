@@ -61,7 +61,7 @@ async function setup(opts: { pr?: boolean } = {}) {
     if (c.type === "workspace.carried") ok({ carried: [] });
     if (c.type === "workspace.migrations") ok({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
     return true;
-  }, ["carried-check"]);
+  }, ["carried-check", "verify-commit"]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
   const ticket = async (fields: Record<string, unknown> = {}) => {
@@ -280,18 +280,18 @@ describe("a merge check that runs long", () => {
     expect(c.sent.filter((x) => x.type === "workspace.push")).toHaveLength(0);
     expect(await c.db.select().from(decisions).where(like(decisions.dedupeKey, `merge-stuck:${t.id}`))).toHaveLength(0);
 
-    // Releasing the check runs the deep check once and then merges once.
+    // Releasing the check, which runs both commands in one clone (BOS-4700), merges once.
     vi.useRealTimers();
     release();
     await approved;
     await vi.waitFor(async () => expect((await c.row(t.id)).systemState).toBe("done"));
     const commands = c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command);
     // The project check is told the deep check follows, so it can skip what that repeats (BOS-665).
-    expect(commands).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test", "pnpm test:e2e"]);
+    expect(commands).toEqual(["(export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test\n) && (pnpm test:e2e\n)"]);
     expect(c.sent.filter((x) => x.type === "workspace.push")).toHaveLength(1);
   });
 
-  it("names the project's own command when the project check before the deep one fails (BOS-665)", async () => {
+  it("names the project's own commands, not the wrapper, when the check that runs both fails (BOS-665)", async () => {
     const c = await setup({ pr: true });
     const t = await c.ticket({ state: "review", risk: "critical" });
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test", deepVerifyCommand: "pnpm test:e2e" });
@@ -299,12 +299,12 @@ describe("a merge check that runs long", () => {
     c.faults.verifyFail = true;
     await (await c.mcp(c.senior.id)).callTool({ name: "review", arguments: { action: "submit", ticketId: t.id, verdict: "approved" } });
     await vi.waitFor(async () => expect((await c.row(t.id)).systemState).toBe("in_progress"));
-    // The deep check never starts once the cheap one failed, and the agent is told about `pnpm test`, not the wrapper.
-    expect(c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command)).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test"]);
+    // One command: `&&` keeps the deep check from starting once the cheap one failed. The agent is told the two commands as the project has them.
+    expect(c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command)).toEqual(["(export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test\n) && (pnpm test:e2e\n)"]);
     const notes = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).map((w) => JSON.stringify(w));
-    expect(notes.some((n) => n.includes("the check `pnpm test` exited with code 1"))).toBe(true);
+    expect(notes.some((n) => n.includes("the check `pnpm test && pnpm test:e2e` exited with code 1"))).toBe(true);
     expect(notes.some((n) => n.includes("BOSSMAN_FULL_CHECK_NEXT"))).toBe(false);
-    expect(await c.db.select().from(checkResults).where(eq(checkResults.ticketId, t.id))).toEqual([expect.objectContaining({ kind: "verify", passed: false })]);
+    expect(await c.db.select().from(checkResults).where(eq(checkResults.ticketId, t.id))).toEqual([expect.objectContaining({ kind: "deep_verify", passed: false })]);
   });
 });
 
@@ -370,6 +370,16 @@ describe("plan approval", () => {
     await c.db.update(agents).set({ paused: true }).where(eq(agents.id, c.senior.id));
     expect(await c.plan(a.id, "p4")).toMatchObject({ tier: "ceo", forAgentId: null });
     expect((await c.db.select().from(activity).where(eq(activity.ticketId, a.id))).map((x) => x.summary)).toContain("Sam is unavailable, so the CEO reviews it");
+  });
+
+  it("BOS-4818: a plan sent again goes to the owner once the ticket's risk calls for the owner", async () => {
+    const c = await setup();
+    const a = await c.ticket({ planFirst: true });
+    expect(await c.plan(a.id, "r1")).toMatchObject({ tier: "ceo" });
+    await c.req("PATCH", `/api/tickets/${a.id}`, { risk: "high" });
+    const again = await c.plan(a.id, "r2");
+    expect(again).toMatchObject({ tier: "owner", forAgentId: null, status: "open" });
+    expect((await c.db.select().from(decisions).where(and(eq(decisions.kind, "approval"), eq(decisions.status, "open")))).map((d) => d.id)).toEqual([again.id]);
   });
 
   it("lets the agent answer its plan with the decisions tool, but not permission requests", async () => {
