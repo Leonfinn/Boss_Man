@@ -181,5 +181,5 @@ export function fixFirstSummary(r: FixFirstWhy): string {
 /** The CEO's notice for a picked ticket. */
 export function fixFirstNote(p: FixFirstPick): string {
   const name = p.ref ? `${p.ref} "${p.title}"` : `"${p.title}"`;
-  return `Main is red. Boss Man picked ${name} as its fix because ${whyWords(p.reason)}, so its quick and merge checks now start first, ahead of seated merges and re-runs. ${p.reason.why === "marked" ? "If it is not the fix, clear its fixesMergeCheck mark with update_ticket." : "If another ticket is the real fix, mark that one fixesMergeCheck with update_ticket so it goes first too."} You get this once per ticket while main stays red.`;
+  return `Main is red. Boss Man picked ${name} as its fix because ${whyWords(p.reason)}, so its quick and merge checks now start first, ahead of other merges in the merge queue and re-runs. ${p.reason.why === "marked" ? "If it is not the fix, clear its fixesMergeCheck mark with update_ticket." : "If another ticket is the real fix, mark that one fixesMergeCheck with update_ticket so it goes first too."} You get this once per ticket while main stays red.`;
 }

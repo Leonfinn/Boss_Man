@@ -148,7 +148,7 @@ describe("board lanes", () => {
   });
 
   it("splits review into awaiting review, approved and merging, and your review, and flags what waits on the owner", async () => {
-    columns.push({ id: "c3", name: "Review", systemState: "review", wipLimit: null, tickets: [card({ id: "t5", title: "Agent still reviewing", risk: "low", reviewStage: "awaiting_review" }), card({ id: "t8", title: "Approved, in the merge line", reviewStage: "merging", mergeNote: "Waiting for a check slot." }), card({ id: "t6", title: "Needs your sign-off", risk: "high", waitingOnOwner: true, waitingDecisionId: "d1", approvedBy: "Senior Developer" }), card({ id: "t7", title: "Nobody else can review", waitingOnOwner: true, noReviewer: true })] });
+    columns.push({ id: "c3", name: "Review", systemState: "review", wipLimit: null, tickets: [card({ id: "t5", title: "Agent still reviewing", risk: "low", reviewStage: "awaiting_review" }), card({ id: "t8", title: "Approved, in the merge queue", reviewStage: "merging", mergeNote: "Waiting for a check slot." }), card({ id: "t6", title: "Needs your sign-off", risk: "high", waitingOnOwner: true, waitingDecisionId: "d1", approvedBy: "Senior Developer" }), card({ id: "t7", title: "Nobody else can review", waitingOnOwner: true, noReviewer: true })] });
     withColumns([]);
     render(<Board companies={[{ ...company, agents: [dev] } as unknown as Company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     const strip = await screen.findByRole("link", { name: /2 tasks are waiting on you/ });
@@ -158,9 +158,9 @@ describe("board lanes", () => {
     expect(within(agent).getByText("Agent still reviewing")).toBeTruthy();
     expect(within(agent).queryByText("Needs your sign-off")).toBeNull();
     // BOS-667: approved work only waiting to merge is in its own lane, not counted as awaiting review.
-    expect(within(agent).queryByText("Approved, in the merge line")).toBeNull();
+    expect(within(agent).queryByText("Approved, in the merge queue")).toBeNull();
     const merging = screen.getByRole("region", { name: "Approved, merging" });
-    expect(within(merging).getByText("Approved, in the merge line")).toBeTruthy();
+    expect(within(merging).getByText("Approved, in the merge queue")).toBeTruthy();
     expect(within(merging).getByText("Waiting for a check slot.")).toBeTruthy();
     expect(within(merging).getByRole("link", { name: "See the merge queue" }).getAttribute("href")).toBe("#/merge-queue/c1");
     expect(within(merging).queryByText("Agent still reviewing")).toBeNull();

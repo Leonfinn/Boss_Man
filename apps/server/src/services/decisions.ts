@@ -133,10 +133,10 @@ import {
   LESSON_DONT_ADD,
   LESSON_EDIT,
   LESSON_DROP,
-  LESSON_MAX,
   companyLessons,
   lessonsFrom,
   lessonsPageRow,
+  lessonTooLongMessage,
   normalizeLesson,
   writeCompanyLesson,
   writeLesson,
@@ -154,6 +154,7 @@ import { openReviewProposal } from "./skill-proposals.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeContext } from "./decision-context.js";
 import { planCostRange, type PlanCostRange } from "./plan-cost-range.js";
+import type { EngagementStepContext } from "./engagement-cards.js";
 import { cardInvalidReason, closeCardBySystem, isCheckableCard, holdsLiveRun, replacedPlanReason } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
@@ -301,6 +302,8 @@ export function readyHeading(items: Array<{ symptom: string; ref: string }>): st
 export type DecisionContext =
   | { type: "permission"; runnerId: string; runId: string; requestId: string; /** The tool call this was raised for and its title: a later request for the same call is covered by an Allow here. */ toolCallId?: string; toolTitle?: string | null; /** The whole tool input, normalised, so only an exact repeat matches this card (BOS-376). */ toolInput?: string; plan?: boolean; /** The planner's plan text, kept on the card so approving it records that plan (BOS-4425). */ planText?: string | null; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; ticketId?: string | null; /** BOS-3766: what work of this ticket's size has cost lately, shown as one line on a plan card. Absent when there is too little history. */ planCostRange?: PlanCostRange; explain?: PermissionExplanation; /** What the rules judge made of it and the company setting at the time (BOS-337); the human's answer is logged next to it. */ judge?: JudgeNote; always?: AlwaysChoice[]; /** The agent that asked, so an "always" rule can be limited to it (BOS-294). */ alwaysAgent?: { id: string; name: string }; /** Temp-file cleanup, sent to the CEO first (BOS-111). */ tempCleanup?: boolean; /** Deletes in the agent's working copy, sent to the CEO first (BOS-120). */ workingCopy?: WorkingCopy; /** Who on the team settled it, and why (BOS-111 audit). */ settled?: Settled; /** A repeat of a command this run already had an Allow once for (BOS-376): the card answered at once, with sameAs. */ settledByRepeat?: { sameAs: string; at: string }; /** A repeat of the same command in the same run, settled from this card when its answer arrives (BOS-376). */ repeats?: Array<{ requestId: string; runnerId: string; at: string; settled?: "allow" | "deny" }> }
   | { type: "engagement"; engagementId: string }
+  /** BOS-3538: a step by another company, sent straight to the owner in place of the CEO's wake. */
+  | ({ type: "engagement_step" } & EngagementStepContext)
   | { type: "question"; /** Why only the owner can take this card (BOS-1318). Counted by Moony; the CEO may never answer one. */ ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; /** What the agent tried first, and why only the owner can do this. */ triedFirst?: string; /** Numbered steps when the owner must do something, with no checker tags (BOS-1665). */ steps?: string[]; /** Where each step's clicks came from (R19), by step; the owner reads a muted line from it, never the tag. */ stepSources?: Array<StepSource | null>; /** Why this ask is still fresh even though the owner answered something like it before (BOS-123). */ stillNeeded?: string; /** The card opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** The owner has to act (BOS-243 rule 1: never phone-approvable). */ ownerMustDo?: true; /** The raiser marked it as holding the linked ticket's merge until it is answered (BOS-1078); without it the card never holds a merge. */ holdsMerge?: true; /** One line, by the asking agent, on what the recommended option does: the phone Approve text (BOS-243). */ approveSummary?: string; /** What the owner-step lint flagged, and a CEO override (BOS-417). */ lint?: CardLint; /** A plan put by submit_plan for a plan-first ticket that has no ExitPlanMode (BOS-531): approving it sets planApprovedAt. */ plan?: boolean; /** The planner's plan text, kept on the card so approving it records that plan (BOS-4425). */ planText?: string; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; /** BOS-4483: a non-CEO's card naming a new host; kept with the CEO to confirm and reissue with newHost. */ hostConfirm?: { host: string }; ticketId?: string; /** The after-merge criteria this card settles, as 0-based indexes into the ticket's list (BOS-963): the owner's answer records those, whatever its wording. Unset means the card's own words decide. */ criterionIndexes?: number[]; /** What each option means for those criteria, by option text: pass, fail or none (BOS-1155). The only thing that turns an answer into a verdict. */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** Ordering against other owner cards (BOS-551): this one has to be done after these. */ doAfter?: OrderLink[]; /** Ordering against other owner cards: this one has to be done before these. */ doBefore?: OrderLink[]; /** A restart of the server would reset what this card measures, so a server update card lists it to do first (BOS-551). */ resetsOnRestart?: boolean; /** BOS-2085 (R54): the card asks the owner to put something live; a repo security alert opening or closing sends it back for a re-check. */ goLive?: true; /** The full commit sha the card's question or steps name as the one to release. */ releasesCommit?: string; /** BOS-2742: options the raiser marked as needing a screenshot (raise_decision needsAttachment), on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note (raise_decision needsNote), on top of the ones whose words promise it. */ noteOptions?: string[]; /** BOS-3513: every answer the owner took back, newest first: kept as its history, never deleted. */ takenBack?: TakenBackAnswer[]; /** BOS-3513: the other tickets one answer released along with ticketId (BOS-1591), recorded so a take-back can refuse a card whose answer freed several tickets. */ alsoBlockedTicketIds?: string[] }
   /** BOS-4056: blockedTicketIds are all the tickets one blocker holds, and a grouped card's options act on all of their links. A one-ticket card leaves it unset and keeps blockedTicketId alone. */
   | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockedTicketIds?: string[]; blockerTicketId: string | null; blockerEngagementId: string | null; ladder?: Ladder }
@@ -1313,6 +1316,7 @@ function sameAsk(a: { toolTitle?: string | null; toolInput?: string }, b: { titl
 type WakeHook = (input: { agentId: string; reason: string; ticketId?: string | null; note?: string | null; priority?: number; replyLane?: boolean; batch?: boolean }) => Promise<unknown>;
 
 type EngagementHook = (engagementId: string, approved: boolean) => Promise<unknown>;
+type EngagementStepHook = (companyId: string, ctx: EngagementStepContext, answer: string, note?: string | null) => Promise<unknown>;
 type DeployHook = (deployId: string, approved: boolean) => Promise<unknown>;
 export type LoopHooks = {
   sendBack(ticketId: string, text: string, reviewer: string): Promise<unknown>;
@@ -1611,6 +1615,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let pushClear: ((decisionId: string) => Promise<unknown>) | null = null;
   let cancelRun: ((runId: string) => Promise<{ endedHere?: boolean }>) | null = null;
   let onEngagement: EngagementHook | null = null;
+  let onEngagementStep: EngagementStepHook | null = null;
   let secondOpinion: SecondOpinionHook | null = null;
   // Second opinions still being asked, so a shutdown or a test can wait for them. Not kept: lost on restart, harmless because
   // expireSecondOpinions (the advice sweep) settles any card still pending past the deadline as "failed".
@@ -1757,6 +1762,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (problem) throw new AnswerError(problem);
     }
     if (ctx.type === "lesson" && answer === LESSON_EDIT && !extra.note?.trim()) throw new AnswerError("Write the corrected lesson in the note box.");
+    if (ctx.type === "lesson") {
+      const tooLong = lessonTooLongMessage(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
+      if (tooLong) throw new AnswerError(tooLong);
+    }
     if (ctx.type === "lesson_replace" && !extra.custom && answer !== LESSON_DONT_ADD && !replacedLesson(answer)) throw new AnswerError(`Answer must be one of the listed lessons, or "${LESSON_DONT_ADD}".`);
     if (ctx.type === "lesson_replace" && !extra.custom) {
       const dropped = replacedLesson(answer);
@@ -1797,8 +1806,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Adds the approved lesson to the project's brief (or the company's, when the owner ticked it), unless the cap needs a line first (R-review-lessons). */
   async function answerLessons(d: typeof decisions.$inferSelect, ctx: Extract<DecisionContext, { type: "lesson" }>, answer: string, extra: AnswerExtra) {
     if (answer === LESSON_DROP) return lessonOutcome(d, ctx.projectName, `not added: "${ctx.lesson}".`, extra.note, ctx.company);
-    const text = normalizeLesson(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
-    if (text.length > LESSON_MAX) throw new AnswerError(`A lesson is one line, up to ${LESSON_MAX} characters.`);
+    const typed = answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson;
+    const tooLong = lessonTooLongMessage(typed);
+    if (tooLong) throw new AnswerError(tooLong);
+    const text = normalizeLesson(typed);
     // An edit with no usable note adds nothing: nothing reaches the brief without words behind it.
     if (!text) return lessonOutcome(d, ctx.projectName, `not added: the edited wording was empty ("${ctx.lesson}").`, undefined, ctx.company);
     const { shared, own } = await lessonLines(d, ctx);
@@ -2284,6 +2295,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         return `deploy:${c.deployId}`;
       case "engagement":
         return `engagement:${c.engagementId}`;
+      case "engagement_step":
+        return `engagement_step:${c.stepDownKey}`;
       case "goal_check":
         return `feature:${c.featureId}`;
       case "milestone_date":
@@ -3058,6 +3071,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       onEngagement = hook;
     },
 
+    setEngagementStepHook(hook: EngagementStepHook) {
+      onEngagementStep = hook;
+    },
+
     setDeployHook(hook: DeployHook) {
       onDeploy = hook;
     },
@@ -3587,7 +3604,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       );
       const engagementTicketIds = [...new Set(open.flatMap(({ d }) => {
         const c = d.context as DecisionContext;
-        return c.type === "engagement" ? [c.engagementId] : [];
+        return (c.type === "engagement" || c.type === "engagement_step") && c.engagementId ? [c.engagementId] : [];
       }))];
       const engagementDeps = engagementTicketIds.length
         ? await db.select({ engagementId: ticketDependencies.blockerEngagementId, blockedTicketId: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(inArray(ticketDependencies.blockerEngagementId, engagementTicketIds))
@@ -3610,6 +3627,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             return id ? [id] : [];
           }
           case "engagement":
+          case "engagement_step":
             return engagementDeps.filter((x) => x.engagementId === c.engagementId).map((x) => x.blockedTicketId);
           default:
             return directDeps.filter((x) => x.blockerDecisionId === d.id).map((x) => x.blockedTicketId);
@@ -4671,6 +4689,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await db.update(runs).set({ lastEventAt: now() }).where(eq(runs.id, ctx.runId));
       } else if (ctx.type === "engagement") {
         await onEngagement?.(ctx.engagementId, answer === "Approve");
+      } else if (ctx.type === "engagement_step") {
+        await onEngagementStep?.(d.companyId, ctx, answer, extra.note);
       } else if (ctx.type === "deploy") {
         await onDeploy?.(ctx.deployId, answer === "Approve");
       } else if (ctx.type === "self_deploy") {
@@ -4981,7 +5001,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
-      if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && answer !== TODO_FAILED) {
+      // An engagement step (BOS-3538) sends them to the CEO itself, with what the other company wrote.
+      if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && ctx.type !== "engagement_step" && answer !== TODO_FAILED) {
         try {
           const ownerNote = extra.note?.trim() || null;
           if (ownerNote || ownWords || answer === TODO_PARTLY) {

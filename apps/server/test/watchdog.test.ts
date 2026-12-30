@@ -1395,7 +1395,7 @@ describe("hardening from the adversarial review (BOS-74, BOS-75)", () => {
     await ctx.switchOn({ maxSmRunsPerHour: 1 });
     const t = await ctx.ticket({ assigneeAgentId: null, stateChangedAt: ctx.ago(60) });
     const real = ctx.scheduler.notify.bind(ctx.scheduler);
-    const spy = vi.spyOn(ctx.scheduler, "notify").mockImplementationOnce(async (agentId, input) => ({ ...(await real(agentId, input)), status: "dropped", statusReason: "company paused" }));
+    const spy = vi.spyOn(ctx.scheduler, "notify").mockImplementationOnce(async (agentId, input) => ({ ...(await real(agentId, input)), status: "dropped", statusReason: "company paused" }) as Awaited<ReturnType<typeof real>>);
     await ctx.watchdog.run();
     spy.mockRestore();
     const [f] = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, t.id));

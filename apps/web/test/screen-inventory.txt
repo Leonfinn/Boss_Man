@@ -279,14 +279,17 @@ sections:
   - Cap
   - Caps for companies
   - Caps per project
+  - Checks and chasers on tickets, last 14 days
   - Funding sources
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
   - Shares between companies …
+  - Work outside tickets, last 14 days
 reads: 
   - /api/budgets
   - /api/companies/:id/projects
+  - /api/companies/:id/work-kinds
   - /api/funding-sources
   - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status

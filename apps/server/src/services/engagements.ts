@@ -4,11 +4,12 @@
 // The requester sees the status and the thread, never the provider's tickets.
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { olderThan, pageLimit, type Page } from "./list-page.js";
-import { cleanRecommendedWhy, findCredential, ticketRef, untrusted, UNTRUSTED_NOTE, usdToMicros } from "@boss-man/shared";
+import { cleanRecommendedWhy, findCredential, formatDate, ticketRef, untrusted, UNTRUSTED_NOTE, usdToMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { closeCardBySystem } from "./card-validity.js";
 import { NO_RECOMMENDATION } from "./decisions.js";
 import { agents, companies, costEvents, decisions, engagementMessages, engagements, projects, runs, ticketDependencies, tickets } from "../db/schema.js";
+import { engagementCards, STEP_ACCEPT_CHANGES, STEP_APPROVE, STEP_GOT_IT, STEP_REJECT, STEP_SIGN_OFF, STEP_WITHDRAW, theyWrote, titled, type EngagementStepContext } from "./engagement-cards.js";
 
 export class EngagementError extends Error {
   constructor(
@@ -37,7 +38,9 @@ export type EngagementAction =
   | { action: "quiet"; quietUntil: string; message?: string };
 
 type Engagement = typeof engagements.$inferSelect;
-type WakeHook = (input: { agentId: string; reason: string; note: string; priority?: number; causedByRunId?: string | null }) => Promise<unknown>;
+type WakeHook = (input: { agentId: string; reason: string; note: string; priority?: number; causedByRunId?: string | null; ownerCard?: () => Promise<boolean> }) => Promise<unknown>;
+/** What the owner's card says when a step comes straight to them (BOS-3538); `act`: it leaves something to do. */
+type OwnerText = { said: string; act: boolean; aside?: boolean };
 
 const OPEN: Engagement["status"][] = ["requested", "countered", "accepted", "in_progress", "delivered"];
 
@@ -83,6 +86,7 @@ const QUIET_MAX_MS = 30 * 86_400_000;
 export function engagementsService(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; now?: () => Date }) {
   const now = deps.now ?? (() => new Date());
   let wake: WakeHook | null = null;
+  const cards = engagementCards(db, { release: deps.release, now });
 
   async function load(id: string) {
     const [e] = await db.select().from(engagements).where(eq(engagements.id, id));
@@ -119,11 +123,42 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
     await db.insert(engagementMessages).values({ engagementId: e.id, fromCompanyId, kind, body, createdAt: now() });
   }
 
-  async function wakeCeo(companyId: string, e: Engagement, note: string, causedByRunId?: string | null) {
+  /**
+   * Tells a company's CEO of a step. With `owner`, an agent's step can go to the owner as a card instead, when they set
+   * requests from other companies to come straight to them. A step the owner took themselves never comes back to them.
+   */
+  async function wakeCeo(companyId: string, e: Engagement, note: string, causedByRunId?: string | null, owner?: OwnerText) {
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+    if (!ceo || !wake) return;
     // The provider didn't write the title; it's the requester's text (R51).
     const title = companyId === e.providerCompanyId ? `\n${untrusted(await companyName(e.requesterCompanyId), `Title: ${e.title}`)}\n` : ` "${e.title}": `;
-    if (ceo && wake) await wake({ agentId: ceo.id, reason: "engagement", note: `Engagement ${e.id}${title}${note}`, causedByRunId });
+    const ceoNote = `Engagement ${e.id}${title}${note}`;
+    const told = await wake({
+      agentId: ceo.id,
+      reason: "engagement",
+      note: ceoNote,
+      causedByRunId,
+      ...(owner && causedByRunId ? { ownerCard: () => cards.raise(companyId, e, { ...owner, ceoNote }) } : {}),
+    });
+    // The CEO has the newer step, so a card about an older one would offer buttons that no longer fit.
+    if ((told as { outcome?: string } | null | undefined)?.outcome !== "stepped_down") await cards.close(companyId, e, `something newer happened on “${e.title}” and the CEO was told, so this card is out of date`);
+  }
+
+  /** Terms as an owner reads them; an agent gets the same as JSON. The cost cap is not here: a card cuts this text, and never the cap. */
+  function termLines(t: Terms): string {
+    return [
+      ...(t.scope ? [`Work: ${t.scope}`] : []),
+      ...(t.deliverables ? [`Deliverables: ${t.deliverables}`] : []),
+      ...(t.acceptanceCriteria?.length ? ["Done when:", ...t.acceptanceCriteria.map((c) => `- ${c}`)] : []),
+    ].join("\n");
+  }
+
+  const dollars = (usd: number) => `$${usd.toFixed(2)}`;
+
+  /** What accepting a counter-offer does to the cost cap, for the owner who pays. */
+  function capLine(oldUsd: number | null, newUsd: number | undefined): string {
+    if (newUsd != null && newUsd !== oldUsd) return `The most you pay: ${oldUsd == null ? "no limit" : dollars(oldUsd)} now, ${dollars(newUsd)} if you accept.`;
+    return oldUsd == null ? "There is no limit on what you pay, and they don't ask for one." : `The most you pay stays at ${dollars(oldUsd)}.`;
   }
 
   /** Another company's words, marked as untrusted for the agent reading them (R51). */
@@ -143,7 +178,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
   async function startWork(e: Engagement, causedByRunId?: string | null, actorCompanyId?: string) {
     const accepted = await setStatus(e, "accepted", { quietUntil: null });
     // The requester was promised a wake when the other side responds (BOS-3048); the side that just acted already knows.
-    if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId);
+    if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId, { said: `${await companyName(e.providerCompanyId)} accepted ${titled(e.title)}. Work is starting.`, act: false });
     await wakeCeo(
       e.providerCompanyId,
       accepted,
@@ -260,12 +295,28 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         e!,
         `${fromName} asks for this work.\n${untrusted(fromName, `Scope: ${input.scope}\nAcceptance criteria: ${input.acceptanceCriteria.join("; ")}`)}${input.budgetCapUsd != null ? `\nCost cap: $${input.budgetCapUsd}` : ""}\nUse the engagement tool to accept, reject, or counter with changed terms.`,
         actor.runId,
+        {
+          said: [
+            `${fromName} asks your company for this work: ${titled(input.title)}.`,
+            `They wrote:\n${theyWrote(termLines({ scope: input.scope, deliverables: input.deliverables, acceptanceCriteria: input.acceptanceCriteria }), 1200)}`,
+            input.budgetCapUsd != null ? `They pay up to $${input.budgetCapUsd.toFixed(2)}.` : "They set no cost cap.",
+          ].join("\n\n"),
+          act: true,
+        },
       );
       return e!;
     },
 
     /** One step in the lifecycle, taken by the requester's or the provider's side. */
     async act(id: string, actor: Actor, a: EngagementAction) {
+      const done = await this.take(id, actor, a);
+      // The step this company's own card asked for is taken. A message or an agreed later date doesn't settle it.
+      if (a.action !== "message" && a.action !== "quiet") await cards.close(actor.companyId, done.engagement, `your company has acted on “${done.engagement.title}” since, so this card is out of date`);
+      return done;
+    },
+
+    /** The step itself; act() is the way in. */
+    async take(id: string, actor: Actor, a: EngagementAction): Promise<{ engagement: Engagement; note: string }> {
       let e = await load(id);
       const side = actor.companyId === e.requesterCompanyId ? "requester" : actor.companyId === e.providerCompanyId ? "provider" : null;
       if (!side) throw new EngagementError(404, "No such engagement.");
@@ -283,14 +334,35 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           e = await setStatus(e, "rejected");
           await closeApprovalCards(e);
           await post(e, actor.companyId, "rejected", a.message ?? "Declined.");
-          await wakeCeo(other, e, `${await companyName(actor.companyId)} declined.\n${await from(actor.companyId, a.message ?? "No reason given.")}\nFind another way, or drop the dependency on it.`, actor.runId);
+          await wakeCeo(other, e, `${await companyName(actor.companyId)} declined.\n${await from(actor.companyId, a.message ?? "No reason given.")}\nFind another way, or drop the dependency on it.`, actor.runId, {
+            said: `${await companyName(actor.companyId)} declined ${titled(e.title)}.\n\n${a.message ? `They wrote:\n${theyWrote(a.message)}` : "They gave no reason."}`,
+            act: true,
+          });
           return { engagement: e, note: "Declined." };
         case "counter": {
           guard(a.message, a.scope, a.deliverables, ...(a.acceptanceCriteria ?? []));
-          const terms: Terms = { scope: a.scope, deliverables: a.deliverables, acceptanceCriteria: a.acceptanceCriteria, budgetCapUsd: a.budgetCapUsd };
+          // An empty list proposes nothing: accepting it must not wipe the criteria the card says stay.
+          const terms: Terms = { scope: a.scope, deliverables: a.deliverables, acceptanceCriteria: a.acceptanceCriteria?.length ? a.acceptanceCriteria : undefined, budgetCapUsd: a.budgetCapUsd };
+          const capNow = e.budgetCapMicros != null ? e.budgetCapMicros / 1e6 : null;
+          const changes = termLines(terms);
           e = await setStatus(e, "countered", { counterTerms: terms, quietUntil: null });
-          await post(e, actor.companyId, "countered", a.message);
-          await wakeCeo(other, e, `${await companyName(actor.companyId)} proposes changes.\n${await from(actor.companyId, `${a.message}\nProposed terms: ${JSON.stringify(terms)}`)}\nUse the engagement tool to accept_counter, or withdraw.`, actor.runId);
+          // The thread is where the owner reads the proposed terms in full; the card may cut them.
+          const newCap = a.budgetCapUsd != null && a.budgetCapUsd !== capNow;
+          const inFull = [
+            ...(changes ? [changes] : []),
+            ...(a.budgetCapUsd != null ? [`Cost cap: ${dollars(a.budgetCapUsd)} ${newCap ? `instead of ${capNow == null ? "no cap" : dollars(capNow)}` : "(no change)"}`] : []),
+          ];
+          await post(e, actor.companyId, "countered", [a.message, ...(inFull.length ? [`Proposed terms:\n${inFull.join("\n")}`] : [])].join("\n\n"));
+          await wakeCeo(other, e, `${await companyName(actor.companyId)} proposes changes.\n${await from(actor.companyId, `${a.message}\nProposed terms: ${JSON.stringify(terms)}`)}\nUse the engagement tool to accept_counter, or withdraw.`, actor.runId, {
+            said: [
+              `${await companyName(actor.companyId)} wants to change the terms of ${titled(e.title)}.`,
+              capLine(capNow, a.budgetCapUsd),
+              `They wrote:\n${theyWrote(a.message)}`,
+              ...(changes ? [`What they want to change in the work (anything not listed stays as you asked):\n${theyWrote(changes, 1200)}`] : []),
+              ...(!changes && !newCap ? ["They didn't name any new terms. If you accept, the request stays as you wrote it."] : []),
+            ].join("\n\n"),
+            act: true,
+          });
           return { engagement: e, note: "Counter-proposal sent." };
         }
         case "accept_counter": {
@@ -311,12 +383,19 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           e = await setStatus(e, "rejected");
           await closeApprovalCards(e);
           await post(e, actor.companyId, "withdrawn", a.message ?? "Withdrawn.");
-          await wakeCeo(other, e, "the requester withdrew it. Stop any work on it.", actor.runId);
+          await wakeCeo(other, e, "the requester withdrew it. Stop any work on it.", actor.runId, {
+            said: `${await companyName(actor.companyId)} withdrew ${titled(e.title)}.${a.message ? `\n\nThey wrote:\n${theyWrote(a.message)}` : ""}\n\nIf your company had already started on it, that work carries on until someone stops it.`,
+            act: true,
+          });
           return { engagement: e, note: "Withdrawn." };
         case "message":
           guard(a.message);
           await post(e, actor.companyId, "message", a.message);
-          await wakeCeo(other, e, `new message from ${await companyName(actor.companyId)}:\n${await from(actor.companyId, a.message)}`, actor.runId);
+          await wakeCeo(other, e, `new message from ${await companyName(actor.companyId)}:\n${await from(actor.companyId, a.message)}`, actor.runId, {
+            said: `${await companyName(actor.companyId)} sent a message about ${titled(e.title)}:\n${theyWrote(a.message, 1200)}`,
+            act: true,
+            aside: true,
+          });
           return { engagement: e, note: "Sent." };
         case "deliver": {
           guard(a.summary, ...(a.refs ?? []));
@@ -327,6 +406,15 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
             e,
             `${await companyName(actor.companyId)} has delivered:\n${await from(actor.companyId, [a.summary, ...(a.refs ?? []).map((r) => `- ${r}`)].join("\n"))}\nCheck it against your acceptance criteria (${(e.acceptanceCriteria as string[]).join("; ")}), then sign_off or request_revision.`,
             actor.runId,
+            {
+              said: [
+                `${await companyName(actor.companyId)} delivered ${titled(e.title)}.`,
+                `They wrote:\n${theyWrote([a.summary, ...(a.refs ?? []).map((r) => `- ${r}`)].join("\n"), 1200)}`,
+                // One line each: a criterion can be theirs, from a counter-offer that was accepted.
+                `You asked for:\n${(e.acceptanceCriteria as string[]).map((c) => `- ${c.replace(/\s+/g, " ").trim()}`).join("\n")}`,
+              ].join("\n\n"),
+              act: true,
+            },
           );
           return { engagement: e, note: "Delivered. The requester signs off or asks for a revision." };
         }
@@ -343,7 +431,10 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           guard(a.message);
           e = await setStatus(e, "in_progress", { quietUntil: null });
           await post(e, actor.companyId, "revision_requested", a.message);
-          await wakeCeo(other, e, `${await companyName(actor.companyId)} asks for a revision:\n${await from(actor.companyId, a.message)}`, actor.runId);
+          await wakeCeo(other, e, `${await companyName(actor.companyId)} asks for a revision:\n${await from(actor.companyId, a.message)}`, actor.runId, {
+            said: `${await companyName(actor.companyId)} asks for changes to ${titled(e.title)} before signing it off.\n\nThey wrote:\n${theyWrote(a.message, 1200)}`,
+            act: true,
+          });
           return { engagement: e, note: "Revision requested." };
         case "quiet": {
           guard(a.message);
@@ -353,7 +444,11 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           if (until.getTime() > now().getTime() + QUIET_MAX_MS) throw new EngagementError(422, "The quiet-until day can be at most 30 days ahead.");
           e = await setStatus(e, e.status, { quietUntil: until });
           await post(e, actor.companyId, "quiet_until", [a.message ?? "Agreed to pick this up later.", `Both sides treat it as quiet until ${until.toISOString().slice(0, 10)}.`].join("\n"));
-          await wakeCeo(other, e, `${await companyName(actor.companyId)} set this quiet until ${until.toISOString().slice(0, 10)}, so nothing here needs attention before then.${a.message ? `\n${await from(actor.companyId, a.message)}` : ""}`, actor.runId);
+          await wakeCeo(other, e, `${await companyName(actor.companyId)} set this quiet until ${until.toISOString().slice(0, 10)}, so nothing here needs attention before then.${a.message ? `\n${await from(actor.companyId, a.message)}` : ""}`, actor.runId, {
+            said: `${await companyName(actor.companyId)} set ${titled(e.title)} aside until ${formatDate("en-GB", until, { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })}. Boss Man won't remind you about it before then.${a.message ? `\n\nThey wrote:\n${theyWrote(a.message)}` : ""}`,
+            act: false,
+            aside: true,
+          });
           return { engagement: e, note: `Set quiet until ${until.toISOString().slice(0, 10)}.` };
         }
       }
@@ -371,6 +466,53 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
       await post(e, e.providerCompanyId, "rejected", "The owner declined this work.");
       await wakeCeo(e.requesterCompanyId, rejected, "the owner declined it. Find another way, or drop the dependency on it.");
       return rejected;
+    },
+
+    /**
+     * The owner's answer to a card that came straight to them (BOS-3538). A button takes the step. "Let the CEO handle
+     * it", the owner's own words, or a note with any answer goes to the CEO with what the CEO would have been told, and
+     * so does a step that can't be taken any more: nothing the owner says is lost.
+     */
+    async answerStep(companyId: string, ctx: EngagementStepContext, answer: string, note?: string | null) {
+      const id = ctx.engagementId;
+      const taken: Record<string, () => Promise<unknown>> = id
+        ? {
+            [STEP_APPROVE]: () => this.approveStep(id, companyId, true),
+            [STEP_REJECT]: () => this.approveStep(id, companyId, false),
+            [STEP_ACCEPT_CHANGES]: () => this.act(id, { companyId, agentId: null }, { action: "accept_counter" }),
+            [STEP_WITHDRAW]: () => this.act(id, { companyId, agentId: null }, { action: "withdraw" }),
+            [STEP_SIGN_OFF]: () => this.act(id, { companyId, agentId: null }, { action: "sign_off" }),
+          }
+        : {};
+      const step = Object.hasOwn(taken, answer) ? taken[answer] : undefined;
+      let failed: string | null = null;
+      if (step) {
+        try {
+          await step();
+        } catch (err) {
+          if (!(err instanceof EngagementError)) throw err;
+          failed = err.message;
+        }
+      }
+      const words = note?.trim();
+      if (!failed && !words && (step || answer === STEP_GOT_IT)) return;
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+      if (!ceo || !wake) return;
+      const said = failed
+        ? `The owner answered “${answer}” on their card, but it could not be done: ${failed} Tell them how it stands now, and take the step they wanted if it is still possible.`
+        : step
+          ? `The owner already answered “${answer}” on their card, and it is done; the text above is from before that.`
+          : `The owner got this as a card and answered “${answer}”. Act on it with the engagement tool.`;
+      await wake({ agentId: ceo.id, reason: "engagement", priority: 2, note: `${ctx.ceoNote}\n\n${said}${words ? ` Their note: ${words}` : ""}` });
+    },
+
+    /** The owner's yes or no to a request on their own card, refused when the engagement has moved on since. */
+    async approveStep(id: string, companyId: string, approved: boolean) {
+      const e = await load(id);
+      if (companyId !== e.providerCompanyId || e.status !== "requested") throw new EngagementError(409, `The engagement is ${e.status.replace("_", " ")} now.`);
+      const done = await this.approve(id, approved);
+      await closeApprovalCards(done);
+      return done;
     },
 
     /** A provider ticket that does work for the engagement; the first one moves it to in progress. */

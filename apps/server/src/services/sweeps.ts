@@ -63,6 +63,7 @@ import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
+import { engagementCards, STATUS_WORDS, type IdleEngagement } from "./engagement-cards.js";
 import { OPEN_ENGAGEMENT, WAITING_ON } from "./engagements.js";
 import { shareHeldAgentIds } from "./share-holds.js";
 
@@ -1419,9 +1420,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const others = holders.length - named.length;
     const otherWords = others ? `${named.length ? " and " : ""}${others} ${others === 1 ? "merge" : "merges"} in other companies` : "";
     const who = holders.length
-      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge-train seat and has no passed check since its restart.`
+      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge slot and has no passed check since its restart.`
       : "No restarted merge was holding a place at that moment.";
-    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge line (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
+    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge queue (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
     await opts.lineFault?.("restart-cap-held", { companyId: ticket.companyId, subject: ticket.id, ticketId: ticket.id, ref: { words }, once: true }).catch(() => null);
   }
   // shortcut: lost on restart, harmless because a restarted server retrying a merge once more is safe: a merge already done is found and closes the ticket.
@@ -2543,12 +2544,14 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * BOS-4301: open engagements that nobody has touched for 3 days go unnoticed today: the only sweep that reads engagements
    * is the stale-blocker check, and it sees one only when a ticket waits on it. This runs at most once a day
    * (`IDLE_ENGAGEMENTS_SINCE_KEY`), finds each open engagement whose last activity is older than `engagementIdleAfterMs`,
-   * and wakes each company's CEO ONCE with the whole list (age, whose move it is, and a suggested next step). It never raises
-   * an owner card. An engagement named in a company's wake is not named again for `engagementReflagMs` unless something moved
+   * and wakes each company's CEO ONCE with the whole list (age, whose move it is, and a suggested next step). It raises
+   * no owner card, unless the owner has "Requests from other companies" at "Straight to me" (BOS-3538): then the list is one
+   * card in place of the wake, and an engagement that still has an open card is left out. An engagement named in a company's wake is not named again for `engagementReflagMs` unless something moved
    * on it since (a newer thread message or a newer last activity on a provider ticket). An agreed later date
    * (`engagements.quietUntil`) keeps it quiet until then.
    */
   async function idleEngagements(t: Date) {
+    const cards = engagementCards(db, { release: async (ticketId) => opts.releaseUnblocked?.(ticketId), now: () => t });
     const saveMarker = () => db.insert(settings).values({ key: IDLE_ENGAGEMENTS_SINCE_KEY, value: { at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: t.toISOString() } } });
     const [marker] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, IDLE_ENGAGEMENTS_SINCE_KEY));
     const lastRun = Date.parse(((marker?.value as { at?: string } | undefined)?.at ?? "") as string);
@@ -2597,7 +2600,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const key = `${IDLE_ENGAGEMENTS_FLAGGED_KEY}${companyId}`;
         const [flagRow] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
         const flagged = ((flagRow?.value as { byEngagement?: Record<string, string> } | undefined)?.byEngagement ?? {}) as Record<string, string>;
-        const lines: string[] = [];
+        const idle: IdleEngagement[] = [];
+        // BOS-3538: with "Straight to me" the owner may still have a card open on one; that card is the reminder.
+        const onCards = new Set(await cards.onCards(companyId)); // not state: read afresh each pass
         const nextFlagged: Record<string, string> = {};
         for (const e of list) {
           const namedAt = flagged[e.id];
@@ -2611,7 +2616,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
               continue;
             }
           }
-          if (awaitingOwner.has(e.id)) continue;
+          if (awaitingOwner.has(e.id) || onCards.has(e.id)) continue;
           // An agreed later date keeps it quiet; a quiet engagement's mark is dropped so it is judged anew once the date passes.
           if (e.quietUntil && e.quietUntil.getTime() > t.getTime()) continue;
           const idleMs = t.getTime() - last.getTime();
@@ -2624,27 +2629,34 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           // The provider didn't write the title, so it is the requester's text: mark it as untrusted there (R51).
           const title = companyId === e.providerCompanyId ? untrusted(names.get(e.requesterCompanyId) ?? "the other company", `Title: ${e.title}`).trim() : `"${e.title}"`;
           const moveWord = ourMove ? "your move" : `${other}'s move`;
-          lines.push(`- ${title} (${e.id}; ${e.status.replace("_", " ")}, ${ago(idleMs)} idle, ${moveWord}): ${suggestedEngagementStep(e.status, ourMove, other)}`);
+          idle.push({
+            id: e.id,
+            line: `- “${e.title}” with ${other}: ${STATUS_WORDS[e.status] ?? e.status.replace("_", " ")}, quiet for ${ago(idleMs)}. ${ourMove ? "The next step is your company's" : `The next step is ${other}'s`}.`,
+            ceoLine: `- ${title} (${e.id}; ${e.status.replace("_", " ")}, ${ago(idleMs)} idle, ${moveWord}): ${suggestedEngagementStep(e.status, ourMove, other)}`,
+          });
           nextFlagged[e.id] = t.toISOString();
         }
         // Carried-over marks are saved when there is nothing to send; a new mark only after the wake succeeds, so a failed
         // wake is retried on the next pass instead of silencing that company for 7 days.
-        if (lines.length === 0) {
+        if (idle.length === 0) {
           await db.insert(settings).values({ key, value: { byEngagement: nextFlagged } }).onConflictDoUpdate({ target: settings.key, set: { value: { byEngagement: nextFlagged } } });
           continue;
         }
+        const note = (lines: string[], ownerTold = "The owner has these on a card; ") =>
+          [
+            `${lines.length === 1 ? "One engagement has" : `${lines.length} engagements have`} sat with nothing happening for 3 days or more. ${ownerTold}you are not told about the same one again for 7 days unless it moves.`,
+            ``,
+            ...lines,
+            ``,
+            `For each, take the suggested step: sign off a delivery, deliver, chase the other company, or withdraw a request nobody picked up. If you agree a later date with them, set it quiet with the engagement tool (action quiet, quietUntil) and it stays off this list until then.`,
+          ].join("\n");
         await opts.wake({
           agentId: ceo.id,
           ticketId: null,
           reason: IDLE_ENGAGEMENTS_REASON,
           priority: 1,
-          note: [
-            `${lines.length === 1 ? "One engagement has" : `${lines.length} engagements have`} sat with nothing happening for 3 days or more. Nothing goes to the owner; you are not told about the same one again for 7 days unless it moves.`,
-            ``,
-            ...lines,
-            ``,
-            `For each, take the suggested step: sign off a delivery, deliver, chase the other company, or withdraw a request nobody picked up. If you agree a later date with them, set it quiet with the engagement tool (action quiet, quietUntil) and it stays off this list until then.`,
-          ].join("\n"),
+          note: note(idle.map((x) => x.ceoLine), "Nothing goes to the owner; "),
+          ownerCard: () => cards.raiseIdle(companyId, idle, (lines) => note(lines)),
         });
         await db.insert(settings).values({ key, value: { byEngagement: nextFlagged } }).onConflictDoUpdate({ target: settings.key, set: { value: { byEngagement: nextFlagged } } });
         woken += 1;

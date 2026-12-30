@@ -43,6 +43,7 @@ import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
 import { StartHoldAction } from "../components/StartHoldAction";
+import { HoldWords } from "../components/HoldWords";
 import { useStartBlock } from "../components/StartBlock";
 
 const DONE_SHOWN = 8;
@@ -494,7 +495,8 @@ function AddForm({ companyId, companyName, projectId, initial, agents, features,
       )}
       {agentChosen && startText && (
         <p role="note" style={{ fontSize: 14, margin: 0 }}>
-          {startText.text} {startText.link && <a href={startText.link.href}>{startText.link.label}</a>}
+          <HoldWords text={startText.text} /> {startText.link && <a href={startText.link.href}>{startText.link.label}</a>}
+          {startText.hold && <StartHoldAction hold={startText.hold} companyId={companyId} className="linkish" onDone={() => startBlock?.reload?.()} />}
         </p>
       )}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -799,7 +801,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         )}
         {t.outcome === "cancelled" && <span className="tag">Cancelled</span>}
         {t.urgent && t.systemState !== "done" && (
-          <span className={`tag ${t.urgentByOwner ? "red" : "blue"}`} data-testid="board-priority" title={t.urgentByOwner ? "The owner marked this Priority 1: it goes first everywhere, including the merge line." : "Marked urgent."}>
+          <span className={`tag ${t.urgentByOwner ? "red" : "blue"}`} data-testid="board-priority" title={t.urgentByOwner ? "The owner marked this Priority 1: it goes first everywhere, including the merge queue." : "Marked urgent."}>
             {t.urgentByOwner ? "Priority 1" : "Urgent"}
           </span>
         )}
