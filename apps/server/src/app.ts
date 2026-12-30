@@ -1772,6 +1772,9 @@ export async function buildApp(opts: AppOptions) {
   const ceoStartCauses = ceoStartCauseService(db, {
     ceoRunBlock: (companyId) => scheduler.ceoRunBlock(companyId),
     startBlock: (companyId) => setup.startBlock(companyId),
+    launcherOn: () => launch.enabled,
+    launcherStatus: (companyId) => launch.status(companyId),
+    now: opts.now,
   });
   ceoStartCauseOf = (companyId) => ceoStartCauses.forCompany(companyId);
   const startHoldDeps = () => ({ isConnected: (id: string) => runners.isConnected(id), requireProof: !!opts.requireRunnerProof, now: opts.now?.() ?? new Date() });
