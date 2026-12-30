@@ -1,12 +1,15 @@
-// BOS-5041: the Settings → Work outside tickets page in a real browser (Vite in-process, real app and stylesheet)
-// in Chrome and WebKit, at laptop and phone width. Checks the layout and the live states: default (always on, no off,
-// notes, warning beside Straight to me, changed-nothing and price-not-known figures), the in-row warning open,
-// a failed save, no figures yet and the load error. Saves screenshots to BOSSMAN_SCRATCH.
-import { mkdirSync } from "node:fs";
+// BOS-5041: the Settings → Work outside tickets page in a real browser (Vite in-process, real app and styles.css)
+// in playwright's chromium and WebKit, at laptop and phone width. Checks the layout and the live states: default
+// (always on, no off, notes, warning beside Straight to me, changed-nothing and price-not-known figures), the
+// in-row warning open, a failed save, no figures yet and the load error. Saves screenshots to BOSSMAN_SCRATCH.
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { WORK_KINDS, WORK_KIND_SWITCHES, workKindSpend, type WorkKind, type WorkKindSpend } from "@boss-man/shared";
 import { API, launch, startVite, type Browser } from "./real-page";
+
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+if (!css.includes(".work-outside-row")) throw new Error("styles.css no longer styles .work-outside-row");
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = (name: string) => {
