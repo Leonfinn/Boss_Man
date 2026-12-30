@@ -51,7 +51,7 @@ const d: HostFactsView = {
   impact: { runnersTotal: 1, runnersConnected: 1, runsGoing: 2 },
   handling: { "check.container_status.unhealthy": { state: "ceo_told", reports: 3, since: "2026-11-26T11:40:00Z", ticket: { ref: "BOS-9", title: "Fix the unhealthy container" } } },
 };
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="muted" style="font-size:13px"><ul style="margin:0;padding-left:18px"><li>1 container is restarting or unhealthy: example-app. a container that keeps restarting is failing its own health check. The next update restarts the stack.${renderToStaticMarkup(<AdviceLines k="check.container_status.unhealthy" d={d} />)}</li></ul></div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="muted" style="font-size:13px"><ul style="margin:0;padding-left:18px"><li>1 container is restarting or unhealthy: example-app. a container that keeps restarting is failing its own health check. The next update restarts the stack.${renderToStaticMarkup(<AdviceLines k="check.container_status.unhealthy" d={d} />)}</li></ul></div></main></body></html>`;
 
 const read = () => {
   const box = document.querySelector('[data-testid="warning-advice"]') as HTMLElement;

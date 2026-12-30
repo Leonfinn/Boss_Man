@@ -1488,9 +1488,8 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
     <span className="muted" style={{ fontSize: 12 }}>
       Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
       <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source in Settings → Funding
-      (if companies hold different <code>OLLAMA_API_KEY</code> keys, attach the one this source uses); the "Ollama
-      Cloud plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be
-      unreachable right now.
+      (if companies hold different <code>OLLAMA_API_KEY</code> keys, attach the one this source uses). If a key is
+      already set, ollama.com may be unreachable right now.
       {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
       usage page at {usageLink}.
     </span>
@@ -1681,7 +1680,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       <ProviderUsageLine s={s} />
       <ReadbackLine s={s} />
       <SharesBlock s={s} onSaved={onFundingChanged} />
-      {s.source.kind === "subscription" && <QuotaSettings s={s} />}
+      {s.source.kind === "subscription" && s.source.provider !== "ollama" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
       <Daily s={s} />
       <ByCompany s={s} />
@@ -1731,8 +1730,9 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             {s.source.provider === "ollama" && (
               <span className="muted" style={{ fontSize: 12 }}>
                 Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
-                bill. Ollama bills every token as pay-as-you-go, with cached input at its own per-model price and no separate
-                cache-write price. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
+                bill. The estimate prices every token, including any your plan's included credit covers. Cached input has its
+                own per-model price, and there is no separate cache-write price. Spend outside Boss Man, and Ollama's off-peak
+                rates, aren't included; see the usage page at{" "}
                 <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
                   ollama.com
                 </a>

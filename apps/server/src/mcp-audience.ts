@@ -8,14 +8,18 @@
 //      their per-action checks (a tool open to all callers with a few CEO-only actions is not in the table: it is "everyone").
 //   2. PROFILE_TOOLS: the fixed lists of the Scrum Master's, the personal assistant's and a worker's chat servers.
 //   3. wakeProfile: which role-specific lines a wake prompt carries (commit, record state, who it reports back to).
+//   4. CODE_TEMPLATES / NON_CODE_TEMPLATES / loadsProjectInstructions (BOS-4253): which roles receive the
+//      repository's developer hand-in file (CLAUDE.md / AGENTS.md / CONTEXT.md) — withheld from roles known
+//      not to write code and from review wakes.
 // Nothing here changes what a caller is allowed to do: each entry is a refusal the handlers already gave.
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { SCRUM_MASTER } from "./services/run-capabilities.js";
 
 /**
- * Who is calling: the agent's role, the template it was hired from, and whether it holds an unfinished ticket with a branch;
- * null when the call is not from an agent (owner chat).
+ * Who is calling: the agent's role, the template it was hired from, its standing duty (if any), and whether it holds an
+ * unfinished ticket with a branch; null when the call is not from an agent (owner chat).
  */
-export type ToolCaller = { role: string; template: string | null; holdsBranchTicket?: boolean } | null;
+export type ToolCaller = { role: string; template: string | null; duty?: string | null; holdsBranchTicket?: boolean } | null;
 
 /** Who may use a tool: any caller whose role is listed, or whose template is listed. `refusal` is what everyone else is told. */
 export type Audience = {
@@ -113,6 +117,47 @@ export const wakeProfile = (reviewing: boolean): WakeProfile =>
   reviewing
     ? { commitsWork: false, recordsState: false, runsChecks: false, reportsBackAs: "reviewer" }
     : { commitsWork: true, recordsState: true, runsChecks: true, reportsBackAs: "worker" };
+
+/**
+ * BOS-4253 (trim 2 from BOS-3708): hire templates whose role changes code and hands work in on a branch.
+ */
+export const CODE_TEMPLATES: ReadonlySet<string> = new Set(["engineer", "senior-dev", "senior-infra", "qa"]);
+
+/**
+ * BOS-4253 (trim 2 from BOS-3708): hire templates whose role is known not to write code on a branch.
+ * Withholding the repository's developer hand-in / instruction files (CLAUDE.md, AGENTS.md, CONTEXT.md)
+ * only from roles known not to write code keeps Blank hires, template-less proposals, and imported
+ * developers working without losing repository check and test rules.
+ */
+export const NON_CODE_TEMPLATES: ReadonlySet<string> = new Set([
+  "product-manager",
+  "security-reviewer",
+  "adversarial-reviewer",
+  "researcher",
+  "writer",
+  "data-analytics",
+  "support",
+  "scrum-master",
+  "assistant",
+  "release-manager",
+  "designer",
+]);
+
+/**
+ * Whether a run should load the repository's developer hand-in / project instruction files (BOS-4253).
+ * Withholds them from callers known not to write code: non-agent callers, review wakes, CEO, managers,
+ * the named non-code templates, and standing duties (wiki, assistant, second_reader, etc.) — except a
+ * developer on a code template whom the owner picked as Scrum Master in Settings, whose coding runs still
+ * need the file. Workers with no template and no duty (Blank hires, template-less hires, imported agents)
+ * load the file so they never silently lose repository check and test rules.
+ */
+export function loadsProjectInstructions(who: ToolCaller, reviewing = false): boolean {
+  if (!who || reviewing) return false;
+  if (who.role !== "worker") return false;
+  if (who.template && NON_CODE_TEMPLATES.has(who.template)) return false;
+  if (who.duty) return who.duty === SCRUM_MASTER && !!who.template && CODE_TEMPLATES.has(who.template);
+  return true;
+}
 
 type ListHandler = (request: unknown, extra: unknown) => Promise<{ tools: Array<{ name: string }> }>;
 

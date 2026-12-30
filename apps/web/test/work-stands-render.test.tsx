@@ -48,7 +48,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `work-stands-${name}.png`) : null);
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
   <WorkStands working={2} counts={{ inProgress: 6, nextUp: 5, beingChecked: 6, watching: 50 }} hrefFor="#/board" />,
 )}</main></body></html>`;
 

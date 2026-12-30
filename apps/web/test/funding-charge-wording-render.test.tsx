@@ -138,7 +138,7 @@ const rowLine = renderToStaticMarkup(
   </div>,
 );
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="grid-cards">${cards}</div><div class="card"><div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">${chargeFields}</div></div>${rowLine}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="grid-cards">${cards}</div><div class="card"><div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">${chargeFields}</div></div>${rowLine}</main></body></html>`;
 
 const read = () => {
   const overlaps = (el: HTMLElement) => {

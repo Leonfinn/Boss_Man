@@ -42,7 +42,7 @@ async function setup() {
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
   const sent: RunnerCommand[] = [];
-  /** What the runner says about the merge line: by default a real clash with every approved branch it is asked about. */
+  /** What the runner says about the merge queue: by default a real clash with every approved branch it is asked about. */
   const conflictsWith = new Set<string>();
   const clash = () => conflictsWith.size > 0;
   built.runners.connect(
@@ -144,7 +144,7 @@ describe("approved work still waiting to merge is probed too (BOS-1411)", () => 
     const member = await c.approvedInLine("In the train", { risk: "high" });
     await line(member.id, { event: "check_queued", check: "x", way: "queue", train: { place: 1, ahead: 0 } }, "Merge line: check waiting for a slot");
     const waiter = await c.approvedInLine("Waiting for a seat", { risk: "high" });
-    await line(waiter.id, { event: "hold_started", hold: "train" }, "Merge line: held, waiting for a place in the merge line");
+    await line(waiter.id, { event: "hold_started", hold: "train" }, "Merge line: held, waiting for a place in the merge queue");
     const blocked = await c.approvedInLine("Approved but blocked", { risk: "high" });
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, blocked.id));
     const merged = await c.approvedInLine("Already merged", { risk: "high" });
