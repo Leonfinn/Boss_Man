@@ -9,6 +9,7 @@ import { recover, runMove } from "../src/move.js";
 import { createServer } from "../src/server.js";
 import { stateStore } from "../src/state.js";
 import type { VerifyFn } from "../src/verify.js";
+import { signalOf } from "./fake-daemon.js";
 import { fakeTransport, fixture, framed, sha, startFileServer, testConfig, tmpDir } from "./helpers.js";
 
 const KEY = "k".repeat(40);
@@ -141,7 +142,7 @@ describe("a move", () => {
     expect(pulls).toHaveLength(5);
     expect(pulls.every((p) => p.startsWith("/images/create?fromImage=ghcr.io/leonfinn/boss-man-"))).toBe(true);
     // Everything came from the verified release.json: the request carried no reference, and 941a never swaps.
-    expect(s.t.calls.some((c) => c.path.includes("/networks/") || c.path.includes("/rename") || c.path.includes("/kill"))).toBe(false);
+    expect(s.t.calls.some((c) => c.path.includes("/networks/") || c.path.includes("/rename") || signalOf(c))).toBe(false);
   });
 
   test("a second move while one runs is 409 and shows the state", async () => {
