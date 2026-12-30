@@ -612,10 +612,12 @@ describe("the What pays for the CEO picker confirms a move to pay as you go and 
     // Picking a pay-as-you-go account must still ask, with no plan name to show and no write.
     fireEvent.change(select, { target: { value: "payg" } });
     const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
-    expect(confirm.textContent).toContain("charged per use");
+    expect(confirm.textContent).toContain("is pay as you go, not a fixed monthly plan: the more your CEO works, the more you pay.");
+    expect(confirm.textContent).toContain("Nothing changes unless you confirm.");
     expect(confirm.textContent).not.toContain("null");
+    expect(screen.getByRole("group", { name: "Confirm a pay-as-you-go account" })).toBeTruthy();
     expect(writes).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Leave the CEO's account as it is" }));
+    fireEvent.click(screen.getByRole("button", { name: "Don't use Anthropic API key" }));
     expect(writes).toHaveLength(1);
     expect(select.value).toBe("");
   });
@@ -628,8 +630,9 @@ describe("the What pays for the CEO picker confirms a move to pay as you go and 
     fireEvent.change(select, { target: { value: "payg" } });
     expect(writes).toHaveLength(0);
     const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
-    expect(confirm.textContent).toContain("charged per use");
-    expect(confirm.textContent).toContain("you pay for each use");
+    expect(confirm.textContent).toContain("is pay as you go, not a fixed monthly plan: the more your CEO works, the more you pay.");
+    expect(confirm.textContent).toContain("Your CEO stays on Claude Max unless you confirm.");
+    expect(screen.getByRole("group", { name: "Confirm a pay-as-you-go account" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Leave the CEO on Claude Max" }));
     expect(writes).toHaveLength(0);
     expect(screen.queryByTestId("setup-ceo-funding-confirm")).toBeNull();
@@ -658,7 +661,7 @@ describe("the What pays for the CEO picker confirms a move to pay as you go and 
     const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
     expect(writes).toHaveLength(1);
     expect(writes[0]).not.toHaveProperty("confirmFunding");
-    expect(confirm.textContent).toContain("charged per use");
+    expect(confirm.textContent).toContain("is pay as you go");
     expect(confirm.textContent).toContain("Leave the CEO on");
     fireEvent.click(screen.getByRole("button", { name: /^Confirm and use/ }));
     await waitFor(() => expect(writes).toHaveLength(2));

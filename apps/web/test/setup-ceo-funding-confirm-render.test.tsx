@@ -55,13 +55,14 @@ afterAll(async () => {
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const pageHtml = (toName: string, fromName: string | null) => {
   const confirm = renderToStaticMarkup(<PaygConfirm toName={toName} fromName={fromName} onConfirm={() => undefined} onLeave={() => undefined} />);
-  return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main class="main"><section class="card" style="max-width:720px;display:flex;flex-direction:column;gap:14px"><div class="field" style="max-width:420px"><label for="pick">The CEO runs on</label><select id="pick"><option>${fromName ?? "Not set"}</option><option selected>${toName}</option></select>${confirm}</div></section></main></div></body></html>`;
+  return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main class="main"><section class="card" style="max-width:720px;display:flex;flex-direction:column;gap:14px"><div class="field" style="max-width:420px"><label for="pick">The CEO runs on</label><select id="pick"><option>${fromName ?? "Not set"}</option><option selected>${toName || "this account"}</option></select>${confirm}</div></section></main></div></body></html>`;
 };
 
-// Normal names, no plan name to show (after "Not set", BOS-4861 review), and a stated long free-text fixture.
+// Normal names, no plan name to show (after "Not set", BOS-4861 review), a missing account name, and a stated long free-text fixture.
 const cases: Array<{ name: string; toName: string; fromName: string | null }> = [
   { name: "default", toName: "Anthropic API key", fromName: "Claude Max" },
   { name: "no-plan", toName: "Anthropic API key", fromName: null },
+  { name: "no-name", toName: "", fromName: null },
   { name: "long", toName: `Paid per use account ${"x".repeat(60)} Ltd.`, fromName: "Claude Max plan shared across the whole team with a long descriptive name" },
 ];
 
@@ -89,6 +90,7 @@ for (const engine of ["chromium", "webkit"] as const) {
               const fieldBox = field.getBoundingClientRect();
               return {
                 text: block.innerText,
+                label: block.getAttribute("aria-label"),
                 buttons: buttons.map((b) => b.textContent ?? ""),
                 buttonBoxes: buttons.map((b) => {
                   const r = b.getBoundingClientRect();
@@ -101,12 +103,17 @@ for (const engine of ["chromium", "webkit"] as const) {
                 scrolls: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
               };
             });
-            expect(m.text).toContain("charged per use");
-            expect(m.text).toContain("you pay for each use");
-            const leaveLabel = c.fromName ? `Leave the CEO on ${c.fromName}` : "Leave the CEO's account as it is";
-            if (c.fromName) expect(m.text).toContain(`from ${c.fromName} to ${c.toName}`);
-            else expect(m.text).toContain(`Confirm to use ${c.toName} for the CEO, or leave the CEO's account as it is.`);
-            expect(m.buttons).toEqual([`Confirm and use ${c.toName}`, leaveLabel]);
+            const name = c.toName.trim();
+            const first = name
+              ? `${name} is pay as you go, not a fixed monthly plan: the more your CEO works, the more you pay.`
+              : "This account is pay as you go, not a fixed monthly plan: the more your CEO works, the more you pay.";
+            const second = c.fromName ? `Your CEO stays on ${c.fromName} unless you confirm.` : "Nothing changes unless you confirm.";
+            expect(m.text).toContain(first);
+            expect(m.text).toContain(second);
+            expect(m.label).toBe("Confirm a pay-as-you-go account");
+            const confirmLabel = name ? `Confirm and use ${name}` : "Confirm and use this account";
+            const leaveLabel = c.fromName ? `Leave the CEO on ${c.fromName}` : name ? `Don't use ${name}` : "Don't use this account";
+            expect(m.buttons).toEqual([confirmLabel, leaveLabel]);
             expect(m.buttons).toHaveLength(2);
             // The block and both choices stay inside the field and the page, and no button is cut off.
             for (const b of m.buttonBoxes) {

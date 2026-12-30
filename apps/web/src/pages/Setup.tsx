@@ -742,20 +742,19 @@ function GitStep({ company, onChanged, checklist }: { company: Company; onChange
  * way to confirm and one way to leave things as they are. Also drawn by the browser render test.
  */
 export function PaygConfirm({ toName, fromName, onConfirm, onLeave }: { toName: string; fromName: string | null; onConfirm: () => void; onLeave: () => void }) {
+  const name = toName.trim();
   return (
-    <div className="banner" role="group" aria-label="Confirm moving to pay as you go" data-testid="setup-ceo-funding-confirm" style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8, overflowWrap: "anywhere" }}>
+    <div className="banner" role="group" aria-label="Confirm a pay-as-you-go account" data-testid="setup-ceo-funding-confirm" style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8, overflowWrap: "anywhere" }}>
       <p style={{ margin: 0 }}>
-        <strong>{toName}</strong> is charged per use: you pay for each use, not a fixed monthly plan.{" "}
-        {fromName
-          ? `Confirm to move the CEO from ${fromName} to ${toName}, or leave the CEO on ${fromName}.`
-          : `Confirm to use ${toName} for the CEO, or leave the CEO's account as it is.`}
+        {name ? <strong>{name}</strong> : "This account"} is pay as you go, not a fixed monthly plan: the more your CEO works, the more you pay.{" "}
+        {fromName ? `Your CEO stays on ${fromName} unless you confirm.` : "Nothing changes unless you confirm."}
       </p>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <button type="button" className="btn primary" onClick={onConfirm}>
-          Confirm and use {toName}
+          Confirm and use {name || "this account"}
         </button>
         <button type="button" className="btn" onClick={onLeave}>
-          {fromName ? `Leave the CEO on ${fromName}` : "Leave the CEO's account as it is"}
+          {fromName ? `Leave the CEO on ${fromName}` : `Don't use ${name || "this account"}`}
         </button>
       </div>
     </div>
@@ -811,7 +810,7 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
         if (err instanceof ApiError && err.status === 409 && err.code === "confirm_payg") {
           const before = sourceList.find((s) => s.id === ceo.fundingSourceId) ?? null;
           const picked = sourceList.find((s) => s.id === fundingSourceId) ?? null;
-          setPending({ fundingSourceId, body, fromName: before?.name ?? null, toName: picked?.name ?? "this account" });
+          setPending({ fundingSourceId, body, fromName: before?.name ?? null, toName: picked?.name ?? "" });
           setError(null);
           return;
         }
