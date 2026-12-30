@@ -267,4 +267,18 @@ describe("Settings → Runner during a planned swap (BOS-382 slice D)", () => {
       expect(off, row.name).toMatch(/on your host/);
     }
   });
+
+  it("exposes whether each runner's container is on the launcher's current image (BOS-5186)", async () => {
+    const c = (ctx = await setup([
+      { slug: "app-co", state: "running", status: "Up", image: "boss-man-runner:old", current: false },
+      { slug: "other-co", state: "running", status: "Up", image: "boss-man-runner:new", current: true },
+    ]));
+    const a = await c.company("App Co", "app-co");
+    const b = await c.company("Other Co", "other-co");
+    await c.runnerHello(a, "202611040849", true);
+    await c.runnerHello(b, "202612301100", true);
+    const dev = (await c.req("GET", "/api/runner-report")).json() as { live: Array<{ slug: string; current?: boolean | null }> };
+    expect(dev.live.find((r) => r.slug === "app-co")?.current).toBe(false);
+    expect(dev.live.find((r) => r.slug === "other-co")?.current).toBe(true);
+  });
 });

@@ -91,9 +91,9 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     const rows = (await s.q.list(s.co.id)).rows;
     const held = rows.find((r) => r.ticketId === waiter)!;
     expect(held.position).toBeNull();
-    expect(held.heldBy).toMatch(/waiting for a place in the merge line/);
+    expect(held.heldBy).toMatch(/waiting for a place in the merge queue/);
     expect(held.heldByMain).toBe(false);
-    expect((await s.q.status(s.co.id)).held).toEqual([expect.objectContaining({ ticketId: waiter, heldBy: "waiting for a place in the merge line" })]);
+    expect((await s.q.status(s.co.id)).held).toEqual([expect.objectContaining({ ticketId: waiter, heldBy: "waiting for a place in the merge queue" })]);
     const claimed = await s.q.claimNext(null, new Date(), s.co.id);
     expect(claimed.map((j) => j.ticketId)).toEqual([member]);
     // A second pump with free slots still leaves it queued: it keeps its place for when it is seated.
@@ -225,7 +225,7 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     // A ticket not waiting for a seat cannot be moved this way.
     expect(await s.q.moveSeatWaiter(s.co.id, seat1, "The CEO", "urgent")).toBe(false);
     const log = await s.db.select().from(activity).where(eq(activity.ticketId, urgent));
-    expect(log.some((a) => a.summary.includes("The CEO moved this merge to the front of the merge line"))).toBe(true);
+    expect(log.some((a) => a.summary.includes("The CEO moved this merge to the front of the merge queue"))).toBe(true);
   });
 
   it("changes nothing with the switch off, or with no train in this process", async () => {

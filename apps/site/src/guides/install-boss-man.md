@@ -38,7 +38,13 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 | Disk | 100 GB free, on an SSD | 250 GB or more, on an SSD or NVMe drive |
 | CPU | 4 cores, 64-bit (x86-64, or arm64 for the image install) | 8 cores or more |
 
-**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 13 GB. Boss Man always keeps 15% of the machine (at least 4 GB, less on a machine under 10 GB) for its server and database, so on a smaller machine the runner gets less. If the runner gets under 4 GB, Boss Man warns you to run fewer agents. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**, and the **Checks** section there shows what the runner gets and why.
+**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 13 GB. Boss Man always keeps 15% of the machine (at least 4 GB, less on a machine under 10 GB) for its server and database, so on a smaller machine the runner gets less. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**. The **Checks** section there shows what the runner gets.
+
+**If Boss Man says the runner needs more memory.** A runner with an agent needs at least 6 GB, and more if your settings add up to more. When it gets less than it needs, the setup wizard and **Limits and checks** say so.
+
+- **On an 8 GB machine, expect this message**, even with 1 agent at once: the runner gets a little under 5 GB. You can carry on and try one small task.
+- **On a 16 GB machine with the default settings**, you may see it once a project has code: the runner gets about 12 GB of the 13 GB it needs. You can carry on.
+- **If agents are slow or stop part-way**, lower **Agents at once**. If it is already 1, add memory to the machine.
 
 **More than one company.** Each runner is sized from the whole machine, but a runner with no work uses almost no memory. Add memory for the companies that will be busy at the same time.
 

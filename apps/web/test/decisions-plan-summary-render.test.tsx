@@ -119,7 +119,7 @@ const devices = [
 
 const { renderToStaticMarkup } = await import("react-dom/server");
 const page = (d: Decision) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
     <Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />,
   )}</main></body></html>`;
 const withSummary = page(plan());

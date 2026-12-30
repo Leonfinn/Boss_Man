@@ -135,6 +135,7 @@ import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
 import { ChatError, chatService } from "./services/chat.js";
+import { chatSilenceService } from "./services/chat-silence.js";
 import { chatgptSigninService } from "./services/chatgpt-signin.js";
 import { chatTraceService } from "./services/chat-trace.js";
 import type { TraceUpdate } from "./services/chat-trace.js";
@@ -177,6 +178,7 @@ import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-mea
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
+import { WorkKindError, workKindSettingsService } from "./services/work-kind-settings.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
 import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
@@ -221,6 +223,7 @@ import { ticketRecordRoutes } from "./routes/ticket-record.js";
 import { createMemorySampler, readRssAndPeak } from "./services/memory-sampler.js";
 import { readNativeDetail } from "./services/native-memory.js";
 import { createLeader, type Leader } from "./leader.js";
+import { attachStandbyConnectionClose } from "./standby-connections.js";
 import { diskService, type DiskLimits } from "./services/disk.js";
 import { opencodeVacuumAlerts } from "./services/opencode-vacuum.js";
 import { runnerOomAlerts } from "./services/runner-oom.js";
@@ -275,6 +278,8 @@ export type AppOptions = {
   tickOnWake?: boolean;
   /** Hold every run until its runner's report proves the fence and the network guard (DR-049 point 1). main.ts sets it; most tests build without a runner report. */
   requireRunnerProof?: boolean;
+  /** BOS-5187: hold wakes for an agent with no account connected until an AI plan is connected. main.ts sets it; tests that build without an account still run. */
+  holdNoPlan?: boolean;
   /** Where runners put each ticket's workspace. */
   workspaceRoot?: string;
   /** Stale-blocker and stalled-run thresholds (R21, R32). */
@@ -484,6 +489,8 @@ export async function buildApp(opts: AppOptions) {
   // The socket peer, not req.ip: the edge is the hop itself, and X-Forwarded-For is the client's to set.
   app.addHook("onRequest", async (req) => addonsSvc.noteRequest(req.socket.remoteAddress));
   const leader = opts.leader ?? createLeader();
+  // BOS-4808: close idle keep-alive sockets on step-down and send Connection: close while standby.
+  attachStandbyConnectionClose(app, leader);
   // A standby holds no runner: on demotion every runner socket is closed with 1013 ("try again later"), and they retry.
   leader.onDemote(() => {
     for (const c of app.websocketServer.clients) c.close(1013, "standby");
@@ -702,6 +709,7 @@ export async function buildApp(opts: AppOptions) {
     named: { addons: () => addonFacts(), serverHost: () => hostFacts.serverHost(), gitTokenProbe: (companyId) => gitTokenProbe(companyId), limits: async () => { const l = await scheduler.limitsInForce(); return { allCompanies: l.allCompanies, background: l.background }; }, now: opts.now },
     now: opts.now,
   });
+  const chatSilence = chatSilenceService(db, { notify: (agentId, input) => scheduler.notify(agentId, input), trace, now: opts.now });
   const pa =paService(db, {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
@@ -832,6 +840,7 @@ export async function buildApp(opts: AppOptions) {
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     tickOnWake: opts.tickOnWake,
     requireRunnerProof: opts.requireRunnerProof,
+    holdNoPlan: opts.holdNoPlan,
     log: (m, companyId) => (companyId ? app.log.error({ companyId }, m) : app.log.error(m)),
     // Loop and runaway alerts go up the alert ladder (BOS-64): Scrum Master, CEO, then the owner.
     alert: (companyId, question, o) => alerts.raise({ companyId, question, ...o }),
@@ -903,6 +912,8 @@ export async function buildApp(opts: AppOptions) {
     // `sweeps` is built further down; this only runs when a hold lifts.
     afterHold: (since, toldRunIds) => sweeps.resumeAfterUpdate(since, toldRunIds),
     dir: opts.deployerDir,
+    // BOS-5186: on an image install, auto-drain runners left on an older image after an update moves release-current.json.
+    imageInstallVersion: () => (process.env.BOSSMAN_IMAGE_INSTALL === "1" ? process.env.BOSSMAN_VERSION?.trim() || null : null),
     drainMinutes: opts.drainMinutes,
     reconnectMs: opts.drainReconnectMs,
     settleWaitMs: opts.drainSettleMs,
@@ -1028,6 +1039,7 @@ export async function buildApp(opts: AppOptions) {
   const engagementsSvc = engagementsService(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now });
   engagementsSvc.setWakeHook((w) => scheduler.wake(w));
   decisionsSvc.setEngagementHook((id, approved) => engagementsSvc.approve(id, approved));
+  decisionsSvc.setEngagementStepHook((companyId, ctx, answer, note) => engagementsSvc.answerStep(companyId, ctx, answer, note));
   deploysSvc.setWakeHook((w) => scheduler.wake(w));
   const runsSvc = runsService(db, { runners, now: opts.now, log: (m) => app.log.error(m) });
   decisionsSvc.setCancelHook((runId) => runsSvc.cancel(runId));
@@ -1490,6 +1502,8 @@ export async function buildApp(opts: AppOptions) {
     fault: (kind, input) => ledger.raiseFault({ kind: kind as "spend_reconcile", input }),
     // The owner's messages on tickets that nobody has answered (BOS-425).
     ownerReplies: (t) => ownerReplies.sweep(t),
+    // BOS-3659: the owner chat's messages nobody has answered for 180 s get a line saying why; a cut-off chat run is started again.
+    chatSilence: (t) => chatSilence.sweep(t),
     // Whether a run committed (BOS-612): the branch head from the runner that holds the worktree. Read only when a "looks stuck" card is being written.
     // BOS-3150: the head alone (one rev-parse on a runner with "branch-head"), not a fetch and a full diff per ticket.
     branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
@@ -1582,6 +1596,11 @@ export async function buildApp(opts: AppOptions) {
   // Workflow retros (docs/19): the leader's timer starts them (main.ts), the retro agent's MCP tools fill them, and decisions apply the changes.
   const retro = retroService(db, { agents: agentsSvc, skills: skillsSvc, skillProposals, watchdog, notify: (agentId, input) => scheduler.notify(agentId, input), now: opts.now, log: (m) => app.log.error(m) });
   decisionsSvc.setRetroHook(retro);
+  const workKinds = workKindSettingsService(db, { watchdog, setCeoManagesRisk: (companyId, on) => roadmapPlanning.setCeoManagesRiskForCompany(companyId, on), semantic, secondOpinion, now: opts.now });
+  const workKindErrors = (reply: FastifyReply) => (err: unknown) => {
+    if (err instanceof WorkKindError || err instanceof WatchdogError) return reply.code(err.status).send({ error: "work_kind", message: err.message });
+    throw err;
+  };
   const alerts = alertLadder(db, {
     addons: addonFacts,
     notify: (agentId, input) => scheduler.notify(agentId, input),
@@ -3584,7 +3603,7 @@ export async function buildApp(opts: AppOptions) {
       const job = await checkQueueSvc.moveToFront(id, ticketId, by, "owner chose Move to front");
       // BOS-1516: a ticket still waiting for a train seat has no job to mark: move it on the train instead.
       const seat = await checkQueueSvc.moveSeatWaiter(id, ticketId, by, "owner chose Move to front");
-      if (!job && !seat) return reply.code(409).send({ error: "That merge isn't waiting for a check slot or a place in the merge line, so there is nothing to move." });
+      if (!job && !seat) return reply.code(409).send({ error: "That merge isn't waiting for a check slot or a place in the merge queue, so there is nothing to move." });
       return { ok: true };
     });
 
@@ -3909,6 +3928,13 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
       return { kinds: await wakeModelOverview(db, id, from, to, harnesses) };
+    });
+    // BOS-3538: how far each kind of work outside tickets is turned down. The words for each position are in the shared list.
+    // (/work-kinds above is what each kind cost.)
+    owner.get("/api/companies/:id/work-kind-positions", async (req, reply) => workKinds.overview(IdParam.parse(req.params).id).catch(workKindErrors(reply)));
+    owner.put("/api/companies/:id/work-kind-positions", async (req, reply) => {
+      const body = z.object({ kind: z.string().min(1).max(80), position: z.string().min(1).max(80), agentId: z.string().uuid().nullish() }).parse(req.body);
+      return workKinds.set(IdParam.parse(req.params).id, body).catch(workKindErrors(reply));
     });
     owner.get("/api/companies/:id/agents", async (req) => agentsSvc.list(IdParam.parse(req.params).id));
     owner.post("/api/companies/:id/agents", async (req, reply) => {

@@ -54,7 +54,7 @@ const view = (stopped: string[]): HostFactsView => ({
   facts: Object.fromEntries(stopped.map((a) => [`addon.${a}`, { value: "taken_down", source: "host" as const, at: "2026-12-21T09:00:00Z" }])),
 });
 
-const html = (d: HostFactsView) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}
+const html = (d: HostFactsView) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
 body { margin: 0; } .app { flex-wrap: nowrap; } .app > nav { flex: 0 0 232px; } main { padding: 32px 40px 56px; }
 </style></head><body><div class="app"><nav class="side" aria-label="Main"></nav><main>
 <section class="card" aria-labelledby="this-host-h" style="display: flex; flex-direction: column; gap: 14px">

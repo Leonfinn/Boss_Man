@@ -23,6 +23,7 @@ import { agentWipHold } from "./agent-wip.js";
 import { activeWaits, blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 import { FAULT_REASON, NOT_A_FAULT, UPDATE_FAULT_REASON } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
+import { NO_PLAN_REASON } from "./wake-reasons.js";
 import { submitReply } from "./host-fact-gate.js";
 import { softHold } from "./deploy-wait-hold.js";
 
@@ -226,10 +227,10 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       if (!w) return null;
       // BOS-4495: a wake held by design (the owner's quiet hours, the agent's working hours) is not a stall while its
       // notBefore is still ahead; the deadline moves to that end. Without this the ceiling below raised on overnight holds.
-      const byDesign = w.statusReason === WORKING_HOURS_REASON || /quiet hours/i.test(w.statusReason ?? "");
+      const byDesign = w.statusReason === WORKING_HOURS_REASON || w.statusReason === NO_PLAN_REASON || /quiet hours/i.test(w.statusReason ?? "");
       if (byDesign && !(w.notBefore && w.notBefore.getTime() <= ctx.now.getTime())) {
         return {
-          cause: w.statusReason === WORKING_HOURS_REASON ? "its wake waits for its agent's working hours" : "its wake waits out the owner's quiet hours",
+          cause: w.statusReason === WORKING_HOURS_REASON ? "its wake waits for its agent's working hours" : w.statusReason === NO_PLAN_REASON ? "its wake waits for an AI account to be connected" : "its wake waits out the owner's quiet hours",
           until: w.notBefore ?? new Date(ctx.now.getTime() + 15 * 60_000),
         };
       }
@@ -1424,7 +1425,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         lineRaised = line.raised;
       } catch (err) {
         // One failing reader must not stop the deadlines already due (the blocker kind's included); the sweep guard counts it.
-        console.warn(`stuck ledger: merge line reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+        console.warn(`stuck ledger: merge queue reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       // The update waits first: a wake held by an update hold joins that wait's fault (wake-held-long joinKey), which has to be open by then.
       const waitFaults = await overdueWaits(t);
