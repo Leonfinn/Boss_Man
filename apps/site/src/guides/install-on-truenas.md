@@ -120,6 +120,30 @@ docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker s
 docker start ix-boss-man-backup-1
 ```
 
+## Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run:
+
+```sh Run in the TrueNAS shell
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, work, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real TrueNAS machine.
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You then need to install a newer release and restore your backup onto it.
+
+**This takes you back to your newest daily backup.** Anything done in Boss Man after that backup is lost, and so are files in agents' working folders that were never merged.
+
+1. Look in [What's new](/whats-new) for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. [Copy the keys and the daily backups off this machine](#after-the-install-copy-the-keys-off-this-machine). Check that both copies are on another machine or disk before you go on.
+3. If you are using the same machine, [remove Boss Man completely](#remove-boss-man-completely). This deletes everything you did not copy.
+4. Install the newer release and [restore onto it](#restore-onto-a-fresh-install).
+5. Run the reset command again.
+
 ## Remove Boss Man completely
 
 **This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough, because Boss Man's server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed), remove the containers:

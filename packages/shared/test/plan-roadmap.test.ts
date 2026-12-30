@@ -100,7 +100,9 @@ describe("featureHorizon", () => {
     expect(featureHorizon({ status: "considering", horizon: null })).toBe("later");
     expect(featureHorizon({ status: "idea", horizon: null })).toBe("later");
     expect(featureHorizon({ status: "planned", horizon: "now" })).toBe("now");
-    expect(featureHorizon({ status: "in_progress", horizon: "later" })).toBe("later");
+    // A feature being built is always Now, whatever column was pinned on it (BOS-3632).
+    expect(featureHorizon({ status: "in_progress", horizon: "later" })).toBe("now");
+    expect(featureHorizon({ status: "in_progress", horizon: "next" })).toBe("now");
   });
 
   it("keeps released features out of the three columns", () => {

@@ -259,6 +259,40 @@ EOF
   a_step 'Press Update from the release before this one' | grep '^        if: ' | grep -F "env.BEFORE_UPDATER_FIX != 'yes'" >/dev/null \
     || fail "Update must not be pressed on a release made before the fix"
 
+  # BOS-4985: a release made before the host password-reset tool (no apps/server/src/reset-password.ts at its tag) skips the
+  # password-reset checks in install-images.test.sh. Any unclear answer keeps the strict rule so a later release that drops
+  # dist/reset-password.js still fails.
+  a_step 'Was this release made before the password-reset tool?' | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' > "$t/reset.sh"
+  [ -s "$t/reset.sh" ] || fail "install-test.yml lacks the step that tells whether the release was made before the password-reset tool"
+  mkdir -p "$t/resetbin"
+  cat > "$t/resetbin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+[ -n "$FAKE_ERROR" ] || { echo apps/server/src/reset-password.ts; exit 0; }
+echo "gh: $FAKE_ERROR" >&2
+exit 1
+EOF
+  chmod +x "$t/resetbin/gh"
+  run_reset_flag() {
+    : > "$t/log"; : > "$t/genv"
+    env -i PATH="$t/resetbin:$PATH" FAKE_LOG="$t/log" FAKE_ERROR="$1" RESET_RETRY_SLEEP=0 RUNNER_TEMP="$t" GITHUB_ENV="$t/genv" \
+      GITHUB_REPOSITORY=example/boss-man VERSION=0.1.0-beta.7 bash "$t/reset.sh" > "$t/stdout" || fail "the password-reset-flag step failed on: $1"
+    cat "$t/genv"
+  }
+  [ "$(run_reset_flag 'Not Found (HTTP 404)')" = BEFORE_RESET_PASSWORD=yes ] || fail "a release without apps/server/src/reset-password.ts predates the reset tool"
+  grep -q '^::notice::v0.1.0-beta.7 was made before the host password-reset tool' "$t/stdout" || fail "a release made before the reset tool must say so in a notice"
+  grep -qF 'contents/apps/server/src/reset-password.ts?ref=v0.1.0-beta.7' "$t/log" || fail "the step must look at the release's own tag"
+  [ "$(run_reset_flag '')" = BEFORE_RESET_PASSWORD=no ] || fail "a release with apps/server/src/reset-password.ts has the reset tool"
+  ! grep -q '^::' "$t/stdout" || fail "a release with the reset tool needs no notice"
+  for err in 'Server Error (HTTP 502)' 'API rate limit exceeded (HTTP 403)' 'No commit found for the ref v0.1.0-beta.7 (HTTP 404)'; do
+    [ "$(run_reset_flag "$err")" = BEFORE_RESET_PASSWORD=no ] || fail "an unclear answer must keep the strict rule: $err"
+    [ "$(grep -c . "$t/log")" = 3 ] || fail "an unclear answer must be tried 3 times: $err"
+    grep -q '^::warning::' "$t/stdout" || fail "an unclear answer must warn: $err"
+  done
+  # shellcheck disable=SC2016 # the text searched for holds a literal ${{ }}
+  a_step 'Install from the images' | grep -F 'INSTALL_BEFORE_RESET_PASSWORD: ${{ env.BEFORE_RESET_PASSWORD == '"'yes' && '1' || ''"' }}' >/dev/null \
+    || fail "the install step must tell the test when the release was made before the password-reset tool"
+
   # BOS-4820: the step skips only when there is truly no earlier release with an updater; GitHub not answering fails it.
   a_step 'Press Update from the release before this one' | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' > "$t/press.sh"
   [ -s "$t/press.sh" ] || fail "no Press Update step script found"

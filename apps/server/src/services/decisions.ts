@@ -10,7 +10,7 @@ import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
-import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
+import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer, SafetyChoiceError } from "./fence-default.js";
 import { matchingFaultKind } from "./fault-match.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -19,6 +19,7 @@ import {
   ruleProblems,
   isBossmanCall,
   normalizeCodexBossmanCall,
+  safetyAlreadyWorking,
   readCriteria,
   criterionText,
   criteriaForCard,
@@ -4813,12 +4814,30 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       } else if (ctx.type === "run_time_limit") {
         // Only lifts a limit that is still the one the card was about, so a limit the owner changed meanwhile isn't overwritten.
         if (answer === "Raise the limit") await db.update(companies).set({ maxRunMinutes: Math.min(10080, Math.ceil(ctx.minutes * 1.5)) }).where(and(eq(companies.id, d.companyId), eq(companies.maxRunMinutes, ctx.minutes)));
-      } else if (ctx.type === "fence_default") {
-        await applyFenceAnswer(db, d.companyId, answer, now());
-      } else if (ctx.type === "fence_unavailable") {
-        await applyFenceUnavailableAnswer(db, d.companyId, answer, now());
-      } else if (ctx.type === "guard_unavailable") {
-        await applyGuardAnswer(db, d.companyId, answer, now());
+      } else if (ctx.type === "fence_default" || ctx.type === "fence_unavailable" || ctx.type === "guard_unavailable") {
+        try {
+          if (ctx.type === "fence_default") {
+            await applyFenceAnswer(db, d.companyId, answer, now());
+          } else {
+            const res = ctx.type === "fence_unavailable" ? await applyFenceUnavailableAnswer(db, d.companyId, answer, now()) : await applyGuardAnswer(db, d.companyId, answer, now());
+            if (res.alreadyWorking) {
+              const feature = ctx.type === "fence_unavailable" ? "fence" : "guard";
+              const msg = safetyAlreadyWorking(feature);
+              const withdrawn = { by: "system", note: msg, at: now().toISOString() };
+              await db
+                .update(decisions)
+                .set({ status: "withdrawn", answer: null, answeredAt: now(), dedupeKey: null, context: mergeContext({ withdrawn }) })
+                .where(eq(decisions.id, id));
+              throw new AnswerError(msg);
+            }
+          }
+        } catch (err) {
+          if (err instanceof SafetyChoiceError) {
+            await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+            throw new AnswerError(err.message);
+          }
+          throw err;
+        }
       } else if (ctx.type === "risk_review") {
         await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
         // The sign-off is answered: any "sign-off still waiting" retry card for this ticket is stale now (BOS-446), and the merge starts below.
