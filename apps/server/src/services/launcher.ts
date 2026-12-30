@@ -16,7 +16,9 @@ import type { runnersService } from "./runners.js";
 
 export type LauncherOptions = { url: string; keyFile: string };
 /** `current`: running the image `boss-man-runner:current` points at now (absent from a launcher older than the server). */
-export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. */ packFault?: { reason: string; since: string } };
+export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. BOS-5077 adds its kind and automatic retry state. */ packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean }; /** BOS-5077: an install (automatic retry or Try again) is running beside the runner now (absent from an older launcher). */ packInstalling?: boolean; /** BOS-5077 (review): the launcher's last install on this stack succeeded, so a ready pack is on the shared volume (absent from an older launcher). */ packInstalled?: boolean };
+/** BOS-5077: the launcher's answer to "Try again" for the Claude Code install (runs the installer beside the runner, never recreates it). */
+export type PackRetryResult = { ok: true; installing?: true; /** BOS-5077 (review): this runner image needs a restart to use the newly installed pack. */ restartNeeded?: true } | { ok: false; reason: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean };
 
 export class LauncherError extends Error {
   constructor(
@@ -63,6 +65,11 @@ export type LauncherBudget = {
   /** `runner` (BOS-4106): another stack's Boss Man runner, counted at peerIdleBytes, not its limit. */
   others: { name: string; memoryBytes: number; runner?: boolean }[];
   unlimited: string[];
+  /**
+   * BOS-4103: this install's own server and database with their limits (0 = none). The host reserve is kept for them, so they are
+   * in neither `others` nor `unlimited` and take nothing off the runners' room. Absent from an older launcher.
+   */
+  reserved?: { name: string; memoryBytes: number; usedBytes?: number }[];
   budgetBytes: number;
   /**
    * BOS-4106: what each other Boss Man runner is counted at while one is busy; its presence means a runner's limit is a ceiling
@@ -304,13 +311,20 @@ export function launcherService(
     purgePollMs?: number;
     /** BOS-3869: how long a purge may run before it is recorded as failed and retried later (tests shorten it). */
     purgeDeadlineMs?: number;
+    /** BOS-5077: how long one launcher request may wait before it is treated as timed out (tests shorten it; default 90 s). */
+    callTimeoutMs?: number;
   },
 ) {
   const http = deps.fetch ?? fetch;
   const lookup = deps.lookup ?? systemLookup;
   const opts = deps.options;
+  const callTimeoutMs = deps.callTimeoutMs ?? 90_000;
 
-  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  /**
+   * One launcher request, reporting a timeout as a value instead of an error so a caller that knows the launcher may
+   * still be working (a Claude Code install takes up to 15 minutes, BOS-5077) can carry on rather than call it a failure.
+   */
+  async function attempt<T>(method: string, path: string, body?: unknown): Promise<{ timedOut: false; value: T } | { timedOut: true; message: string }> {
     if (!opts) throw new LauncherError(409, "The launcher isn't turned on (BOSSMAN_LAUNCHER=1).");
     let key: string;
     try {
@@ -324,15 +338,23 @@ export function launcherService(
         method,
         headers: { authorization: `Bearer ${key}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(90_000),
+        signal: AbortSignal.timeout(callTimeoutMs),
       });
     } catch (err) {
       const name = (err as { name?: string })?.name;
-      throw new LauncherError(503, `Couldn't reach the launcher: ${(err as Error).message}`, name === "TimeoutError" || name === "AbortError");
+      const message = `Couldn't reach the launcher: ${(err as Error).message}`;
+      if (name === "TimeoutError" || name === "AbortError") return { timedOut: true, message };
+      throw new LauncherError(503, message);
     }
     const json = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
     if (!res.ok) throw new LauncherError(res.status === 404 ? 404 : 502, json?.error ?? `The launcher answered ${res.status}.`);
-    return json as T;
+    return { timedOut: false, value: json as T };
+  }
+
+  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const r = await attempt<T>(method, path, body);
+    if (r.timedOut) throw new LauncherError(503, r.message, true);
+    return r.value;
   }
 
   /** BOS-3869: a company with a delete marker is being deleted (or stopped halfway); its runner must not be started and its allow list must not be pushed. */
@@ -673,7 +695,12 @@ export function launcherService(
       }
     },
 
-    /** Starts the runner, or reconnects it: a new token, written by the launcher, and a fresh container. */
+    /**
+     * Starts the runner, or reconnects it: a new token, written by the launcher, and a fresh container.
+     * BOS-5077: the launcher answers the first call only once a Claude Code install ends (up to 15 minutes), past the
+     * call limit. That is still work in progress, not a failure: the allow list is sent anyway, and the launcher
+     * finishes the runner beside the install.
+     */
     async start(companyId: string) {
       if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its runner can't be started.");
       const slug = await slugFor(companyId);
@@ -681,15 +708,24 @@ export function launcherService(
       await call("GET", "/runners");
       await expectRestart(db, companyId, "owner restart");
       const { token } = await deps.runners.register(companyId);
+      let installing = false;
       await inAllowOrder(companyId, async () => {
         const body = await allowBody(companyId);
         // Keep the token body to { token, allow }: an older launcher refuses the unknown `private` key with a 400, and the
         // token was already rotated, which would cut the runner off until the launcher is rebuilt (BOS-708). The private list
         // goes in a second call that an older launcher accepts, so a refusal there does no harm.
-        await call("PUT", `/runners/${slug}`, { token, allow: body.allow });
+        const put = await attempt("PUT", `/runners/${slug}`, { token, allow: body.allow });
+        if (put.timedOut) {
+          // BOS-5077: the launcher is still installing Claude Code (or making the runner); the token body already wrote
+          // the token and allow list before it began. Send the private-list call too; if it waits on the install past the
+          // limit, the launcher still applies it when the install ends, and the next sync sends it again.
+          installing = true;
+          await attempt("PUT", `/runners/${slug}/allow`, body).catch(() => undefined);
+          return;
+        }
         await call("PUT", `/runners/${slug}/allow`, body);
       });
-      return { slug };
+      return { slug, ...(installing ? { installing: true as const } : {}) };
     },
 
     async restart(companyId: string) {
@@ -698,6 +734,17 @@ export function launcherService(
       await expectRestart(db, companyId, "owner restart");
       await call("POST", `/runners/${slug}/restart`);
       return { slug };
+    },
+
+    /** BOS-5077: runs the Claude Code installer again now, beside the running runner (no recreate and no restart). */
+    async retryPack(companyId: string): Promise<PackRetryResult> {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its Claude Code install can't be retried.");
+      const slug = await slugFor(companyId);
+      const r = await attempt<PackRetryResult>("POST", `/runners/${slug}/pack/retry`);
+      // BOS-5077: an install can run past the call limit (up to 15 minutes). It is still going, not a failure; the
+      // launcher records the outcome and the runner list carries it to Settings and the start check.
+      if (r.timedOut) return { ok: true, installing: true };
+      return r.value;
     },
 
     /**

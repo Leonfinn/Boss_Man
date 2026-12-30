@@ -58,27 +58,42 @@ const planted = (db) => {
   }
   return found;
 };
+const isReadOnly = (err) => typeof err?.errcode === "number" && (err.errcode & 255) === 8;
 const clean = () => {
-  const look = new DatabaseSync(file, { readOnly: true });
-  let found;
+  let found = [];
+  let recover = false;
   try {
-    found = planted(look);
-  } finally {
-    look.close();
+    const look = new DatabaseSync(file, { readOnly: true });
+    try {
+      found = planted(look);
+    } finally {
+      look.close();
+    }
+  } catch (err) {
+    // BOS-4944: a hot journal (or WAL needing recovery) left by a crash cannot be rolled back on a read-only handle
+    // (SQLITE_READONLY, code 8 family). Retry read-write so SQLite rolls it back, then run the same look and clean.
+    if (!isReadOnly(err)) throw err;
+    recover = true;
   }
-  if (!found.length) return { found: [] };
+  if (!recover && !found.length) return { found: [] };
   const db = new DatabaseSync(file);
   try {
     db.exec("pragma busy_timeout = 10000");
+    if (recover) {
+      found = planted(db);
+      if (!found.length) return { found: [] };
+    }
     db.exec("begin immediate");
     // Looked at again under the lock. Triggers and views come first, so none runs on what follows.
-    for (const [, sql, values] of planted(db)) db.prepare(sql).run(...values);
+    const again = planted(db);
+    for (const [, sql, values] of again) db.prepare(sql).run(...values);
     if (planted(db).length) return { unusable: true };
     db.exec("commit");
+    const reported = again.length ? again : found;
+    return { found: [...new Set(reported.map((f) => f[0].slice(0, 100)))].slice(0, 20) };
   } finally {
     db.close();
   }
-  return { found: [...new Set(found.map((f) => f[0].slice(0, 100)))].slice(0, 20) };
 };
 // Locked, out of memory, read-only, a failing or full disk, can't be opened: these pass, or are the machine's. Any other error is
 // down to what is in the file.

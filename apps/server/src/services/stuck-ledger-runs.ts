@@ -10,7 +10,7 @@
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
-import { actionClaim, isInfiniteModel, isShareHeldReason, linkWords, WORKING_HOURS_REASON } from "@boss-man/shared";
+import { actionClaim, isInfiniteModel, isShareHeldReason, linkWords, stateWords, stateWordsInSentence, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
 import { softHold } from "./deploy-wait-hold.js";
@@ -20,7 +20,7 @@ import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import { faultHasKind, matchingFaultKey } from "./fault-match.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, PLAN_APPROVED_NOTE } from "./wake-reasons.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON, PLAN_APPROVED_NOTE } from "./wake-reasons.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
@@ -37,8 +37,8 @@ const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const CHAT_WAKE = "owner_chat";
 /** The words scheduler.ts APPROVED_PLAN_LINE puts in the first run's prompt; the test pins the two together. */
 export { PLAN_APPROVED_NOTE } from "./wake-reasons.js";
-/** Wake holds that are by design (the owner's quiet hours, an agent's working hours): not a stall. */
-const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || /quiet hours/i.test(reason);
+/** Wake holds that are by design (the owner's quiet hours, an agent's working hours, a new install with no plan): not a stall. */
+const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || reason === NO_PLAN_REASON || /quiet hours/i.test(reason);
 
 async function ticketOf(db: Db, id: string | null | undefined) {
   if (!id || !UUID.test(id)) return null;
@@ -48,7 +48,7 @@ async function titleOf(db: Db, id: string | null | undefined): Promise<string> {
   const t = await ticketOf(db, id);
   return t ? `"${t.title}"` : "a ticket";
 }
-const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" ? "the ticket is in Done" : t.systemState === "watching" ? "the ticket is in Watching" : null);
+const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" || t.systemState === "watching" ? `the ticket is in ${stateWords(t.systemState)}` : null);
 async function runSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
   const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, ticketId), sql`(${runs.startedAt} >= ${since} or ${runs.endedAt} is null)`)).limit(1);
   return !!r;
@@ -159,7 +159,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
       if (s) return s;
-      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is ${stateWordsInSentence(t!.systemState)}`;
       if (!t!.assigneeAgentId) return "nobody is assigned to the ticket";
       if (!t!.planApprovedAt || t!.planApprovedAt.getTime() !== row.startedAt.getTime()) return "the plan was approved again later (a newer deadline covers it)";
       if ((await openBlockers(db, t!.id)).some((b) => b.kind !== "decision")) return "the ticket waits on another ticket";
@@ -199,7 +199,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, run.ticketId);
       const s = standing(t);
       if (s) return s;
-      if (t!.systemState !== "in_progress") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.systemState !== "in_progress") return `the ticket is ${stateWordsInSentence(t!.systemState)}`;
       if (t!.assigneeAgentId !== run.agentId) return "the ticket was handed to someone else";
       if (t!.stateChangedAt.getTime() > row.startedAt.getTime()) return "the ticket moved after the run ended";
       if (t!.monitorAt) return "a schedule_check is booked on the ticket";
@@ -278,7 +278,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const t = await ticketOf(db, row.subject);
       const s = standing(t);
       if (s) return s;
-      if (t!.systemState !== "ready") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.systemState !== "ready") return `the ticket is ${stateWordsInSentence(t!.systemState)}`;
       if (await runSince(db, t!.id, row.startedAt)) return "a run started on the ticket";
       // After Boss Man's own wake the ticket has a queued wake, which canStartNow reads as "being started": that is the step
       // being judged, so only a run (above) or a move meets it then.
@@ -313,7 +313,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       if (!w) return "that wake is gone";
       if (w.status !== "queued" && w.status !== "deferred") return `the wake ${w.status === "launched" ? "started" : w.status}`;
       if (!w.statusReason) return "the hold was lifted";
-      if (BY_DESIGN_HOLD(w.statusReason)) return "the hold is by design (quiet or working hours)";
+      if (BY_DESIGN_HOLD(w.statusReason)) return w.statusReason === NO_PLAN_REASON ? `the hold is by design (${NO_PLAN_REASON})` : "the hold is by design (quiet or working hours)";
       // BOS-4001: the agent started a run on the wake's ticket after the wake was held. The scheduler may have served the ticket
       // through another wake (or a newer copy of this one) and left this row queued behind the agent's next run; the work the wake
       // asked for has begun, so a stale "held" row is not a stall. A run that began before the wake was held is the one that

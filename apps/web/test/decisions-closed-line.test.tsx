@@ -39,7 +39,7 @@ describe("a closed card's line in the fold names the card itself (BOS-2783)", ()
   });
 
   it("a card past its 2-hour notice is still in the fold, named, with its steps to read", () => {
-    stubFetchByUrl({ "/api/decisions/tally*": { open: 0, waiting: 0 }, "/api/decisions/answered*": [] });
+    stubFetchByUrl({ "/api/companies/c1/company-lessons": { lessons: [] }, "/api/decisions/tally*": { open: 0, waiting: 0 }, "/api/decisions/answered*": [] });
     render(<Decisions decisions={[]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} closedNotices={[handCard()]} />);
     // Past `until`: not in the unfolded "Left your list recently" lines...
     expect(screen.queryByTestId("left-your-list")).toBeNull();

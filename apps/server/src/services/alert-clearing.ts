@@ -5,6 +5,7 @@
 // a person, except an add-on's setup card (raise_decision with setsUp, DR-023 D, BOS-522), which goes
 // once that add-on is seen working.
 import { and, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { stateWordsInSentence } from "@boss-man/shared";
 import { releaseClearedKey } from "./card-keys.js";
 import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
@@ -27,9 +28,10 @@ import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
 import { releaseResultWatchOkReason } from "./release-result-watch.js";
-import { runnerMemoryFitsReason } from "./check-limit.js";
+import { reservedMemoryOkReason, runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
+import { featureHasOpenDeliveryTickets } from "./stuck-ledger-readback.js";
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFiguresAgreeNow } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
@@ -93,6 +95,8 @@ export type ClearWhen =
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
   /** BOS-4032: the runner-memory-over card: the launcher's last budget fits the machine. */
   | { kind: "runnerMemoryFits" }
+  /** BOS-4103: the reserved-memory-near card: the server's and database's memory is under 70% of their limits. */
+  | { kind: "reservedMemoryOk" }
   /**
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
@@ -244,6 +248,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "runnerMemoryFits":
         out.push({ kind: "runnerMemoryFits" });
+        break;
+      case "reservedMemoryOk":
+        out.push({ kind: "reservedMemoryOk" });
         break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
@@ -428,7 +435,7 @@ const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
   "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
-  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "reservedMemoryOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
 ]);
 
@@ -472,7 +479,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "ticketLeft": {
         const [t] = await db.select({ state: tickets.systemState, title: tickets.title }).from(tickets).where(eq(tickets.id, c.ticketId));
         if (!t) return "the ticket is no longer on record";
-        return t.state !== c.state ? `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${t.state.replace("_", " ")}`}` : null;
+        return t.state !== c.state ? `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${stateWordsInSentence(t.state)}`}` : null;
       }
       case "ticketMerged": {
         const [t] = await db.select({ state: tickets.systemState, title: tickets.title, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, c.ticketId));
@@ -542,7 +549,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "noReviewerGone": {
         const [t] = await db.select({ state: tickets.systemState, title: tickets.title }).from(tickets).where(eq(tickets.id, c.ticketId));
         if (!t) return "the ticket is no longer on record";
-        if (t.state !== "review") return `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${t.state.replace("_", " ")}`}`;
+        if (t.state !== "review") return `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${stateWordsInSentence(t.state)}`}`;
         const open = await db.select({ reviewer: reviewRequests.reviewerAgentId }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, c.ticketId), inArray(reviewRequests.status, ["pending", "approved"])));
         return open.length && open.every((r) => r.reviewer) ? "a reviewer now has the review" : null;
       }
@@ -559,6 +566,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "runnerMemoryFits":
         return runnerMemoryFitsReason(db, (deps.now ?? (() => new Date()))());
+      case "reservedMemoryOk":
+        return reservedMemoryOkReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":
@@ -648,7 +657,9 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "featureReleased": {
         const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, c.featureId));
         if (!f) return "the feature is no longer on record";
-        return f.status === "released" ? "the feature is released" : null;
+        if (f.status === "released") return "the feature is released";
+        if (await featureHasOpenDeliveryTickets(db, c.featureId)) return "the feature has open tickets again";
+        return null;
       }
       case "stuckTrendCalm": {
         const up = await trendUpReason(db, card.companyId, c.pile, now());

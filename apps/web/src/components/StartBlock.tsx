@@ -6,6 +6,7 @@ import { START_HOLD_WORDS, isActHold, startHoldBar, type StartHold, type StartHo
 import { api } from "../api";
 import { usePoll } from "../hooks";
 import { StartHoldAction } from "./StartHoldAction";
+import { HoldWords } from "./HoldWords";
 
 export type StartBlockItem = { id: "claude" | "funding" | "runner"; label: string };
 export type StartBlock = {
@@ -103,7 +104,7 @@ export function StartBlockBar({ block, page, onDone }: { block: StartBlock | nul
     <div className="banner start-block" role="alert" data-testid="start-block-bar">
       <span>
         <strong>{bar.heading}</strong>
-        {bar.text ?? ""}
+        <HoldWords text={bar.text ?? ""} />
       </span>
       {bar.button && <StartHoldAction hold={hold} companyId={companyId} className="btn primary" onDone={() => (onDone?.(), block.reload?.())} />}
     </div>

@@ -229,6 +229,7 @@ describe("a runner that can't keep a sign-in safe, or can't sign in", () => {
     const c = (ctx = await setup());
     const id = await c.account();
     const address = c.openai.approve(((await c.start(id)).json() as { url: string }).url);
+    await c.runners.recordSandbox(c.app.runnerId, { landlockAbi: 6, errno: null, level: "full", missing: [], userns: false, probe: true, platform: { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" } }, new Date());
     expect((await c.req("PATCH", `/api/companies/${c.app.id}`, { fenceMode: "off" })).statusCode).toBe(200);
     for (const r of [await c.paste(id, address), await c.start(id)]) {
       expect(r.statusCode).toBe(409);

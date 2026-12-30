@@ -11,6 +11,9 @@ export const CHECK_RESULT_REASON = "check_result";
 export const HELD_ASSIGNED_TICKET = "holding while the agent's assigned ticket starts";
 export const HELD_CHECK_RESULT = "holding while the agent's check result is picked up";
 
+/** BOS-5187: a new install still in setup has no working account yet, so its agents' wakes wait here until one is connected. */
+export const NO_PLAN_REASON = "waiting for an AI account to be connected";
+
 /**
  * BOS-4735: words a wake's note carries when it asks its agent to act. The writer of the note and the rule that reads it
  * (merge-held-wakes.ts, which drops wakes that ask for nothing on an approved ticket waiting to merge) share them here.

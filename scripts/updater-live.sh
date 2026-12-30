@@ -37,10 +37,23 @@ T="$(mktemp -d)"
 TAGS=""
 noticed=0
 req_pid=""
+busy_pids=()
+swap_pid=""
 
-cleanup() {
+stop_workers() {
   touch "$T/stop_req"
   [ -z "$req_pid" ] || wait "$req_pid" 2>/dev/null || true
+  req_pid=""
+  local p
+  for p in "${busy_pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+  busy_pids=()
+}
+
+cleanup() {
+  stop_workers
+  [ -z "$swap_pid" ] || wait "$swap_pid" 2>/dev/null || true
   if [ "$noticed" != 1 ]; then
     echo "::error title=BOS-4285 updater live::FAIL ($ARCH), stopped early after $oks ok lines (see the FAIL line in the job log)$(cat "$T/diag" 2>/dev/null)"
   fi
@@ -64,7 +77,19 @@ variant_remote() { # <short-name> <suffix> <base-ref> <Dockerfile lines after FR
   echo "$digest"
 }
 
-S2="$(variant_remote server v2 "$SERVER_IMG" $'ENV BOSSMAN_COMMIT=ci-swap-v2\nLABEL com.bossman.test="swap-v2"')" || { bad "build the second server image"; exit 1; }
+# BOS-4808: give v2 its own main script filename so a mixed HTML/script response from blue vs green fails with 404.
+# shellcheck disable=SC2016
+S2_DOCKERFILE='USER root
+RUN old="$(sed -n '\''s|.*src="/assets/\(main-[^"]*\.js\)".*|\1|p'\'' /app/web/index.html | head -n 1)" \
+  && [ -n "$old" ] && [ -f "/app/web/assets/$old" ] \
+  && cp "/app/web/assets/$old" /app/web/assets/main-swap-v2.js \
+  && rm -f "/app/web/assets/$old" "/app/web/assets/$old.br" "/app/web/assets/$old.gz" \
+  && sed -i "s|/assets/$old|/assets/main-swap-v2.js|g" /app/web/index.html \
+  && chmod 644 /app/web/assets/main-swap-v2.js /app/web/index.html
+USER node
+ENV BOSSMAN_COMMIT=ci-swap-v2
+LABEL com.bossman.test="swap-v2"'
+S2="$(variant_remote server v2 "$SERVER_IMG" "$S2_DOCKERFILE")" || { bad "build the second server image"; exit 1; }
 U_BAD="$(variant_remote updater bad "$UPDATER_IMG" 'ENTRYPOINT ["/bin/sh","-c","echo failing updater on purpose >&2; exit 1"]')" || { bad "build the failing updater image"; exit 1; }
 U2="$(variant_remote updater v2 "$UPDATER_IMG" 'LABEL com.bossman.test="self-update-v2"')" || { bad "build the second updater image"; exit 1; }
 ok "built and pushed three test images by digest (server v2, failing updater, updater v2) and removed local copies"
@@ -141,8 +166,15 @@ commit_before="$(jq -r '.commit // ""' <<<"$before_ready")"
 [ "$(jq -r '.ok' <<<"$before_ready")" = true ] && [ "$(jq -r '.role' <<<"$before_ready")" = leader ] && [ "$(jq -r '.colour' <<<"$before_ready")" = blue ] \
   && ok "15: before swap, proxy answers leader on blue (commit ${commit_before:0:12})" \
   || { bad "15: unexpected /api/ready before swap: $before_ready"; exit 1; }
+before_html="$(curl -fsS --max-time 5 "http://${BIND}:${PORT}/")" || { bad "BOS-4808: proxy / failed before swap"; exit 1; }
+script_v1="$(sed -n 's|.*src="/assets/\(main-[^"]*\.js\)".*|\1|p' <<<"$before_html" | head -n 1)"
+if [ -n "$script_v1" ] && [ "$script_v1" != "main-swap-v2.js" ]; then
+  ok "BOS-4808: before swap, / references $script_v1"
+else
+  bad "BOS-4808: could not extract original main-*.js from / before swap"
+fi
 
-# Start continuous HTTP request loop against the live proxy across the whole swap and alias flip.
+# Start continuous HTTP request loop plus parallel keep-alive workers against the live proxy across the whole swap.
 req_loop() {
   local out code body okv role col com
   while [ ! -e "$T/stop_req" ]; do
@@ -161,9 +193,102 @@ req_loop() {
     sleep 0.2
   done
 }
+busy_loop() {
+  while [ ! -e "$T/stop_req" ]; do
+    curl -sS --max-time 5 -o /dev/null \
+      "http://${BIND}:${PORT}/api/health" \
+      "http://${BIND}:${PORT}/api/ready" \
+      "http://${BIND}:${PORT}/" 2>/dev/null || true
+    printf '1\n' >> "$T/busy.log"
+    sleep 0.1
+  done
+}
+start_busy_workers() {
+  local _
+  : > "$T/busy.log"
+  for _ in 1 2 3; do
+    busy_loop &
+    busy_pids+=("$!")
+  done
+}
+# BOS-4808: while the old standby container is still running, assert zero answers from it on /api/health,
+# /api/ready and /, that / and its script belong to the new version, and that the WebSocket path reaches the leader.
+assert_all_live() { # <label> <want_colour> <want_commit> <want_script> <old_container>
+  local label="$1" want_col="$2" want_com="$3" want_js="$4" old_ctr="$5"
+  local old_running h_ok=0 h_bad=0 r_ok=0 r_bad=0 p_ok=0 p_bad=0 ws_ok=0 ws_bad=0 _ body code got_js js_code
+  old_running="$(docker inspect -f '{{.State.Running}}' "$old_ctr" 2>/dev/null || echo false)"
+  [ "$old_running" = true ] \
+    && ok "BOS-4808 ($label): standby $old_ctr is still running during the watch check" \
+    || bad "BOS-4808 ($label): expected standby $old_ctr to still be running during watch (got $old_running)"
+
+  for _ in $(seq 1 30); do
+    body="$(curl -fsS --max-time 5 "http://${BIND}:${PORT}/api/health" 2>/dev/null || true)"
+    if [ -n "$body" ] && jq -e --arg c "$want_col" --arg m "$want_com" '.colour == $c and .role == "leader" and .commit == $m' <<<"$body" >/dev/null 2>&1; then
+      h_ok=$((h_ok + 1))
+    else
+      h_bad=$((h_bad + 1))
+    fi
+  done
+  [ "$h_ok" -eq 30 ] && [ "$h_bad" -eq 0 ] \
+    && ok "BOS-4808 ($label): 30/30 /api/health answered by $want_col leader (0 from standby)" \
+    || bad "BOS-4808 ($label): /api/health had $h_bad wrong answers out of 30 ($h_ok right)"
+
+  for _ in $(seq 1 30); do
+    body="$(curl -fsS --max-time 5 "http://${BIND}:${PORT}/api/ready" 2>/dev/null || true)"
+    if [ -n "$body" ] && jq -e --arg c "$want_col" --arg m "$want_com" '.ok == true and .colour == $c and .role == "leader" and .commit == $m' <<<"$body" >/dev/null 2>&1; then
+      r_ok=$((r_ok + 1))
+    else
+      r_bad=$((r_bad + 1))
+    fi
+  done
+  [ "$r_ok" -eq 30 ] && [ "$r_bad" -eq 0 ] \
+    && ok "BOS-4808 ($label): 30/30 /api/ready answered by $want_col leader (0 from standby)" \
+    || bad "BOS-4808 ($label): /api/ready had $r_bad wrong answers out of 30 ($r_ok right)"
+
+  for _ in $(seq 1 20); do
+    body="$(curl -fsS --max-time 5 "http://${BIND}:${PORT}/" 2>/dev/null || true)"
+    got_js="$(sed -n 's|.*src="/assets/\(main-[^"]*\.js\)".*|\1|p' <<<"$body" | head -n 1)"
+    if [ "$got_js" = "$want_js" ]; then
+      js_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://${BIND}:${PORT}/assets/${got_js}" 2>/dev/null || echo 000)"
+      if [ "$js_code" = 200 ]; then
+        p_ok=$((p_ok + 1))
+      else
+        p_bad=$((p_bad + 1))
+      fi
+    else
+      p_bad=$((p_bad + 1))
+    fi
+  done
+  [ "$p_ok" -eq 20 ] && [ "$p_bad" -eq 0 ] \
+    && ok "BOS-4808 ($label): 20/20 page loads named $want_js and the script answered 200 (0 from standby)" \
+    || bad "BOS-4808 ($label): page/script check had $p_bad mismatches out of 20 (want $want_js)"
+
+  # WebSocket upgrade path: leader answers 401 unknown_runner (standby would answer 503 standby; broken proxy 502).
+  for _ in 1 2 3 4 5; do
+    code="$(curl --http1.1 -sS --max-time 5 -o "$T/ws.body" -w '%{http_code}' \
+      -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+      -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Sec-WebSocket-Version: 13' \
+      "http://${BIND}:${PORT}/api/runner/connect" 2>/dev/null || echo 000)"
+    if [ "$code" = 401 ] && grep -q 'unknown_runner' "$T/ws.body" 2>/dev/null; then
+      ws_ok=$((ws_ok + 1))
+    else
+      ws_bad=$((ws_bad + 1))
+    fi
+  done
+  [ "$ws_ok" -eq 5 ] && [ "$ws_bad" -eq 0 ] \
+    && ok "BOS-4808 ($label): 5/5 WebSocket upgrade probes to /api/runner/connect reached the leader" \
+    || bad "BOS-4808 ($label): WebSocket probe had $ws_bad failures out of 5 (last code=$code body=$(head -c 120 "$T/ws.body" 2>/dev/null))"
+
+  old_running="$(docker inspect -f '{{.State.Running}}' "$old_ctr" 2>/dev/null || echo false)"
+  [ "$old_running" = true ] \
+    && ok "BOS-4808 ($label): standby $old_ctr remained running until the end of the watch check" \
+    || bad "BOS-4808 ($label): standby $old_ctr stopped before the watch check finished (got $old_running)"
+}
+
 rm -f "$T/stop_req"; : > "$T/req.log"
 req_loop &
 req_pid=$!
+start_busy_workers
 # Wait for a few baseline requests before triggering the swap.
 deadline=$((SECONDS + 15))
 while [ "$(wc -l < "$T/req.log")" -lt 3 ]; do
@@ -171,10 +296,34 @@ while [ "$(wc -l < "$T/req.log")" -lt 3 ]; do
   sleep 0.3
 done
 
-swap_out="$(run_op swap -e LIVE_OP=swap -e SWAP_VERSION=0.0.1-liveupdate -e SWAP_SERVER_DIGEST="$S2" -e SWAP_COMMIT=ci-swap-v2 -e UPDATER_SOAK_SECONDS=10 -e UPDATER_SOAK_POLL_SECONDS=2)"
+# Run the swap in the background with a 45 s soak so we can probe the proxy while BOTH colours are running.
+run_op swap -e LIVE_OP=swap -e SWAP_VERSION=0.0.1-liveupdate -e SWAP_SERVER_DIGEST="$S2" -e SWAP_COMMIT=ci-swap-v2 -e UPDATER_SOAK_SECONDS=45 -e UPDATER_SOAK_POLL_SECONDS=2 > "$T/swap.out" &
+swap_pid=$!
+
+# Wait until flipAlias has moved server-live onto green (and off blue), while blue is still running in the soak.
+flip_deadline=$((SECONDS + 180))
+flipped=0
+while kill -0 "$swap_pid" 2>/dev/null; do
+  if docker inspect "$GREEN" 2>/dev/null | jq -e --arg fn "${P}_front" '((.[0].NetworkSettings.Networks[$fn].Aliases // []) | index("server-live")) != null' >/dev/null 2>&1 \
+    && ! docker inspect "$BLUE" 2>/dev/null | jq -e --arg fn "${P}_front" '((.[0].NetworkSettings.Networks[$fn].Aliases // []) | index("server-live")) != null' >/dev/null 2>&1; then
+    flipped=1
+    break
+  fi
+  [ "$SECONDS" -lt "$flip_deadline" ] || break
+  sleep 0.5
+done
+if [ "$flipped" = 1 ]; then
+  assert_all_live "watch blue->green" green ci-swap-v2 main-swap-v2.js "$BLUE"
+else
+  bad "BOS-4808: did not observe green holding server-live during the watch window"
+fi
+
+wait "$swap_pid"
 swap_rc=$?
+swap_pid=""
+swap_out="$(cat "$T/swap.out" 2>/dev/null || true)"
 sleep 2
-touch "$T/stop_req"; wait "$req_pid" 2>/dev/null || true; req_pid=""
+stop_workers
 echo "swap result: $swap_out"
 
 [ "$swap_rc" = 0 ] && [ "$(jq -r '.stage // ""' <<<"$swap_out")" = "done" ] \
@@ -252,6 +401,55 @@ if [ "$req_total" -ge 15 ] && [ "$req_blue" -ge 1 ] && [ "$req_green" -ge 1 ] &&
   ok "16: alias flip under running request loop stayed within budget ($req_ok/$req_total ok, $req_fail failed, $req_blue blue -> $req_green green)"
 else
   bad "16: request loop across flip failed budget ($req_ok/$req_total ok, $req_fail failed, $req_blue blue -> $req_green green)"
+fi
+
+# ==============================================================================
+# BOS-4814: Docker still restarts the copy the swap put in charge, and it leads again (BOS-4810)
+# ==============================================================================
+echo "--- BOS-4814: the promoted copy's process ends; Docker starts it again and it leads"
+restarts_before="$(docker inspect --format '{{.RestartCount}}' "$GREEN" 2>/dev/null)"
+docker exec "$GREEN" sh -c 'kill -TERM 1' >/dev/null || bad "4814: could not end the server process in $GREEN"
+deadline=$((SECONDS + 90))
+while :; do
+  restarts="$(docker inspect --format '{{.RestartCount}}' "$GREEN" 2>/dev/null)"
+  restarted="$(curl -fsS --max-time 5 "http://${BIND}:${PORT}/api/ready" 2>/dev/null)"
+  if [ "${restarts:-0}" -gt "${restarts_before:-0}" ] && jq -e '.ok == true and .role == "leader" and .colour == "green"' <<<"$restarted" >/dev/null 2>&1; then
+    ok "4814: Docker restarted $GREEN after its process ended, and it leads again"
+    break
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    bad "4814: $GREEN did not come back as leader (restarts ${restarts_before:-?} -> ${restarts:-?}, ready: ${restarted:-no answer})"
+    break
+  fi
+  sleep 1
+done
+
+# ==============================================================================
+# Part 2b: BOS-4808 — going back during the watch moves every request back too
+# ==============================================================================
+echo "--- BOS-4808: rollback during watch (green -> blue with green still running), then restore green"
+rm -f "$T/stop_req"
+start_busy_workers
+deadline=$((SECONDS + 15))
+while [ "$(wc -l < "$T/busy.log")" -lt 3 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || break
+  sleep 0.2
+done
+rb_out="$(run_op rollback -e LIVE_OP=handover -e TO_COLOUR=blue -e FROM_COLOUR=green -e STOP_OLD=0)"
+rb_rc=$?
+if [ "$rb_rc" = 0 ] && [ "$(jq -r '.ok // false' <<<"$rb_out")" = true ]; then
+  ok "BOS-4808: handed over and moved server-live back to blue while green stayed running"
+  assert_all_live "rollback green->blue" blue "$commit_before" "$script_v1" "$GREEN"
+else
+  bad "BOS-4808: rollback handover to blue failed (rc=$rb_rc): $rb_out"
+fi
+stop_workers
+rest_out="$(run_op restore -e LIVE_OP=handover -e TO_COLOUR=green -e FROM_COLOUR=blue -e STOP_OLD=1)"
+rest_rc=$?
+if [ "$rest_rc" = 0 ] && [ "$(jq -r '.ok // false' <<<"$rest_out")" = true ]; then
+  ok "BOS-4808: restored green as live and stopped blue for Part 3"
+else
+  bad "BOS-4808: restoring green failed (rc=$rest_rc): $rest_out"
 fi
 
 # ==============================================================================

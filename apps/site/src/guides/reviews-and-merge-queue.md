@@ -61,7 +61,7 @@ If none of these apply, it says "Nothing needs you. Everything here is moving by
 
 When a server update is waiting for a quiet machine, both tabs say so, for example: "Paused for a server update since 14:05; new checks start once it is done, by 14:35 at the latest. A server update is waiting for these 2 running checks to finish; no new merges start until it's done. Nothing needs stopping." You do not need to stop anything. The update starts by itself when the running checks finish.
 
-Each tab shows a count: **Merges** counts the approved work in the merge line, and **Quick checks** counts the quick and full checks. The count turns amber when something on that tab needs you or is held.
+Each tab shows a count: **Merges** counts the approved work in the merge queue, and **Quick checks** counts the quick and full checks. The count turns amber when something on that tab needs you or is held.
 
 The **Merges** tab shows:
 
@@ -91,7 +91,7 @@ A landing turn is a short head start for a change that keeps losing its place in
 
 While a passed change waits to land (to be added to main), other changes can reach main first. If they touch the same files, the change is built again on top of the newer main and checked again. A change rebuilt twice this way gets the project's **landing turn**: for up to an hour, other passed changes wait to land so it can go first. Their checks carry on meanwhile.
 
-A ticket waiting behind a turn says so in its history, for example: "Merge line: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is built again and checked again at once, and its history says so. You do not need to do anything.
+A ticket waiting behind a turn says so in its history, for example: "Merge queue: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is built again and checked again at once, and its history says so. You do not need to do anything.
 
 Two settings in the **Checks** box under **Settings → Server and runner → Limits and checks** control this. Both are on by default:
 
@@ -124,7 +124,7 @@ A merge whose run never restarted shows none of these.
 
 ### The merge banner
 
-When the merge line needs your attention, a banner shows at the top of the **Dashboard** and **Decisions**. Choose it to open the page it names. It goes away by itself when the problem does.
+When the merge queue needs your attention, a banner shows at the top of the **Dashboard** and **Decisions**. Choose it to open the page it names. It goes away by itself when the problem does.
 
 | Banner | What it means | What to do |
 |---|---|---|

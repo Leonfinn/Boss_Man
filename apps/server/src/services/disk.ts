@@ -1,7 +1,7 @@
 // Workspace clean-up and disk caps (R54). Each runner reports its disk use after its hourly
-// clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
-// exist, are released (uncommitted work is kept as a patch and the branch stays), and the
-// owner hears once a day while a company is over its disk cap.
+// clean-up pass. Worktrees of finished tickets gone quiet, of merged tickets being watched, or of
+// tickets that no longer exist, are released (uncommitted work is kept as a patch and the branch
+// stays), and the owner hears once a day while a company is over its disk cap.
 import { and, eq, gte, inArray, isNotNull, isNull, like, or } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -11,12 +11,15 @@ import { closeClearedCard } from "./card-validity.js";
 import { dataHealthService, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
- * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
- * (the copy is made again from its kept branch if the ticket is woken; only a watching ticket's scratch is kept for it). Off with
+ * BOS-3938: `releaseMerged` frees the working copy of a finished ticket (merged or not, BOS-5007) or a merged, watching one once
+ * nothing has touched it for `mergedGraceMs` (the copy is made again from its kept branch if the ticket is woken; only a watching
+ * ticket's scratch is kept for it). It also frees a finished no-code ticket's folder. Off with
  * BOSSMAN_RELEASE_MERGED_WORKSPACES=0 (docs/29-tune-and-troubleshoot.md).
  */
 export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number; releaseMerged: boolean; mergedGraceMs: number };
 export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, releaseMerged: true, mergedGraceMs: 6 * 3_600_000 };
+/** BOS-4561: how many of a company's own ticket copy sizes server_status lists (the biggest ones). */
+export const WORKSPACE_DISK_TICKET_LIMIT = 50;
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -63,6 +66,13 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
     limits,
 
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
+      // Release worktrees whose ticket is long done, or gone.
+      const ids = report.tickets.map((t) => t.ticketId);
+      const known = ids.length
+        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
+        : [];
+      const byId = new Map(known.map((t) => [t.id, t]));
+
       // BOS-3455, BOS-3475: the folder sizes ride on only some reports; a report without them keeps the last ones.
       // The summary is said on the Runner working data line, so it counts only agents' own databases (in their homes there);
       // the runner's own database (agentId null) is in the OpenCode run history folder.
@@ -72,29 +82,28 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
       // from an older runner has none and keeps the last ones.
       const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
+      // BOS-4561: keep the company's own ticket copy sizes only; a report doesn't get to choose another company's tickets.
+      const ownTickets = report.tickets
+        .filter((t) => byId.get(t.ticketId)?.companyId === runner.companyId)
+        .sort((a, b) => b.bytes - a.bytes);
+      const diskTickets = { total: ownTickets.length, tickets: ownTickets.slice(0, WORKSPACE_DISK_TICKET_LIMIT).map(({ ticketId, bytes }) => ({ ticketId, bytes })) };
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, diskTickets, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
       // BOS-4911: keep each runner's reported disk total even on reports without folder walks, so runners sharing a disk can be grouped immediately.
       if (report.totalBytes && report.totalBytes > 0) {
         const key = `${DISK_TOTAL_PREFIX}${runner.id}`;
         const value = { totalBytes: report.totalBytes, at: at.toISOString() };
         await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
       }
-
-      // Release worktrees whose ticket is long done, or gone.
-      const ids = report.tickets.map((t) => t.ticketId);
-      const known = ids.length
-        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
-        : [];
-      const byId = new Map(known.map((t) => [t.id, t]));
       // BOS-3938, BOS-4305: a ticket with a run still going, of any kind, keeps its copy, whatever else is true of it:
       // deleting it would break the run's working folder. The next hourly pass frees it.
       const busy = await withOpenRun(ids);
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
       const mergedCutoff = now().getTime() - limits.mergedGraceMs;
       // BOS-3938: only a runner that sends storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a
-      // quiet ticket's scratch during the release itself, so a report without it frees no merged copy.
+      // quiet ticket's scratch during the release itself, so a report without it frees no copy early.
       const runnerKeepsScratch = report.storeBytes !== undefined;
-      const mergedFree = new Set(limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : []);
+      // BOS-5007: a finished ticket needs no merge: one closed unmerged, or whose copy came back, would else wait the week.
+      const quietFree = new Set(limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || (t.state === "watching" && t.mergedAt && t.mergedAt.getTime() < mergedCutoff))).map((t) => t.id) : []);
       const released: string[] = [];
       for (const w of report.tickets) {
         const t = byId.get(w.ticketId);
@@ -102,24 +111,26 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         if (t && t.companyId !== runner.companyId) continue;
         if (busy.has(w.ticketId)) continue;
         const long = t && t.state === "done" && t.lastActivityAt.getTime() < cutoff;
-        if (t && !long && !mergedFree.has(w.ticketId)) continue;
+        if (t && !long && !quietFree.has(w.ticketId)) continue;
         // Only a watching ticket still needs its scratch.
         const keepScratch = t?.state === "watching";
         if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId, ...(keepScratch ? { keepScratch: true } : {}) })) released.push(w.ticketId);
       }
 
       // BOS-4774: a done ticket's folder with no copy left can still carry a keep marker. A release without keepScratch
-      // drops it, so the runner's 6-hour rule applies again; it is sent each pass until the folder has gone. Projects with
-      // no repo are left out: their folders have no marker, and the runner has no repo to release from.
+      // drops it, so the runner's 6-hour rule applies again; it is sent each pass until the folder has gone. In a project
+      // with no repo, only a folder the runner reports as noCheckout is asked for (BOS-5007), after the quiet spell, unless releaseMerged is off.
       const copies = new Set(ids);
-      const loose = (report.scratch ?? []).map((s) => s.ticketId).filter((id) => !copies.has(id));
-      const finished = loose.length
+      const loose = (report.scratch ?? []).filter((s) => !copies.has(s.ticketId));
+      const marked = new Set(loose.filter((s) => s.noCheckout).map((s) => s.ticketId));
+      const done = loose.length
         ? await db
-            .select({ id: tickets.id, projectId: tickets.projectId })
+            .select({ id: tickets.id, projectId: tickets.projectId, repoUrl: projects.repoUrl, lastActivityAt: tickets.lastActivityAt })
             .from(tickets)
             .innerJoin(projects, eq(projects.id, tickets.projectId))
-            .where(and(inArray(tickets.id, loose), eq(tickets.companyId, runner.companyId), eq(tickets.systemState, "done"), isNotNull(projects.repoUrl)))
+            .where(and(inArray(tickets.id, loose.map((s) => s.ticketId)), eq(tickets.companyId, runner.companyId), eq(tickets.systemState, "done")))
         : [];
+      const finished = done.filter((t) => t.repoUrl !== null || (limits.releaseMerged && marked.has(t.id) && t.lastActivityAt.getTime() < mergedCutoff));
       const stillRunning = await withOpenRun(finished.map((t) => t.id));
       for (const t of finished) {
         if (!stillRunning.has(t.id)) deps.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId: t.id });
@@ -145,7 +156,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
               (named.length ? ` The biggest ticket workspaces are ${named.join(", ")}.` : "") +
               (report.storeOnOtherDisk ? ` The shared package store is on a different disk from the ticket workspaces, so each workspace holds its own full copy of its packages (about 1 GB); keeping the store on the workspaces disk shrinks every one.` : "") +
               ` This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current ${gb(cap)}; it takes effect at the next hourly clean-up.` +
-              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago${limits.releaseMerged ? ", and of tickets whose work has merged and gone quiet," : ""} are removed automatically.`,
+              ` Otherwise, finish or cancel tickets: their working files are then cleared automatically, usually within a day and sometimes after about a week.`,
             options: ["Got it"],
             recommendedOption: "Got it",
             // Once a day at most.
@@ -245,8 +256,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                     lead +
                     biggestLine +
                     ` When one folder is over ${gb(SCRATCH_TICKET_CEILING_BYTES)}, the agent working in it is asked on its next run to delete what it no longer needs.` +
-                    ` A closed ticket's kept files are removed by themselves a few hours after its work is released, and any kept files are removed after a week without a change.` +
-                    ` To free space sooner, finish or cancel tickets; the files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+                    ` A finished or cancelled ticket's files are cleared automatically, usually within a day, and any ticket's kept files are cleared after a week without a change. To free space sooner, finish or cancel tickets.`,
                   options: ["Got it"],
                   recommendedOption: "Got it",
                   // Once a day at most.

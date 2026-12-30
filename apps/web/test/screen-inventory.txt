@@ -83,6 +83,7 @@ reads:
 ## #/decisions
 sections: 
   - Agents
+  - Company-wide lessons
   - Dashboard
   - Decisions
   - Finish moving in: …
@@ -94,6 +95,7 @@ sections:
   - Right now …
   - Weekly summary
 reads: 
+  - /api/companies/:id/company-lessons
   - /api/companies/:id/dashboard
   - /api/companies/:id/funding-sources
   - /api/companies/:id/import-checklist
@@ -279,14 +281,17 @@ sections:
   - Cap
   - Caps for companies
   - Caps per project
+  - Checks and chasers on tickets, last 14 days
   - Funding sources
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
   - Shares between companies …
+  - Work outside tickets, last 14 days
 reads: 
   - /api/budgets
   - /api/companies/:id/projects
+  - /api/companies/:id/work-kinds
   - /api/funding-sources
   - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status
@@ -547,10 +552,12 @@ reads:
 ## #/wiki
 sections: 
   - Agents' briefing
+  - Company-wide lessons
   - Links
   - Wiki
 reads: 
   - /api/companies/:id/brief
+  - /api/companies/:id/company-lessons
   - /api/companies/:id/wiki
   - /api/companies/:id/wiki-deleted
   - /api/companies/:id/wiki-link-health

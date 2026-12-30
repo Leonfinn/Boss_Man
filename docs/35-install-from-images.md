@@ -12,7 +12,7 @@ Allow about 5 minutes of your own time once Docker is installed. The first page 
 
 You need:
 
-- A **64-bit** machine (x86-64 or arm64) with **at least 4 GB of RAM**, running Linux. Docker Engine with Docker Compose v2; "Install Docker" below installs it.
+- A **64-bit** machine (x86-64 or arm64) with **at least 8 GB of memory**, running Linux. 8 GB is an estimate for 1 agent at once; plan on 16 GB for one company with the default settings. Docker Engine with Docker Compose v2; "Install Docker" below installs it.
 - Internet access from that machine.
 - An AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it.
 - A GitHub or Gitea account, only if your agents will work on code. A team that works on documents and research does not need one.
@@ -234,11 +234,36 @@ Run these in the folder with the two files.
 
 Company data (workspaces, agent sessions) lives in Docker volumes created by Boss Man's launcher, not in a folder you choose. List them with `docker volume ls`.
 
+### Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open a terminal on the machine Boss Man runs on and run this command. If you set your own `COMPOSE_PROJECT_NAME`, change `boss-man` to that name.
+
+```
+C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real host (28 Dec 2026); covered by unit/integration tests, clean-shell command tests, and the real-Docker install and post-update swap checks in `scripts/install-images.test.sh`.
+
+On TrueNAS SCALE, use the `ix-boss-man` command under [TrueNAS: reset a forgotten owner password](#truenas-reset-a-forgotten-owner-password).
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. Update first, from the same terminal. You don't need to sign in.
+
+1. Look in `CHANGELOG.md` for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. Open [Updating when the Install button fails](../apps/site/src/guides/updates-and-backups.md#updating-when-the-install-button-fails). Use it even if you never pressed **Install**. If you installed before `0.1.0-beta.5`, follow [Install a release by hand](../apps/site/src/guides/install-a-release-by-hand.md) instead, then go to step 5 here.
+3. Under "Before you start", skip steps 1 and 2, because they need you to be signed in. Do step 3: copy your keys and backups off the machine. Any work agents are doing stops during the update.
+4. Paste the block from that page in the folder with `images.env`.
+5. Wait about 15 to 20 minutes, then run `docker logs --tail 20 boss-man-updater`. If you set your own project name, use it in place of `boss-man`.
+6. When a line says `The server was moved to the release`, run the reset command again. If a line says `did not finish`, the update failed and your old version is still running: see [If an update fails](../apps/site/src/guides/how-updates-work.md#if-an-update-fails).
+
 ### Updating to a new release
 
-Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Runners that are working are not touched; each one moves to the new runner and guard when it next restarts, and until then keeps the guard it has, so nothing opens up. Your data and keys stay, because they are in volumes.
+Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Boss Man then moves each idle runner to the new image by itself; a runner with work going is left alone (nothing is told to stop or held) and moves once it is idle (keeping the guard it has until it moves, so nothing opens up). While any runner is still on an older version, Settings → Server and runner → Updates says so and gives an **Update runners** button. Your data and keys stay, because they are in volumes.
 
-You do not run `docker compose pull` or `up -d` for a release any more. You can run the start command again after an update, for example when you change a setting. Do not run it while an update or its 15-minute watch is running. Compose then makes the updater again from your `images.env`, which can name an older updater. That updater moves itself forward to the release you last finished installing. It needs to reach GitHub for that, and tries again every 5 minutes. If your updater came from 0.1.0-beta.7 or an older release and has updated itself, the command stops with a name clash instead: see [Troubleshooting](../apps/site/src/guides/troubleshooting.md). Do not put an older `images.env` back over a running install. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
+You do not run `docker compose pull` or `up -d` for a release any more. You can run the start command again after an update, for example when you change a setting. Do not run it while an update or its 15-minute watch is running. Compose then makes the updater again from your `images.env`, which can name an older updater. That updater moves itself forward to the release you last finished installing. It needs to reach GitHub for that, and tries again every 5 minutes. If your updater came from 0.1.0-beta.8 or an older release and has updated itself, the command stops with a name clash instead: see [Troubleshooting](../apps/site/src/guides/troubleshooting.md). Do not put an older `images.env` back over a running install. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
 
 **Going back after an update.** For 15 minutes after the switch, the updater watches the new version. If it stops answering for about a minute, the updater switches back to the previous version by itself. After those 15 minutes there is no switch back in the app: the previous version stays on the machine, stopped, until the next update removes it.
 
@@ -272,6 +297,8 @@ To return to an earlier version after that, restore a backup into a fresh instal
 5. Follow "Restore onto a fresh install" below. At its step 4, load the `bossman-` file made just before the update (its name holds the date and time in UTC), not the newest `daily-` file. The updater keeps the last 3.
 
 The restore steps were confirmed on an x86 Debian 12 machine with Docker 29.1.2 on 20 December 2026, with a 0.1.0-beta.5 backup restored into the newer 0.1.0-beta.6. Stopping an old 0.1.0-beta.7 install with the four commands above was confirmed on that same x86 Debian 12 machine with Docker 29.1.2 on 28 December 2026. Going back to an older release (a pre-update `bossman-` backup from 0.1.0-beta.6 restored into 0.1.0-beta.6, using the database wait in step 3 below) was confirmed on 28 December 2026 **inside a throwaway Debian 12 container with its own Docker (29.10.2), not on a second real machine**: the server started healthy with its data, and HTTP sign-in worked after setting a new password in the restored copy. **Not yet confirmed:** restoring onto a second real machine, signing in through a browser or with the old owner password (not tried), the fourth stop command on 0.1.0-beta.8 or newer, and arm64, Proxmox or TrueNAS.
+
+**Restarts.** A copy of the server that restarts, after a crash or a machine restart, does what it was last told: the copy in charge comes back in charge without the updater's help. If the machine restarts part-way through an update, including the 15 minutes of watching, the updater says again which copy takes charge when it starts, and reports it if it goes back to the previous version. To tell a copy by hand, send the signal from inside it (`docker exec boss-man-server-blue sh -c 'kill -USR2 1'`), never with `docker kill`: after that Docker no longer starts the container again. Re-creating a server container by hand forgets the instruction.
 
 **The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
 
@@ -337,7 +364,27 @@ Nobody should have to repeat the step: an updater with the fix gives the next on
    docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
    ```
 
-Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is needed for 0.1.0-beta.7 and older releases: their updater keeps its name after it has replaced itself, and compose then refuses to start another (BOS-4820).
+Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is needed for 0.1.0-beta.8 and older releases: their updater keeps its name after it has replaced itself, and compose then refuses to start another (BOS-4820).
+
+#### Updating the proxy on an existing install (BOS-4808)
+
+An in-app update replaces the server, launcher, runners and updater, not `docker-compose.images.yml` or the `proxy` container. On an install whose `docker-compose.images.yml` was downloaded before this fix, the proxy keeps open connections to the old server during the 15-minute watch. To see whether your install file already has the fix, run `grep -c 'keepalive off' docker-compose.images.yml` in the folder with `images.env`: `2` means it has the fix, `0` means it does not.
+
+If you run the one-paste block in [Updating and backups](../apps/site/src/guides/updates-and-backups.md#updating-when-the-install-button-fails), you already get the new `docker-compose.images.yml` and recreate `proxy` as part of `up -d`.
+
+If your Install button already works and you only want to update the proxy, wait until no update or 15-minute watch is running, download the new release's `docker-compose.images.yml` into the folder with `images.env` (keeping your `images.env`), and recreate only the proxy (Boss Man cannot be reached for a few seconds; no data, volume or backup is touched):
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml up -d --no-deps proxy
+```
+
+Check that the proxy accepted the new configuration (look for `Valid configuration`):
+
+```
+docker compose --env-file images.env -f docker-compose.images.yml exec proxy caddy validate --config /tmp/Caddyfile --adapter caddyfile
+```
+
+Not yet confirmed on a real host (proxy config syntax and DNS-flip behaviour were checked locally against Caddy 2.11.7; live host confirmation is pending on x86, arm64, Proxmox and TrueNAS).
 
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 
@@ -394,7 +441,7 @@ The browser add-ons (agent-browser and WebKit, see [docs/12-runner-add-ons.md](1
 
 1. Open Settings → Server and runner → Runner → Add-ons and tick an add-on. The choice is all or nothing: ticking one ticks both, because there is one image with both in it. Clearing them goes back to the plain runner.
 2. Press Save add-ons. Nothing is downloaded yet.
-3. Install the next release as usual (Settings → Server and runner → Updates → Install). The updater downloads the add-ons image together with the rest, checks it by its digest from the signed release file, and gives it to the launcher. Runners that are working keep running; each one moves to the new image when it next restarts, as with any runner update.
+3. Install the next release as usual (Settings → Server and runner → Updates → Install). The updater downloads the add-ons image together with the rest, checks it by its digest from the signed release file, and gives it to the launcher. Boss Man then moves each runner to the new image as soon as it is idle (runners that are working are left alone until they go idle).
 
 What to expect later:
 
@@ -516,6 +563,7 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `BOSSMAN_SERVER_MEMORY_BYTES`, `BOSSMAN_DB_MEMORY` | The server's and the database's memory limits (BOS-4103): 3 GiB (`3221225472`; a size such as `3g` works too) and `2g` by default, with no swap on top. `0` for either lifts the cap. The runners' sizes do not change with them: the reserve kept for the server and database already covers them. See "Memory limits" in [docs/29](29-tune-and-troubleshoot.md#memory-limits). An install made before these limits has none. For the database, follow step 1 of [Container log limit: when an existing install gets it](#container-log-limit-when-an-existing-install-gets-it), which downloads the newer `docker-compose.images.yml` (an in-app update does not replace that file); the database then restarts with its limit. The server stays without a limit: the updater keeps the settings it first started with, and there is no tested step to change them yet. For the same reason, set `BOSSMAN_SERVER_MEMORY_BYTES` before you first start Boss Man. |
 | `BOSSMAN_LOG_MAX_SIZE`, `BOSSMAN_LOG_MAX_FILE` | How much log Docker keeps for each compose service (default 10m and 3 files, so at most 30 MB each). Docker enforces it, so a container cannot pass it. The containers Boss Man makes itself keep the fixed 10m × 3. |
 | `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
 | `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. `true`/`false`, `yes`/`no` and `on`/`off` work too. |
@@ -555,7 +603,7 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 ### Proxmox (a virtual machine or an LXC container)
 
-**A virtual machine (the better choice).** Give it at least 4 GB of RAM and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
+**A virtual machine (the better choice).** Give it at least 8 GB of memory (an estimate, for 1 agent at once; 16 GB for the default settings) and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
 
 **An LXC container (BOS-3691; not yet confirmed on a real Proxmox host, 5 Dec 2026).** The same command works inside a Debian or Ubuntu LXC container with Docker installed, if the container has these Proxmox settings (container selected → Options → Features, then stop and start it): **Nesting** and **keyctl**. Without them Docker cannot start a container. In an LXC container the command first tries one throwaway container (Docker's tiny `hello-world` image), before it asks or makes anything; if Docker refuses to start it, the command stops with one sentence naming the settings and has written nothing (the same sentence comes if the keys step or the start command is refused later). It says so only when Docker's own message is a refusal to start, not when a download fails. Run it again after the change. What it does differently in an LXC container:
 
@@ -635,6 +683,30 @@ docker start ix-boss-man-backup-1
 ```
 
 Not yet confirmed on a real TrueNAS machine (22 Dec 2026). The install test that runs after each release (`scripts/truenas-file-live.sh`) is written to run these commands as printed here, on a plain Docker host.
+
+#### TrueNAS: reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run:
+
+```
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, work, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real TrueNAS machine (28 Dec 2026).
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You then need to install a newer release and restore your backup onto it.
+
+**This takes you back to your newest daily backup.** Anything done in Boss Man after that backup is lost, and so are files in agents' working folders that were never merged.
+
+1. Look in `CHANGELOG.md` for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. [Copy the keys and the daily backups off this machine](#truenas-copy-the-keys-and-database-backups-off). Check that both copies are on another machine or disk before you go on.
+3. If you are using the same machine, [remove Boss Man completely](#truenas-remove-boss-man-completely). This deletes everything you did not copy.
+4. Install the newer release and [restore onto it](#truenas-restore-onto-a-fresh-install).
+5. Run the reset command again.
 
 #### TrueNAS: remove Boss Man completely
 

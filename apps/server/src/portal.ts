@@ -17,6 +17,8 @@ import { assetPathOf, IMPORTANCE, PRECOMPRESSED_SUFFIX_LIST } from "@boss-man/sh
 import { parseClientHeader, parseTrustedProxies, portalClientAddress } from "./portal-ip.js";
 import { confirmationEmail, confirmLink, type ConfirmKind, type PortalMailer } from "./portal-emails.js";
 import { emailHash, FeedbackError, type feedbackService } from "./services/feedback.js";
+import type { Leader } from "./leader.js";
+import { attachStandbyConnectionClose } from "./standby-connections.js";
 
 export const PORTAL_CSP = "default-src 'self'; img-src 'self' data:; font-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 const VOTER_COOKIE = "bm_portal_voter";
@@ -283,8 +285,9 @@ export async function portalRoutes(app: FastifyInstance, deps: { feedback: Feedb
 }
 
 /** A listener with only the portal: its page, its assets and its API. Nothing else answers. */
-export async function buildPortalApp(opts: { feedback: Feedback; webDir?: string; secureCookies: boolean; logger?: boolean; trustedProxies?: string[]; clientHeader?: string; limits?: Partial<PortalLimits>; counterMaxKeys?: number; mailer?: PortalMailer; portalUrl?: string }) {
+export async function buildPortalApp(opts: { feedback: Feedback; webDir?: string; secureCookies: boolean; logger?: boolean; trustedProxies?: string[]; clientHeader?: string; limits?: Partial<PortalLimits>; counterMaxKeys?: number; mailer?: PortalMailer; portalUrl?: string; leader?: Pick<Leader, "isLeader" | "onDemote"> }) {
   const app = Fastify({ logger: opts.logger ?? false, trustProxy: false });
+  if (opts.leader) attachStandbyConnectionClose(app, opts.leader);
   await app.register(cookie);
   // BOSSMAN_PORTAL_TRUSTED_PROXY: empty means the connecting address is the visitor, as before.
   const { matcher } = parseTrustedProxies(opts.trustedProxies);
@@ -304,8 +307,8 @@ export async function buildPortalApp(opts: { feedback: Feedback; webDir?: string
       wildcard: false,
       cacheControl: false,
       index: false,
-      // The portal page and assets, but not the owner app's own bundle.
-      allowedPath: (p) => p === "/portal.html" || p === "/confirm.html" || (p.startsWith("/assets/") && !p.startsWith("/assets/main-")),
+      // The portal page, its boot recovery script (BOS-4808) and assets, but not the owner app's own bundle.
+      allowedPath: (p) => p === "/portal.html" || p === "/confirm.html" || p === "/boot.js" || (p.startsWith("/assets/") && !p.startsWith("/assets/main-")),
       // Serves the build's .br/.gz sidecars (BOS-411) with no CPU per request. Only the negotiation may
       // pick one: a sidecar is never a route of its own. setHeaders sees the sibling's path, so the
       // suffix is stripped before the immutable rule.

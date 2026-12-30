@@ -5,7 +5,7 @@ import { EMPTY_ESTIMATES, ESTIMATE_STALE_MS, estimateAccuracy, estimateRecordTex
 import { mergeJamService } from "../src/services/merge-jam.js";
 import { mergeLineHealth, slowText } from "../src/services/merge-line-health.js";
 
-// BOS-3477: the merge line's estimate is stored when made and settled against the real landing; the last 10 decide whether
+// BOS-3477: the merge queue's estimate is stored when made and settled against the real landing; the last 10 decide whether
 // the banner may show a time. The 3 Dec case: 3 tickets covered of 10 in the line, the time read as if it covered all 10.
 
 const T0 = new Date("2026-12-03T19:05:00Z");
@@ -138,7 +138,7 @@ describe("the banner words (mergeLineHealth + slowText)", () => {
   it("the 3 Dec case: says the time covers the tickets Boss Man merges and the other 7 have no time yet", () => {
     const line = mergeLineHealth(view, { now: T0, clearAt, covered: 3 });
     expect(line).toMatchObject({ state: "over_capacity", waiting: 3, inQueue: 10, covered: 3, etaAt: at(43) });
-    expect(slowText(line as never, clock)).toBe("Merging, but slowly: 3 for Boss Man to merge (10 in the merge line; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about 19:48; the other 7 are still in review or with an agent or you, so no time for those yet, last landed 19:00.");
+    expect(slowText(line as never, clock)).toBe("Merging, but slowly: 3 for Boss Man to merge (10 in the merge queue; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about 19:48; the other 7 are still in review or with an agent or you, so no time for those yet, last landed 19:00.");
   });
 
   it("when the time covers the whole line the old short wording stays", () => {

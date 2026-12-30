@@ -402,10 +402,10 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       // BOS-1860: the retry after a push/fetch failure failed on the network too. One merge card, on the CEO's rung of the
       // alert ladder (the CEO retries gate faults first); it reaches the owner only if the CEO hasn't settled it in time.
       await failed("git_transport", undefined, err.message);
-      await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Approved, but the merge couldn't reach the git host twice (${err.message.slice(0, 300)}); a merge card is with the CEO.` });
       const raised = await raiseMergeStuck(db, t, `it couldn't reach the git host twice, 30 s apart: ${err.message}`, { ceoFirst: { why: "a push or fetch to the git host failed twice; the CEO retries gate faults first" } });
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `Approved, but the merge couldn't reach the git host twice (${err.message.slice(0, 300)}); a merge card is with the ${raised[0]?.ceoFirst ? "CEO" : "owner"}.` });
       await setGitNote(ticketId, GIT_RETRY_CARD_NOTE).catch(() => undefined);
-      if (raised.length) await tellCeo(t, "decision", `"${t.title}" was approved, but its merge couldn't reach the git host twice, 30 s apart (a network fault, not the agent's work). The merge card is yours first: check githubstatus.com or the runner's network, then answer "${CHECK_AGAIN}" on card ${raised[0]!.id} once the git host answers again.`).catch(() => undefined);
+      if (raised[0]?.ceoFirst) await tellCeo(t, "decision", `"${t.title}" was approved, but its merge couldn't reach the git host twice, 30 s apart (a network fault, not the agent's work). The merge card is yours first: check githubstatus.com or the runner's network, then answer "${CHECK_AGAIN}" on card ${raised[0]!.id} once the git host answers again.`).catch(() => undefined);
       throw err;
     }
     await failed("gate_fault", undefined, err.message);

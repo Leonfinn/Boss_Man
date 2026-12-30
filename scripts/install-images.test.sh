@@ -313,6 +313,155 @@ log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:
   && ok "the guide's container log limit section has one command: up -d db backup proxy" \
   || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
 
+# BOS-4985: the guide's forgotten-password reset commands (default and TrueNAS), read out of their code blocks.
+reset_cmd="$(awk '/^### Reset a forgotten owner password/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+truenas_reset_cmd="$(awk '/^#### TrueNAS: reset a forgotten owner password/{s=1;next} /^#### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+[ "$(printf '%s\n' "$reset_cmd" | grep -c .)" = 1 ] \
+  && grep -qF 'label=com.bossman.install=boss-man' <<<"$reset_cmd" \
+  && grep -qF 'label=com.bossman.colour' <<<"$reset_cmd" \
+  && grep -qF 'node dist/reset-password.js' <<<"$reset_cmd" \
+  && ok "the guide's password-reset section has one label-filtered command for boss-man" \
+  || { bad "the guide's password-reset section is missing or invalid: $reset_cmd"; exit 1; }
+[ "$(printf '%s\n' "$truenas_reset_cmd" | grep -c .)" = 1 ] \
+  && grep -qF 'label=com.bossman.install=ix-boss-man' <<<"$truenas_reset_cmd" \
+  && grep -qF 'label=com.bossman.colour' <<<"$truenas_reset_cmd" \
+  && grep -qF 'node dist/reset-password.js' <<<"$truenas_reset_cmd" \
+  && ok "the guide's TrueNAS password-reset section has one label-filtered command for ix-boss-man" \
+  || { bad "the guide's TrueNAS password-reset section is missing or invalid: $truenas_reset_cmd"; exit 1; }
+# BOS-4985: a release made before the host password-reset tool has no dist/reset-password.js. install-test.yml sets
+# INSTALL_BEFORE_RESET_PASSWORD=1 only when the release's tag lacks apps/server/src/reset-password.ts. Skip only when
+# BOTH the live container lacks dist/reset-password.js AND INSTALL_BEFORE_RESET_PASSWORD=1, so a later release that loses
+# dist/reset-password.js still fails.
+reset_password_verdict() { # <1 when live container has dist/reset-password.js, 0 otherwise> <1 when release predates the tool>: run, skip or fail
+  if [ "$1" = 1 ]; then echo run; elif [ "$2" = 1 ]; then echo skip; else echo fail; fi
+}
+[ "$(reset_password_verdict 1 "") $(reset_password_verdict 1 1) $(reset_password_verdict 0 "") $(reset_password_verdict 0 1)" = "run run fail skip" ] \
+  && ok "the password-reset check skips only when the container lacks dist/reset-password.js and the release predates the tool" \
+  || bad "unexpected reset_password_verdict table: $(reset_password_verdict 1 "") $(reset_password_verdict 1 1) $(reset_password_verdict 0 "") $(reset_password_verdict 0 1)"
+
+# BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
+find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | awk 'NR==1'; }
+
+# BOS-4354 / BOS-5242: wait until a launcher has no runner work in flight. Either install's live server can trigger a
+# size-setting drain that recreates its smoke runner and guard under the same names (for example when the second install's
+# containers narrow the shared-host memory cap and push the first runner's current limit over budget); while that locked
+# job runs, the old container is absent and the new one may not be started yet.
+wait_launcher_idle() {
+  local fn="$1" label="$2" deadline=$((SECONDS + 30)) busy_out
+  while :; do
+    if busy_out="$("$fn" GET /busy 2>&1)"; then
+      case "$busy_out" in *'"busy":false'*) return 0 ;; esac
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || { echo "note: the $label launcher was still busy after 30s: $busy_out"; return 1; }
+    sleep 2
+  done
+}
+
+# BOS-5242: read one install's smoke runner label and mounts (one docker inspect), guard running state and launcher listing
+# while its launcher is idle. A size-setting drain recreate can begin right after wait_launcher_idle returns busy:false,
+# leaving $rname/$gname briefly absent (Error: No such object) or the listing momentarily empty. Re-read at most once, and
+# only on a transient absence/not-running condition when the launcher is busy now or both containers are already back running.
+# Wrong labels, extra runners (>1 listed) or missing/stopped containers on an idle launcher are never masked.
+read_smoke_state() {
+  local fn="$1" label="$2" proj="$3" rname="$4" gname="$5" attempt r_info r_rc g_rc slugs busy_now r_now g_now tab=$'\t'
+  smoke_r_name="$rname"; smoke_g_name="$gname"; smoke_attempts=0
+  for attempt in 1 2; do
+    smoke_attempts="$attempt"
+    wait_launcher_idle "$fn" "$label" || true
+    [ -n "$smoke_r_name" ] || smoke_r_name="$(find_name "$proj" boss-man.launcher=1)"
+    [ -n "$smoke_g_name" ] || smoke_g_name="$(find_name "$proj" boss-man.netguard=1)"
+    r_rc=0; g_rc=0; smoke_label=""; smoke_mounts=""; smoke_guard_run=""
+    if [ -n "$smoke_r_name" ]; then
+      r_info="$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}{{"\t"}}{{range .Mounts}}{{.Name}} {{end}}' "$smoke_r_name" 2>&1)" || r_rc=$?
+      if [ "$r_rc" -eq 0 ]; then
+        smoke_label="${r_info%%"$tab"*}"
+        smoke_mounts="${r_info#*"$tab"}"
+      else
+        smoke_label="$r_info"
+      fi
+    else
+      r_rc=1; smoke_label="missing runner"
+    fi
+    if [ -n "$smoke_g_name" ]; then
+      smoke_guard_run="$(docker inspect --format '{{.State.Running}}' "$smoke_g_name" 2>&1)" || g_rc=$?
+    else
+      g_rc=1; smoke_guard_run="missing guard"
+    fi
+    smoke_list="$("$fn" GET /runners 2>&1)"
+    slugs="$( (printf '%s\n' "$smoke_list" | grep -o '"slug"' || true) | wc -l | tr -d ' ')"
+    if [ "$r_rc" -eq 0 ] && [ "$g_rc" -eq 0 ] && [ "$smoke_guard_run" = true ] && [ "$slugs" -ge 1 ]; then
+      return 0
+    fi
+    [ "$attempt" -eq 1 ] || return 0
+    busy_now="$("$fn" GET /busy 2>&1 || true)"
+    case "$busy_now" in *'"busy":true'*) continue ;; esac
+    [ -n "$smoke_r_name" ] || smoke_r_name="$(find_name "$proj" boss-man.launcher=1)"
+    [ -n "$smoke_g_name" ] || smoke_g_name="$(find_name "$proj" boss-man.netguard=1)"
+    if [ -n "$smoke_r_name" ] && [ -n "$smoke_g_name" ]; then
+      r_now="$(docker inspect --format '{{.State.Running}}' "$smoke_r_name" 2>&1 || true)"
+      g_now="$(docker inspect --format '{{.State.Running}}' "$smoke_g_name" 2>&1 || true)"
+      if [ "$r_now" = true ] && [ "$g_now" = true ]; then continue; fi
+    fi
+    return 0
+  done
+}
+
+# BOS-5242 self-test (no Docker daemon): prove read_smoke_state rides out a mid-recreate gap without masking real faults.
+smoke_state_selftest() {
+  local mode="$1" st="$T/smoke-state-$1"
+  mkdir -p "$st/bin"; printf '0\n' > "$st/n"; printf '0\n' > "$st/b"
+  printf '#!/bin/sh\nexit 0\n' > "$st/bin/sleep"
+  # shellcheck disable=SC2016 # written out as a fake docker script; variables expand when it runs
+  cat > "$st/bin/docker" <<'EOF'
+#!/bin/sh
+shift
+fmt="" target=""
+if [ "$1" = --format ]; then fmt="$2"; target="$3"; fi
+case "$fmt" in
+  *'Config.Labels'*)
+    nc=$(( $(cat "$SMOKE_ST/n") + 1 )); printf '%s\n' "$nc" > "$SMOKE_ST/n"
+    case "$SMOKE_MODE:$nc" in
+      ok:*|leak:*) printf 'p1\tp1_claude-pack \n' ;;
+      wrong_label:*) printf 'p2\tp1_claude-pack \n' ;;
+      busy_recreate:1|fast_recreate:1|removed:*) echo "Error: No such object: $target" >&2; exit 1 ;;
+      busy_recreate:*|fast_recreate:*) printf 'p1\tp1_claude-pack \n' ;;
+    esac ;;
+  *'State.Running'*)
+    case "$SMOKE_MODE" in
+      removed) echo "Error: No such object: $target" >&2; exit 1 ;;
+      *) echo true ;;
+    esac ;;
+esac
+EOF
+  chmod +x "$st/bin/sleep" "$st/bin/docker"
+  (
+    export PATH="$st/bin:$PATH" SMOKE_MODE="$mode" SMOKE_ST="$st"
+    fake_call() {
+      local bc
+      if [ "$2" = /busy ]; then
+        bc=$(( $(cat "$st/b") + 1 )); printf '%s\n' "$bc" > "$st/b"
+        if [ "$mode" = busy_recreate ] && [ "$bc" -eq 2 ]; then echo '200 {"busy":true,"jobs":1}'; else echo '200 {"busy":false,"jobs":0}'; fi
+      else
+        case "$mode" in
+          leak) echo '200 [{"slug":"smoke"},{"slug":"other"}]' ;;
+          busy_recreate) [ "$(cat "$st/n")" -le 1 ] && echo '200 []' || echo '200 [{"slug":"smoke"}]' ;;
+          *) echo '200 [{"slug":"smoke"}]' ;;
+        esac
+      fi
+    }
+    read_smoke_state fake_call test p1 r1 g1
+    printf '%s|%s|%s|%s|%s\n' "$smoke_attempts" "$smoke_label" "$smoke_mounts" "$smoke_guard_run" "$( (printf '%s\n' "$smoke_list" | grep -o '"slug"' || true) | wc -l | tr -d ' ')"
+  )
+}
+[ "$(smoke_state_selftest ok)" = "1|p1|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest busy_recreate)" = "2|p1|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest fast_recreate)" = "2|p1|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest removed)" = "1|Error: No such object: r1||Error: No such object: g1|1" ] \
+  && [ "$(smoke_state_selftest wrong_label)" = "1|p2|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest leak)" = "1|p1|p1_claude-pack |true|2" ] \
+  && ok "read_smoke_state retries once on a mid-recreate gap and never masks a missing runner, wrong label or extra runner" \
+  || bad "read_smoke_state self-test failed: ok=$(smoke_state_selftest ok) busy=$(smoke_state_selftest busy_recreate) fast=$(smoke_state_selftest fast_recreate) removed=$(smoke_state_selftest removed) label=$(smoke_state_selftest wrong_label) leak=$(smoke_state_selftest leak)"
+
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
   echo "skip: real install (set INSTALL_RELEASE_JSON to run it)"
@@ -575,8 +724,6 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out="$(call PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the launcher started a runner from the published image" || bad "runner start: $out"
-# BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
-find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | awk 'NR==1'; }
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
@@ -627,18 +774,7 @@ base_port="${INSTALL_HOST_PORT:-31100}"; base_portal="${INSTALL_PORTAL_PORT:-311
   echo "BOSSMAN_FRONT_PROXY_IP=172.30.1.18"
 } > "$T/run2.env"
 dc2() { docker compose -p "$P2" --env-file "$T/run2.env" -f docker-compose.images.yml --profile images "$@"; }
-# wait_first_idle: wait until the first launcher has no runner work in flight. Its server's size-setting drain can recreate the runner
-# and guard (BOS-4354), and while that job runs the old container is absent and the new one may not be started yet.
-wait_first_idle() {
-  local deadline=$((SECONDS + 30)) busy_out
-  while :; do
-    if busy_out="$(call GET /busy 2>&1)"; then
-      case "$busy_out" in *'"busy":false'*) return 0 ;; esac
-    fi
-    [ "$SECONDS" -lt "$deadline" ] || { echo "note: the first launcher was still busy after 30s: $busy_out"; return 1; }
-    sleep 2
-  done
-}
+wait_first_idle() { wait_launcher_idle call first; }
 wait_first_idle || true
 R1="$(find_name "$P" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"
 p_before_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
@@ -668,15 +804,17 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out2="$(call2 PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner with the same company name as the first install's" || bad "second install runner start: $out2"
-R2="$(find_name "$P2" boss-man.launcher=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
-mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R1" || true)"
-mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R2" || true)"
-# BOS-2904 criterion 1: same company, two installs, two runners and two guards, each stamped with its own install label, each launcher
-# listing only its own; stopping and removing the second's leaves the first's alone (checked again after remove_second below).
-[ -n "$R1" ] && [ "$R1" != "$R2" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R1")" = "$P" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R2")" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 / $R2"
-[ -n "$G1" ] && [ "$G1" != "$G2" ] && [ "$(docker inspect --format '{{.State.Running}}' "$G1" "$G2" 2>&1 | tr '\n' ' ')" = "true true " ] && ok "each runner has its own running guard" || bad "the two guards: $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
-l2="$(call2 GET /runners 2>&1)"; l1="$(call GET /runners 2>&1)"
-{ [ "$(echo "$l1" | grep -o '"slug"' | wc -l)" = 1 ] && [ "$(echo "$l2" | grep -o '"slug"' | wc -l)" = 1 ]; } && ok "each launcher lists exactly one runner (its own)" || bad "launcher listings: first [$l1] second [$l2]"
+# BOS-2904 criterion 1 & BOS-5242: same company, two installs, two runners and two guards, each stamped with its own install
+# label, each launcher listing only its own; stopping and removing the second's leaves the first's alone (checked again after
+# remove_second below). Read each install's state while its launcher is idle so a live settings-drain recreate cannot leave a
+# container momentarily absent between two docker inspects.
+read_smoke_state call first "$P" "$R1" "$G1"
+r1_label="$smoke_label"; mounts1="$smoke_mounts"; g1_run="$smoke_guard_run"; l1="$smoke_list"
+read_smoke_state call2 second "$P2" "" ""
+R2="$smoke_r_name"; G2="$smoke_g_name"; r2_label="$smoke_label"; mounts2="$smoke_mounts"; g2_run="$smoke_guard_run"; l2="$smoke_list"
+[ -n "$R1" ] && [ "$R1" != "$R2" ] && [ "$r1_label" = "$P" ] && [ "$r2_label" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 ($r1_label) / $R2 ($r2_label)"
+[ -n "$G1" ] && [ "$G1" != "$G2" ] && [ "$g1_run $g2_run" = "true true" ] && ok "each runner has its own running guard" || bad "the two guards ($g1_run / $g2_run): $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
+{ [ "$( (printf '%s\n' "$l1" | grep -o '"slug"' || true) | wc -l | tr -d ' ')" = 1 ] && [ "$( (printf '%s\n' "$l2" | grep -o '"slug"' || true) | wc -l | tr -d ' ')" = 1 ]; } && ok "each launcher lists exactly one runner (its own)" || bad "launcher listings: first [$l1] second [$l2]"
 case " $mounts1" in *" ${P}_claude-pack "*) ok "the first install's runner mounts ${P}_claude-pack" ;; *) bad "the first install's runner mounts: $mounts1" ;; esac
 case " $mounts2" in *" ${P2}_claude-pack "*) ok "the second install's runner mounts ${P2}_claude-pack" ;; *) bad "the second install's runner mounts: $mounts2 (launcher env: $(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${P2}-launcher" | grep -E '^BOSSMAN_(CLAUDE_PACK_VOLUME|INSTALL_LABEL|STACK)=' | tr '\n' ' '))" ;; esac
 case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the shared boss-man-claude-pack (first: $mounts1; second: $mounts2)" ;; *) ok "no runner mounts a shared boss-man-claude-pack" ;; esac
@@ -684,30 +822,44 @@ case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the sh
 remove_second
 left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2"; unnamed_volumes_left "$T/unnamed2.txt")"
 [ -z "$left2" ] && ok "removing the second install left nothing of it behind (including unnamed volumes)" || bad "second install left: ${left2//$'\n'/ }"
-wait_first_idle || true
-p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
-p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
-p_after_names="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f2 | tr '\n' ' ')"
 # The first install is live the whole time: its own updater may start a container of its own (a check or standby container) between the two
-# reads (BOS-2979), and its own server may recreate its runner and guard once its size settings reach the launcher (BOS-4354). So a
+# reads (BOS-2979), and its own server may recreate its runner and guard once its size settings reach the launcher (BOS-4354, BOS-5242). So a
 # container that only appears is listed, with its name, but is not a fault of the second's removal. Only the runner and guard may be
 # replaced under the same name (the settings drain recreates those two); any other first-install container whose id changed, or whose
 # id and name are both gone, was removed. When the runner or guard was replaced, the launcher's log must show no self-heal or guard
 # reconcile since before the second install, which would mean it was re-made after being removed instead of recreated by the drain.
-p_lost=""
-p_replaced=""
-while read -r id name; do
-  [ -n "$id" ] || continue
-  case " $p_after" in *" $id "*) continue ;; esac
-  case " $p_after_names" in
-    *" $name "*)
-      case " $R1 $G1 " in
-        *" $name "*) p_replaced="$p_replaced $name" ;;
-        *) p_lost="$p_lost $id" ;;
-      esac ;;
-    *) p_lost="$p_lost $id" ;;
-  esac
-done <<< "$p_before_pairs"
+# A queued drain step can also begin recreating $R1/$G1 right after wait_first_idle returns; re-snapshot at most once only if every
+# missing container is $R1/$G1 (never a core container) and the launcher is busy or $R1/$G1 are already back running.
+for after_attempt in 1 2; do
+  wait_first_idle || true
+  p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
+  p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
+  p_after_names="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f2 | tr '\n' ' ')"
+  p_lost=""
+  p_lost_core=""
+  p_replaced=""
+  while read -r id name; do
+    [ -n "$id" ] || continue
+    case " $p_after" in *" $id "*) continue ;; esac
+    case " $p_after_names" in
+      *" $name "*)
+        case " $R1 $G1 " in
+          *" $name "*) p_replaced="$p_replaced $name" ;;
+          *) p_lost="$p_lost $id"; p_lost_core="$p_lost_core $name" ;;
+        esac ;;
+      *)
+        p_lost="$p_lost $id"
+        case " $R1 $G1 " in *" $name "*) ;; *) p_lost_core="$p_lost_core $name" ;; esac ;;
+    esac
+  done <<< "$p_before_pairs"
+  r1_after_run="$(docker inspect --format '{{.State.Running}}' "$R1" 2>&1 || true)"
+  if [ -z "$p_lost" ] && [ "$r1_after_run" = true ]; then break; fi
+  [ "$after_attempt" -eq 1 ] && [ -z "$p_lost_core" ] || break
+  after_busy="$(call GET /busy 2>&1 || true)"
+  case "$after_busy" in *'"busy":true'*) continue ;; esac
+  if [ "$(docker inspect --format '{{.State.Running}}' "$R1" 2>&1 || true)" = true ] && [ "$(docker inspect --format '{{.State.Running}}' "$G1" 2>&1 || true)" = true ]; then continue; fi
+  break
+done
 p_new=""
 for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
 if [ -n "$p_new" ]; then
@@ -729,7 +881,7 @@ if [ -n "$p_replaced" ]; then
   esac
 fi
 [ -z "$p_lost" ] && ok "none of the first install's containers disappeared when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
-[ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
+[ "$r1_after_run" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed ($r1_after_run)"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
 
@@ -874,6 +1026,83 @@ left3="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
 
+# BOS-4985: end-to-end host-only password reset on the live image install (blue live before update, then green live after swap).
+# Uses the exact guide command extracted from docs/35-install-from-images.md, with only the test project name ($P) and --stdin (no PTY in CI).
+# Releases predating the tool (INSTALL_BEFORE_RESET_PASSWORD=1 from install-test.yml) that lack dist/reset-password.js skip both blocks;
+# any newer release that loses dist/reset-password.js fails here.
+reset_live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
+reset_has_tool=0
+if [ -n "$reset_live_cid" ] && docker exec "$reset_live_cid" test -f dist/reset-password.js; then reset_has_tool=1; fi
+run_reset_check=0
+case "$(reset_password_verdict "$reset_has_tool" "${INSTALL_BEFORE_RESET_PASSWORD:-}")" in
+  run) run_reset_check=1 ;;
+  skip) echo "skip: BOS-4985 password-reset check (live container has no dist/reset-password.js and this release predates the reset tool)" ;;
+  *) bad "BOS-4985: live server container (${reset_live_cid:-none}) is missing dist/reset-password.js" ;;
+esac
+reset_blue_ok=0 reset_green_ok=0
+if [ "$run_reset_check" = 1 ]; then
+  fails_before="$fails"
+  echo "--- forgotten owner password reset on live install (BOS-4985, blue before swap)"
+  base_url="http://127.0.0.1:${base_port}"
+  extract_cookie() { awk 'tolower($0) ~ /^set-cookie:[[:space:]]*bm_session=/{sub(/^[^=]+=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "$1"; }
+  # Only the reset command's own lines go into the public notice, never docker or shell output.
+  reset_messages() { grep -E '^(Password |Ended |Open Boss Man|Check that Boss Man|No owner account)' <<<"$1" | tr '\n' ' '; }
+  setup_code="$(grep -oE 'One-time setup code: [A-Z0-9-]+' "$T/inst1.log" | tail -n 1 | awk '{print $4}')"
+  reset_pw1="initial-ci-password-123"
+  reset_pw2="reset-on-blue-password-456"
+  reset_pw3="reset-on-green-password-789"
+  # shellcheck disable=SC2016 # $C is literal text in the guide command being rewritten for --stdin
+  reset_cmd_ci="$(printf '%s' "$reset_cmd" | sed -e "s/label=com\.bossman\.install=boss-man/label=com.bossman.install=${P}/" -e 's#docker exec -it "\$C" node dist/reset-password\.js#docker exec -i "$C" node dist/reset-password.js --stdin#')"
+
+  setup_rc="$(curl -sS -D "$T/reset-s1.hdr" -o "$T/reset-s1.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\",\"setupCode\":\"$setup_code\"}" "$base_url/api/setup")"
+  s1_tok="$(extract_cookie "$T/reset-s1.hdr")"
+  [ "$setup_rc" = 201 ] && [ -n "$s1_tok" ] && ok "BOS-4985: created owner account with setup code" || { bad "BOS-4985: setup failed ($setup_rc): $(cat "$T/reset-s1.body")"; exit 1; }
+
+  login2_rc="$(curl -sS -D "$T/reset-s2.hdr" -o "$T/reset-s2.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")"
+  s2_tok="$(extract_cookie "$T/reset-s2.hdr")"
+  [ "$login2_rc" = 200 ] && [ -n "$s2_tok" ] && ok "BOS-4985: opened second browser session before reset" || { bad "BOS-4985: second login failed ($login2_rc)"; exit 1; }
+
+  co_rc="$(curl -sS -o "$T/reset-co.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"name":"Reset Keep Co","mission":"Keep work across password reset"}' "$base_url/api/companies")"
+  co_id="$(jq -r '.company.id // ""' "$T/reset-co.body")"
+  [ "$co_rc" = 201 ] && [ -n "$co_id" ] && ok "BOS-4985: created company before reset" || { bad "BOS-4985: create company failed ($co_rc): $(cat "$T/reset-co.body")"; exit 1; }
+
+  proj_rc="$(curl -sS -o "$T/reset-proj.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"name":"Keep Repo"}' "$base_url/api/companies/$co_id/projects")"
+  proj_id="$(jq -r '.id // ""' "$T/reset-proj.body")"
+  [ "$proj_rc" = 201 ] && [ -n "$proj_id" ] && ok "BOS-4985: created project before reset" || { bad "BOS-4985: create project failed ($proj_rc): $(cat "$T/reset-proj.body")"; exit 1; }
+
+  tkt_rc="$(curl -sS -o "$T/reset-tkt.body" -w '%{http_code}' -H "cookie: bm_session=$s1_tok" -H 'content-type: application/json' -d '{"title":"Keep Me","body":"Must stay intact after password reset."}' "$base_url/api/projects/$proj_id/tickets")"
+  tkt_id="$(jq -r '.id // ""' "$T/reset-tkt.body")"
+  [ "$tkt_rc" = 201 ] && [ -n "$tkt_id" ] && ok "BOS-4985: created ticket before reset" || { bad "BOS-4985: create ticket failed ($tkt_rc): $(cat "$T/reset-tkt.body")"; exit 1; }
+
+  reset_blue_out="$(printf '%s\n' "$reset_pw2" | bash -c "$reset_cmd_ci" 2>&1)" && reset_blue_rc=0 || reset_blue_rc=$?
+  echo "--- reset on blue output:"; echo "$reset_blue_out"
+  if [ "$reset_blue_rc" = 0 ] && grep -qF 'Password updated for owner "ci-owner".' <<<"$reset_blue_out" && grep -qF 'Ended 2 existing sign-in sessions.' <<<"$reset_blue_out"; then
+    ok "BOS-4985: guide reset command updated password on blue and ended both sessions"
+  else
+    bad "BOS-4985: guide reset command on blue failed (rc=$reset_blue_rc): $reset_blue_out"
+  fi
+  me1_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s1_tok" "$base_url/api/me")"
+  me2_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s2_tok" "$base_url/api/me")"
+  [ "$me1_rc" = 401 ] && [ "$me2_rc" = 401 ] \
+    && ok "BOS-4985: both old sessions immediately return 401 after reset on blue" \
+    || bad "BOS-4985: an old session stayed valid after reset on blue"
+  old1_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")"
+  [ "$old1_rc" = 401 ] \
+    && ok "BOS-4985: old password refused (401) after reset on blue" \
+    || bad "BOS-4985: old password still accepted after reset on blue"
+  login3_rc="$(curl -sS -D "$T/reset-s3.hdr" -o "$T/reset-s3.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")"
+  s3_tok="$(extract_cookie "$T/reset-s3.hdr")"
+  [ "$login3_rc" = 200 ] && [ -n "$s3_tok" ] && ok "BOS-4985: new password signs in (200) after reset on blue" || bad "BOS-4985: new password login failed ($login3_rc)"
+  if curl -fsS -H "cookie: bm_session=$s3_tok" "$base_url/api/companies" | jq -e --arg id "$co_id" 'any(.[]; .id == $id and .name == "Reset Keep Co")' >/dev/null \
+    && curl -fsS -H "cookie: bm_session=$s3_tok" "$base_url/api/projects/$proj_id/board" | jq -e --arg tid "$tkt_id" '[.columns[].tickets[]] | any(.[]; .id == $tid and .title == "Keep Me")' >/dev/null; then
+    ok "BOS-4985: company and ticket intact after reset on blue"
+  else
+    bad "BOS-4985: company or ticket missing after reset on blue"
+  fi
+  [ "$fails" = "$fails_before" ] && reset_blue_ok=1
+  call DELETE /runners/reset-keep-co >"$T/reset-co-del.log" 2>&1 || true
+fi
+
 # BOS-4285 (BOS-1225 criterion 7, BOS-1226 criteria 15-17): real blue/green swap under a request loop, blue/green spec parity
 # with compose, and real updater self-update against the local registry. Same opt-in rule as INSTALL_HELPER_MOVE above: on by
 # default for a local registry (so GitHub's pre-review run exercises it on both amd64 and arm64), INSTALL_UPDATER_LIVE=0 opts out,
@@ -888,6 +1117,63 @@ esac
 if [ "$run_updater_live" = 1 ]; then
   echo "--- updater live swap and self-update (BOS-4285: BOS-1225#7, BOS-1226#15-17)"
   scripts/updater-live.sh "$P" "$T/run.env" || bad "updater live swap and self-update"
+
+  # BOS-4985 post-update check: green (standby) is now in charge and blue is stopped. Run the exact same guide command again.
+  if [ "$run_reset_check" = 1 ]; then
+    fails_before="$fails"
+    echo "--- forgotten owner password reset after in-app update swap (BOS-4985, green in charge)"
+    live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
+    live_name=""
+    if [ -n "$live_cid" ]; then
+      live_name="$(docker inspect --format '{{.Name}}' "$live_cid" | sed 's#^/##')"
+    fi
+    [ "$live_name" = "${P}-server-green" ] \
+      && ok "BOS-4985: label filter resolves to standby server ${P}-server-green after swap" \
+      || bad "BOS-4985: expected ${P}-server-green after swap, got '${live_name:-none}'"
+    reset_green_out="$(printf '%s\n' "$reset_pw3" | bash -c "$reset_cmd_ci" 2>&1)" && reset_green_rc=0 || reset_green_rc=$?
+    echo "--- reset on green output:"; echo "$reset_green_out"
+    if [ "$reset_green_rc" = 0 ] && grep -qF 'Password updated for owner "ci-owner".' <<<"$reset_green_out" && grep -qF 'Ended 1 existing sign-in session.' <<<"$reset_green_out"; then
+      ok "BOS-4985: guide reset command updated password on green after swap and ended previous session"
+    else
+      bad "BOS-4985: guide reset command on green failed (rc=$reset_green_rc): $reset_green_out"
+    fi
+    me3_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s3_tok" "$base_url/api/me")"
+    [ "$me3_rc" = 401 ] \
+      && ok "BOS-4985: previous session returns 401 after reset on green" \
+      || bad "BOS-4985: previous session stayed valid after reset on green"
+    old2_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")"
+    [ "$old2_rc" = 401 ] \
+      && ok "BOS-4985: previous password refused (401) after reset on green" \
+      || bad "BOS-4985: previous password still accepted after reset on green"
+    login4_rc="$(curl -sS -D "$T/reset-s4.hdr" -o "$T/reset-s4.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw3\"}" "$base_url/api/login")"
+    s4_tok="$(extract_cookie "$T/reset-s4.hdr")"
+    [ "$login4_rc" = 200 ] && [ -n "$s4_tok" ] && ok "BOS-4985: new password signs in (200) after reset on green" || bad "BOS-4985: new password login failed on green ($login4_rc)"
+    if curl -fsS -H "cookie: bm_session=$s4_tok" "$base_url/api/companies" | jq -e --arg id "$co_id" 'any(.[]; .id == $id and .name == "Reset Keep Co")' >/dev/null \
+      && curl -fsS -H "cookie: bm_session=$s4_tok" "$base_url/api/projects/$proj_id/board" | jq -e --arg tid "$tkt_id" '[.columns[].tickets[]] | any(.[]; .id == $tid and .title == "Keep Me")' >/dev/null; then
+      ok "BOS-4985: company and ticket intact after post-update reset on green"
+    else
+      bad "BOS-4985: company or ticket missing after post-update reset on green"
+    fi
+    [ "$fails" = "$fails_before" ] && reset_green_ok=1
+  else
+    echo "skip: BOS-4985 post-update password-reset check (release predates the reset tool or dist/reset-password.js missing)"
+  fi
+fi
+
+# BOS-5047: annotations are readable on the run's public summary page; the raw job log needs a GitHub sign-in.
+# Only a full pass, before and after the swap, is published.
+if [ "$reset_blue_ok" = 1 ] && [ "$reset_green_ok" = 1 ]; then
+  reset_note="blue: command exit $reset_blue_rc: $(reset_messages "$reset_blue_out")| old sessions $me1_rc and $me2_rc, old password $old1_rc, new password $login3_rc, company and ticket still there"
+  reset_note="${reset_note}%0Agreen: command exit $reset_green_rc: $(reset_messages "$reset_green_out")| old session $me3_rc, old password $old2_rc, new password $login4_rc, company and ticket still there"
+  reset_leak=0
+  for secret in "$reset_pw1" "$reset_pw2" "$reset_pw3" "$s1_tok" "$s2_tok" "$s3_tok" "$s4_tok" "$setup_code"; do
+    [ -n "$secret" ] && grep -qF -- "$secret" <<<"$reset_note" && reset_leak=1
+  done
+  if [ "$reset_leak" = 0 ]; then
+    echo "::notice title=forgotten-password reset on $(uname -m) (BOS-4985)::${reset_note}"
+  else
+    bad "BOS-5047: the reset notice held a password, session or setup code, so it was not printed"
+  fi
 fi
 
 exit "$fail"

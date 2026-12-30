@@ -61,7 +61,7 @@ const lane = [
 ];
 
 const otherLane = (name: string) => `<section class="lane"><header class="lane-head"><div class="lane-title"><h2>${name}</h2><span class="mono">3</span></div></header></section>`;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
   <WorkStands working={2} counts={{ inProgress: 6, nextUp: 5, beingChecked: 6, waitingGoLive: 21, watching: 29 }} hrefFor="#/board" />,
 )}<div class="board-scroll"><div class="board">${["Backlog", "Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
   <WatchLaneHead tickets={lane} />,
@@ -76,7 +76,7 @@ const ownerLane = [
   { systemState: "watching", goLiveWaiting: false, countedWithParent: true },
 ];
 const ownerCounts = { inProgress: 6, nextUp: 5, beingChecked: 1, waitingGoLive: 2, watching: 58 };
-const ownerHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div data-testid="board-page">${renderToStaticMarkup(
+const ownerHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px"><div data-testid="board-page">${renderToStaticMarkup(
   <WorkStands working={2} counts={ownerCounts} />,
 )}<div class="board-scroll"><div class="board">${["Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
   <WatchLaneHead tickets={ownerLane} />,
@@ -206,7 +206,7 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
   // line, with the meanings behind "What's this?", so at 390 px the lane's heading, counts, one-line hint and first
   // card all fit on the first screen without scrolling.
   it("phone-390: the lane's first card is visible without scrolling (BOS-3159)", async () => {
-    const withCard = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
+    const withCard = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
       <WorkStands working={2} counts={{ inProgress: 6, nextUp: 5, beingChecked: 6, waitingGoLive: 21, watching: 29 }} hrefFor="#/board" />,
     )}<div class="board-scroll"><div class="board">${["Backlog", "Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
       <WatchLaneHead tickets={lane} />,
@@ -266,8 +266,8 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
   ]) {
     it(`${d.name}: before and after screenshots of the Merged lane (BOS-3159)`, async () => {
       if (!scratch) return;
-      const before = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div class="board-scroll"><div class="board"><section class="lane parked" data-testid="watch-lane"><header class="lane-head"><div class="lane-title"><h2 id="lane-live-check" tabIndex={-1}>Merged</h2><span class="mono">5</span></div><span class="lane-hint lane-watch-counts">2 waiting for go-live<span aria-hidden="true"> · </span>3 watching</span><span class="lane-hint">Already merged. Waiting for go-live: ${GO_LIVE_EXPLAINED} Watching: ${WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span></header><article class="ticket quietcard"><h3>Publish the beta page</h3></article></section></div></div></main></body></html>`;
-      const after = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div class="board-scroll"><div class="board"><section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
+      const before = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px"><div class="board-scroll"><div class="board"><section class="lane parked" data-testid="watch-lane"><header class="lane-head"><div class="lane-title"><h2 id="lane-live-check" tabIndex={-1}>Merged</h2><span class="mono">5</span></div><span class="lane-hint lane-watch-counts">2 waiting for go-live<span aria-hidden="true"> · </span>3 watching</span><span class="lane-hint">Already merged. Waiting for go-live: ${GO_LIVE_EXPLAINED} Watching: ${WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span></header><article class="ticket quietcard"><h3>Publish the beta page</h3></article></section></div></div></main></body></html>`;
+      const after = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px"><div class="board-scroll"><div class="board"><section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
         <WatchLaneHead tickets={lane} />,
       )}<article class="ticket quietcard"><h3>Publish the beta page</h3></article></section></div></div></main></body></html>`;
       const tops: Record<string, number> = {};

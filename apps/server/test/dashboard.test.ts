@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { shareHeldReason, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, decisions, fundingSources, reviewHolds, reviewRequests, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { dashboardService, runResult } from "../src/services/dashboard.js";
 import { seedTeam } from "./helpers.js";
 import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
@@ -116,6 +116,31 @@ describe("dashboard (R74)", () => {
     expect(row(pastDate).parkedUntil).toBeUndefined();
     expect(row(plain).parkedUntil).toBeUndefined();
   });
+  // BOS-3711: the Dashboard's Recent tasks carry the same stage facts as the Board (review sub-stage, owner wait), so
+  // its tag reads "Being checked", "Approved, merging", "Passed, held" and "Waiting for you" on the same ticket.
+  it("recent tasks carry the review sub-stage and owner wait", async () => {
+    const c = (ctx = await setup());
+    const make = async (title: string, over: Partial<typeof tickets.$inferInsert> = {}) => {
+      const id = ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string }).id;
+      if (Object.keys(over).length) await c.db.update(tickets).set(over).where(eq(tickets.id, id));
+      return id;
+    };
+    const checking = await make("Being checked", { systemState: "review", checkHoldAt: new Date() });
+    const merging = await make("Approved and merging", { systemState: "review", pullRequestUrl: "https://example.com/acme/app/pull/1" });
+    const held = await make("Passed and held", { systemState: "review" });
+    await c.db.insert(reviewRequests).values({ ticketId: held, kind: "code", reviewerAgentId: c.worker.id, round: 1, status: "approved" });
+    await c.db.insert(reviewHolds).values({ ticketId: held, reason: "keep it back" });
+    const waiting = await make("Owner to answer");
+    const d = await c.decisions.raise({ companyId: c.company.id, agentId: null, question: "Ship it?", options: ["Yes", "No"], recommended: "Yes" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting, blockerDecisionId: d!.id });
+    const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json() as { recentTickets: Array<{ id: string; reviewStage?: string | null; waitingOnOwner?: boolean }> };
+    const row = (id: string) => data.recentTickets.find((t) => t.id === id)!;
+    expect(row(checking).reviewStage).toBe("checking");
+    expect(row(merging).reviewStage).toBe("merging");
+    expect(row(held).reviewStage).toBe("held");
+    expect(row(waiting).waitingOnOwner).toBe(true);
+  });
+
   it("counts subscription use in tokens, and only API use as money spent", async () => {
     const c = (ctx = await setup());
     const sub = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };

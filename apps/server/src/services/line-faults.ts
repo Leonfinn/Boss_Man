@@ -72,7 +72,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
     }
     const kind = matchingFaultKind(d.context, BANNER_FAULT_KINDS) ?? ctx.fault?.kind ?? "";
     const ciWait = kind === "no-landing" && matchingFaultKey(d.context, "no-landing", (k) => k.includes(":ci:")) !== null;
-    out.push({ id: d.id, kind, words: d.question, since: d.createdAt.toISOString(), ciWait, ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
+    out.push({ id: d.id, kind, words: d.question.replace(/\s*\(found \d+ times?\)\s*$/, ""), since: d.createdAt.toISOString(), ciWait, ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
   }
   return out;
 }

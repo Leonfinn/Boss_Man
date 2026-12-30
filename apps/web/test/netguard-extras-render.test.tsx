@@ -53,7 +53,7 @@ const d: ExtrasView = {
   ],
   limits: { perCompany: 20, noteLength: 80 },
 };
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="display:flex;flex-direction:column;gap:14px">${renderToStaticMarkup(<NetguardExtrasPanel d={d} reload={() => undefined} />)}</section></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card" style="display:flex;flex-direction:column;gap:14px">${renderToStaticMarkup(<NetguardExtrasPanel d={d} reload={() => undefined} />)}</section></main></body></html>`;
 
 const read = () => {
   const root = document.querySelector('[data-testid="netguard-extras"]') as HTMLElement;

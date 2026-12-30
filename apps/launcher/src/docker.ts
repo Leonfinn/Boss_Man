@@ -1,6 +1,15 @@
 // A minimal Docker Engine API client over the unix socket, with only the calls the launcher
 // makes. Paths are unversioned, so the daemon answers with its own API version.
+import { createHash } from "node:crypto";
 import http from "node:http";
+
+/** Domain-separated 32-hex SHA-256 of Docker's persistent daemon ID (BOS-5083); null when absent, empty or "unknown". */
+export function hashDockerHostId(rawId: unknown): string | null {
+  if (typeof rawId !== "string") return null;
+  const trimmed = rawId.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+  return createHash("sha256").update(`boss-man-host-v1:${trimmed}`).digest("hex").slice(0, 32);
+}
 
 export class DockerError extends Error {
   constructor(
@@ -12,7 +21,7 @@ export class DockerError extends Error {
 }
 
 export type ContainerSummary = { Id: string; Names: string[]; Image: string; ImageID?: string; State: string; Status: string; Labels: Record<string, string>; Created: number };
-export type ContainerInfo = { Id: string; Name: string; Config: { Labels: Record<string, string> | null; Env?: string[] | null }; HostConfig?: { Memory?: number }; Mounts?: { Type?: string; Source?: string; Destination?: string }[]; State: { Status: string; StartedAt?: string; ExitCode?: number; Health?: { Status: string } }; NetworkSettings?: { Networks?: Record<string, unknown> | null } };
+export type ContainerInfo = { Id: string; Name: string; /** The image ID the running container was made from (Config.Image is the tag). */ Image?: string; Config: { Image?: string; Labels: Record<string, string> | null; Env?: string[] | null }; HostConfig?: { Memory?: number }; Mounts?: { Type?: string; Source?: string; Destination?: string }[]; State: { Status: string; StartedAt?: string; ExitCode?: number; Health?: { Status: string } }; NetworkSettings?: { Networks?: Record<string, unknown> | null } };
 /** One Docker event, as far as the launcher reads it: a container start, a restart or a die (a crash). */
 export type DockerEvent = { Type?: string; Action?: string; Actor?: { ID?: string; Attributes?: Record<string, string> } };
 
@@ -49,6 +58,21 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
     const msg = r.json && typeof r.json === "object" && "message" in r.json ? String((r.json as { message: unknown }).message) : `HTTP ${r.status}`;
     throw new DockerError(r.status, `${what}: ${msg}`);
   };
+  function raw(path: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ socketPath, method: "GET", path, headers: { host: "docker" }, timeout: 60_000 }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          if ((res.statusCode ?? 0) !== 200) return reject(new DockerError(res.statusCode ?? 0, `Reading the container log failed: HTTP ${res.statusCode}`));
+          resolve(demuxDockerLogs(Buffer.concat(chunks)));
+        });
+      });
+      req.on("timeout", () => req.destroy(new Error("Docker didn't answer reading the container log")));
+      req.on("error", reject);
+      req.end();
+    });
+  }
 
   return {
     async list(label: string): Promise<ContainerSummary[]> {
@@ -60,21 +84,34 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       const r = await call<ContainerSummary[]>("GET", `/containers/json?filters=${encodeURIComponent(JSON.stringify({ status: ["running", "paused", "restarting"] }))}`);
       return r.status === 200 && r.json ? r.json : fail(r, "Listing containers failed");
     },
+    /**
+     * BOS-4103: what a container uses now: the cgroup's memory less its file cache, active and inactive (the total_ names on cgroup v1).
+     * The kernel hands both back before it kills anything, so a database that has just read a big table is not near its limit.
+     * (`docker stats` takes off only the inactive part.) One reading, no stream. Null when Docker gives no figure.
+     */
+    async memoryUse(nameOrId: string): Promise<{ usedBytes: number; limitBytes: number } | null> {
+      const r = await call<{ memory_stats?: { usage?: number; limit?: number; stats?: Record<string, number> } }>("GET", `/containers/${encodeURIComponent(nameOrId)}/stats?stream=false&one-shot=true`);
+      const m = r.status === 200 ? r.json?.memory_stats : undefined;
+      if (!m || typeof m.usage !== "number") return null;
+      const cache = (m.stats?.inactive_file ?? m.stats?.total_inactive_file ?? 0) + (m.stats?.active_file ?? m.stats?.total_active_file ?? 0);
+      return { usedBytes: Math.max(0, m.usage - cache), limitBytes: m.limit ?? 0 };
+    },
     async inspect(nameOrId: string): Promise<ContainerInfo | null> {
       const r = await call<ContainerInfo>("GET", `/containers/${encodeURIComponent(nameOrId)}/json`);
       if (r.status === 404) return null;
       return r.status === 200 && r.json ? r.json : fail(r, "Inspecting the container failed");
     },
-    /** The daemon's version and OS type, for the runner's platform fingerprint (DR-049); null if it won't say. */
-    async hostInfo(): Promise<{ dockerVersion: string; osType: string; memoryLimit?: boolean } | null> {
-      const r = await call<{ ServerVersion?: string; OSType?: string; MemoryLimit?: boolean; Warnings?: string[] }>("GET", "/info");
+    /** The daemon's version, OS type and hashed persistent ID, for same-machine recognition (DR-049, BOS-5083); null if it won't say. */
+    async hostInfo(): Promise<{ dockerVersion: string; osType: string; hostId?: string; memoryLimit?: boolean } | null> {
+      const r = await call<{ ID?: string; ServerVersion?: string; OSType?: string; MemoryLimit?: boolean; Warnings?: string[] }>("GET", "/info");
       if (r.status !== 200 || !r.json) return null;
       const j = r.json;
+      const hostId = hashDockerHostId(j.ID);
       // BOS-5070: Docker reports whether this host can apply memory limits (the kernel may have them turned off). A host
       // without them discards every limit it is given, so the launcher can say that instead of promising a size next restart.
       const warned = Array.isArray(j.Warnings) && j.Warnings.some((w) => typeof w === "string" && /memory limit/i.test(w) && /no memory limit|not support|does not|discard/i.test(w));
       const memoryLimit = typeof j.MemoryLimit === "boolean" ? j.MemoryLimit : warned ? false : undefined;
-      return { dockerVersion: j.ServerVersion ?? "unknown", osType: j.OSType ?? "unknown", ...(memoryLimit !== undefined ? { memoryLimit } : {}) };
+      return { dockerVersion: j.ServerVersion ?? "unknown", osType: j.OSType ?? "unknown", ...(hostId ? { hostId } : {}), ...(memoryLimit !== undefined ? { memoryLimit } : {}) };
     },
     /** The id an image tag points at now, or null if there is no such image. */
     async imageId(ref: string): Promise<string | null> {
@@ -131,6 +168,10 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
         if (left <= 0) return { stopped: false, exitCode: null };
         await new Promise((res) => setTimeout(res, Math.min(pollMs, left)));
       }
+    },
+    /** BOS-5077: the last lines a container wrote, before it is removed; the pack installer's own failure marker is read from here. */
+    async logs(id: string, tail = 200): Promise<string> {
+      return raw(`/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1&tail=${tail}`);
     },
     async start(id: string) {
       const r = await call("POST", `/containers/${encodeURIComponent(id)}/start`);
@@ -268,6 +309,21 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
   };
 }
 
+/** Docker stream-multiplexed logs (8-byte header per frame: stream, three zero bytes, big-endian size); plain text is returned as it is. */
+export function demuxDockerLogs(buf: Buffer): string {
+  const parts: Buffer[] = [];
+  let off = 0;
+  while (off + 8 <= buf.length) {
+    const stream = buf[off]!;
+    const size = buf.readUInt32BE(off + 4);
+    if ((stream !== 0 && stream !== 1 && stream !== 2) || buf[off + 1] !== 0 || buf[off + 2] !== 0 || buf[off + 3] !== 0 || off + 8 + size > buf.length) return buf.toString("utf8");
+    parts.push(buf.subarray(off + 8, off + 8 + size));
+    off += 8 + size;
+  }
+  if (off !== buf.length) return buf.toString("utf8");
+  return Buffer.concat(parts).toString("utf8");
+}
+
 type Client = ReturnType<typeof dockerClient>;
-/** listRunning (BOS-4032) is optional so a stand-in Docker without it still fits: the launcher then sizes runners without other containers' limits. */
-export type Docker = Omit<Client, "listRunning"> & Partial<Pick<Client, "listRunning">>;
+/** listRunning (BOS-4032), memoryUse (BOS-4103) and logs (BOS-5077) are optional so a stand-in Docker without them still fits: the launcher then sizes runners without other containers' limits, skips live server/database readings and classifies a failed install without its log. */
+export type Docker = Omit<Client, "listRunning" | "memoryUse" | "logs"> & Partial<Pick<Client, "listRunning" | "memoryUse" | "logs">>;

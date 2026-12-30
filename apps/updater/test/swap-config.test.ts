@@ -1,5 +1,6 @@
 // The swap settings (941b): absent = a move stops at ready-to-swap as in 941a; present = parsed strictly.
 import { describe, expect, test } from "vitest";
+import { LAYOUT } from "../src/spec.js";
 import { swapConfig } from "./fake-daemon.js";
 import { testConfig } from "./helpers.js";
 
@@ -10,7 +11,8 @@ describe("swap settings", () => {
 
   test("with them: the install's values, the design's timings", () => {
     const sw = swapConfig().swap!;
-    expect(sw).toMatchObject({ frontNetwork: "test_front", dbContainer: "test-db", readySeconds: 120, handoverSeconds: 30, soakSeconds: 900, soakCheckSeconds: 60, soakPollSeconds: 10, handoverCallSeconds: 1, backupsKeep: 3, layout: 1, selfName: "updater" });
+    expect(sw).toMatchObject({ frontNetwork: "test_front", dbContainer: "test-db", readySeconds: 120, handoverSeconds: 30, soakSeconds: 900, soakCheckSeconds: 60, soakPollSeconds: 10, handoverCallSeconds: 1, backupsKeep: 3, layout: 2, selfName: "updater" });
+    expect(sw.layout).toBe(LAYOUT);
     expect(sw.serverEnv).toContain("BOSSMAN_LAUNCHER=1");
     expect(sw.serverMounts[0]).toEqual({ source: "test_config", target: "/run/config", readOnly: true });
   });
@@ -104,6 +106,17 @@ describe("swap settings", () => {
     for (const on of ["1", "true", "YES", "on"]) {
       expect(swapConfig({ UPDATER_WATCH_ENABLED: on }).watch, on).toMatchObject({ enabled: true, warnings: [] });
     }
+  });
+
+  test("BOS-4103: the server's memory limit takes a size or bytes, and a mistyped one keeps the default", () => {
+    const read = (v: string) => swapConfig({ UPDATER_SERVER_MEMORY: v });
+    for (const [v, bytes] of [["3221225472", 3 * 1024 ** 3], ["3g", 3 * 1024 ** 3], ["1.5GB", 1.5 * 1024 ** 3], ["512m", 512 * 1024 ** 2], ["0", 0], ["", 0]] as const) {
+      expect(read(v).swap!.serverMemory, v).toBe(bytes);
+      expect(read(v).watch.warnings, v).toEqual([]);
+    }
+    const bad = read("three gigs");
+    expect(bad.swap!.serverMemory).toBe(3 * 1024 ** 3);
+    expect(bad.watch.warnings).toEqual([expect.stringContaining("BOSSMAN_SERVER_MEMORY_BYTES")]);
   });
 
   test("watch settings default to BOS-4025 limits and accept valid overrides", () => {
