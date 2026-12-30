@@ -118,16 +118,17 @@ describe("nothing is running alert", () => {
   // BOS-4284 (seen 13 Dec, BOS-4283): Boss Man's own new-starts hold (BOS-1489) keeps a Ready ticket in Ready on purpose while the
   // merge queue is over its limit, so it is not waiting for work: the "no work run" finding must not raise a card the CEO can't fix.
   it("raises nothing while the only Ready ticket is held by the new-starts hold, and raises again once the line is shorter", async () => {
-    await db.update(companies).set({ holdStartsMergesWaiting: 27 }).where(eq(companies.id, companyId));
-    let merges = 29;
-    setStartHoldCounts(async () => ({ merges, quickChecks: 0 }));
+    // BOS-4466: the merges-waiting brake is no longer read; the quick-check brake is the same kind of start hold.
+    await db.update(companies).set({ holdStartsQuickChecksQueued: 27 }).where(eq(companies.id, companyId));
+    let quickChecks = 29;
+    setStartHoldCounts(async () => ({ merges: 0, quickChecks }));
     await addTicket("Held by the line");
     const raised: Array<Record<string, unknown>> = [];
     for (const m of [0, 15, 45, 90]) expect((await sweep(at(m), raised).run()).raised).toBe(0);
     expect(raised).toHaveLength(0);
     expect(await db.select().from(settings)).toHaveLength(0);
     // The line is shorter: the ticket is no longer held, so a genuinely idle company still gets its card (control).
-    merges = 20;
+    quickChecks = 20;
     await sweep(at(91), raised).run(); // clock starts
     expect((await sweep(at(106), raised).run()).raised).toBe(1);
     expect(String(raised[0]!.evidence)).toContain("Held by the line");

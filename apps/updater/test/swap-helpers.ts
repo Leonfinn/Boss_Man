@@ -46,6 +46,7 @@ export async function setup(opts: { release?: object; cfg?: Record<string, strin
     volumes: [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source),
     launcherVolumes: sw.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
     socketBind: `${sw.socketHostPath}:/var/run/docker.sock`,
+    composeProject: sw.composeProject,
   });
   const state = stateStore(cfg.stateDir);
   state.load();

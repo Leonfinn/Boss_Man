@@ -19,6 +19,7 @@ const ALERTS: Partial<Record<AlertKind, Reason | null>> = {
   release_result_watch_unreadable: "secret",
   account_limit: "secret",
   account_used_up_owner: "money",
+  ceo_blocked_owner: "host step",
   no_progress: null,
   server_freezes: "host step",
   runner_memory_over: "host step",
@@ -128,6 +129,7 @@ const DIRECT_INSERTS: Listed = [
  * ownerFollowUp, with the kind read from the code. A kind here must be in ALERTS above.
  */
 const OWNER_STARTS: string[] = [
+  "services/alert-ladder.ts ceo_blocked_owner",
   "app.ts google_agy_stopped_owner",
   "app.ts google_signin",
   "services/account-used-up.ts account_used_up_owner",

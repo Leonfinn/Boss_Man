@@ -2,7 +2,8 @@
 # BOS-4805: presses Update for real. Installs one published release from its ready-made images, sends the updater the same request the
 # Update button sends, waits for the whole update, and checks what a person would find afterwards: the server, the launcher and the
 # updater are the new release's, the owner account made before the update is still there, and the *new* updater (the one the old one
-# made to replace itself) can download and check a signed release too, so the button also works next time.
+# made to replace itself) can download and check a signed release too, so the button also works next time. Then it types the plain start
+# command again, as an owner does (BOS-4820).
 #
 #   scripts/updater-press.sh --from 0.1.0-beta.6 --to 0.1.0-beta.7 --compose docker-compose.images.yml --updater boss-man-updater:press
 #   --from, --to     two published releases, older and newer
@@ -20,7 +21,8 @@
 # work) is started with the newer release's install file and updater, and the output says so.
 #
 # Settings: PRESS_HOST_PORT and PRESS_PORTAL_PORT (31200, 31201, on 127.0.0.1 only), PRESS_SUBNET (172.30.1: three numbers of a free
-# private network), PRESS_REPO (the GitHub repository), BOSSMAN_DOCKER_SOCK.
+# private network), PRESS_REPO (the GitHub repository), BOSSMAN_DOCKER_SOCK, PRESS_START_CHECKS=1 (test the start command after the
+# update even when neither release has the fix for it and no --updater is given: it then fails, which shows the fault).
 # Needs docker with compose, jq and curl; checks the downloads with cosign when it is there. It uses its own compose project
 # (bmpress<number>) and removes that project's containers, networks and volumes at the end, so it is safe beside a real install.
 # Downloaded images (several GB) stay on the machine. Prints no key, password or environment.
@@ -50,6 +52,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift 2
 done
+asked_updater="$updater" # $updater is also filled in below, for a release whose own button cannot work
 VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 [[ "$from" =~ $VERSION_RE ]] && [[ "$to" =~ $VERSION_RE ]] || die "--from and --to each need a release like 0.1.0-beta.7"
 [[ "$soak" =~ ^[0-9]+$ ]] && [[ "$wait_s" =~ ^[0-9]+$ ]] || die "--soak and --wait are whole seconds"
@@ -245,6 +248,7 @@ fetch(process.env.BOSSMAN_UPDATER_URL + p, { method: m, headers: { authorization
   echo "$out"
 }
 updater_digest() { docker inspect -f '{{.Config.Image}}' "$UP" 2>&1 | sed 's/.*@//'; }
+launcher_digest() { docker inspect -f '{{.Config.Image}}' "$P-launcher" 2>&1 | sed 's/.*@//'; }
 
 if [ "$by_hand" = 1 ]; then
   echo "--- Pasting the guide's block, and waiting for the server to move to $to by itself"
@@ -317,7 +321,13 @@ while [ "$SECONDS" -lt "$end" ]; do
       failed|rolled-back) break ;;
       done|idle)
         if jq -e '(.report.text // "") | contains("Updater update failed")' <<<"$body" >"$T/report.log"; then break; fi
-        if [ "$(jq -r .currentVersion <<<"$body")" = "$to" ] && [ "$(updater_digest)" = "$(digest_of updater)" ]; then pressed=1; break; fi ;;
+        if [ "$(jq -r .currentVersion <<<"$body")" = "$to" ] && [ "$(updater_digest)" = "$(digest_of updater)" ]; then
+          # The updater can already be $to's from the start (a release before this one whose own updater cannot work starts
+          # with $to's, see above), so its digest does not say the launcher and guard have moved too: "done" is set when the
+          # server swap ends, and they move after that. Wait for the launcher too, or for the problem report a failed move
+          # records, which the checks below then fail on.
+          if [ "$(launcher_digest)" = "$(digest_of launcher)" ] || jq -e '.report.level == "problem"' <<<"$body" >/dev/null; then pressed=1; break; fi
+        fi ;;
     esac
   fi
   sleep 5
@@ -325,10 +335,22 @@ done
 said_last="$(jq -c '{stage, version, currentVersion, error, report: .report.text}' <<<"$body")"
 [ "$pressed" = 1 ] && ok "the update finished: $said_last" || { bad "the update did not finish: $said_last"; exit 1; }
 
+# BOS-4820: does $to's updater carry the fix? Asked of the image itself, as older releases are tested with this script too.
+fixed=0
+if docker exec "$UP" grep -qF made-by-the-updater /app/dist/spec.js >"$T/fixed.log" 2>&1; then fixed=1; fi
+updaters() { docker ps -a --format '{{.Names}}' --filter "name=^$UP" | tr '\n' ' '; }
+one_updater() { # one updater container, running $to's image, with the label compose needs to see it
+  [ "$(updaters)" = "$UP " ] && [ "$(docker inspect -f '{{.State.Running}}' "$UP")" = true ] && [ "$(updater_digest)" = "$(digest_of updater)" ] \
+    && [ -n "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$UP")" ]
+}
+# When an older updater made it, a release with the fix makes itself once more, at the latest on its next 5-minute check, so this is
+# waited for before anything looks at it.
+if [ "$fixed" = 1 ]; then wait_for 420 "the old updater was not removed, or compose cannot see the new one" one_updater || say "updaters: $(updaters)"; fi
+
 echo "--- After the update"
 now="$(health)"
 [ "$(jq -r .version <<<"$now")" = "$to" ] && [ "$(jq -r .role <<<"$now")" = leader ] && ok "the page is served by $to" || bad "the page is not served by $to: $now"
-launcher="$(docker inspect -f '{{.Config.Image}}' "$P-launcher" 2>&1 | sed 's/.*@//')"
+launcher="$(launcher_digest)"
 [ "$launcher" = "$(digest_of launcher)" ] && ok "the launcher is $to's" || bad "the launcher is not $to's: $launcher"
 if [ "$began_with" = "$(digest_of updater)" ]; then say "NOTE: the updater was already $to's, so it had no reason to replace itself"
 elif [ "$(docker inspect -f '{{.Id}}' "$UP")" != "$first_updater" ]; then ok "the updater replaced itself with $to's"
@@ -341,17 +363,48 @@ jq -e '.[0].HostConfig | .ReadonlyRootfs == true and .Tmpfs == {"/tmp": "size=16
   && ok "the updater's disk is read-only, with a 16 MB temporary folder" || bad "the updater's disk: $(jq -c '.[0].HostConfig | {ReadonlyRootfs, Tmpfs}' "$T/updater.json")"
 jq -e --arg n "${P}_egress" '.[0].NetworkSettings.Networks | has($n)' "$T/updater.json" >"$T/shape.log" \
   && ok "the updater has its way out (${P}_egress)" || bad "the updater's networks: $(jq -c '.[0].NetworkSettings.Networks | keys' "$T/updater.json")"
-for try in 1 2 3; do
-  again="$(docker exec -i --user 1000:1000 -e PROBE_VERSION="$to" "$UP" node --input-type=module - <scripts/updater-probe.mjs 2>&1 | tail -n 1)"
-  jq -e '.result == "verified"' <<<"$again" >"$T/again.log" 2>&1 && break
-  say "try $try: ${again:0:400}"
-done
-jq -e '.result == "verified"' <<<"$again" >"$T/again.log" 2>&1 \
-  && ok "the updater running now downloads and verifies a release too, so the next press works: $again" || bad "the updater running now cannot verify a release: ${again:0:400}"
+verifies() { # the updater running now downloads and verifies --to's signed release; its last answer is left in $again
+  local try
+  for try in 1 2 3; do
+    again="$(docker exec -i --user 1000:1000 -e PROBE_VERSION="$to" "$UP" node --input-type=module - <scripts/updater-probe.mjs 2>&1 | tail -n 1)"
+    jq -e '.result == "verified"' <<<"$again" >"$T/again.log" 2>&1 && return 0
+    say "try $try: ${again:0:400}"
+  done
+  return 1
+}
+verifies && ok "the updater running now downloads and verifies a release too, so the next press works: $again" \
+  || bad "the updater running now cannot verify a release: ${again:0:400}"
 
-# BOS-4820: after an update the start command can stop on the updater's name. Reported, not a failure, until that is fixed. This first
-# one is expected to work: compose still finds the updater it made, stopped and called <name>-old, and starts that one, which removes
-# itself (apps/updater/src/main.ts). With it gone, the next start command is the one that should stop, so a pass here is not a fix.
-if dc up -d >"$T/up2.log" 2>&1; then say "NOTE: the first start command after the update works (a later one may still fail: BOS-4820)"
-else say "NOTE: the start command after the update fails (BOS-4820): $(tail -n 1 "$T/up2.log" | cut -c1-300)"; fi
+# BOS-4820: the plain start command works after an update, with no name clash, one updater and the same data. Compose makes the updater
+# again from the install file, and that one moves itself back to $to's.
+if [ "$fixed" = 0 ] && [ -z "$asked_updater" ] && [ "${PRESS_START_CHECKS:-}" != 1 ]; then
+  say "NOTE: release $to's updater has no BOS-4820 fix, so the start command after the update is not tested (PRESS_START_CHECKS=1 tests it)"
+  exit "$fail"
+fi
+moved_forward() { [ "$(updater_digest)" = "$(digest_of updater)" ] && [ -z "$(docker ps -q --filter "name=^$UP-old\$" --filter "name=^$UP-next\$")" ]; }
+# An updater without the fix removes the stopped old one only when it next starts. Compose run while both are there removes the
+# new one and keeps the old, so this waits until the old one is gone.
+no_old_updater() { [ -z "$(docker ps -aq --filter "name=^$UP-old\$")" ]; }
+restart_unfixed() {
+  [ "$fixed" = 0 ] || return 0
+  say "NOTE: release $to's updater has no BOS-4820 fix, so it is restarted to remove the stopped old updater"
+  docker restart "$UP" >"$T/restart.log" 2>&1 || bad "the updater could not be restarted: $(cut -c1-300 "$T/restart.log")"
+  wait_for 120 "the restarted updater did not remove the stopped old updater" no_old_updater
+}
+start_again() { # <which time>
+  dc up -d >"$T/up2.log" 2>&1 || { bad "the start command ($1) failed: $(tail -n 1 "$T/up2.log" | cut -c1-300)"; return; }
+  wait_for 300 "the updater did not return to $to's after the start command ($1)" moved_forward || return
+  restart_unfixed
+  wait_for 420 "there is not one updater that compose can see after the start command ($1)" one_updater || { say "updaters: $(updaters)"; return; }
+  wait_for 120 "the page did not answer after the start command ($1)" health || return
+  [ "$(health | jq -r .version)" = "$to" ] && [ "$(needs_setup)" = false ] \
+    || { bad "after the start command ($1) the page or the owner account is not as before"; return; }
+  verifies || { bad "after the start command ($1) the updater cannot verify a release: ${again:0:400}"; return; }
+  ok "the start command works ($1): one updater of $to, which verifies a release, and the page and the owner account as before"
+}
+restart_unfixed
+start_again "first time"
+start_again "second time"
+docker restart "$UP" >"$T/restart.log" 2>&1 || bad "the updater could not be restarted: $(cut -c1-300 "$T/restart.log")"
+start_again "after a restart of the updater"
 exit "$fail"
