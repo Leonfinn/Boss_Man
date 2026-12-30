@@ -98,6 +98,8 @@ describe("wake classes: the table", () => {
     "runner_cannot_fence",
     // The status reason written on a wake the WIP limit refused (BOS-1180), not a wake reason.
     "held by the WIP limit",
+    // The status reason on a wake held until a new install has an AI account connected (BOS-5187), not a wake reason.
+    "waiting for an AI account to be connected",
     // The reason of a "can't tell" go-live answer (BOS-1644), not a wake.
     "nothing is recorded yet about which version the server runs",
     // The status reason on a wake the maintenance hold stopped holding (BOS-1414), not a wake reason.
