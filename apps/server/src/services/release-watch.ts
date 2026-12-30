@@ -8,10 +8,12 @@ import { safeLoop } from "../background.js";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
+import { trueNasProject } from "./daily-backup.js";
 import type { ImageContainerEntry, ImageContainersReport } from "./host-facts.js";
 import type { NotifyInput } from "./notifications.js";
 
 const KEY = "release-watch";
+const WATCH_CONFIG_KEY = "updater-watch-config";
 const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
 const UPDATER_LOG_CAP_NOTICE_SEEN_KEY = "updater_log_cap_notice_seen";
 export const COMPOSE_LOG_CAP_COMMAND = "docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy";
@@ -84,6 +86,35 @@ export type UpdaterWatchIncident = {
   evidenceFile: string | null;
 };
 
+export type WatchSettingSource = "settings" | "env" | "none";
+
+export type WatchSettingSources = {
+  heartbeat: { active: WatchSettingSource; envSet: boolean; envHost?: string };
+  ntfyAlert: { active: WatchSettingSource; envSet: boolean; envHost?: string; envTopic?: string; envHasToken?: boolean };
+  webhook: { active: WatchSettingSource; envSet: boolean; envHost?: string };
+};
+
+/** BOS-4609: browser-safe saved outside watch addresses (never contains any token or tokenSecretId). */
+export type WatchConfigView = {
+  heartbeatUrl: string | null;
+  ntfyAlert: { url: string; topic: string | null; hasToken: boolean } | null;
+  webhookUrl: string | null;
+};
+
+/** BOS-4609: owner patch for PUT /api/release-watch/watch-config (omitted top-level field keeps existing; null removes). */
+export type WatchConfigPatch = {
+  heartbeatUrl?: string | null;
+  ntfyAlert?: { url: string; topic?: string | null; token?: string | null } | null;
+  webhookUrl?: string | null;
+};
+
+type StoredWatchConfig = {
+  heartbeatUrl: string | null;
+  ntfyAlert: { url: string; topic: string | null; tokenSecretId: string | null } | null;
+  webhookUrl: string | null;
+};
+const EMPTY_WATCH_CONFIG: StoredWatchConfig = { heartbeatUrl: null, ntfyAlert: null, webhookUrl: null };
+
 /** BOS-4040: secret-free watchman status from updater GET /status. */
 export type UpdaterWatchStatus = {
   version: 1;
@@ -95,6 +126,8 @@ export type UpdaterWatchStatus = {
   /** BOS-4180: true only after a real 2xx delivery on the active route. */
   alertDeliveryProved?: boolean;
   heartbeatConfigured: boolean;
+  /** BOS-4609: where each active outside watch setting comes from (secret-free). */
+  sources?: WatchSettingSources;
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: UpdaterWatchIncident | null;
@@ -150,7 +183,21 @@ export type InstallView = { linked: boolean; updater: UpdaterProgress | null };
 
 export type ReleaseWatchView =
   | { active: false }
-  | { active: true; current: string; channel: "beta" | "stable"; enabled: boolean; ntfy: boolean; checkedAt: string | null; couldntCheck: boolean; available: FoundRelease | null; install: InstallView };
+  | {
+      active: true;
+      current: string;
+      channel: "beta" | "stable";
+      enabled: boolean;
+      ntfy: boolean;
+      checkedAt: string | null;
+      couldntCheck: boolean;
+      available: FoundRelease | null;
+      install: InstallView;
+      /** BOS-4609: true when this image install runs as a TrueNAS Apps-screen install (no images.env). */
+      trueNasApp: boolean;
+      /** BOS-4609: outside heartbeat and alert addresses saved in Settings (token is never returned). */
+      watchConfig: WatchConfigView;
+    };
 
 /** A refusal with a plain sentence for the owner, and the HTTP status the route sends. */
 export class InstallError extends Error {
@@ -177,6 +224,12 @@ export type ReleaseWatchDeps = {
   wakeCeo?: (note: string, reason: string) => Promise<unknown>;
   /** BOS-4655: called when the background updater poll reads fresh per-container readings. */
   onContainers?: (readings: ImageContainersReport) => Promise<unknown>;
+  /** BOS-4609: encrypted storage for the outside ntfy alert token (never stored in plain text, returned or logged). */
+  watchTokenSecret?: {
+    save: (existingId: string | null, token: string) => Promise<string>;
+    reveal: (id: string) => Promise<string | null>;
+    remove: (id: string) => Promise<unknown>;
+  };
 };
 
 /** The first plain sentence or two of a release's notes, with Markdown marks and links removed. */
@@ -211,6 +264,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   const updaterUrl = (env.BOSSMAN_UPDATER_URL?.trim() ?? "").replace(/\/$/, "");
   const updaterKeyFile = env.BOSSMAN_UPDATER_KEY_FILE?.trim() ?? "";
   const linked = active && /^http:\/\/[A-Za-z0-9._-]+(:[0-9]+)?$/.test(updaterUrl) && updaterKeyFile !== "";
+  const trueNasApp = active && trueNasProject(env) !== null;
   // Where a release's signed files are downloaded from (the same host the updater uses); another host stands in for it in tests.
   const downloadBase = (env.BOSSMAN_RELEASE_DOWNLOAD?.trim() || "https://github.com").replace(/\/$/, "");
   const readKey = deps.readKey ?? ((f: string) => readFileSync(f, "utf8"));
@@ -281,6 +335,35 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
         };
       }
     }
+    const parseSource = (s: unknown): WatchSettingSource | null => (s === "settings" || s === "env" || s === "none" ? s : null);
+    const parseHost = (h: unknown): string | undefined => (typeof h === "string" && /^[A-Za-z0-9._:-]{1,255}$/.test(h) ? h : undefined);
+    let sources: WatchSettingSources | undefined;
+    if (w.sources && typeof w.sources === "object" && !Array.isArray(w.sources)) {
+      const sr = w.sources as Record<string, unknown>;
+      const hb = sr.heartbeat && typeof sr.heartbeat === "object" && !Array.isArray(sr.heartbeat) ? (sr.heartbeat as Record<string, unknown>) : null;
+      const na = sr.ntfyAlert && typeof sr.ntfyAlert === "object" && !Array.isArray(sr.ntfyAlert) ? (sr.ntfyAlert as Record<string, unknown>) : null;
+      const wh = sr.webhook && typeof sr.webhook === "object" && !Array.isArray(sr.webhook) ? (sr.webhook as Record<string, unknown>) : null;
+      const hbActive = hb ? parseSource(hb.active) : null;
+      const naActive = na ? parseSource(na.active) : null;
+      const whActive = wh ? parseSource(wh.active) : null;
+      if (hbActive && naActive && whActive) {
+        const hbHost = parseHost(hb?.envHost);
+        const naHost = parseHost(na?.envHost);
+        const naTopic = typeof na?.envTopic === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(na.envTopic) ? na.envTopic : undefined;
+        const whHost = parseHost(wh?.envHost);
+        sources = {
+          heartbeat: { active: hbActive, envSet: hb?.envSet === true, ...(hbHost ? { envHost: hbHost } : {}) },
+          ntfyAlert: {
+            active: naActive,
+            envSet: na?.envSet === true,
+            ...(naHost ? { envHost: naHost } : {}),
+            ...(naTopic ? { envTopic: naTopic } : {}),
+            ...(na?.envHasToken === true ? { envHasToken: true } : {}),
+          },
+          webhook: { active: whActive, envSet: wh?.envSet === true, ...(whHost ? { envHost: whHost } : {}) },
+        };
+      }
+    }
     const configWarnings = Array.isArray(w.configWarnings)
       ? w.configWarnings
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -296,6 +379,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
       alertChannel: chan,
       ...(typeof w.alertDeliveryProved === "boolean" ? { alertDeliveryProved: w.alertDeliveryProved } : {}),
       heartbeatConfigured: w.heartbeatConfigured,
+      ...(sources ? { sources } : {}),
       downSince: typeof w.downSince === "string" ? w.downSince : null,
       pausedUntil: typeof w.pausedUntil === "string" ? w.pausedUntil : null,
       lastIncident,
@@ -421,6 +505,211 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     }
   }
 
+  function validateWatchUrl(raw: string, label: string, stripTrailingSlash = false): string {
+    const trimmed = raw.trim();
+    const clean = stripTrailingSlash ? trimmed.replace(/\/+$/, "") : trimmed;
+    if (!clean || clean.length > 500 || /[\s\x00-\x1f]/.test(clean)) {
+      throw new InstallError(`${label} must be a valid http:// or https:// address.`, 400);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      throw new InstallError(`${label} must be a valid http:// or https:// address.`, 400);
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+      throw new InstallError(`${label} must start with http:// or https:// and must not contain a username or password.`, 400);
+    }
+    return clean;
+  }
+
+  function validateWatchTopic(raw: string): string {
+    const trimmed = raw.trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
+      throw new InstallError("The ntfy alert topic must be 1 to 64 letters, digits, hyphens or underscores.", 400);
+    }
+    return trimmed;
+  }
+
+  function validateWatchToken(raw: string): string {
+    const trimmed = raw.trim();
+    if (trimmed.length > 500 || /[\r\n\x00-\x1f]/.test(trimmed)) {
+      throw new InstallError("The ntfy alert token contains invalid characters or is too long.", 400);
+    }
+    return trimmed;
+  }
+
+  async function loadWatchConfigRow(): Promise<{ exists: boolean; cfg: StoredWatchConfig }> {
+    const [row] = await db.select().from(settings).where(eq(settings.key, WATCH_CONFIG_KEY));
+    if (!row || !row.value || typeof row.value !== "object") return { exists: false, cfg: EMPTY_WATCH_CONFIG };
+    const v = row.value as Partial<StoredWatchConfig>;
+    const rawNtfy = v.ntfyAlert && typeof v.ntfyAlert === "object" ? v.ntfyAlert : null;
+    const ntfyAlert =
+      rawNtfy && typeof rawNtfy.url === "string"
+        ? {
+            url: rawNtfy.url,
+            topic: typeof rawNtfy.topic === "string" ? rawNtfy.topic : null,
+            tokenSecretId: typeof rawNtfy.tokenSecretId === "string" ? rawNtfy.tokenSecretId : null,
+          }
+        : null;
+    return {
+      exists: true,
+      cfg: {
+        heartbeatUrl: typeof v.heartbeatUrl === "string" ? v.heartbeatUrl : null,
+        ntfyAlert,
+        webhookUrl: typeof v.webhookUrl === "string" ? v.webhookUrl : null,
+      },
+    };
+  }
+
+  function toWatchConfigView(cfg: StoredWatchConfig): WatchConfigView {
+    return {
+      heartbeatUrl: cfg.heartbeatUrl,
+      ntfyAlert: cfg.ntfyAlert ? { url: cfg.ntfyAlert.url, topic: cfg.ntfyAlert.topic, hasToken: !!cfg.ntfyAlert.tokenSecretId } : null,
+      webhookUrl: cfg.webhookUrl,
+    };
+  }
+
+  /**
+   * BOS-4609: pushes the saved in-app outside heartbeat and alert addresses to the updater over the private updater network.
+   * Never downgrades a saved ntfy alert token to null on a transient secret-store read failure.
+   */
+  async function syncWatchConfig(opts: { cfg?: StoredWatchConfig; tokenOverride?: string | null; force?: boolean } = {}): Promise<{ ok: boolean; status?: number }> {
+    if (!linked) return { ok: false };
+    let cfg = opts.cfg;
+    if (!cfg) {
+      const row = await loadWatchConfigRow();
+      if (!row.exists && !opts.force) return { ok: false };
+      cfg = row.cfg;
+    }
+    let token: string | null = null;
+    if (cfg.ntfyAlert) {
+      if (opts.tokenOverride !== undefined) {
+        token = opts.tokenOverride;
+      } else if (cfg.ntfyAlert.tokenSecretId) {
+        if (!deps.watchTokenSecret) return { ok: false };
+        try {
+          const revealed = await deps.watchTokenSecret.reveal(cfg.ntfyAlert.tokenSecretId);
+          if (typeof revealed !== "string" || revealed.trim().length === 0) {
+            deps.log?.("watch config sync: saved ntfy alert token could not be revealed; keeping existing updater config");
+            return { ok: false };
+          }
+          token = revealed;
+        } catch (err) {
+          deps.log?.(`watch config sync: could not read saved ntfy alert token (${(err as Error)?.message ?? String(err)}); keeping existing updater config`);
+          return { ok: false };
+        }
+      }
+    }
+    const payload = {
+      heartbeatUrl: cfg.heartbeatUrl,
+      ntfyAlert: cfg.ntfyAlert ? { url: cfg.ntfyAlert.url, topic: cfg.ntfyAlert.topic, token } : null,
+      webhookUrl: cfg.webhookUrl,
+    };
+    try {
+      const r = await callUpdater("PUT", "/watch/config", payload);
+      if (r.status === 200) return { ok: true, status: 200 };
+      if (r.status === 404 || r.status === 405) return { ok: false, status: r.status };
+      deps.log?.(`watch config sync: updater answered ${r.status}`);
+      return { ok: false, status: r.status };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /**
+   * BOS-4609: saves or removes the owner's outside heartbeat and alert addresses, stores any ntfy alert token in the
+   * encrypted secrets store (never returned or logged), and syncs immediately to the updater.
+   */
+  async function setWatchConfig(patch: WatchConfigPatch): Promise<{ view: ReleaseWatchView; synced: boolean; syncNote: string | null }> {
+    if (!active) throw new InstallError("This install does not use the built-in updater.", 409);
+    const { cfg: cur } = await loadWatchConfigRow();
+
+    let nextHeartbeat = cur.heartbeatUrl;
+    if (patch.heartbeatUrl !== undefined) {
+      const trimmed = patch.heartbeatUrl?.trim() ?? "";
+      nextHeartbeat = trimmed ? validateWatchUrl(trimmed, "Outside heartbeat address", false) : null;
+    }
+
+    let nextWebhook = cur.webhookUrl;
+    if (patch.webhookUrl !== undefined) {
+      const trimmed = patch.webhookUrl?.trim() ?? "";
+      nextWebhook = trimmed ? validateWatchUrl(trimmed, "Outside webhook address", false) : null;
+    }
+
+    let nextNtfy = cur.ntfyAlert;
+    let secretToRemove: string | null = null;
+    let newPlainToken: string | null | undefined = undefined;
+    let newSecretPending: string | null = null;
+
+    if (patch.ntfyAlert !== undefined) {
+      if (patch.ntfyAlert === null) {
+        if (cur.ntfyAlert?.tokenSecretId) secretToRemove = cur.ntfyAlert.tokenSecretId;
+        nextNtfy = null;
+        newPlainToken = null;
+      } else {
+        const cleanUrl = validateWatchUrl(patch.ntfyAlert.url, "Outside ntfy alert address", true);
+        const rawTopic = patch.ntfyAlert.topic?.trim() ?? "";
+        const cleanTopic = rawTopic ? validateWatchTopic(rawTopic) : null;
+        let tokenSecretId = cur.ntfyAlert?.tokenSecretId ?? null;
+        if (patch.ntfyAlert.token === null) {
+          if (tokenSecretId) secretToRemove = tokenSecretId;
+          tokenSecretId = null;
+          newPlainToken = null;
+        } else if (typeof patch.ntfyAlert.token === "string") {
+          const cleanToken = validateWatchToken(patch.ntfyAlert.token);
+          if (cleanToken) {
+            if (!deps.watchTokenSecret) throw new InstallError("Secret storage is not available for the ntfy alert token.", 500);
+            newSecretPending = cleanToken;
+            newPlainToken = cleanToken;
+          }
+        }
+        nextNtfy = { url: cleanUrl, topic: cleanTopic, tokenSecretId };
+      }
+    }
+
+    // If keeping an existing saved token while syncing, verify we can read it before mutating so we never strip a token silently.
+    if (nextNtfy?.tokenSecretId && newPlainToken === undefined) {
+      if (!deps.watchTokenSecret) throw new InstallError("Secret storage is not available for the ntfy alert token.", 500);
+      const revealed = await deps.watchTokenSecret.reveal(nextNtfy.tokenSecretId).catch(() => null);
+      if (typeof revealed !== "string" || revealed.trim().length === 0) {
+        throw new InstallError("Could not read the saved ntfy alert token. Enter a new token or remove the saved one, then save again.", 409);
+      }
+      newPlainToken = revealed;
+    }
+
+    if (nextNtfy && newSecretPending !== null) {
+      nextNtfy = { ...nextNtfy, tokenSecretId: await deps.watchTokenSecret!.save(nextNtfy.tokenSecretId, newSecretPending) };
+    }
+
+    const next: StoredWatchConfig = {
+      heartbeatUrl: nextHeartbeat,
+      ntfyAlert: nextNtfy,
+      webhookUrl: nextWebhook,
+    };
+    await db
+      .insert(settings)
+      .values({ key: WATCH_CONFIG_KEY, value: next })
+      .onConflictDoUpdate({ target: settings.key, set: { value: next } });
+
+    if (secretToRemove && deps.watchTokenSecret) {
+      await deps.watchTokenSecret.remove(secretToRemove).catch(() => undefined);
+    }
+
+    const synced = await syncWatchConfig({ cfg: next, tokenOverride: newPlainToken, force: true });
+    let syncNote: string | null = null;
+    if (!synced.ok) {
+      if (!linked) {
+        syncNote = "Saved here. This server is not linked to the updater yet, so these addresses will apply once it is.";
+      } else if (synced.status === 404 || synced.status === 405) {
+        syncNote = "Saved here. Your updater is from an older release and will apply these addresses automatically after you install a newer release.";
+      } else {
+        syncNote = "Saved here, but the updater did not answer just now. Boss Man will apply these addresses automatically within 5 minutes.";
+      }
+    }
+    return { view: await status(), synced: synced.ok, syncNote };
+  }
+
   /**
    * BOS-4126: when the updater reports compose-owned containers with no log limit (an older install), send the owner one alert naming
    * them and the exact command, and forget it once they all have a limit. Told again only when a container joins the list: a shorter
@@ -441,12 +730,15 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     if (caps.uncapped.every((svc) => told.includes(svc))) return false;
     const signature = [...new Set([...told, ...caps.uncapped])].sort().join(",");
     const serviceList = caps.uncapped.join(", ");
+    const body = trueNasApp
+      ? `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. Each container should keep at most ${caps.ceilingMb} MB of logs; compare your TrueNAS app YAML with the newest docker-compose.truenas.yml on https://github.com/${repo}/releases. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`
+      : `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. To give each one a ${caps.ceilingMb} MB limit, download the newer docker-compose.images.yml from https://github.com/${repo}/releases into your install folder and run once: ${COMPOSE_LOG_CAP_COMMAND}. It restarts the database, so Boss Man is offline while that happens, usually under a minute: pick a quiet moment. Your database volume and backups are untouched. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`;
     await deps.notify({
       companyId: null,
       agentId: null,
       level: "flag",
       title: "Container log limit missing on older install",
-      body: `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. To give each one a ${caps.ceilingMb} MB limit, download the newer docker-compose.images.yml from https://github.com/${repo}/releases into your install folder and run once: ${COMPOSE_LOG_CAP_COMMAND}. It restarts the database, so Boss Man is offline while that happens, usually under a minute: pick a quiet moment. Your database volume and backups are untouched. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`,
+      body,
       link: "#/settings/updates",
     });
     await db
@@ -570,7 +862,20 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     if (!active) return { active: false };
     // A stored "latest" the install has since caught up with (an update ran) is not offered.
     const available = s.latest && compareVersions(s.latest.version, current) > 0 ? s.latest : null;
-    return { active: true, current, channel, enabled: s.enabled, ntfy: s.ntfy, checkedAt: s.checkedAt, couldntCheck: s.couldntCheck, available, install: { linked, updater: await updaterProgress() } };
+    const [updater, watchCfgRow] = await Promise.all([updaterProgress(), loadWatchConfigRow()]);
+    return {
+      active: true,
+      current,
+      channel,
+      enabled: s.enabled,
+      ntfy: s.ntfy,
+      checkedAt: s.checkedAt,
+      couldntCheck: s.couldntCheck,
+      available,
+      install: { linked, updater },
+      trueNasApp,
+      watchConfig: toWatchConfigView(watchCfgRow.cfg),
+    };
   }
 
   /** What the Updates panel shows. Reads the stored result (and asks the updater how it is doing); it never calls GitHub. */
@@ -672,6 +977,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
           run: async () => {
             if (deps.isLeader && !deps.isLeader()) return;
             await syncAlertRoute();
+            await syncWatchConfig();
             const up = await updaterProgress();
             await syncWatchIncident(up?.watch ?? null);
             await syncLogCapNotice(up?.composeLogCaps ?? null);
@@ -694,5 +1000,5 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     };
   }
 
-  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, containerReadings, lastContainerReadingsAt, syncAlertRoute, syncWatchIncident, syncLogCapNotice };
+  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, containerReadings, lastContainerReadingsAt, syncAlertRoute, syncWatchConfig, setWatchConfig, syncWatchIncident, syncLogCapNotice };
 }

@@ -169,7 +169,7 @@ describe("ReleaseNotice", () => {
     expect(box.textContent).not.toContain("Phone alerts: Connected");
     expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
     expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
-    expect(box.textContent).toContain("download the newer docker-compose.images.yml from the release page first");
+    expect(box.textContent).toContain("Add your monitoring service's ping address below, or set HEARTBEAT_URL in images.env.");
     const warnings = screen.getByTestId("updater-watch-warnings");
     expect(warnings.textContent).toContain("HEARTBEAT_URL");
     const logCap = screen.getByTestId("compose-log-cap-notice");
@@ -208,5 +208,176 @@ describe("ReleaseNotice", () => {
     expect(screen.getByTestId("updater-watch").textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
     expect(screen.queryByTestId("updater-watch-warnings")).toBeNull();
     expect(screen.queryByTestId("compose-log-cap-notice")).toBeNull();
+  });
+
+  it("BOS-4609: TrueNAS Apps install shows no images.env or start command, sets and removes heartbeat and alert addresses, and never shows a saved token", async () => {
+    const puts: unknown[] = [];
+    const savedToken = ["tk", "never", "shown", "browser"].join("_");
+    let currentView = {
+      ...base,
+      available: null,
+      trueNasApp: true,
+      watchConfig: { heartbeatUrl: null as string | null, ntfyAlert: null as { url: string; topic: string | null; hasToken: boolean } | null, webhookUrl: null as string | null },
+      install: {
+        linked: true,
+        updater: {
+          stage: "idle",
+          version: null,
+          error: null,
+          report: null,
+          watch: {
+            version: 1 as const,
+            enabled: true,
+            checkedAt: "2026-12-30T00:00:00Z",
+            state: "healthy" as const,
+            consecutiveFails: 0,
+            alertChannel: "none" as "ntfy_local" | "ntfy_url" | "webhook" | "none",
+            alertDeliveryProved: false,
+            heartbeatConfigured: false,
+            sources: {
+              heartbeat: { active: "none" as "settings" | "env" | "none", envSet: false },
+              ntfyAlert: { active: "none" as "settings" | "env" | "none", envSet: false },
+              webhook: { active: "none" as "settings" | "env" | "none", envSet: false },
+            },
+            downSince: null,
+            pausedUntil: null,
+            lastIncident: null,
+            configWarnings: ["WATCH_DOWN_TICKS must be a whole number from 1 to 30; using default (3)."],
+          },
+          composeLogCaps: { uncapped: ["proxy"], ceilingMb: 30, checkedAt: "2026-12-30T00:00:00Z" },
+        },
+      },
+    };
+    stubFetchByUrl({
+      "/api/release-watch": () => currentView,
+      "/api/release-watch/watch-config": (_u: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          heartbeatUrl?: string | null;
+          ntfyAlert?: { url: string; topic?: string | null; token?: string | null } | null;
+          webhookUrl?: string | null;
+        };
+        puts.push(body);
+        const nextHb = body.heartbeatUrl !== undefined ? body.heartbeatUrl : currentView.watchConfig.heartbeatUrl;
+        const nextWh = body.webhookUrl !== undefined ? body.webhookUrl : currentView.watchConfig.webhookUrl;
+        const nextNtfy =
+          body.ntfyAlert !== undefined
+            ? body.ntfyAlert
+              ? {
+                  url: body.ntfyAlert.url,
+                  topic: body.ntfyAlert.topic ?? null,
+                  hasToken: body.ntfyAlert.token === null ? false : body.ntfyAlert.token ? true : currentView.watchConfig.ntfyAlert?.hasToken ?? false,
+                }
+              : null
+            : currentView.watchConfig.ntfyAlert;
+        currentView = {
+          ...currentView,
+          watchConfig: { heartbeatUrl: nextHb, ntfyAlert: nextNtfy, webhookUrl: nextWh },
+          install: {
+            ...currentView.install,
+            updater: {
+              ...currentView.install.updater,
+              watch: {
+                ...currentView.install.updater.watch,
+                heartbeatConfigured: !!nextHb,
+                alertChannel: nextNtfy ? "ntfy_url" : nextWh ? "webhook" : "none",
+                sources: {
+                  heartbeat: { active: nextHb ? "settings" : "none", envSet: false },
+                  ntfyAlert: { active: nextNtfy ? "settings" : "none", envSet: false },
+                  webhook: { active: nextWh ? "settings" : "none", envSet: false },
+                },
+              },
+            },
+          },
+        };
+        return { view: currentView, synced: true, syncNote: null };
+      },
+    });
+
+    render(<ReleaseNotice />);
+    const root = await screen.findByTestId("release-notice");
+    // TrueNAS install never mentions images.env or a start command anywhere
+    expect(root.textContent).not.toContain("images.env");
+    expect(root.textContent).not.toContain("start command");
+    expect(root.textContent).not.toContain("docker-compose.images.yml");
+    expect(screen.getByTestId("compose-log-cap-notice").textContent).toContain("docker-compose.truenas.yml");
+
+    // Fill in heartbeat, ntfy alert with token, and webhook, then save
+    fireEvent.change(screen.getByLabelText("Outside heartbeat address"), { target: { value: "https://hc-ping.example.com/truenas-1" } });
+    fireEvent.change(screen.getByLabelText("Outside ntfy alert address"), { target: { value: "https://ntfy.example.com" } });
+    fireEvent.change(screen.getByLabelText("ntfy alert topic (optional)"), { target: { value: "bm_nas" } });
+    fireEvent.change(screen.getByLabelText("ntfy alert token (optional)"), { target: { value: savedToken } });
+    fireEvent.change(screen.getByLabelText("Outside webhook address"), { target: { value: "https://hooks.example.com/nas" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save addresses" }));
+
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toEqual({
+      heartbeatUrl: "https://hc-ping.example.com/truenas-1",
+      ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_nas", token: savedToken },
+      webhookUrl: "https://hooks.example.com/nas",
+    });
+
+    // Heartbeat shows as Set; webhook shows alongside ntfy; token input is cleared and token never appears in DOM
+    await waitFor(() => expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Set"));
+    expect(screen.getByTestId("updater-watch-webhook").textContent).toContain("Outside webhook: Set");
+    expect((screen.getByLabelText("ntfy alert token (optional)") as HTMLInputElement).value).toBe("");
+    expect(root.textContent).not.toContain(savedToken);
+    expect(root.textContent).toContain("A token is saved and is never shown again");
+
+    // Remove heartbeat with its button
+    fireEvent.click(screen.getByRole("button", { name: "Remove heartbeat" }));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]).toEqual({ heartbeatUrl: null });
+    await waitFor(() => expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set"));
+  });
+
+  it("BOS-4609: plain Docker install shows which value is in force (images.env vs saved override)", async () => {
+    stubFetchByUrl({
+      "/api/release-watch": {
+        ...base,
+        available: null,
+        trueNasApp: false,
+        watchConfig: {
+          heartbeatUrl: "https://hc-ui.example.com/override",
+          ntfyAlert: null,
+          webhookUrl: null,
+        },
+        install: {
+          linked: true,
+          updater: {
+            stage: "idle",
+            version: null,
+            error: null,
+            report: null,
+            watch: {
+              version: 1,
+              enabled: true,
+              checkedAt: "2026-12-30T00:00:00Z",
+              state: "healthy",
+              consecutiveFails: 0,
+              alertChannel: "ntfy_url",
+              alertDeliveryProved: false,
+              heartbeatConfigured: true,
+              sources: {
+                heartbeat: { active: "settings", envSet: true, envHost: "hc-env.example.com" },
+                ntfyAlert: { active: "env", envSet: true, envHost: "ntfy-env.example.com" },
+                webhook: { active: "env", envSet: true, envHost: "hooks-env.example.com" },
+              },
+              downSince: null,
+              pausedUntil: null,
+              lastIncident: null,
+            },
+          },
+        },
+      },
+    });
+
+    render(<ReleaseNotice />);
+    const box = await screen.findByTestId("updater-watch");
+    expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Set (saved here, overrides images.env)");
+    expect(box.textContent).toContain("Route saved (ntfy — from images.env: ntfy-env.example.com)");
+    expect(screen.getByTestId("updater-watch-webhook").textContent).toContain("Set (from images.env: hooks-env.example.com)");
+    expect(screen.getByTestId("watch-heartbeat-in-force").textContent).toContain("saved here (overrides images.env)");
+    expect(screen.getByTestId("watch-ntfy-in-force").textContent).toContain("from images.env (ntfy-env.example.com)");
+    expect(screen.getByTestId("watch-webhook-in-force").textContent).toContain("from images.env (hooks-env.example.com)");
   });
 });

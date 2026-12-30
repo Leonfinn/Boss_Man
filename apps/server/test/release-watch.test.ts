@@ -1,6 +1,12 @@
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { settings } from "../src/db/schema.js";
+import { secrets, settings } from "../src/db/schema.js";
 import { buildNtfyRouteReader, compareVersions, COMPOSE_LOG_CAP_COMMAND, releaseWatchService, summarize } from "../src/services/release-watch.js";
 import { hostFactsService } from "../src/services/host-facts.js";
 import { dataHealthService } from "../src/services/data-health.js";
@@ -157,7 +163,17 @@ describe("install through the updater", () => {
   });
   const LINKED = { ...IMAGE_ENV, BOSSMAN_UPDATER_URL: "http://updater:3106", BOSSMAN_UPDATER_KEY_FILE: "/run/updater/key" };
 
-  async function linkedSetup(env: Record<string, string> = LINKED, opts: { moveStatus?: number; releaseJson?: unknown; releaseStatus?: number; updaterDown?: boolean; now?: () => Date } = {}) {
+  async function linkedSetup(
+    env: Record<string, string> = LINKED,
+    opts: {
+      moveStatus?: number;
+      releaseJson?: unknown;
+      releaseStatus?: number;
+      updaterDown?: boolean;
+      now?: () => Date;
+      watchConfigStatus?: number;
+    } = {},
+  ) {
     // One database for the whole block (each PGlite takes about 0.7 CPU-seconds and real memory); the stored watch row is cleared per call.
     if (!shared) {
       const o = await openPglite();
@@ -171,8 +187,12 @@ describe("install through the updater", () => {
     const sentNotes: NotifyInput[] = [];
     const wokeCeo: Array<{ note: string; reason: string }> = [];
     let alertRouteStatus = 200;
+    let watchConfigStatus = opts.watchConfigStatus ?? 200;
     let ntfyRoute: { url: string; topic: string; token: string | null } | null = null;
     let updaterDown = opts.updaterDown ?? false;
+    const secretsMap = new Map<string, string>();
+    let secretSeq = 0;
+    let failSecretReveal = false;
     const svc = releaseWatchService(db, {
       env,
       readKey: () => "the-key\n",
@@ -188,12 +208,27 @@ describe("install through the updater", () => {
         if (u.endsWith("/move")) return new Response(JSON.stringify(opts.moveStatus === 409 ? { error: "busy" } : opts.moveStatus === 400 ? { error: "bad_request", message: "version is not a release number." } : { accepted: true }), { status: opts.moveStatus ?? 202 });
         if (u.endsWith("/ack")) return new Response(JSON.stringify(status), { status: 200 });
         if (u.endsWith("/watch/alert-route")) return new Response(JSON.stringify({ ok: alertRouteStatus === 200 }), { status: alertRouteStatus });
+        if (u.endsWith("/watch/config")) return new Response(JSON.stringify({ ok: watchConfigStatus === 200 }), { status: watchConfigStatus });
         return new Response("{}", { status: 404 });
       }) as unknown as typeof fetch,
       notify: async (n) => void sentNotes.push(n),
       hasNtfy: async () => false,
       readNtfyRoute: async () => ntfyRoute,
       wakeCeo: async (note, reason) => void wokeCeo.push({ note, reason }),
+      watchTokenSecret: {
+        save: async (existingId, token) => {
+          const id = existingId && secretsMap.has(existingId) ? existingId : `sec-${++secretSeq}`;
+          secretsMap.set(id, token);
+          return id;
+        },
+        reveal: async (id) => {
+          if (failSecretReveal) throw new Error("kms unavailable");
+          return secretsMap.get(id) ?? null;
+        },
+        remove: async (id) => {
+          secretsMap.delete(id);
+        },
+      },
     });
     return {
       db,
@@ -201,10 +236,13 @@ describe("install through the updater", () => {
       calls,
       sentNotes,
       wokeCeo,
+      secretsMap,
       setStatus: (s: Record<string, unknown>) => void (status = s),
       setUpdaterDown: (down: boolean) => void (updaterDown = down),
       setAlertRouteStatus: (s: number) => void (alertRouteStatus = s),
+      setWatchConfigStatus: (s: number) => void (watchConfigStatus = s),
       setNtfyRoute: (r: { url: string; topic: string; token: string | null } | null) => void (ntfyRoute = r),
+      setFailSecretReveal: (f: boolean) => void (failSecretReveal = f),
     };
   }
 
@@ -577,5 +615,203 @@ describe("install through the updater", () => {
     expect(await t.svc.containerReadings()).toBeNull();
     expect((await healthSvc.read()).memory).toBeNull();
     expect((await healthSvc.read()).memoryStaleSince).toBe(readAt);
+  });
+
+  it("BOS-4609: detects TrueNAS Apps install, saves/removes outside heartbeat and alert addresses, keeps token encrypted and never returned, and preserves token on reveal failure", async () => {
+    const TRUENAS_ENV = { ...IMAGE_ENV, BOSSMAN_UPDATER_URL: "http://ix-boss-man-updater:3106", BOSSMAN_UPDATER_KEY_FILE: "/run/updater/key" };
+    const t = await linkedSetup(TRUENAS_ENV);
+    const plainToken = ["tk", "truenas", "alert", "secret"].join("_");
+
+    // TrueNAS Apps install detected; normal Docker install is false
+    expect(await t.svc.status()).toMatchObject({ active: true, trueNasApp: true, watchConfig: { heartbeatUrl: null, ntfyAlert: null, webhookUrl: null } });
+    const nonTruenas = await linkedSetup(LINKED);
+    expect(await nonTruenas.svc.status()).toMatchObject({ active: true, trueNasApp: false });
+
+    // Save heartbeat, explicit ntfy alert (with token) and webhook
+    const saved = await t.svc.setWatchConfig({
+      heartbeatUrl: "https://hc-ping.example.com/check-4609",
+      ntfyAlert: { url: "https://ntfy.example.com/", topic: "bm_alerts", token: plainToken },
+      webhookUrl: "https://hooks.example.com/alert",
+    });
+    expect(saved.synced).toBe(true);
+    expect(saved.syncNote).toBeNull();
+    // Browser-facing view never contains the token or secret id
+    expect(JSON.stringify(saved.view)).not.toContain(plainToken);
+    expect(JSON.stringify(saved.view)).not.toContain("sec-1");
+    expect(saved.view).toMatchObject({
+      active: true,
+      trueNasApp: true,
+      watchConfig: {
+        heartbeatUrl: "https://hc-ping.example.com/check-4609",
+        ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_alerts", hasToken: true },
+        webhookUrl: "https://hooks.example.com/alert",
+      },
+    });
+    expect(t.secretsMap.get("sec-1")).toBe(plainToken);
+    expect(t.calls.filter((c) => c.url.endsWith("/watch/config")).at(-1)).toMatchObject({
+      method: "PUT",
+      auth: "Bearer the-key",
+      body: {
+        heartbeatUrl: "https://hc-ping.example.com/check-4609",
+        ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_alerts", token: plainToken },
+        webhookUrl: "https://hooks.example.com/alert",
+      },
+    });
+
+    // Updating only heartbeat preserves ntfyAlert + its secret token without re-entering it
+    await t.svc.setWatchConfig({ heartbeatUrl: null });
+    expect(t.calls.filter((c) => c.url.endsWith("/watch/config")).at(-1)!.body).toEqual({
+      heartbeatUrl: null,
+      ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_alerts", token: plainToken },
+      webhookUrl: "https://hooks.example.com/alert",
+    });
+
+    // Transient secret-reveal failure during background sync NEVER overwrites updater with token: null
+    const beforeCalls = t.calls.filter((c) => c.url.endsWith("/watch/config")).length;
+    t.setFailSecretReveal(true);
+    expect((await t.svc.syncWatchConfig()).ok).toBe(false);
+    expect(t.calls.filter((c) => c.url.endsWith("/watch/config")).length).toBe(beforeCalls);
+    t.setFailSecretReveal(false);
+
+    // Clearing token deletes the stored secret and pushes token: null
+    const clearedToken = await t.svc.setWatchConfig({ ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_alerts", token: null } });
+    expect(t.secretsMap.size).toBe(0);
+    expect(clearedToken.view).toMatchObject({ watchConfig: { ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_alerts", hasToken: false } } });
+    expect(t.calls.filter((c) => c.url.endsWith("/watch/config")).at(-1)!.body).toEqual({
+      heartbeatUrl: null,
+      ntfyAlert: { url: "https://ntfy.example.com", topic: "bm_alerts", token: null },
+      webhookUrl: "https://hooks.example.com/alert",
+    });
+
+    // Removing ntfyAlert and webhook clears them cleanly
+    await t.svc.setWatchConfig({ ntfyAlert: null, webhookUrl: null });
+    expect(await t.svc.status()).toMatchObject({ watchConfig: { heartbeatUrl: null, ntfyAlert: null, webhookUrl: null } });
+
+    // Invalid URL or embedded credentials are refused with 400 and never echo raw value
+    const credUrl = Object.assign(new URL("https://hc.example.com/1"), { username: "u", password: "p" }).toString();
+    await expect(t.svc.setWatchConfig({ heartbeatUrl: credUrl })).rejects.toThrow(/must not contain a username or password/);
+    await expect(t.svc.setWatchConfig({ ntfyAlert: { url: "https://ntfy.example.com", topic: "bad topic!" } })).rejects.toThrow(/1 to 64 letters/);
+
+    // Older updater (404) saves in DB and returns a plain note
+    t.setWatchConfigStatus(404);
+    const oldUp = await t.svc.setWatchConfig({ heartbeatUrl: "https://hc-ping.example.com/later" });
+    expect(oldUp.synced).toBe(false);
+    expect(oldUp.syncNote).toContain("older release");
+
+    // TrueNAS log-cap notice never mentions images.env or the docker compose --env-file images.env command
+    expect(await t.svc.syncLogCapNotice({ uncapped: ["db"], ceilingMb: 30, checkedAt: "2026-11-26T10:00:00Z" })).toBe(true);
+    expect(t.sentNotes.at(-1)!.body).not.toContain("images.env");
+    expect(t.sentNotes.at(-1)!.body).toContain("docker-compose.truenas.yml");
+  });
+
+  it("BOS-4609: PUT /api/release-watch/watch-config requires owner auth, encrypts token in secrets table, sets no-store, and never returns or stores plaintext token", async () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "bm-watch-route-"));
+    const keyFile = path.join(tmp, "key");
+    writeFileSync(keyFile, "updater-route-test-key-1234567890abcdef\n", { mode: 0o600 });
+    const prevEnv: Record<string, string | undefined> = {
+      BOSSMAN_IMAGE_INSTALL: process.env.BOSSMAN_IMAGE_INSTALL,
+      BOSSMAN_RELEASE_REPO: process.env.BOSSMAN_RELEASE_REPO,
+      BOSSMAN_VERSION: process.env.BOSSMAN_VERSION,
+      BOSSMAN_UPDATER_URL: process.env.BOSSMAN_UPDATER_URL,
+      BOSSMAN_UPDATER_KEY_FILE: process.env.BOSSMAN_UPDATER_KEY_FILE,
+    };
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_RELEASE_REPO = "example-org/boss-man";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    process.env.BOSSMAN_UPDATER_URL = "http://ix-boss-man-updater:3106";
+    process.env.BOSSMAN_UPDATER_KEY_FILE = keyFile;
+
+    const updaterBodies: unknown[] = [];
+    const { db, close: closeDb } = await openPglite();
+    const built = await buildApp({
+      db,
+      master: { version: 1, key: randomBytes(32) },
+      secureCookies: false,
+      tickOnWake: false,
+      limits: { quickBatchMs: 0 },
+      workspaceRoot: "/ws",
+      fetch: (async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith("/watch/config")) {
+          updaterBodies.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.endsWith("/status")) {
+          return new Response(JSON.stringify({ stage: "idle", version: null, error: null, report: null }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    try {
+      // Unauthenticated request refused
+      const unauth = await built.app.inject({ method: "PUT", url: "/api/release-watch/watch-config", payload: { heartbeatUrl: "https://hc.example.com/1" } });
+      expect(unauth.statusCode).toBe(401);
+
+      // Sign in as owner
+      const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+      const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+      const secretToken = ["tk", "route", "encrypted", "token"].join("_");
+
+      const putRes = await built.app.inject({
+        method: "PUT",
+        url: "/api/release-watch/watch-config",
+        headers: { cookie },
+        payload: {
+          heartbeatUrl: "https://hc-ping.example.com/nas-route",
+          ntfyAlert: { url: "https://ntfy.example.com", topic: "nas_alerts", token: secretToken },
+          webhookUrl: "https://hooks.example.com/nas",
+        },
+      });
+      expect(putRes.statusCode).toBe(200);
+      expect(putRes.headers["cache-control"]).toBe("no-store");
+      expect(putRes.body).not.toContain(secretToken);
+      expect(putRes.json()).toMatchObject({
+        synced: true,
+        syncNote: null,
+        view: {
+          active: true,
+          trueNasApp: true,
+          watchConfig: {
+            heartbeatUrl: "https://hc-ping.example.com/nas-route",
+            ntfyAlert: { url: "https://ntfy.example.com", topic: "nas_alerts", hasToken: true },
+            webhookUrl: "https://hooks.example.com/nas",
+          },
+        },
+      });
+      // Settings table holds only the secret reference, never the plaintext token
+      const [row] = await db.select().from(settings).where(eq(settings.key, "updater-watch-config"));
+      expect(JSON.stringify(row?.value)).not.toContain(secretToken);
+      const secretRows = await db.select().from(secrets);
+      expect(secretRows.some((r) => r.name === "watch ntfy alert token")).toBe(true);
+      // Updater received the decrypted token over the private network
+      expect(updaterBodies.at(-1)).toEqual({
+        heartbeatUrl: "https://hc-ping.example.com/nas-route",
+        ntfyAlert: { url: "https://ntfy.example.com", topic: "nas_alerts", token: secretToken },
+        webhookUrl: "https://hooks.example.com/nas",
+      });
+
+      // GET /api/release-watch never exposes the token
+      const getRes = await built.app.inject({ method: "GET", url: "/api/release-watch", headers: { cookie } });
+      expect(getRes.statusCode).toBe(200);
+      expect(getRes.body).not.toContain(secretToken);
+
+      // Removing ntfyAlert removes the secret row too
+      const delRes = await built.app.inject({
+        method: "PUT",
+        url: "/api/release-watch/watch-config",
+        headers: { cookie },
+        payload: { ntfyAlert: null },
+      });
+      expect(delRes.statusCode).toBe(200);
+      expect((await db.select().from(secrets)).some((r) => r.name === "watch ntfy alert token")).toBe(false);
+    } finally {
+      await built.app.close();
+      await closeDb();
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -1259,4 +1259,147 @@ describe("a moved-away copy is held on purpose (BOS-4711)", () => {
     await ticks(t, 1);
     expect(t.sent.slice(alerts).map((r) => r.url)).toEqual([ALERTS.UPDATER_HEARTBEAT_URL]);
   });
+
+  test("BOS-4609: PUT /watch/config validates, persists mode 0600 across restarts, overrides images.env, falls back when removed, and never exposes tokens", async () => {
+    const envToken = ["tk", "env", "secret", "999"].join("_");
+    const savedToken = ["tk", "saved", "secret", "123"].join("_");
+    const t = makeEnv({
+      UPDATER_WATCH_DOWN_TICKS: "1",
+      UPDATER_WATCH_MAX_ATTEMPTS: "0",
+      UPDATER_HEARTBEAT_URL: "https://hc-env.example.com/secret-path-env",
+      UPDATER_NTFY_ALERT_URL: "https://ntfy-env.example.com",
+      UPDATER_NTFY_ALERT_TOPIC: "env_topic",
+      UPDATER_NTFY_ALERT_TOKEN: envToken,
+      UPDATER_WEBHOOK_URL: "https://hooks-env.example.com/secret-hook-env",
+    });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    const KEY = "updater-secret-key";
+    const srv = createServer({ cfg: t.cfg, docker: t.docker, state: t.state, watch: t.watch }, KEY);
+    await new Promise<void>((r) => srv.server.listen(0, "127.0.0.1", r));
+    const port = (srv.server.address() as AddressInfo).port;
+    const req = (method: string, reqPath: string, body?: string, auth: string | null = `Bearer ${KEY}`) =>
+      new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
+        const headers: Record<string, string> = {};
+        if (auth) headers["authorization"] = auth;
+        if (body !== undefined) headers["content-type"] = "application/json";
+        const r = http.request({ host: "127.0.0.1", port, method, path: reqPath, headers }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, json: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown> }));
+        });
+        r.on("error", reject);
+        if (body !== undefined) r.write(body);
+        r.end();
+      });
+
+    try {
+      // Initially images.env is in force; GET /status exposes only hostnames, never paths or tokens.
+      const initStatus = await req("GET", "/status");
+      expect(initStatus.status).toBe(200);
+      const initJson = JSON.stringify(initStatus.json);
+      expect(initJson).not.toContain(envToken);
+      expect(initJson).not.toContain("secret-path-env");
+      expect(initJson).not.toContain("secret-hook-env");
+      expect(initStatus.json["watch"]).toMatchObject({
+        heartbeatConfigured: true,
+        alertChannel: "ntfy_url",
+        sources: {
+          heartbeat: { active: "env", envSet: true, envHost: "hc-env.example.com" },
+          ntfyAlert: { active: "env", envSet: true, envHost: "ntfy-env.example.com", envTopic: "env_topic", envHasToken: true },
+          webhook: { active: "env", envSet: true, envHost: "hooks-env.example.com" },
+        },
+      });
+
+      // Auth, method, query string, body cap, and schema checks
+      expect((await req("PUT", "/watch/config", JSON.stringify({ heartbeatUrl: null, ntfyAlert: null, webhookUrl: null }), null)).status).toBe(401);
+      expect((await req("POST", "/watch/config", JSON.stringify({ heartbeatUrl: null, ntfyAlert: null, webhookUrl: null }))).status).toBe(405);
+      expect((await req("PUT", "/watch/config?x=1", JSON.stringify({ heartbeatUrl: null, ntfyAlert: null, webhookUrl: null }))).status).toBe(400);
+      expect((await req("PUT", "/watch/config", JSON.stringify({ heartbeatUrl: `https://example.com/${"a".repeat(4200)}`, ntfyAlert: null, webhookUrl: null }))).status).toBe(400);
+      expect((await req("PUT", "/watch/config", JSON.stringify({ heartbeatUrl: "https://user:pass@hc.example.com/1", ntfyAlert: null, webhookUrl: null }))).status).toBe(400);
+      expect((await req("PUT", "/watch/config", JSON.stringify({ heartbeatUrl: null, ntfyAlert: { url: "https://ntfy.example.com", topic: "bad topic!", token: null }, webhookUrl: null }))).status).toBe(400);
+      expect((await req("PUT", "/watch/config", JSON.stringify({ heartbeatUrl: null }))).status).toBe(400);
+
+      // Save in-app overrides for heartbeat, ntfy alert (with token) and webhook
+      const savedRes = await req(
+        "PUT",
+        "/watch/config",
+        JSON.stringify({
+          heartbeatUrl: "https://hc-ui.example.com/ping-1",
+          ntfyAlert: { url: "https://ntfy-ui.example.com/", topic: "ui_alerts", token: savedToken },
+          webhookUrl: "https://hooks-ui.example.com/hook-1",
+        }),
+      );
+      expect(savedRes.status).toBe(200);
+      expect(JSON.stringify(savedRes.json)).not.toContain(savedToken);
+      expect(savedRes.json["watch"]).toMatchObject({
+        heartbeatConfigured: true,
+        alertChannel: "ntfy_url",
+        sources: {
+          heartbeat: { active: "settings", envSet: true, envHost: "hc-env.example.com" },
+          ntfyAlert: { active: "settings", envSet: true, envHost: "ntfy-env.example.com" },
+          webhook: { active: "settings", envSet: true, envHost: "hooks-env.example.com" },
+        },
+      });
+
+      // Persisted mode 0600; GET /status never exposes token
+      const cfgFile = path.join(t.stateDir, "watch-config.json");
+      expect(statSync(cfgFile).mode & 0o777).toBe(0o600);
+      const afterStatus = await req("GET", "/status");
+      expect(JSON.stringify(afterStatus.json)).not.toContain(savedToken);
+
+      // Healthy tick pings Settings heartbeat URL (overriding images.env)
+      await t.watch.tick();
+      expect(t.sent.at(-1)).toMatchObject({ method: "GET", url: "https://hc-ui.example.com/ping-1" });
+
+      // Simulate updater restart/self-update reading the same stateDir: still uses saved Settings config
+      const sentAfterRestart: HttpSendRequest[] = [];
+      blue.healthy = false;
+      const watchAfterRestart = createWatchman({
+        cfg: t.cfg,
+        docker: t.docker,
+        state: t.state,
+        clock: t.fake.clock,
+        probe: t.fake.probe,
+        proxyProbe: async () => ({ ok: false, reason: "502" }),
+        httpSend: async (r) => {
+          sentAfterRestart.push(r);
+          return 200;
+        },
+      });
+      expect(watchAfterRestart.status()).toMatchObject({
+        heartbeatConfigured: true,
+        sources: {
+          heartbeat: { active: "settings", envSet: true },
+          ntfyAlert: { active: "settings", envSet: true },
+          webhook: { active: "settings", envSet: true },
+        },
+      });
+      await watchAfterRestart.tick();
+      expect(sentAfterRestart).toHaveLength(2);
+      expect(sentAfterRestart[0]).toMatchObject({
+        method: "POST",
+        url: "https://ntfy-ui.example.com/ui_alerts",
+        headers: expect.objectContaining({ Authorization: `Bearer ${savedToken}` }),
+      });
+      expect(sentAfterRestart[1]).toMatchObject({
+        method: "POST",
+        url: "https://hooks-ui.example.com/hook-1",
+      });
+
+      // Removing all Settings overrides removes watch-config.json and falls back to images.env
+      const cleared = await req("PUT", "/watch/config", JSON.stringify({ heartbeatUrl: null, ntfyAlert: null, webhookUrl: null }));
+      expect(cleared.status).toBe(200);
+      expect(existsSync(cfgFile)).toBe(false);
+      expect(cleared.json["watch"]).toMatchObject({
+        heartbeatConfigured: true,
+        sources: {
+          heartbeat: { active: "env", envSet: true },
+          ntfyAlert: { active: "env", envSet: true },
+          webhook: { active: "env", envSet: true },
+        },
+      });
+    } finally {
+      await new Promise<void>((r) => srv.server.close(() => r()));
+    }
+  });
 });

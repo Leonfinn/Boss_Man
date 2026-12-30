@@ -72,6 +72,28 @@ export function serverAdminRoutes(
   };
   owner.post("/api/release-watch/install", async (req, reply) => plain(() => releaseWatch.install(z.object({ version: z.string() }).strict().parse(req.body ?? {}).version), reply));
   owner.post("/api/release-watch/ack", async (_req, reply) => plain(() => releaseWatch.acknowledge(), reply));
+  // BOS-4609: save or remove outside heartbeat and alert addresses for the updater watchman (no shell or images.env needed).
+  // Silent log level and no-store so an ntfy alert token never appears in request logs or browser caches.
+  owner.put("/api/release-watch/watch-config", { logLevel: "silent" }, async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const body = z
+      .object({
+        heartbeatUrl: z.string().max(600).nullable().optional(),
+        ntfyAlert: z
+          .object({
+            url: z.string().max(600),
+            topic: z.string().max(100).nullable().optional(),
+            token: z.string().max(600).nullable().optional(),
+          })
+          .strict()
+          .nullable()
+          .optional(),
+        webhookUrl: z.string().max(600).nullable().optional(),
+      })
+      .strict()
+      .parse(req.body ?? {});
+    return plain(() => releaseWatch.setWatchConfig(body), reply);
+  });
   // One list for every screen (rule c): what each update wait waits on, since when, and when it goes ahead or ends.
   owner.get("/api/update-waits", async () => ({ waits: await activeWaits() }));
 

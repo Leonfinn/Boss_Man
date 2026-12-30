@@ -57,7 +57,11 @@ const baseWatch: UpdaterWatchStatus = {
   lastIncident: null,
 };
 
-const makeView = (watch: UpdaterWatchStatus, composeLogCaps?: ComposeLogCaps | null): Active => ({
+const makeView = (
+  watch: UpdaterWatchStatus,
+  composeLogCaps?: ComposeLogCaps | null,
+  extra?: Partial<Active>,
+): Active => ({
   active: true,
   current: "0.9.0-beta.3",
   channel: "beta",
@@ -70,10 +74,11 @@ const makeView = (watch: UpdaterWatchStatus, composeLogCaps?: ComposeLogCaps | n
     linked: true,
     updater: { stage: "idle", version: null, error: null, report: null, watch, ...(composeLogCaps ? { composeLogCaps } : {}) },
   },
+  ...extra,
 });
 
-const renderPage = (v: Active) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="padding:16px">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</section></main></body></html>`;
+const renderPage = (v: Active, watchConfigOpen = false) =>
+  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="padding:16px">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} watchConfigOpen={watchConfigOpen} />)}</section></main></body></html>`;
 
 const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
@@ -82,21 +87,69 @@ const devices = [
   { name: "narrow-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
-const variants: Array<{ label: string; watch: UpdaterWatchStatus; composeLogCaps?: ComposeLogCaps }> = [
+const variants: Array<{ label: string; watch: UpdaterWatchStatus; composeLogCaps?: ComposeLogCaps; extra?: Partial<Active>; openForm?: boolean }> = [
   { label: "healthy + ntfy_local (Route saved) + heartbeat not set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_local", alertDeliveryProved: false, heartbeatConfigured: false } },
   { label: "healthy + ntfy_url (Connected) + heartbeat set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_url", alertDeliveryProved: true, heartbeatConfigured: true } },
   { label: "degraded + webhook (Route saved) + config warnings + uncapped compose log caps", watch: { ...baseWatch, state: "degraded", alertChannel: "webhook", alertDeliveryProved: false, heartbeatConfigured: false, configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; outside heartbeat pings were disabled."] }, composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:00:00Z" } },
   { label: "down + none + heartbeat not set", watch: { ...baseWatch, state: "down", alertChannel: "none", heartbeatConfigured: false } },
   { label: "paused/disabled + none + heartbeat set", watch: { ...baseWatch, enabled: false, state: "paused", alertChannel: "none", heartbeatConfigured: true } },
+  {
+    label: "BOS-4609 TrueNAS Apps install with open watch-config form and saved heartbeat/ntfy/webhook",
+    watch: {
+      ...baseWatch,
+      state: "healthy",
+      alertChannel: "ntfy_url",
+      alertDeliveryProved: false,
+      heartbeatConfigured: true,
+      sources: {
+        heartbeat: { active: "settings", envSet: false },
+        ntfyAlert: { active: "settings", envSet: false },
+        webhook: { active: "settings", envSet: false },
+      },
+    },
+    extra: {
+      trueNasApp: true,
+      watchConfig: {
+        heartbeatUrl: "https://hc-ping.example.com/truenas-check-1234567890",
+        ntfyAlert: { url: "https://ntfy.example.com", topic: "bossman_alerts", hasToken: true },
+        webhookUrl: "https://hooks.example.com/services/example/alert",
+      },
+    },
+    openForm: true,
+  },
+  {
+    label: "BOS-4609 plain Docker install with images.env + Settings override open form",
+    watch: {
+      ...baseWatch,
+      state: "healthy",
+      alertChannel: "ntfy_url",
+      alertDeliveryProved: false,
+      heartbeatConfigured: true,
+      sources: {
+        heartbeat: { active: "settings", envSet: true, envHost: "hc-env.example.com" },
+        ntfyAlert: { active: "env", envSet: true, envHost: "ntfy-env.example.com" },
+        webhook: { active: "env", envSet: true, envHost: "hooks-env.example.com" },
+      },
+    },
+    extra: {
+      trueNasApp: false,
+      watchConfig: {
+        heartbeatUrl: "https://hc-ui.example.com/override-check",
+        ntfyAlert: null,
+        webhookUrl: null,
+      },
+    },
+    openForm: true,
+  },
 ];
 
-describe.skipIf(!browser)("updater watch block in Settings (BOS-4040, BOS-4180, BOS-4126)", () => {
+describe.skipIf(!browser)("updater watch block in Settings (BOS-4040, BOS-4180, BOS-4126, BOS-4609)", () => {
   for (const d of devices) {
     it(`${d.name}: every finite watch state, alert channel, config warning and compose log-cap notice stays inside the content edge`, async () => {
       const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         for (const variant of variants) {
-          await p.setContent(renderPage(makeView(variant.watch, variant.composeLogCaps)), { waitUntil: "load" });
+          await p.setContent(renderPage(makeView(variant.watch, variant.composeLogCaps, variant.extra), variant.openForm === true), { waitUntil: "load" });
           const problems = await p.evaluate(contentEdgeProblems, { boxSelector: ".card" });
           expect(problems, `${d.name} (${variant.label})`).toEqual([]);
           const metrics = await p.evaluate(() => {
@@ -118,7 +171,11 @@ describe.skipIf(!browser)("updater watch block in Settings (BOS-4040, BOS-4180, 
             expect(metrics.text).toContain(variant.watch.alertDeliveryProved ? "Phone alerts: Connected" : "Phone alerts: Route saved");
           }
           if (!variant.watch.heartbeatConfigured) {
-            expect(metrics.text).toContain("download the newer docker-compose.images.yml from the release page first");
+            expect(metrics.text).toContain("Add your monitoring service's ping address below");
+          }
+          if (variant.extra?.trueNasApp) {
+            expect(metrics.text).not.toContain("images.env");
+            expect(metrics.text).not.toContain("start command");
           }
           if (variant.composeLogCaps?.uncapped.length) {
             expect(metrics.noticeText).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");

@@ -234,6 +234,8 @@ export const OWNER_CONTROLS = {
   "Server and runner": [
     "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner", "Try again",
     "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
+    // BOS-4609: Settings → Server and runner → Updates → Outside heartbeat and alert addresses.
+    "Remove heartbeat", "Remove ntfy alert", "Remove webhook", "Save addresses", "Saving",
     // The update wait (BOS-420): the same button reads by phase.
     "Stop making room", "Lift the hold now",
     // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
@@ -431,6 +433,8 @@ export const OWNER_FIELDS = {
   "Scrum Master": ["Filter", "Undone only", "With you only"],
   "Server and runner": [
     "Tell me about new releases", "Also send it to my phone",
+    // BOS-4609: Settings → Server and runner → Updates → Outside heartbeat and alert addresses.
+    "Outside heartbeat address", "Outside ntfy alert address", "Remove saved token", "Outside webhook address",
     "Across all companies (1 to 32)", "In one company (1 to 16, no more than the number above)",
     "Background agents at once (0 to 16)",
     // Settings → Server and runner → Agents at once: the CEO's batch window (BOS-3703). The label carries the server's maximum.
