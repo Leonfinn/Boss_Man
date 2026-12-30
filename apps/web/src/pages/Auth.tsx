@@ -70,10 +70,35 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
         <div className="field">
           <label htmlFor="password">Password</label>
           <input id="password" type="password" autoComplete={firstRun ? "new-password" : "current-password"} required minLength={12} aria-describedby={firstRun ? "password-hint" : undefined} value={password} onChange={(e) => setPassword(e.target.value)} />
-          {firstRun && (
+          {firstRun ? (
             <small id="password-hint" className="muted">
-              At least 12 characters. Write it down: there is no reset email.
+              At least 12 characters. Write it down: there is no reset email. If you forget it, you can set a new one from the machine Boss Man runs on.
             </small>
+          ) : (
+            <details>
+              <summary>Forgot your password?</summary>
+              <p className="muted">
+                There is no reset email. You can set a new password from a terminal on the machine Boss Man runs on. Your companies and work stay as they are. Find how you installed Boss Man below, then copy the whole command.
+              </p>
+              <p>
+                <strong>Ready-made images on Linux or Proxmox:</strong> run this on the machine. On Proxmox, that means inside the VM, not on the Proxmox server itself.
+              </p>
+              <pre className="chapter-text">
+                <code>{`C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi`}</code>
+              </pre>
+              <p>
+                <strong>An app on TrueNAS:</strong> open <strong>System → Shell</strong>. If Docker answers "permission denied", type <code>sudo -i</code> first. Then run:
+              </p>
+              <pre className="chapter-text">
+                <code>{`C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi`}</code>
+              </pre>
+              <p>
+                <strong>Built from its code:</strong> go to the folder that holds the code (for example <code>/opt/boss-man/src</code>), then run:
+              </p>
+              <pre className="chapter-text">
+                <code>{`S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi`}</code>
+              </pre>
+            </details>
           )}
         </div>
         {firstRun && (

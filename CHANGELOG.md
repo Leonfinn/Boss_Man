@@ -129,6 +129,10 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 29 December 2026
 
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Sign-in: **Forgot your password?** is new. It shows a command that sets a new owner password from the machine Boss Man runs on. Your companies and work stay as they are, and every browser that was signed in is signed out. Not yet confirmed on a real machine.
+
 **In image 0.1.0-beta.8**
 
 - Setup wizard, **Claude Pro or Max plan**: the steps for getting a setup token are clearer. You can use any computer with a web browser. It doesn't have to be the one running Boss Man. If the browser shows you a code after you sign in, the steps now say to paste it into the terminal window, not into Boss Man. They also say what the setup token itself looks like, so you copy the right one.
