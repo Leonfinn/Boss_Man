@@ -42,6 +42,48 @@ describe("tool fields are redacted before they leave the runner (BOS-1368 securi
   });
 });
 
+// BOS-4739: the whole raw input is hashed so eight different edits of one file do not read as the same call.
+describe("whole-input hash for the run repeat watch (BOS-4739)", () => {
+  it("distinguishes eight edits of one file by their content, and keeps identical edits equal", () => {
+    const edit = (n: number) => traceToolFields({ file_path: "src/a.ts", old_string: `old ${n}`, new_string: `new ${n}` }, "ok", "Edit").inputHash;
+    const hashes = Array.from({ length: 8 }, (_, i) => edit(i));
+    expect(new Set(hashes).size).toBe(8);
+    expect(edit(1)).toBe(edit(1));
+    // The same input in a different key order is the same call.
+    expect(traceToolFields({ new_string: "new 1", old_string: "old 1", file_path: "src/a.ts" }, "ok", "Edit").inputHash).toBe(edit(1));
+  });
+
+  it("distinguishes eight Write calls with different content, and reads of different parts of one file", () => {
+    const write = (n: number) => traceToolFields({ file_path: "src/a.ts", content: `body ${n}` }, "ok", "Write").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => write(i))).size).toBe(8);
+    expect(write(2)).toBe(write(2));
+    const read = (offset: number, limit: number) => traceToolFields({ file_path: "src/a.ts", offset, limit }, "ok", "Read").inputHash;
+    expect(new Set([read(0, 50), read(50, 50), read(100, 50), read(150, 50), read(200, 50), read(250, 50), read(300, 50), read(350, 50)]).size).toBe(8);
+    expect(read(50, 50)).toBe(read(50, 50));
+  });
+
+  it("does not collapse edits or writes after a secret-shaped prefix", () => {
+    const edit = (n: number) => traceToolFields({ file_path: "src/a.ts", old_string: `const cookie = "old${n}";`, new_string: `const cookie = "new${n}";` }, "ok", "Edit").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => edit(i))).size).toBe(8);
+    const write = (n: number) => traceToolFields({ file_path: "src/a.ts", content: `Cookie: session=${n}\nbody ${n}` }, "ok", "Write").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => write(i))).size).toBe(8);
+  });
+
+  it("ignores a command's free-text description, but keeps it when there is no command", () => {
+    const run = (n: number) => traceToolFields({ command: "pnpm test", description: `Run suite attempt ${n}` }, "ok", "Bash").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => run(i))).size).toBe(1);
+    const described = (n: number) => traceToolFields({ description: `Task ${n}` }, "ok", "Task").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => described(i))).size).toBe(8);
+  });
+
+  it("ignores the per-call item id on a Codex web search", () => {
+    const search = (n: number) => traceToolFields({ type: "webSearch", id: `item-${n}`, query: "same query", action: null }, "ok", "Web search: same query").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => search(i))).size).toBe(1);
+    const other = (q: string, n: number) => traceToolFields({ type: "webSearch", id: `item-${n}`, query: q, action: null }, "ok", `Web search: ${q}`).inputHash;
+    expect(other("query a", 1)).not.toBe(other("query b", 2));
+  });
+});
+
 // BOS-4755: thinking chunks arrive in tiny deltas; coalescing keeps a run from writing thousands of runner_events rows,
 // and one reasoning streak is capped at what the live Thinking trace can show.
 describe("reasoning chunk coalescing (BOS-4755)", () => {

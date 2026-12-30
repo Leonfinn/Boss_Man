@@ -190,6 +190,18 @@ describe("failingCheckText: what a failing check says (BOS-986)", () => {
     expect(a.doing).toContain("The CEO was alerted");
   });
 
+  it("distinguishes owner-routed warnings under Straight to me (BOS-5039)", () => {
+    const base = { reports: 3, since: "2026-11-26T11:00:00Z", alertedAt: "2026-11-26T15:30:12Z" };
+    const open = warningAdvice("check.container_status.unhealthy", undefined, { ...base, state: "owner_told" });
+    expect(open.doing).toContain("Decisions queue");
+    expect(open.doing).not.toContain("CEO");
+    expect(open.needs).toContain("Yes:");
+    const answered = warningAdvice("check.container_status.unhealthy", undefined, { ...base, state: "owner_answered" });
+    expect(answered.doing).toContain("You answered");
+    expect(answered.doing).not.toContain("CEO");
+    expect(answered.needs).toMatch(/^No\./);
+  });
+
   // BOS-2737: an open alert with no started run says "raised at HH:MM, nobody has picked it up yet" (main said "The CEO
   // has been alerted (at 15:30 UTC)"); every line is actionClaim's for the same facts.
   it("an open alert with no run: raised at HH:MM, nobody has picked it up yet, and actionClaim's words exactly", () => {

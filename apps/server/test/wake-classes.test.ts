@@ -98,6 +98,8 @@ describe("wake classes: the table", () => {
     "runner_cannot_fence",
     // The status reason written on a wake the WIP limit refused (BOS-1180), not a wake reason.
     "held by the WIP limit",
+    // The status reason on a wake held until a new install has an AI account connected (BOS-5187), not a wake reason.
+    "waiting for an AI account to be connected",
     // The reason of a "can't tell" go-live answer (BOS-1644), not a wake.
     "nothing is recorded yet about which version the server runs",
     // The status reason on a wake the maintenance hold stopped holding (BOS-1414), not a wake reason.
@@ -415,6 +417,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/check-dispatcher.ts": NEVER_DROPPED + " (check_result is scheduled; fix first picked is a waiting reason)",
     "services/check-hold.ts": NEVER_DROPPED + " (check_result is scheduled)",
     "services/chat.ts": NEVER_DROPPED,
+    "services/chat-silence.ts": NEVER_DROPPED + " (the restart of an unanswered chat run uses the owner chat reason)",
     "services/closed-notice.ts": NEVER_DROPPED + " (a flag note to an engaged owner, passed in as a dep)",
     "services/pa.ts": NEVER_DROPPED,
     "services/decisions.ts": NEVER_DROPPED + "; chased and engagement are " + DROP_RECORDED,

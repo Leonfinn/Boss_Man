@@ -11,5 +11,6 @@ describe("the chat's busy line", () => {
     expect(busyText("answering", "Radagast")).toBe("Radagast is replying…");
     expect(busyText("queued", "Radagast")).toBe("Waiting for the runner…");
     expect(busyText("waiting: agent paused", "Radagast")).toBe("Waiting: agent paused");
+    expect(busyText("waiting: waiting for an AI account to be connected", "Radagast")).toBe("Waiting for an AI account to be connected");
   });
 });

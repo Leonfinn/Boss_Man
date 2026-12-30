@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { ALLOWED_CALLS } from "../src/docker.js";
 import { currentVersion, recover, runMove } from "../src/move.js";
-import { colourNetworks, colourSpec, migrateSpec, type SwapReady } from "../src/spec.js";
+import { colourNetworks, colourSpec, LAYOUT, migrateSpec, type SwapReady } from "../src/spec.js";
 import { stateStore, type State } from "../src/state.js";
 import { FakeDaemon, HELPER_CFG, LABEL, NEW_COMMIT, OLD_COMMIT, signalOf, swapConfig } from "./fake-daemon.js";
 import { closeAll, D_SERVER, ins, rel, setup } from "./swap-helpers.js";
@@ -337,7 +337,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
   });
 
   test("a release that needs a newer layout is refused in plain words and nothing is changed", async () => {
-    const s = await setup({ release: rel({ installLayout: 2 }), cfg: {} });
+    const s = await setup({ release: rel({ installLayout: LAYOUT + 1 }), cfg: {} });
     await runMove(s.deps, ins());
     told(s, "layout_newer", /install-file change/);
     liveUntouched(s);
