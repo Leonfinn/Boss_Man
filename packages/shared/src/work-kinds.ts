@@ -220,9 +220,25 @@ export type WorkSpendRow = {
   source: string | null;
   runs: number;
   costMicros: number;
+  /** Runs whose end recorded that they changed nothing (changedAnything false). */
+  changedNothing?: number;
+  /** Runs with a reading of whether they changed anything (changedAnything not null). */
+  changedRecorded?: number;
+  /** Runs whose model had no list price, so their cost is not counted. */
+  unpricedRuns?: number;
 };
 
-export type WorkKindLine = WorkFigure & { kind: WorkKind; label: string; note: string; bossOwn: boolean; bySource: Record<string, WorkFigure>; reasons: Array<WorkFigure & { reason: string }> };
+export type WorkKindLine = WorkFigure & {
+  kind: WorkKind;
+  label: string;
+  note: string;
+  bossOwn: boolean;
+  bySource: Record<string, WorkFigure>;
+  reasons: Array<WorkFigure & { reason: string }>;
+  changedNothing: number;
+  changedRecorded: number;
+  unpricedRuns: number;
+};
 
 export type WorkGroup = {
   /** The kinds with any run or cost, in WORK_KIND_ORDER. */
@@ -285,8 +301,11 @@ function group(rows: WorkSpendRow[], totals: WorkSpendRow[], onTickets: boolean)
     }
     const info = WORK_KINDS[kind];
     let line = lines.get(kind);
-    if (!line) lines.set(kind, (line = { kind, label: (onTickets && info.ticketLabel) || info.label, note: info.note, bossOwn: info.bossOwn, ...zero(), bySource: {}, reasons: [] }));
+    if (!line) lines.set(kind, (line = { kind, label: (onTickets && info.ticketLabel) || info.label, note: info.note, bossOwn: info.bossOwn, ...zero(), bySource: {}, reasons: [], changedNothing: 0, changedRecorded: 0, unpricedRuns: 0 }));
     add(line, fig);
+    line.changedNothing += r.changedNothing ?? 0;
+    line.changedRecorded += r.changedRecorded ?? 0;
+    line.unpricedRuns += r.unpricedRuns ?? 0;
     addBySource(line.bySource, r.source, fig);
     const reason = r.reason ?? "";
     const at = line.reasons.find((x) => x.reason === reason) ?? line.reasons[line.reasons.push({ reason, ...zero() }) - 1]!;
