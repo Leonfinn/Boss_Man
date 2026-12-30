@@ -3,7 +3,7 @@
 // models are pinned at launch, Codex starts in workspace-write so approvals reach Boss Man,
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
@@ -171,14 +171,29 @@ function canonicalJson(v: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(",")}}`;
 }
 
+/** Key for the tool-input digest, held only in the runner process: the watch compares digests within one run (BOS-4739). */
+const INPUT_DIGEST_KEY = randomBytes(32);
+
+/** Fields that are not part of the call itself are left out before hashing (BOS-4739). */
+function digestView(rawInput: unknown): unknown {
+  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return rawInput;
+  const o = { ...(rawInput as Record<string, unknown>) };
+  // A command's free-text description is the model's wording, not the call.
+  if (typeof o.command === "string" || typeof o.cmd === "string") delete o.description;
+  // Codex web searches carry a per-call item id beside the query.
+  if (o.type === "webSearch" || o.type === "web_search") delete o.id;
+  return o;
+}
+
 /**
- * A digest of the whole raw tool input, so the run repeat watch can tell eight edits of one file with different
- * content from eight identical calls (BOS-4739). Redacted first, like every other trace field: a hash of a secret
- * must not leave the runner either.
+ * A keyed digest of the whole raw tool input, so the run repeat watch can tell eight edits of one file with
+ * different content from eight identical calls (BOS-4739). The input is not redacted first, because redaction
+ * would collapse everything after a secret-shaped prefix; the key stays in the runner, so the digest cannot be
+ * used to guess a secret and is only compared within one run.
  */
 export function inputDigest(rawInput: unknown): string | undefined {
   if (rawInput == null || isEmpty(rawInput)) return undefined;
-  return createHash("sha256").update(redact(canonicalJson(rawInput))).digest("hex");
+  return createHmac("sha256", INPUT_DIGEST_KEY).update(canonicalJson(digestView(rawInput))).digest("hex");
 }
 
 /**

@@ -62,12 +62,25 @@ describe("whole-input hash for the run repeat watch (BOS-4739)", () => {
     expect(read(50, 50)).toBe(read(50, 50));
   });
 
-  it("redacts secrets before hashing, so no hash of a secret leaves the runner", () => {
-    const withSecret = traceToolFields({ command: "curl -H 'Authorization: Bearer abc123secret' x" }, "ok", "bash");
-    const redacted = traceToolFields({ command: "curl -H 'Authorization: Bearer [redacted]' x" }, "ok", "bash");
-    expect(withSecret.inputHash).toMatch(/^[0-9a-f]{64}$/);
-    expect(withSecret.inputHash).not.toContain("abc123secret");
-    expect(withSecret.inputHash).toBe(redacted.inputHash);
+  it("does not collapse edits or writes after a secret-shaped prefix", () => {
+    const edit = (n: number) => traceToolFields({ file_path: "src/a.ts", old_string: `const cookie = "old${n}";`, new_string: `const cookie = "new${n}";` }, "ok", "Edit").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => edit(i))).size).toBe(8);
+    const write = (n: number) => traceToolFields({ file_path: "src/a.ts", content: `Cookie: session=${n}\nbody ${n}` }, "ok", "Write").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => write(i))).size).toBe(8);
+  });
+
+  it("ignores a command's free-text description, but keeps it when there is no command", () => {
+    const run = (n: number) => traceToolFields({ command: "pnpm test", description: `Run suite attempt ${n}` }, "ok", "Bash").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => run(i))).size).toBe(1);
+    const described = (n: number) => traceToolFields({ description: `Task ${n}` }, "ok", "Task").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => described(i))).size).toBe(8);
+  });
+
+  it("ignores the per-call item id on a Codex web search", () => {
+    const search = (n: number) => traceToolFields({ type: "webSearch", id: `item-${n}`, query: "same query", action: null }, "ok", "Web search: same query").inputHash;
+    expect(new Set(Array.from({ length: 8 }, (_, i) => search(i))).size).toBe(1);
+    const other = (q: string, n: number) => traceToolFields({ type: "webSearch", id: `item-${n}`, query: q, action: null }, "ok", `Web search: ${q}`).inputHash;
+    expect(other("query a", 1)).not.toBe(other("query b", 2));
   });
 });
 
