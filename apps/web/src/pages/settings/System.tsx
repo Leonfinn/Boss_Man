@@ -184,7 +184,7 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
         <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
           <thead>
             <tr className="muted" style={{ textAlign: "left" }}>
-              <th style={impactHead}>Day</th>
+              <th style={{ ...impactHead, whiteSpace: "nowrap" }}>Day</th>
               <th style={impactHead}>Server updates</th>
               <th style={impactHead}>Runner updates</th>
               <th style={impactHead}>Held starts</th>
@@ -337,17 +337,19 @@ export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
         <p className="muted" style={{ margin: "4px 0" }}>
           What Docker keeps on the disk. <strong>Rebuild leftovers</strong>: pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.
         </p>
-        <div style={{ overflowX: "auto", marginTop: 4 }}>
-          <table style={{ borderCollapse: "collapse" }}>
+        <div style={{ maxWidth: "100%", overflowX: "auto", marginTop: 4 }}>
+          {/* stack-table: on a phone each row stacks as label/value lines so a figure is never squeezed into slivers (BOS-3137, BOS-4895). */}
+          <table className="table stack-table" style={{ borderCollapse: "collapse", minWidth: 0, width: "100%" }}>
             <tbody>
               {rows.map((r) => {
                 const diff = r.weekAgoBytes === null ? null : r.sizeBytes - r.weekAgoBytes;
+                const freed = r.reclaimableBytes > 0 ? `${healthGb(r.reclaimableBytes)} that can be freed` : "";
                 return (
                   <tr key={r.key}>
-                    <td style={{ paddingRight: 16 }}>{NAME[r.key]}</td>
-                    <td style={{ paddingRight: 16 }}>{healthGb(r.sizeBytes)}</td>
-                    <td className="muted" style={{ paddingRight: 16 }}>{diff === null ? "" : `${healthChange(diff)} in 7 days`}</td>
-                    <td className="muted">{r.reclaimableBytes > 0 ? `${healthGb(r.reclaimableBytes)} that can be freed` : ""}</td>
+                    <td data-label="Category" style={{ paddingRight: 16 }}>{NAME[r.key]}</td>
+                    <td data-label="Size" style={{ paddingRight: 16 }}>{healthGb(r.sizeBytes)}</td>
+                    <td data-label="7-day change" className="muted" style={{ paddingRight: 16 }}>{diff === null ? "" : `${healthChange(diff)} in 7 days`}</td>
+                    <td data-label="Can be freed" className={freed ? "muted" : "muted stack-empty"} style={{ paddingRight: 16 }}>{freed}</td>
                   </tr>
                 );
               })}
@@ -1410,6 +1412,7 @@ function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onC
   return (
     <>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+
         <label htmlFor="hold-checks">Hold new starts while this many quick checks are queued (leave empty for off)</label>
         <input id="hold-checks" type="number" min={1} max={1000} placeholder="Off" value={v.checks} onChange={(e) => setEdit({ ...v, checks: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }}>Off by default. While at least this many quick checks are waiting in the check queue, a Ready ticket is not started: it shows "Held: 12 quick checks queued (limit 10)" and starts by itself when the queue is shorter. If this limit and the one below are both set, either one holds new starts. Work already started, tickets that need no code, tickets you or the CEO marked urgent or as fixing a live fault, and the CEO's own tickets are not held by this limit.</p>
@@ -1688,7 +1691,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
       <label style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
         <input type="checkbox" data-testid="merge-train" checked={v.train} onChange={(e) => setEdit({ ...v, train: e.target.checked })} />
         <span>
-          <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge train</code>{" "}
+          <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge queue</code>{" "}
           <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. For a project whose "GitHub CI" is "Every merge", each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Turning it off takes effect for the next merge.</span>
         </span>
       </label>

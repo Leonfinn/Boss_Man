@@ -177,6 +177,7 @@ import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-mea
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
+import { WorkKindError, workKindSettingsService } from "./services/work-kind-settings.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
 import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
@@ -1028,6 +1029,7 @@ export async function buildApp(opts: AppOptions) {
   const engagementsSvc = engagementsService(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now });
   engagementsSvc.setWakeHook((w) => scheduler.wake(w));
   decisionsSvc.setEngagementHook((id, approved) => engagementsSvc.approve(id, approved));
+  decisionsSvc.setEngagementStepHook((companyId, ctx, answer, note) => engagementsSvc.answerStep(companyId, ctx, answer, note));
   deploysSvc.setWakeHook((w) => scheduler.wake(w));
   const runsSvc = runsService(db, { runners, now: opts.now, log: (m) => app.log.error(m) });
   decisionsSvc.setCancelHook((runId) => runsSvc.cancel(runId));
@@ -1582,6 +1584,11 @@ export async function buildApp(opts: AppOptions) {
   // Workflow retros (docs/19): the leader's timer starts them (main.ts), the retro agent's MCP tools fill them, and decisions apply the changes.
   const retro = retroService(db, { agents: agentsSvc, skills: skillsSvc, skillProposals, watchdog, notify: (agentId, input) => scheduler.notify(agentId, input), now: opts.now, log: (m) => app.log.error(m) });
   decisionsSvc.setRetroHook(retro);
+  const workKinds = workKindSettingsService(db, { watchdog, setCeoManagesRisk: (companyId, on) => roadmapPlanning.setCeoManagesRiskForCompany(companyId, on), semantic, secondOpinion, now: opts.now });
+  const workKindErrors = (reply: FastifyReply) => (err: unknown) => {
+    if (err instanceof WorkKindError || err instanceof WatchdogError) return reply.code(err.status).send({ error: "work_kind", message: err.message });
+    throw err;
+  };
   const alerts = alertLadder(db, {
     addons: addonFacts,
     notify: (agentId, input) => scheduler.notify(agentId, input),
@@ -3583,7 +3590,7 @@ export async function buildApp(opts: AppOptions) {
       const job = await checkQueueSvc.moveToFront(id, ticketId, by, "owner chose Move to front");
       // BOS-1516: a ticket still waiting for a train seat has no job to mark: move it on the train instead.
       const seat = await checkQueueSvc.moveSeatWaiter(id, ticketId, by, "owner chose Move to front");
-      if (!job && !seat) return reply.code(409).send({ error: "That merge isn't waiting for a check slot or a place in the merge line, so there is nothing to move." });
+      if (!job && !seat) return reply.code(409).send({ error: "That merge isn't waiting for a check slot or a place in the merge queue, so there is nothing to move." });
       return { ok: true };
     });
 
@@ -3908,6 +3915,13 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
       return { kinds: await wakeModelOverview(db, id, from, to, harnesses) };
+    });
+    // BOS-3538: how far each kind of work outside tickets is turned down. The words for each position are in the shared list.
+    // (/work-kinds above is what each kind cost.)
+    owner.get("/api/companies/:id/work-kind-positions", async (req, reply) => workKinds.overview(IdParam.parse(req.params).id).catch(workKindErrors(reply)));
+    owner.put("/api/companies/:id/work-kind-positions", async (req, reply) => {
+      const body = z.object({ kind: z.string().min(1).max(80), position: z.string().min(1).max(80), agentId: z.string().uuid().nullish() }).parse(req.body);
+      return workKinds.set(IdParam.parse(req.params).id, body).catch(workKindErrors(reply));
     });
     owner.get("/api/companies/:id/agents", async (req) => agentsSvc.list(IdParam.parse(req.params).id));
     owner.post("/api/companies/:id/agents", async (req, reply) => {

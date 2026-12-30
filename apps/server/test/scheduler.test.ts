@@ -1407,7 +1407,7 @@ describe("scheduler", () => {
     // Drop the wakes creating the tickets queued, then queue the three we care about.
     await ctx.db.update(wakes).set({ status: "dropped", statusReason: "test setup" });
     const fresh = await ctx.scheduler.wake({ agentId: c.id, ticketId: tc.id, reason: "assigned" });
-    await ctx.db.update(wakes).set({ createdAt: new Date(Date.now() - 3 * 3_600_000) }).where(eq(wakes.id, fresh.id));
+    await ctx.db.update(wakes).set({ createdAt: new Date(Date.now() - 3 * 3_600_000) }).where(eq(wakes.id, fresh.id!));
     await ctx.scheduler.wake({ agentId: a.id, ticketId: ta.id, reason: "resume", priority: 3 });
     await ctx.scheduler.wake({ agentId: b.id, ticketId: tb.id, reason: "resume", priority: 3 });
     await ctx.scheduler.tick();
@@ -1417,7 +1417,7 @@ describe("scheduler", () => {
   it("Start now launches a held wake at once when a slot is free, logging the owner's reason (BOS-2328)", async () => {
     ctx = await setup({ company: 1 });
     const w = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "x" });
-    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: new Date(Date.now() + 3_600_000) }).where(eq(wakes.id, w.id));
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: new Date(Date.now() + 3_600_000) }).where(eq(wakes.id, w.id!));
     await ctx.scheduler.tick();
     expect(ctx.commands).toHaveLength(0); // held until its time
     const res = await ctx.req("POST", `/api/companies/${ctx.company.id}/wakes/${w.id}/start-now`, { reason: "needed now" });
@@ -1449,10 +1449,10 @@ describe("scheduler", () => {
     const other = "00000000-0000-4000-8000-000000000009";
     expect((await ctx.req("POST", `/api/companies/${other}/wakes/${a.id}/cancel`, {})).statusCode).toBe(404);
     expect((await ctx.req("POST", `/api/companies/${other}/wakes/${a.id}/start-now`, {})).statusCode).toBe(404);
-    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, a.id))).toHaveLength(1);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, a.id!))).toHaveLength(1);
     expect((await ctx.req("POST", `/api/companies/${ctx.company.id}/wakes/${a.id}/cancel`, { reason: "no longer wanted" })).statusCode).toBe(200);
-    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, a.id))).toHaveLength(0);
-    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, b.id))).toHaveLength(1);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, a.id!))).toHaveLength(0);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, b.id!))).toHaveLength(1);
     const rows = await ctx.db.select().from(activity).where(eq(activity.kind, "wake_cancelled"));
     expect(rows[0]!.summary).toContain("no longer wanted");
   });

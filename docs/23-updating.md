@@ -153,7 +153,7 @@ BOSSMAN_MIGRATE_TAG=blue docker compose run --rm --no-deps migrate
 ```sh
 docker compose up -d --no-deps server-blue
 ```
-   If the live colour is green, also run `docker compose kill -s SIGUSR2 server-green`; green starts as a standby and nothing is in charge until it gets that signal.
+   If the live colour is green, also run `docker compose exec -T server-green sh -c 'kill -USR2 1'`; green, when re-created, starts as a standby and nothing is in charge until it gets that signal.
 7. Check: `BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -s "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/ready"` (run in the folder you run compose from; it reads the address and port from `.env`) shows `"role":"leader"`; sign in and open Tickets; and compare the counts with the rehearsal output:
 ```sh
 docker compose exec -T db psql -U bossman -d bossman -tA -c 'SELECT count(*) FROM tickets' -c 'SELECT count(*) FROM drizzle.__drizzle_migrations'
@@ -218,7 +218,7 @@ Settings → Server and runner lists the entries the launcher is using. How the 
 To see what changed, use these 3 sources:
 
 - [CHANGELOG.md](../CHANGELOG.md), also on the website as "What's new": one dated entry per day, listing the changes a user would notice, in plain words
-- the git history, as in step 1, where each merge line names one change
+- the git history, as in step 1, where each merge commit names one change
 - the [Breaking changes](#breaking-changes) list on this page, for anything you need to do by hand
 
 Boss Man's fuller release notes (what went live on its own server and when) are kept in a private wiki that only its maintainers can read.
