@@ -60,7 +60,7 @@ const item = {
 };
 
 const html = (wrapped: boolean) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">` +
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">` +
   (wrapped
     ? `<ul style="list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px">${renderToStaticMarkup(<AnsweredRow item={item} canTakeBack />)}</ul>`
     : renderToStaticMarkup(<AnsweredRow item={item} canTakeBack />)) +

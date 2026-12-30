@@ -512,10 +512,11 @@ export function PermissionJudgeSetting({ company, onChanged }: { company: Compan
       <p className="muted" style={{ fontSize: 14 }}>
         Boss Man can look at where a command reaches (its own folder, secrets, other agents, the network) and suggest Allow or Deny with a one-line reason. It only suggests: you or the CEO still press the button, and pushes to main, publishing, deploys, secrets and other agents' work stay decided by fixed rules.
       </p>
-      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
         <label htmlFor="permission-judge">Advice</label>
         <select
           id="permission-judge"
+          style={{ maxWidth: "100%", minWidth: 0 }}
           value={mode}
           disabled={act.busy}
           onChange={(e) =>

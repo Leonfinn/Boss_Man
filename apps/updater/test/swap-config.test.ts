@@ -1,5 +1,6 @@
 // The swap settings (941b): absent = a move stops at ready-to-swap as in 941a; present = parsed strictly.
 import { describe, expect, test } from "vitest";
+import { LAYOUT } from "../src/spec.js";
 import { swapConfig } from "./fake-daemon.js";
 import { testConfig } from "./helpers.js";
 
@@ -10,7 +11,8 @@ describe("swap settings", () => {
 
   test("with them: the install's values, the design's timings", () => {
     const sw = swapConfig().swap!;
-    expect(sw).toMatchObject({ frontNetwork: "test_front", dbContainer: "test-db", readySeconds: 120, handoverSeconds: 30, soakSeconds: 900, soakCheckSeconds: 60, soakPollSeconds: 10, handoverCallSeconds: 1, backupsKeep: 3, layout: 1, selfName: "updater" });
+    expect(sw).toMatchObject({ frontNetwork: "test_front", dbContainer: "test-db", readySeconds: 120, handoverSeconds: 30, soakSeconds: 900, soakCheckSeconds: 60, soakPollSeconds: 10, handoverCallSeconds: 1, backupsKeep: 3, layout: 2, selfName: "updater" });
+    expect(sw.layout).toBe(LAYOUT);
     expect(sw.serverEnv).toContain("BOSSMAN_LAUNCHER=1");
     expect(sw.serverMounts[0]).toEqual({ source: "test_config", target: "/run/config", readOnly: true });
   });

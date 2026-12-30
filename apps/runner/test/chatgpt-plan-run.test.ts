@@ -8,7 +8,7 @@
 //   - Criterion 5: plan-funded run strips API keys and sets CODEX_CONFIG custom provider; API-key run never gets the plan token.
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -27,6 +27,7 @@ import {
 import { runCanary } from "../src/canary.js";
 import { ChatgptSignin } from "../src/chatgpt-signin.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { runProcs, type RunRoot } from "../src/run-procs.js";
 import { SessionManager } from "../src/session-manager.js";
 import { standInOpenAi } from "./stand-in-openai.js";
@@ -41,7 +42,7 @@ afterEach(async () => {
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
   // Codex can still be writing into its home for a moment after it is told to stop (same as project-config-codex.test.ts).
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
+  cleanup.push(() => retryRemoveFolder(dir));
   return dir;
 }
 

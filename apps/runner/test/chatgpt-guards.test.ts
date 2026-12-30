@@ -27,15 +27,21 @@ beforeEach(async () => {
 afterEach(() => openai.close());
 
 /** A runner laid out as main.ts lays it out, with its sign-in, its ticket copies and its runs wired together the same way. */
-function runner(o: { stuckDisk?: () => boolean } = {}) {
+function runner(o: { stuckDisk?: () => boolean; jobFence?: boolean } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "bm-chatgpt-"));
   const dataDir = path.join(root, "runner-data");
   const login = path.join(dataDir, "chatgpt", "login.json");
   const events: RunnerEvent[] = [];
   const replies = new Map<string, { ok: boolean; data?: unknown; error?: string }>();
   const logs: string[] = [];
-  const workspaces = new Workspaces(path.join(root, "workspaces"), { ...process.env }, path.join(root, "workspaces", ".bossman-coord"));
-  if (live) workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check") };
+  const fenceJobs = (o.jobFence ?? true) && live;
+  const workspaces = new Workspaces(
+    path.join(root, "workspaces"),
+    { ...process.env },
+    path.join(root, "workspaces", ".bossman-coord"),
+    undefined,
+    fenceJobs ? { level, pnpmStore: path.join(root, "workspaces", ".pnpm-store") } : { level: "unavailable" },
+  );
   const seenFile = path.join(root, "seen.txt");
   /** An agent's program that first writes down what is in the login file, then behaves as the stand-in it is given. */
   const looksFirst = (name: string, standIn: string) => {
@@ -261,7 +267,7 @@ describe("moving to a new host", () => {
 describe("the project's own code and the saved login", () => {
   const look = (file: string) => `grep -c '"refresh":"' ${file} || true`;
 
-  it.skipIf(!live)("a merge check that wasn't asked to be fenced is fenced while a login is saved here, and can't read it", async () => {
+  it.skipIf(!live)("a merge check is fenced, can't read the saved login, and keeps it on disk", async () => {
     const r = runner();
     const spec = await ticketCopy(r.workspaces);
     await r.signIn();
@@ -269,16 +275,15 @@ describe("the project's own code and the saved login", () => {
     expect(out).toMatchObject({ ok: true, data: { ok: true, fenced: true } });
     expect([...openai.secrets].some((s) => JSON.stringify(out).includes(s))).toBe(false);
     expect(r.onDisk()).toBe(true);
-    // Nobody signed in: the check runs as it always did.
+    // BOS-4700: workspace.verify stays fenced even with no login saved.
     await r.ask({ type: "chatgpt.signout" });
     const plain = await r.ask({ type: "workspace.verify", projectId: spec.projectId, ticketId: spec.ticketId, command: "true" });
-    expect((plain.data as { fenced?: boolean }).fenced).toBeUndefined();
+    expect(plain).toMatchObject({ ok: true, data: { ok: true, fenced: true } });
   });
 
   it("a check that can't be fenced finds it gone, and doesn't run when it can't be removed", async () => {
     let stuck = false;
-    const r = runner({ stuckDisk: () => stuck });
-    r.workspaces.checkFence = null;
+    const r = runner({ stuckDisk: () => stuck, jobFence: false });
     const spec = await ticketCopy(r.workspaces);
     await r.signIn();
     expect(r.onDisk()).toBe(true);
@@ -287,14 +292,14 @@ describe("the project's own code and the saved login", () => {
 
     await r.signIn();
     r.workspaces.removeSavedLogin = () => Promise.reject(new Error("still there"));
-    await expect(r.workspaces.verify(spec, "touch ran.txt")).rejects.toThrow("still there");
-    expect(existsSync(path.join(r.root, "workspaces", "tickets", spec.ticketId, "ran.txt"))).toBe(false);
+    const marker = path.join(r.root, "ran.txt");
+    await expect(r.workspaces.verify(spec, `touch ${marker}`)).rejects.toThrow("still there");
+    expect(existsSync(marker)).toBe(false);
     expect(r.workspaces.unfencedWorkLive()).toBe(false);
   });
 
   it("no sign-in can be started while a check runs outside the fence", async () => {
-    const r = runner();
-    r.workspaces.checkFence = null;
+    const r = runner({ jobFence: false });
     const spec = await ticketCopy(r.workspaces);
     const go = path.join(r.root, "go");
     const check = r.workspaces.verify(spec, `while [ ! -e ${go} ]; do sleep 0.05; done`);

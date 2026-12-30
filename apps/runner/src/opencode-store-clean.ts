@@ -69,27 +69,45 @@ function cleanOpencodeDbDirect(file: string): { found: string[] } | { unusable: 
     }
     return found;
   };
+  const isReadOnly = (err: unknown): boolean => {
+    const code = (err as { errcode?: unknown })?.errcode;
+    return typeof code === "number" && (code & 255) === 8;
+  };
   try {
-    const look = new DatabaseSync(file, { readOnly: true });
-    let found: Array<[string, string, Array<string | number | null>]>;
+    let found: Array<[string, string, Array<string | number | null>]> = [];
+    let recover = false;
     try {
-      found = planted(look);
-    } finally {
-      look.close();
+      const look = new DatabaseSync(file, { readOnly: true });
+      try {
+        found = planted(look);
+      } finally {
+        look.close();
+      }
+    } catch (err) {
+      // BOS-4944: a hot journal (or WAL needing recovery) left by a crash cannot be rolled back on a read-only handle
+      // (SQLITE_READONLY, code 8 family). Retry read-write so SQLite rolls it back, then run the same look and clean.
+      if (!isReadOnly(err)) throw err;
+      recover = true;
     }
-    if (!found.length) return { found: [] };
+    if (!recover && !found.length) return { found: [] };
     const db = new DatabaseSync(file);
     try {
       db.exec("pragma busy_timeout = 10000");
       db.exec("pragma temp_store = memory");
+      if (recover) {
+        found = planted(db);
+        if (!found.length) return { found: [] };
+      }
       db.exec("begin immediate");
-      for (const [, sql, vals] of planted(db)) db.prepare(sql).run(...vals);
+      const again = planted(db);
+      for (const [, sql, vals] of again) db.prepare(sql).run(...vals);
       if (planted(db).length) return { unusable: true };
       db.exec("commit");
+      const reported = again.length ? again : found;
+      return { found: [...new Set(reported.map((f) => f[0].slice(0, 100)))].slice(0, 20) };
     } finally {
       db.close();
     }
-    return { found: [...new Set(found.map((f) => f[0].slice(0, 100)))].slice(0, 20) };
   } catch (err) {
     const code = (err as { errcode?: unknown })?.errcode;
     if (typeof code !== "number" || PASSING.has(code & 255)) throw err;

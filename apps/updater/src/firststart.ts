@@ -265,5 +265,15 @@ export async function converge(d: MoveDeps): Promise<void> {
     // Re-read after the pulls: another tick may have finished the move meanwhile.
     if (state.get().helpers.status === "pending") await moveHelpers(d, release);
   }
-  if (behind) await selfUpdate(d, release, null);
+  if (!behind) return;
+  // Compose may have recreated an older updater after the recorded release's image was pruned.
+  const updater = release.images["boss-man-updater"];
+  if (!updater) return;
+  try {
+    await ensureImage(d, "boss-man-updater", updater.digest);
+  } catch (e) {
+    console.error(`[updater] the updater of release ${current} could not be downloaded, so this older one keeps running: ${e instanceof UpdaterError ? e.message : (causeCode(e) ?? "unexpected problem")}`);
+    return;
+  }
+  await selfUpdate(d, release, null);
 }

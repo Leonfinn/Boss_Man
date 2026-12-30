@@ -50,6 +50,7 @@ import { mergeHolds, openHold, ticketInForce, waitsOnFix } from "./review-holds.
 import { derivedSignoff } from "./signoff.js";
 import { addTicketDependency, LINK_ORIGIN_OVERLAP_HOLD, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds, type PlanMoveWake } from "./ticket-moves.js";
+import { hasUnansweredChangeRequests, openChangeRequestsOnHead } from "./review-change-requests.js";
 import { clearClashesOf, openClashFile, recordClashes } from "./branch-clashes.js";
 import { realClashes, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
 
@@ -232,7 +233,7 @@ export function overlapBlockedAheadNote(blocked: Array<{ name: string; why: stri
   const uniqueReasons = [...new Set(blocked.map((b) => b.why))];
   const whyText = uniqueReasons.length === 1 ? uniqueReasons[0]! : blocked.map((b) => `${b.name} (${b.why})`).join("; ");
   const blockedPart = blocked.length ? `${list(blocked.map((b) => b.name))} ${one ? "is itself" : "are themselves"} blocked (${whyText})` : "";
-  const leftPart = left.length ? `${list(left)} left the merge line without merging` : "";
+  const leftPart = left.length ? `${list(left)} left the merge queue without merging` : "";
   const lifted = [leftPart, blockedPart].filter(Boolean).join(", and ");
   if (!still.length) return `No longer held before review: ${lifted}, so this ticket is released (it may need one merge of main later).`;
   return stillHeldNote(lifted, still);
@@ -776,7 +777,7 @@ export async function isHeldBeforeReview(db: Db, ticketId: string): Promise<bool
  * tickets; `still` names what holds the ticket after that. "No longer held" is said only when `still` is empty.
  */
 export function overlapLeftNote(left: string[], still: string[]): string {
-  const gone = `${list(left)} left the merge line without merging, so ${left.length === 1 ? "it is" : "they are"} no longer ahead`;
+  const gone = `${list(left)} left the merge queue without merging, so ${left.length === 1 ? "it is" : "they are"} no longer ahead`;
   if (!still.length) return `No longer held before review: ${gone}. Move this ticket to review again when it's ready.`;
   return stillHeldNote(gone, still);
 }
@@ -840,7 +841,7 @@ export async function stillHeldBy(db: Db, ticketId: string, prefix: string | nul
  * runs out of time counts as failed, and three failed passes raise an owner card.
  */
 export const RELEASE_WAIT_MS = 10_000;
-export type ReleaseWait = { waitMs?: number; clock?: () => number; /** The sweep already ran attributeLegacyHoldLinks before its release passes. */ attributed?: boolean; wake?: PlanMoveWake };
+export type ReleaseWait = { waitMs?: number; clock?: () => number; headOf?: (ticketId: string) => Promise<string | null>; /** The sweep already ran attributeLegacyHoldLinks before its release passes. */ attributed?: boolean; wake?: PlanMoveWake };
 
 /** Tickets whose release is under way. shortcut: in memory, lost on restart, which drops the releases too; the next pass starts them again. */
 const releasing = new Set<string>();
@@ -903,6 +904,12 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
     if (!by.length) continue;
     // Anything besides the same-files hold (a link to unfinished work, a request to another company, a card) keeps it in Blocked.
     if ((await openBlockers(db, p.id)).length !== by.length || (await openCardIds(db, p.id)).length) continue;
+    // BOS-4580: a reviewer's request for changes on the same head is still unanswered, so this is not finished work; moving
+    // it to Review would put it back in review over the request with nothing fixed. When the head cannot be read, keep the
+    // conservative rule and leave any open request in Blocked.
+    const head = o.headOf ? await o.headOf(p.id).catch(() => null) : null;
+    const stillOpen = head ? (await openChangeRequestsOnHead(db, p.id, head).catch(() => [])).length > 0 : await hasUnansweredChangeRequests(db, p.id).catch(() => false);
+    if (stillOpen) continue;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId));
     const behind = list(by.map((b) => ticketRef(c?.prefix, b.number) ?? `"${b.title}"`));
     let moved = false;

@@ -406,20 +406,26 @@ describe("verify before done (R47)", () => {
     const bad = await ws.verify(spec, "echo 2 tests failed >&2; exit 3");
     expect(bad).toMatchObject({ ok: false, exitCode: 3, timedOut: false });
     expect(bad.output).toContain("2 tests failed");
-    expect(await ws.verify(spec, "sleep 5", 200)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, "sleep 5", { timeoutMs: 200 })).toMatchObject({ ok: false, timedOut: true });
   });
 
-  it("shares check-all's queue folder with the agents' checks, when the runner has one (BOS-321)", async () => {
+  it("shares check-all's queue folder with the agents' checks, when the runner has one (BOS-321), and keeps no result it could forge", async () => {
     const o = origin();
     const { spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const plain = new Workspaces(tmp("bm-ws-root-"));
+    const plain = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_CHECK_SLOT: "" });
     await plain.ensure(spec);
     expect((await plain.verify(spec, 'echo "lock=${CHECK_ALL_LOCK:-unset}"')).output).toContain("lock=unset");
     const root = tmp("bm-ws-root-");
-    const ws = new Workspaces(root, process.env, path.join(root, ".bossman-coord"));
-    await ws.ensure(spec);
+    const slot = path.join(root, "check-slot.sh");
+    writeFileSync(slot, 'exec "$@"\n');
+    const ws = new Workspaces(root, { ...process.env, BOSSMAN_CHECK_SLOT: slot }, path.join(root, ".bossman-coord"));
+    const w = await ws.ensure(spec);
+    mkdirSync(path.join(w.path, "scripts"));
+    writeFileSync(path.join(w.path, "scripts", "check-all.sh"), "# takes part in the line\n");
+    git(w.path, "add", ".");
+    git(w.path, "commit", "-qm", "check script");
     const res = await ws.verify(spec, 'echo "lock=$CHECK_ALL_LOCK store=$BOSSMAN_CHECK_STORE"');
-    expect(res.output).toContain(`lock=${path.join(root, ".bossman-coord", "queue", "check-all")} store=${path.join(root, ".bossman-coord", "gate", "check-results")}`);
+    expect(res.output).toContain(`lock=${path.join(root, ".bossman-coord", "queue", "check-all")} store=off`);
   });
 
   it("runs a check's installs against the shared pnpm store, not a new one in HOME (BOS-568)", async () => {
@@ -427,9 +433,10 @@ describe("verify before done (R47)", () => {
     const { spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     const root = tmp("bm-ws-root-");
     const store = path.join(root, "store");
-    const ws = new Workspaces(root, process.env, undefined, store);
+    // The store every fenced check may write, never the gate's own (BOS-4700).
+    const ws = new Workspaces(root, process.env, undefined, path.join(root, "gate-store"), { level: "unavailable", pnpmStore: store });
     await ws.ensure(spec);
-    expect((await ws.verify(spec, 'echo "store=${npm_config_store_dir:-unset}"')).output).toContain(`store=${store}`);
+    expect((await ws.verify(spec, 'echo "store=${npm_config_store_dir:-unset}"')).output).toContain(`store=${store}\n`);
     // A runner without one gives pnpm nothing, as before.
     const plain = new Workspaces(tmp("bm-ws-root-"));
     await plain.ensure(spec);
@@ -467,11 +474,11 @@ describe("verify before done (R47)", () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     // Queued for 600 ms (timeout 400 ms) then running 100 ms: passes. The queue has its own, longer limit.
-    const waited = await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 0.6; echo 'check-all: slot taken, running the checks'; sleep 0.1", 400, 5000);
+    const waited = await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 0.6; echo 'check-all: slot taken, running the checks'; sleep 0.1", { timeoutMs: 400, queueMaxMs: 5000 });
     expect(waited).toMatchObject({ ok: true, timedOut: false });
-    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 5", 400, 300)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 5", { timeoutMs: 400, queueMaxMs: 300 })).toMatchObject({ ok: false, timedOut: true });
     // Once running, the normal timeout applies.
-    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot'; echo 'check-all: slot taken, running the checks'; sleep 5", 300, 5000)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot'; echo 'check-all: slot taken, running the checks'; sleep 5", { timeoutMs: 300, queueMaxMs: 5000 })).toMatchObject({ ok: false, timedOut: true });
   });
 
   it("keeps a queued check alive while its place changes, and stops one whose place stands still (BOS-370)", async () => {
@@ -479,16 +486,16 @@ describe("verify before done (R47)", () => {
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     const line = (p: number) => `echo 'check-all: waiting for a free check slot (place ${p} of 4, 1 run at once)'`;
     // 900 ms in the queue against a 300 ms limit: fine, because the place moves every 200 ms.
-    const moving = await ws.verify(spec, `${line(4)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(2)}; sleep 0.2; ${line(1)}; sleep 0.2; echo 'check-all: slot taken, running the checks'`, 5000, 300);
+    const moving = await ws.verify(spec, `${line(4)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(2)}; sleep 0.2; ${line(1)}; sleep 0.2; echo 'check-all: slot taken, running the checks'`, { timeoutMs: 5000, queueMaxMs: 300 });
     expect(moving).toMatchObject({ ok: true, timedOut: false });
     // The same place printed again and again is no progress.
-    expect(await ws.verify(spec, `${line(3)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(3)}; sleep 5`, 5000, 300)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, `${line(3)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(3)}; sleep 5`, { timeoutMs: 5000, queueMaxMs: 300 })).toMatchObject({ ok: false, timedOut: true });
   });
 
   it("kills the whole process group on timeout, including grandchildren that ignore SIGTERM", async () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const res = await ws.verify(spec, `(trap '' TERM; sleep 60) & echo pid=$!; wait`, 500);
+    const res = await ws.verify(spec, `(trap '' TERM; sleep 60) & echo pid=$!; wait`, { timeoutMs: 500 });
     expect(res).toMatchObject({ ok: false, timedOut: true });
     const pid = Number(/pid=(\d+)/.exec(res.output)?.[1]);
     expect(pid).toBeGreaterThan(1);
@@ -510,7 +517,8 @@ describe("verify before done (R47)", () => {
     writeFileSync(path.join(ws.ticketDir(spec.ticketId), "notes.txt"), "uncommitted\n");
     await ws.release(spec);
     expect((await ws.diff(spec)).files.map((f) => f.path).sort()).toEqual(["feature.txt", "notes.txt"]);
-    expect(await ws.verify(spec, "test -f feature.txt && test -f notes.txt")).toMatchObject({ ok: true });
+    // The check sees what would be merged: the commit, not the work left uncommitted (BOS-4700).
+    expect(await ws.verify(spec, "test -f feature.txt && test ! -e notes.txt")).toMatchObject({ ok: true });
     // No branch at all: nothing to check.
     await expect(ws.verify({ ...spec, ticketId: "00000000-0000-4000-8000-000000000000" }, "true")).rejects.toThrow("no workspace or branch");
   });

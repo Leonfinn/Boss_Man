@@ -143,7 +143,8 @@ const WRITERS: Record<string, { counts: Record<string, number>; why: string }> =
   "src/services/deploys.ts": { counts: { insert: 1 }, why: "kind approval: deploy" },
   "src/services/disk.ts": { counts: { insert: 6, question: 6 }, why: "no raising agent, one option (disk cap card, low host disk card, BOS-2182; OpenCode DB over-cap and consecutive prune-failure cards, BOS-4049; the combined total-over card BOS-4776; and the scratch-total disk card, BOS-4051); none stores an approveSummary, so none can be phone-approved" },
   "src/services/data-health.ts": { counts: { insert: 1, question: 1 }, why: "the daily server-health warning (BOS-2380): kind question, tier owner, no raising agent, one option" },
-  "src/services/engagements.ts": { counts: { insert: 1 }, why: "kind engagement" },
+  "src/services/engagements.ts": { counts: { insert: 1, raise: 1 }, why: "kind engagement; cards.raise is engagement-cards.ts's own raise (below), handed to the scheduler as the card in place of the CEO's wake" },
+  "src/services/engagement-cards.ts": { counts: { insert: 1, question: 1 }, why: "type engagement_step (BOS-3538): the owner's card for a request from another company, set to \"Straight to me\" (tier owner, no raising agent, no approveSummary, owner-only answer: Approve starts paid work, so it is pressed on the card, never from the phone)" },
   "src/services/feature-portal.ts": { counts: { insert: 1, question: 1 }, why: "type feature_portal_hold (BOS-1358): no raising agent, one card per held-off feature, owner-only answer (Keep off the portal / Publish)" },
   "src/services/fence-default.ts": { counts: { insert: 3, question: 3 }, why: "types fence_default (BOS-940), fence_unavailable (BOS-373) and guard_unavailable (BOS-938): no raising agent, owner-only answer" },
   "src/services/goal-check.ts": { counts: { insert: 1 }, why: "kind approval: goal_check" },
@@ -161,6 +162,7 @@ const WRITERS: Record<string, { counts: Record<string, number>; why: string }> =
   "src/services/self-deploy.ts": { counts: { insert: 1, todo: 4 }, why: "kind approval: self_deploy; the changed database/proxy settings card (BOS-487), the deployer-script-behind card (BOS-990), the finish-the-update card for a checkout ahead of the server (BOS-3039) and the watch-alert-channel card when no outside alert channel is configured (BOS-4025) are owner to-dos (type owner_todo, steps, ownerMustDo)" },
    "src/services/sweeps.ts": { counts: { insert: 2, question: 1 }, why: "stale_blocker kind (tier ceo); released-unblocked catch-up notice (tier ceo, no raising agent). The gave-up and CEO-plan deadline-passed cards now go through the alert ladder (BOS-1015: tier ceo, ladder key)" },
    "src/services/token-expiry.ts": { counts: { raise: 1 }, why: "type token_expiry (BOS-2825): a reminder a week before a saved token ends, with the two steps to replace it; no raising agent, no approveSummary" },
+   "src/services/work-kind-settings.ts": { counts: { insert: 1, question: 1 }, why: "raiseStraightCard (BOS-5039): owner alert card raised when Update and host alerts or Security alerts is set to \"Straight to me\" (tier owner, no raising agent, one \"Got it\" option, no approveSummary)" },
 };
 const PATTERNS: Record<string, RegExp> = { insert: /insert\(decisions\w*\)/g, question: /kind: "question"/g, raise: /\.raise\(/g, todo: /raiseOwnerTodo\(/g };
 

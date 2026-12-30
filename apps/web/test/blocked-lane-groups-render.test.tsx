@@ -62,7 +62,7 @@ const tickets = [
 ];
 const groups = groupBlocked(tickets, NOW, ref);
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
   <>
     <WorkStands working={0} counts={{ inProgress: 3, nextUp: 1, beingChecked: 0, watching: 2, waitingGoLive: 1, blocked: 4, parkedUntil: 2 }} hrefFor="#/board" />
     <div className="board">

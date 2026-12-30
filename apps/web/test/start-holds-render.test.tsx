@@ -417,7 +417,7 @@ describe.skipIf(skip)("the shared start answer on the real screens (BOS-5074)", 
     it(`${width}px: the queue wait names the owner's items, or both queues, and fits`, async () => {
       const cases: Array<[string, StartHold, string]> = [
         ["owner-queue", { code: "queue", variant: "ownerQueue", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" }, "You set new tasks to wait while this many items need your answer. This starts when fewer are waiting."],
-        ["both-queues", { code: "queue", variant: "ownerQueueBoth", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" }, "New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter."],
+        ["both-queues", { code: "queue", variant: "ownerQueueBoth", agentName: "CEO", agentId: "ceo1", companyName: "App Co", projectName: "Site" }, "New tasks wait because items need your answer and finished work is still waiting to be checked. This starts when both queues are shorter."],
       ];
       for (const [name, hold, sentence] of cases) {
         const page = await open("ticket", ticketApi(hold), width);

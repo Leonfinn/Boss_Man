@@ -5,10 +5,8 @@ description: Install Boss Man from ready-made Docker images. Pick your machine (
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
-time: {{install-time}}About 5 minutes of your own time once Docker is installed. The first page can take a few minutes to answer, which is normal. You need a 64-bit Linux machine and a web browser on the same network.
+time: About 5 minutes of your own time once Docker is installed. The first page can take a few minutes to answer, which is normal. You need a 64-bit Linux machine and a web browser on the same network.
 ---
-
-{{> install/known-fault}}
 
 {{install-test}}
 
@@ -40,7 +38,13 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 | Disk | 100 GB free, on an SSD | 250 GB or more, on an SSD or NVMe drive |
 | CPU | 4 cores, 64-bit (x86-64, or arm64 for the image install) | 8 cores or more |
 
-**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 13 GB. Boss Man always keeps 15% of the machine (at least 4 GB, less on a machine under 10 GB) for its server and database, so on a smaller machine the runner gets less. If the runner gets under 4 GB, Boss Man warns you to run fewer agents. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**, and the **Checks** section there shows what the runner gets and why.
+**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 5 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 13 GB. Boss Man always keeps 15% of the machine (at least 4 GB, less on a machine under 10 GB) for its server and database, so on a smaller machine the runner gets less. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**. The **Checks** section there shows what the runner gets.
+
+**If Boss Man says the runner needs more memory.** A runner with an agent needs at least 6 GB, and more if your settings add up to more. When it gets less than it needs, the setup wizard and **Limits and checks** say so.
+
+- **On an 8 GB machine, expect this message**, even with 1 agent at once: the runner gets a little under 5 GB. You can carry on and try one small task.
+- **On a 16 GB machine with the default settings**, you may see it once a project has code: the runner gets about 12 GB of the 13 GB it needs. You can carry on.
+- **If agents are slow or stop part-way**, lower **Agents at once**. If it is already 1, add memory to the machine.
 
 **More than one company.** Each runner is sized from the whole machine, but a runner with no work uses almost no memory. Add memory for the companies that will be busy at the same time.
 
@@ -203,6 +207,25 @@ docker compose logs server | grep "One-time setup code"
 In your browser, open `http://`, the address from step 4 and `:3100`, for example `http://192.168.1.20:3100`. Type a username, a password of at least 12 characters, and the **Setup code** from your terminal, then choose **Create owner account**. Once your owner account exists, the setup code stops working.
 
 There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
+
+### Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open a terminal on the machine Boss Man runs on. Type the `B=` line from step 1 again (for example `B=/opt/boss-man`), then `cd $B/src`, and run:
+
+```sh Run in the boss-man source folder
+S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies and work stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command works on a single-server and a blue/green install. Not yet confirmed on a real host.
+
+**If it stops with `Cannot find module`,** your copy of Boss Man is older than this command. Update it first, from the same terminal. You don't need to sign in.
+
+- **Single-server install:** run `cd $B/src && scripts/deploy.sh`. Skip any steps in the update guide that use the browser. When it says "The server is healthy", run the reset command again.
+- **Blue/green install** (`COMPOSE_FILE` in `.env` names `deploy/truenas-bluegreen.yml`): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh`. It backs up the database, then Boss Man is away for about 20 to 30 seconds. When it says the server "is in charge", run the reset command again. More about this is in [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md#9d-switch-to-bluegreen-optional).
 
 ### If the build install goes wrong
 

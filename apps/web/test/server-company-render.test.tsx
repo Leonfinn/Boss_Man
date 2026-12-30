@@ -71,7 +71,7 @@ const fallen: ServerCompanyView = {
 };
 
 const page = (v: ServerCompanyView) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ServerCompanyForm v={v} busy={false} onPick={() => undefined} />)}</main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ServerCompanyForm v={v} busy={false} onPick={() => undefined} />)}</main></body></html>`;
 
 /** What the owner sees, read from the rendered page. */
 const read = () => {

@@ -662,11 +662,3 @@ a { color: inherit; text-underline-offset: 3px; }
   .news .wn-how { padding: 18px 20px; }
   .news .wn-how-panels { grid-template-columns: 1fr; gap: 14px; }
 }
-
-/* BOS-5084: the install fault notice above the hero on the home page (a stopgap until a release with the fix is out). */
-.notice-band { padding: 32px 0 0; }
-.notice-band .note { margin-top: 0; }
-.note .note-title { margin-top: 0; font-family: var(--display); font-stretch: 100%; font-size: 18px; font-weight: 750; letter-spacing: 0; }
-@media (max-width: 640px) {
-  .notice-band { padding: 20px 0 0; }
-}

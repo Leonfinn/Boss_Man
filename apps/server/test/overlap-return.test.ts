@@ -6,10 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, reviewRequests, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { MERGE_WAIT_MS } from "../src/services/review-common.js";
+import { recordChangesAnsweredInWords } from "../src/services/review-change-requests.js";
 import { cleanVerdictOf, OVERLAP_DECLINED_KIND, OVERLAP_RETURN_KIND, oneAtATime, returnHeldToReview, TRIP_IDLE_CLEAR_MS } from "../src/services/overlap-return.js";
 import { settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 
@@ -122,6 +123,64 @@ describe("a lifted same-file hold goes back to review by itself (BOS-3143)", () 
   });
 });
 
+describe("BOS-4580: a hold release does not reopen reviews over an unanswered request for changes on the same head", () => {
+  const NEW_HEAD = "2222222bbbbbbb";
+  /** The blocker has merged, so only the unanswered change request can keep the held ticket from returning by itself. */
+  async function releasedWithRequest(head: string) {
+    const { a, b } = await held();
+    await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    await ctx.db.insert(reviewRequests).values({ ticketId: b.id, kind: "code", round: 1, status: "changes_requested", head, notes: "Escape the filter." });
+    return { a, b };
+  }
+  const declined = (id: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
+
+  it("declines and records why when the same head has an unanswered request for changes", async () => {
+    const { b } = await releasedWithRequest(HEAD);
+    expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(settled).toEqual([]);
+    expect(await lineEvents(b.id)).toEqual([]);
+    const rows = await declined(b.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.summary).toBe(
+      `Not put back in review by itself: a reviewer asked for changes and they have not been answered yet. The code is still at commit ${HEAD.slice(0, 8)}, the one the reviewer read. Next, the author changes the code or says why no change is needed.`,
+    );
+    const detail = rows[0]!.detail as { why?: string; head?: string; requestIds?: string[]; notes?: string };
+    expect(detail).toMatchObject({ why: "open_change_requests", head: HEAD });
+    expect(detail.requestIds).toHaveLength(1);
+    expect(detail.notes).toContain("Escape the filter.");
+  });
+
+  it("still returns once the request was answered in words, overruled, or the head moved on", async () => {
+    const { b } = await releasedWithRequest(HEAD);
+    const [req] = await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, b.id));
+    const answered = await releasedWithRequest(HEAD);
+    const [req2] = await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, answered.b.id));
+    await recordChangesAnsweredInWords(ctx.db, {
+      companyId: ctx.co.company.id,
+      ticketId: answered.b.id,
+      head: HEAD,
+      reason: "The missing write-up is in the state note; no code change was needed.",
+      requests: [{ id: req2!.id, kind: "code", reviewer: null, reviewerAgentId: null, head: HEAD, notes: req2!.notes }],
+    });
+    expect(await returnHeldToReview(ctx.db, answered.b.id, deps())).toBe(true);
+    expect((await row(answered.b.id)).systemState).toBe("review");
+    expect(settled).toEqual([answered.b.id]);
+    expect(await declined(answered.b.id)).toEqual([]);
+
+    await ctx.db.update(reviewRequests).set({ status: "overruled" }).where(eq(reviewRequests.id, req!.id));
+    expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(true);
+    expect((await row(b.id)).systemState).toBe("review");
+
+    settled.length = 0;
+    const moved = await releasedWithRequest(HEAD);
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: moved.b.id, kind: "pre_review", scope: "quick", commit: NEW_HEAD, tree: "tree-2", state: "passed" });
+    expect(await returnHeldToReview(ctx.db, moved.b.id, deps({ head: async () => NEW_HEAD }))).toBe(true);
+    expect((await row(moved.b.id)).systemState).toBe("review");
+    expect(await declined(moved.b.id)).toEqual([]);
+  });
+});
+
 describe("BOS-4495: every release that does not return the ticket says why", () => {
   /** The hold's blocker merged and the real release ran (it declined, as it has no runner); back to Blocked, with its rows cleared, to try the function alone. */
   const released = async () => {
@@ -213,7 +272,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     const { addTicketDependency } = await import("../src/services/ticket-links.js");
     const held10 = [];
     for (let i = 0; i < 10; i++) {
-      const b = await mk(`Held branch ${i}`, { systemState: "blocked", branch: `bossman/held-${i}` });
+      const b = await mk(`Held branch ${i}`, { systemState: "blocked", branch: `bossman/held-${i}`, firstStartedAt: new Date() });
       await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
       await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
       await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
@@ -233,7 +292,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     // A runner whose try fails with an error reply about this one ticket: it is not a silent runner, so the record says
     // try_failed and the queue is not tripped: the next held branch is still asked and goes back to review.
     answer = "error";
-    const c = await mk("Held branch error reply", { systemState: "blocked", branch: "bossman/held-error" });
+    const c = await mk("Held branch error reply", { systemState: "blocked", branch: "bossman/held-error", firstStartedAt: new Date() });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: c.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
     await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: c.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: c.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
@@ -245,7 +304,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     expect(why).toEqual(["try_failed"]);
 
     answer = "prepared";
-    const d = await mk("Held branch after error", { systemState: "blocked", branch: "bossman/held-after-error" });
+    const d = await mk("Held branch after error", { systemState: "blocked", branch: "bossman/held-after-error", firstStartedAt: new Date() });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: d.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
     await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: d.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: d.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });

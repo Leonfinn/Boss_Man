@@ -4,7 +4,7 @@
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, max, ne, or, sql } from "drizzle-orm";
-import { linkWords, type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { linkWords, stateWords, type EstimateUnreliable, type ReviewStage, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
@@ -16,7 +16,7 @@ import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
 import { ciWaitRestartsFor, type CiRestart, type CiRestartHistory } from "./ci-wait-restarts.js";
-import { mergeCheckStall, mergeLineHealth, startBrakeOff, type CheckStall, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
+import { mergeCheckStall, mergeLineHealth, type CheckStall, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
 import { DEFAULT_NO_OUTPUT_MINUTES, type MergeRoom } from "./check-queue.js";
 import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -26,6 +26,7 @@ import { landingEtas, lineClearAt, turnOverdue, usualFullMergeCheck } from "./la
 import { companyReleaseWindows } from "./release-window.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { crowdedBlockers } from "./wait-chain.js";
+import { ticketLaneFacts } from "./ticket-lane.js";
 
 /** BOS-1942: the place a check job's record names: a check worker by its name, or the company runner (the server's own machine). */
 const placeOf = (workerId: string | null, worker: string | null) => (workerId ? (worker ?? "a check worker") : "company runner");
@@ -175,7 +176,7 @@ async function heldBehindFixOf(
       stateText = `assigned to ${name}, ${a?.paused ? "who is paused" : "not started yet"}`;
       stalled = { reason: a?.paused ? `${name} has it but is paused, so nobody will start it` : `${name} has it but has not started a run on it yet` };
     } else {
-      stateText = f.state === "blocked" ? "blocked" : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
+      stateText = f.state === "blocked" ? stateWords("blocked").toLowerCase() : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
       stalled = { reason: `it is ${stateText}, so nobody is working on it` };
     }
     const ownerUpdate = !!f.mergeCommit && !!goLive && goLive !== "own";
@@ -324,9 +325,9 @@ export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { words: string; blocker: s
 };
 
 /**
- * BOS-4217: the row's step, cause and blocker for a seat wait, from the reason recorded on its merge line (or worked out now when
- * there is none yet). The cause is what the Merge queue page shows beside the waiting ticket in plain words; the blocker is
- * null where the cause already says it all, so the page does not print the same reason twice.
+ * BOS-4217: the row's step, cause and blocker for a seat wait, from the reason recorded on its merge queue record (or worked out
+ * now when there is none yet). The cause is what the Merge queue page shows beside the waiting ticket in plain words; the blocker
+ * is null where the cause already says it all, so the page does not print the same reason twice.
  */
 export function seatWaitCopy(reason: SeatWaitReason, detail: string | null): { step: string; message: string; blocker: string | null } {
   const r = SEAT_WAIT_WORDS[reason] ?? SEAT_WAIT_WORDS.other;
@@ -465,7 +466,7 @@ export type RecentRow = {
 };
 
 /** BOS-3715: an open ticket three or more finished tickets are waiting on, as the Merge queue's top section names it. */
-export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
+export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; /** BOS-3711: the ticket's lane facts, so an owner-waiting crowded blocker reads "waiting for you" here too. */ reviewStage: ReviewStage | null; waitingOnOwner: boolean; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 export type MergeQueueView = {
   companyId: string;
@@ -588,7 +589,7 @@ export function carriedNoteText(note: string | null | undefined): string {
  */
 export function ciWaitLabel(ci: { minutes: number; waiting: string[]; rides?: string; workflowOnly?: boolean; checkEnd?: MergeCheckEnd; seatMinutes?: number | null }): string {
   const passed = ci.checkEnd === undefined ? "" : ` (${checkEndWords(ci.checkEnd)})`;
-  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge line)`;
+  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge queue)`;
   // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
   const on = ci.rides ? `on ${ci.rides}'s run, which includes this change` : "on its merge copy";
   return `waiting for GitHub CI ${on}${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${seat}${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
@@ -944,20 +945,38 @@ export function mergeQueueService(
     },
     async get(companyId: string): Promise<MergeQueueView> {
       const t = now();
-      const [company] = await db.select({ prefix: companies.ticketPrefix, brakeLimit: companies.holdStartsMergesWaiting }).from(companies).where(eq(companies.id, companyId));
+      const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
       const prefix = company?.prefix ?? null;
       // BOS-3715: finished tickets held behind one open ticket; that ticket is marked urgent and shown at the top here.
       const crowded = await crowdedBlockers(db, { companyId }).catch(() => []);
       const crowdedTickets = crowded.length
         ? await db
-            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assignee: agents.name, urgent: tickets.urgent })
+            .select({
+              id: tickets.id,
+              number: tickets.number,
+              title: tickets.title,
+              state: tickets.systemState,
+              projectId: tickets.projectId,
+              risk: tickets.risk,
+              checkHoldAt: tickets.checkHoldAt,
+              reviewHeldAt: tickets.reviewHeldAt,
+              pullRequestUrl: tickets.pullRequestUrl,
+              assignee: agents.name,
+              urgent: tickets.urgent,
+            })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .where(inArray(tickets.id, crowded.map((c) => c.ticketId)))
         : [];
+      const crowdedLaneFacts = await ticketLaneFacts(
+        db,
+        crowdedTickets.map((x) => ({ id: x.id, systemState: x.state, companyId, projectId: x.projectId, risk: x.risk, checkHoldAt: x.checkHoldAt, reviewHeldAt: x.reviewHeldAt, pullRequestUrl: x.pullRequestUrl })),
+      );
       const crowdedRows: CrowdedBlockerView[] = crowded.flatMap((c) => {
         const t = crowdedTickets.find((x) => x.id === c.ticketId);
-        return t ? [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, assignee: t.assignee ?? null, urgent: t.urgent, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }] : [];
+        if (!t) return [];
+        const lane = crowdedLaneFacts.get(c.ticketId);
+        return [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, assignee: t.assignee ?? null, urgent: t.urgent, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }];
       });
 
       const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf, checkJobOf } = await liveMerges(companyId);
@@ -1339,7 +1358,7 @@ export function mergeQueueService(
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
           if (detail?.mainRed) redHeld.push(r.id);
-          // BOS-4217: say why it waits for a place, from the reason on its merge line (or worked out now when it has none yet).
+          // BOS-4217: say why it waits for a place, from the reason on its merge queue record (or worked out now when it has none yet).
           const r0 = await deps.seatWaitReason?.(r.id).catch(() => null);
           const copy = seatWaitCopy(r0?.reason ?? "slots_full", r0?.detail ?? null);
           if (copy.blocker) blockerOf.set(r.id, copy.blocker);
@@ -1466,9 +1485,9 @@ export function mergeQueueService(
         .sort((a, b) => a.since - b.since);
       const emptySlot = unserved[0] ? { ...unserved[0], waiting: unserved.length } : null;
       const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, mainRed, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults, busyAt, emptySlot });
-      // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
-      const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
-      const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });
+      // BOS-4466: the merges-waiting start brake is replaced by the work-in-hand limit, which has no "off" (the owner cannot set no limit), so
+      // R47's "brake off" banner has nothing to say. `startBrakeOff` in merge-line-health.ts stays for the page's old field.
+      const brakeOff: StartBrakeOff | null = null;
       return {
         companyId,
         startBrakeOff: brakeOff,

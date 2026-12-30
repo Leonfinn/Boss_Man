@@ -186,6 +186,7 @@ p { margin: 0; }
 
 /* ---------- Cards and states ---------- */
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+.card h2 { overflow-wrap: anywhere; }
 /* Workflow report: "What this shows" (BOS-1883) */
 .findings h2 { font-size: 18px; margin: 0 0 4px; }
 .findings .scope { font-size: 14px; margin: 0 0 12px; }
@@ -227,6 +228,8 @@ p { margin: 0; }
 .ticket .state-line.start-hold .btn.small { flex: none; align-self: flex-start; max-width: 100%; white-space: normal; }
 .start-hold-resume { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; }
 .ticket .state-line.start-hold .start-hold-resume { align-self: flex-start; }
+/* BOS-5077: the Settings install line's button sits after the sentence with a clean gap, and wraps with its note. */
+.claude-pack-retry { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 6px; max-width: 100%; }
 /* BOS-5074 wizard tick: the link sits under the text, indented to match it, and is 44px tall on touch. */
 .setup-ticket-choose { align-self: flex-start; }
 @media (pointer: coarse), (max-width: 640px) {
@@ -311,7 +314,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .actions.stacked .answer .rec-why, .decision .actions.stacked .answer .rec-again { order: 1; } .decision .actions.stacked .answer .effect { order: 2; } .decision .body { padding: 14px 16px 16px; } .decision .rec-why { font-size: 10px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is
@@ -653,6 +656,8 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
 table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 600px; }
 th, td { padding: 12px 16px; text-align: left; }
 thead th { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 500; color: var(--muted); text-transform: uppercase; }
+/* BOS-5213: the updates and held starts table keeps all five headings to two lines on a phone, even with the wider fallback font. */
+@media (max-width: 520px) { .update-impact thead th { font-size: 10px; letter-spacing: 0; overflow-wrap: normal; } }
 tbody tr { border-top: 1px solid var(--line); }
 /* A table that, on a phone, stacks each row as label/value lines instead of scrolling sideways past the screen
    edge with nothing to say so (BOS-3137: the ticket page's Checks and State history). Each td carries data-label;
@@ -2481,7 +2486,7 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
 @media (pointer: coarse) { .shortcut-edit-btn { width: 44px; height: 44px; } }
 .side.collapsed .nav-groups .side-shortcuts + section { border-top: 1px solid var(--line); padding-top: 8px; }
 /* The toast after a press: bottom centre, above everything but the menu sheet, with room for Undo. */
-.pin-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; max-width: min(520px, calc(100vw - 24px)); padding: 10px 16px; border-radius: 10px; background: var(--raise); color: var(--head); border: 1px solid var(--line-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); font-size: 14px; }
+.pin-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; width: max-content; max-width: min(520px, calc(100vw - 24px)); padding: 10px 16px; border-radius: 10px; background: var(--raise); color: var(--head); border: 1px solid var(--line-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); font-size: 14px; }
 .pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link-hover); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 @media (max-width: 640px) { .pin-toast-undo { min-height: 44px; } }
 
@@ -2549,4 +2554,18 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
   .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
   .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
   .messenger .chat-find[data-open="no"] { display: none; }
+}
+
+/* BOS-3517: the owner's company-wide lessons list, on Decisions and the reserved wiki screen. */
+.company-lessons-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.company-lessons-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.company-lessons-row:first-child { border-top: 0; padding-top: 0; }
+.company-lessons-row:last-child { padding-bottom: 0; }
+.company-lessons-text { min-width: 0; flex: 1 1 auto; }
+.company-lessons-line { display: block; overflow-wrap: anywhere; }
+.company-lessons-meta { margin-top: 4px; font-size: 13px; }
+.company-lessons-row .btn { flex: none; }
+@media (max-width: 640px) {
+  .company-lessons-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .company-lessons-row .btn { min-height: 44px; }
 }

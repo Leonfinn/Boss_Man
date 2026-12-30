@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { BUILT_IN_RULES, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, ceoChapters, checkJobs, checkWorkers, decisions, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { agents, ceoChapters, checkJobs, checkWorkers, decisions, ownerChatMessages, permissionDecisions, runnerEvents, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
@@ -553,7 +555,7 @@ describe("owner chat", () => {
     const second = c.sent.find((x): x is Start => x.type === "run.start")!;
     await c.emit({ type: "run.ended", runId: second.runId, stopReason: "end_turn", error: null });
     await c.settle();
-    expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items.at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it ended its turn without writing one; stop reason "end_turn"), so it was asked again.' });
+    expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items.at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it ended its turn without writing one; stop reason "end_turn"), so Boss Man started it again.' });
   });
 
   it("BOS-3651: text written before a tool call is its own earlier message, or left out when a short working note; never glued onto the reply", async () => {
@@ -601,7 +603,7 @@ describe("owner chat", () => {
     expect(second.runId).not.toBe(first.runId);
     expect(second).toMatchObject({ boardToolsOnly: true, cwd: `/ws/chat/${c.company.id}/${c.ceo.id}` });
     expect((await chat()).find((m) => m.role === "owner")!.runId).toBe(second.runId);
-    expect((await chat()).at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it hit its step limit; stop reason "max_turn_requests"), so it was asked again.' });
+    expect((await chat()).at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it hit its step limit; stop reason "max_turn_requests"), so Boss Man started it again.' });
     expect((await c.db.select().from(runs).where(eq(runs.id, first.runId)))[0]!.outcome).toBe("max_turn_requests");
 
     // Silent again: no third run; the owner reads why, that the message is kept, and gets a flag.
@@ -637,6 +639,25 @@ describe("owner chat", () => {
     await c.scheduler.tick();
     expect(starts().at(-1)!.runId).toBe(fourth.runId);
     expect((await chat()).at(-1)!.text).toBe('CEO finished without a reply (it was cancelled; stop reason "cancelled"). Your message is kept: CEO\'s next chat run answers it, and sending another message starts one.');
+    // BOS-3866: of those three lines only the second silent end is news for the owner's phone.
+    const lines = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.role, "system")).orderBy(asc(ownerChatMessages.createdAt));
+    expect(lines.map((l) => l.pushHandledAt === null)).toEqual([false, true, false]);
+  });
+
+  it("BOS-3659: a chat run cancelled at 183 s before it replied (the never-began cut-off) is started again on the next pass, and the line says so and why", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const chat = () => c.req("GET", `/api/companies/${c.company.id}/chat`).then((r) => r.json().items as Array<{ role: string; text: string }>);
+    const starts = () => c.sent.filter((x): x is Start => x.type === "run.start");
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Where are we on the update?" });
+    await c.scheduler.tick();
+    const first = starts().at(-1)!;
+    // The runner reports the cancel it was given for a run that never began (no cancel was asked for by hand).
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: "cancelled", error: null });
+    await c.settle();
+    await c.scheduler.tick();
+    expect(starts().at(-1)!.runId).not.toBe(first.runId);
+    expect((await chat()).at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it was cancelled; stop reason "cancelled"), so Boss Man started it again.' });
   });
 
   it("says when a run fails, and asks again after a runner restart", async () => {
@@ -663,6 +684,28 @@ describe("owner chat", () => {
     expect(again.runId).not.toBe(second.runId);
     expect(again).toMatchObject({ boardToolsOnly: true, cwd: `/ws/chat/${c.company.id}/${c.ceo.id}` });
     expect(again.resumeSessionId).toBeUndefined();
+  });
+
+  it("sends no push for the answer of a run asked again after a restart, nor for what was said before the cut (BOS-3866)", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Plan the beta." });
+    await c.scheduler.tick();
+    const first = c.sent.find((x): x is Start => x.type === "run.start")!;
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: "Looking now." } });
+    await c.settle();
+    c.sent.length = 0;
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: null, error: null, interrupted: true });
+    await c.settle();
+    await c.settle();
+    const again = c.sent.filter((x): x is Start => x.type === "run.start").at(-1)!;
+    await c.emit({ type: "run.update", runId: again.runId, update: { kind: "agent_message", text: "Planned." } });
+    await c.settle();
+    await c.emit({ type: "run.ended", runId: again.runId, stopReason: "end_turn", error: null });
+    await c.settle();
+    const items = (await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items as Array<{ role: string; runId: string | null }>;
+    expect(items.find((m) => m.role === "owner")!.runId).toBe(again.runId);
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 0 });
   });
 
   it("gives an ordinary agent's chat the ticket tools for its own tickets, and the add-on guard (BOS-1300)", async () => {
@@ -1002,5 +1045,51 @@ describe("owner chat", () => {
   it("needs a CEO and a message", async () => {
     const c = await setup();
     expect((await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "  " })).statusCode).toBe(400);
+  });
+
+  it("BOS-4924: allows captured Codex board calls in a Codex board-only chat, refuses disguised shell commands and non-Codex replays, and keeps raw stored events", async () => {
+    const fixturePath = fileURLToPath(new URL("../../../packages/shared/test/fixtures/codex-permission-shapes.json", import.meta.url));
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      boardCall: { title: string | null; kind: string | null; rawInput: unknown };
+      disguisedShellCommand: { title: string | null; kind: string | null; rawInput: unknown };
+    };
+    const c = await setup();
+    await c.db.delete(wakes);
+    await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.ceo.id));
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Check the board." });
+    await c.scheduler.tick();
+    const start = c.sent.find((x): x is Start => x.type === "run.start")!;
+    expect(start).toMatchObject({ agentId: c.ceo.id, boardToolsOnly: true });
+
+    c.sent.length = 0;
+    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "cx-board", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "cx-shell", ...fixture.disguisedShellCommand, optionKinds: ["allow_once", "reject_once"] });
+    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "cx-cmd-arg", title: null, kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: { command: "rm -rf /srv/precious" } }, optionKinds: ["allow_once", "reject_once"] });
+    expect(c.sent).toEqual([
+      expect.objectContaining({ type: "permission.decide", requestId: "cx-board", verdict: "allow" }),
+      expect.objectContaining({ type: "permission.decide", requestId: "cx-shell", verdict: "deny" }),
+      expect.objectContaining({ type: "permission.decide", requestId: "cx-cmd-arg", verdict: "deny" }),
+    ]);
+
+    // The permission log records the normalised tool title and kind; the stored runner event keeps what Codex really sent.
+    const logged = await c.db.select().from(permissionDecisions).where(eq(permissionDecisions.runId, start.runId));
+    expect(logged).toContainEqual(expect.objectContaining({ title: "mcp__bossman__change", kind: "other", rule: "The owner chat's board tools", outcome: "allow" }));
+    const stored = (await c.db.select().from(runnerEvents).where(eq(runnerEvents.type, "run.permission_request"))).find((e) => (e.payload as { requestId?: string }).requestId === "cx-board");
+    expect(stored?.payload).toMatchObject(fixture.boardCall);
+
+    // Runner reconnect while the Codex board call is waiting still allows it.
+    const [runner] = await c.db.select().from(runners).where(eq(runners.companyId, c.company.id));
+    c.sent.length = 0;
+    const resent = await c.decisions.resume({ id: runner!.id, companyId: c.company.id }, [{ runId: start.runId, requestId: "cx-board" }]);
+    expect(resent).toBe(1);
+    expect(c.sent).toEqual([expect.objectContaining({ type: "permission.decide", requestId: "cx-board", verdict: "allow" })]);
+
+    // Non-Codex board-only chats (Claude, OpenCode, Google) must not use the Codex normalisation route.
+    for (const kind of ["claude", "opencode", "antigravity"]) {
+      await c.db.update(agents).set({ agentKind: kind }).where(eq(agents.id, c.ceo.id));
+      c.sent.length = 0;
+      await c.emit({ type: "run.permission_request", runId: start.runId, requestId: `non-codex-${kind}`, ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+      expect(c.sent, kind).toEqual([expect.objectContaining({ type: "permission.decide", requestId: `non-codex-${kind}`, verdict: "deny" })]);
+    }
   });
 });
