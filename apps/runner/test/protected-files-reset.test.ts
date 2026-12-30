@@ -3,11 +3,11 @@
 // What a broken file left there does is in protected-files-broken.test.ts.
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetProtectedFiles } from "../src/protected-files.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { opencodeEnv } from "../src/session-manager.js";
 import { git, modes, needsFence, REVIEWED_CLAUDE, REVIEWED_OPENCODE, there, ticketProject, write } from "./ticket-project.js";
 
@@ -16,7 +16,7 @@ beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "bm-prot-reset-"));
 });
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  await retryRemoveFolder(root).catch(() => {});
 }, 60_000);
 
 const project = (fenced: boolean, files?: Record<string, string>) => ticketProject(root, fenced, files);

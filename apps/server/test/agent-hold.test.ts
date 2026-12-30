@@ -185,10 +185,10 @@ describe("the gate in the scheduler", () => {
     expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ heldCards: 1 });
   });
 
-  it("a runner row that never reported is shown as not proven in Settings", async () => {
+  it("a runner row that never reported offers no safety choice in Settings", async () => {
     const c = (ctx = await setup());
     const [r] = await c.db.select().from(runners);
     expect(r!.sandbox).toBeNull();
-    expect((await c.req("GET", `/api/companies/${c.co.id}/runner`)).json().safety).toMatchObject({ fingerprint: null, guard: { proven: false }, fence: { proven: false } });
+    expect((await c.req("GET", `/api/companies/${c.co.id}/runner`)).json().safety).toBeNull();
   });
 });

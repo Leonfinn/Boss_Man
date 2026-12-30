@@ -2,11 +2,11 @@
 // not stop the agent's next run. Every case goes through whole run starts with a real ticket copy, fenced and unfenced.
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MAX_CONFIG_BYTES } from "../src/protected-files.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { git, modes, needsFence, there, ticketProject, write } from "./ticket-project.js";
 
 let root: string;
@@ -16,7 +16,7 @@ beforeEach(() => {
 afterEach(async () => {
   // Folders a failed test left closed would keep the whole tree.
   spawnSync("chmod", ["-R", "u+rwx", root], { stdio: "ignore" });
-  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  await retryRemoveFolder(root).catch(() => {});
 }, 60_000);
 
 type Project = Awaited<ReturnType<typeof ticketProject>>;

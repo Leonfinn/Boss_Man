@@ -5,7 +5,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { isShareHeldReason, SHARE_HELD_LIKE, shortWhyTitle } from "@boss-man/shared";
-import { CARRY_ON_MINUTES, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { chatgptWords } from "./chatgpt-signin.js";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -52,7 +53,8 @@ import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { holdAtStart, mergeHeldDrop, WAITING_TO_MERGE_DROP } from "./merge-held-wakes.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { briefSlug, companyLessons, findBrief, findWikiKeeper } from "./project-brief.js";
@@ -63,7 +65,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, FAIR_TURN_REVIEWS_IN_A_ROW, FAIR_TURN_WAIT_MS, fairTurnDue, isOwnWorkWake, OWN_WORK_FAIR_TURN, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { loadWakeModelRunState, loadWakeModelSources, readWakeModelSettings, wakeModelApplies, wakeModelChoiceFor, type WakeModelChoice, type WakeModelPass } from "./wake-models.js";
 import { isNoBranchHeadError, START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
-import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
+import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, DEFAULT_CEO_BATCH_MINUTES, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 import { recordUndeliveredMessage, undeliveredPromptLines, UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { FEEDBACK_NOTE_REASON, mergeFeedbackNoteWakeText } from "./feedback-wake.js";
@@ -190,6 +192,7 @@ import { askUnnamedWatches } from "./watch-triggers.js";
 import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
 import { TEST_SHAPES_REVIEW_LINE } from "./hand-offs.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
+import { SITE_SHOTS_REVIEW_GUIDANCE } from "./site-shots-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
@@ -290,8 +293,8 @@ export type WakeInput = {
   deployId?: string | null;
   /** Recovery (R42): the interrupted run to pick up from. */
   resumeRunId?: string | null;
-  /** Set by notify(): hold the wake until then, saying why. */
-  defer?: { until: Date; why: string };
+  /** Set by notify() or retry backoff: hold the wake until then, saying why. */
+  defer?: { until: Date; why: string; keepWhenUrgent?: boolean };
   /** Set by notify(): deliver the note into this live run instead of starting one. */
   steerRunId?: string | null;
   /** A card the CEO must answer soon (a permission card): with a CEO run already open, also starts a reply-lane run (BOS-434). Not stored. */
@@ -397,7 +400,7 @@ const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end 
 export type TickResult = { launched: number; deferred: number; waiting: number; dropped: number; paused: boolean };
 
 /** BOS-3815: what a queue pass reads once about each ticket its wakes name, instead of once per wake per question. */
-type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title" | "reviewHeldAt"> & {
+type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title" | "reviewHeldAt" | "engagementId"> & {
   cap: (typeof tickets.$inferSelect)["costCapMicros"];
   projectCap: (typeof projects.$inferSelect)["ticketCostCapMicros"];
   projectName: string;
@@ -492,12 +495,14 @@ export function schedulerService(
   async function wipHeldRefusal(ticketId: string): Promise<string | null> {
     const [t] = await db.select({ state: tickets.systemState, heldAt: tickets.wipHeldAt, agentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId));
     if (t?.state !== "ready" || !t.heldAt || !t.agentId) return null;
-    // BOS-1489: held for a long merge line or check queue, not for the agent's own limit: say so.
+    // BOS-1489: held for a long check queue or owner's list, not for the agent's own limit: say so.
     const [full] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     const hold = full ? (await agentWipHold(db, full)).hold : null;
     if (hold?.scope === "queue") return `${hold.reason.replace(/\. It starts by itself.*$/, "")}, so it stays in Ready and starts by itself when the line is shorter. (Not started.)`;
     // BOS-1908: waiting behind the agent's own live run on another ticket, not at a limit: it starts by itself when that run ends.
     if (hold?.scope === "next_up") return `${hold.reason.replace(/^Waiting: /, "")} It stays in Ready and starts by itself then. (Not started.)`;
+    // BOS-4466: the work-in-hand limit holds it.
+    if (hold?.scope === "in_hand") return `${hold.reason.replace(/^Waiting: /, "").replace(/; this starts when.*$/, "")}, so it stays in Ready and starts by itself when there is room. (Not started.)`;
     const oldest = await oldestMovableInProgress(db, t.agentId);
     if (!oldest) return `a WIP limit holds it in Ready, and it starts when there is room. (Not started.)`;
     const [o] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, oldest));
@@ -534,6 +539,157 @@ export function schedulerService(
   async function companyAgyReady(companyId: string): Promise<boolean> {
     const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
     return r?.state === "signed_in" && !r.stop;
+  }
+
+  /** BOS-4886: is this funding source an OpenAI subscription (ChatGPT plan)? */
+  const isChatgptPlan = (s: { kind: string; provider: string } | null | undefined) => s?.kind === "subscription" && s?.provider === "openai";
+  /** BOS-4886: wake statusReason values that mark a wake held because the ChatGPT plan cannot pay for engagement or portal work. */
+  const CHATGPT_PLAN_FORBIDDEN_REASONS = [CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL] as const;
+  const isChatgptPlanForbiddenReason = (reason: string | null | undefined) => reason === CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT || reason === CHATGPT_PLAN_FORBIDDEN_PORTAL;
+  /** BOS-4886: a feedback wake (or CEO batch) carrying any portal-origin note (feedback-wake.ts keeps "(via portal)"). */
+  const isPortalFeedbackWake = (w: { reason: string; note: string | null; batchItems?: Array<{ reason: string; note: string }> | null }) =>
+    (w.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(w.note ?? "")) ||
+    !!w.batchItems?.some((item) => item.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(item.note ?? ""));
+  /**
+   * BOS-4886: shared criterion-3 check used in chooseFunding(), launch() and notify() steer-gating. Forbids using the
+   * owner's ChatGPT plan for (1) any ticket belonging to an engagement (direct, multi-ticket note, review list, or CEO
+   * batch item), (2) any direct or CEO-batched "engagement", engagement "chased", or "idle engagements" wake where this
+   * company is the provider (a requester's own engagement wake is allowed), (3) any portal feedback wake, and (4) any
+   * resumed wake whose interrupted run or original wake falls under (1)-(3).
+   *
+   * Inside a transaction, pass it as `q`: a read on `db` there waits for a second connection while the first is held,
+   * which locks up the embedded database at once and drains the Postgres pool under a burst of notes.
+   */
+  async function chatgptPlanForbidForWake(
+    w: Pick<typeof wakes.$inferSelect, "companyId" | "ticketId" | "reason" | "note" | "batchItems"> & { resumeRunId?: string | null },
+    extraTicketIds: string[] = [],
+    depth = 0,
+    q: Pick<Db, "select"> = db,
+  ): Promise<ReturnType<typeof chatgptPlanForbidsWork>> {
+    const noteTicketIds = w.reason === REVIEW_REASON ? reviewTicketsOf(w.note) : [...new Set(w.note?.match(NOTE_TICKET_IDS) ?? [])];
+    const batchTicketIds = (w.batchItems ?? []).flatMap((item) => [...(item.ticketId ? [item.ticketId] : []), ...(item.note?.match(NOTE_TICKET_IDS) ?? [])]);
+    const ticketIds = [...new Set([...(w.ticketId ? [w.ticketId] : []), ...noteTicketIds, ...batchTicketIds, ...extraTicketIds])];
+    let providerEngagementId: string | null = null;
+    if (ticketIds.length) {
+      const [eng] = await q
+        .select({ engagementId: tickets.engagementId })
+        .from(tickets)
+        .where(and(eq(tickets.companyId, w.companyId), inArray(tickets.id, ticketIds), isNotNull(tickets.engagementId)))
+        .limit(1);
+      providerEngagementId = eng?.engagementId ?? null;
+    }
+    if (!providerEngagementId) {
+      const entries = [{ reason: w.reason, note: w.note ?? "" }, ...(w.batchItems ?? []).map((item) => ({ reason: item.reason, note: item.note ?? "" }))];
+      const engIds: string[] = [];
+      let unknownEngagement = false;
+      for (const entry of entries) {
+        if (entry.reason === "engagement") {
+          const found = [...entry.note.matchAll(/^Engagement ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gim)].map((x) => x[1]!);
+          if (found.length) engIds.push(...found);
+          else unknownEngagement = true;
+        } else if (entry.reason === "chased") {
+          const found = [...entry.note.matchAll(/^The engagement [\s\S]+? \(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gim)].map((x) => x[1]!);
+          if (found.length) engIds.push(...found);
+        } else if (entry.reason === IDLE_ENGAGEMENTS_REASON) {
+          const found = [...entry.note.matchAll(/\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12});/gi)].map((x) => x[1]!);
+          if (found.length) engIds.push(...found);
+          else unknownEngagement = true;
+        }
+      }
+      if (engIds.length) {
+        const [prov] = await q
+          .select({ id: engagements.id })
+          .from(engagements)
+          .where(and(inArray(engagements.id, [...new Set(engIds)]), eq(engagements.providerCompanyId, w.companyId)))
+          .limit(1);
+        if (prov) providerEngagementId = prov.id;
+      }
+      if (!providerEngagementId && unknownEngagement) providerEngagementId = "unknown";
+    }
+    const direct = chatgptPlanForbidsWork({ engagementId: providerEngagementId, isPortalFeedback: isPortalFeedbackWake(w) });
+    if (direct.forbidden || !w.resumeRunId || depth >= 5) return direct;
+    const [prevRun] = await q.select({ engagementId: runs.engagementId }).from(runs).where(eq(runs.id, w.resumeRunId)).limit(1);
+    if (prevRun?.engagementId) return chatgptPlanForbidsWork({ engagementId: prevRun.engagementId, isPortalFeedback: false });
+    const [prevWake] = await q
+      .select({ companyId: wakes.companyId, ticketId: wakes.ticketId, reason: wakes.reason, note: wakes.note, batchItems: wakes.batchItems, resumeRunId: wakes.resumeRunId })
+      .from(wakes)
+      .where(eq(wakes.runId, w.resumeRunId))
+      .limit(1);
+    return prevWake ? chatgptPlanForbidForWake(prevWake, [], depth + 1, q) : direct;
+  }
+  /**
+   * BOS-4886: if a CEO batch mixes own-company notes with forbidden engagement or portal items, keep only the allowed
+   * items on the runnable batch and move the forbidden items into a separate deferred batch so own-company work never stalls.
+   */
+  async function splitForbiddenCeoBatch(w: typeof wakes.$inferSelect): Promise<{ split: false; reason: string } | { split: true }> {
+    const items = w.batchItems ?? [];
+    if (!items.length) return { split: false, reason: CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT };
+    const allowed: BatchItem[] = [];
+    const forbiddenByReason = new Map<string, BatchItem[]>();
+    for (const item of items) {
+      const check = await chatgptPlanForbidForWake({
+        companyId: w.companyId,
+        ticketId: item.ticketId,
+        reason: item.reason,
+        note: item.note,
+        batchItems: null,
+        resumeRunId: null,
+      });
+      if (check.forbidden) forbiddenByReason.set(check.reason, [...(forbiddenByReason.get(check.reason) ?? []), item]);
+      else allowed.push(item);
+    }
+    if (!forbiddenByReason.size) return { split: true };
+    if (!allowed.length) return { split: false, reason: [...forbiddenByReason.keys()][0]! };
+    const minutes = (await ceoBatchMinutes(db)) || DEFAULT_CEO_BATCH_MINUTES;
+    const allowedNote = renderBatch(allowed, minutes);
+    await db.transaction(async (tx) => {
+      await tx.update(wakes).set({ batchItems: allowed, note: allowedNote }).where(eq(wakes.id, w.id));
+      for (const [reason, group] of forbiddenByReason) {
+        const [existing] = await tx
+          .select()
+          .from(wakes)
+          .where(and(eq(wakes.agentId, w.agentId), eq(wakes.reason, CEO_BATCH_REASON), eq(wakes.status, "deferred"), eq(wakes.statusReason, reason), isNull(wakes.runId)))
+          .orderBy(asc(wakes.createdAt))
+          .limit(1)
+          .for("update");
+        if (existing) {
+          const merged = [...(existing.batchItems ?? []), ...group];
+          await tx
+            .update(wakes)
+            .set({ batchItems: merged, note: renderBatch(merged, minutes), priority: Math.max(existing.priority, w.priority) })
+            .where(eq(wakes.id, existing.id));
+        } else {
+          await tx.insert(wakes).values({
+            companyId: w.companyId,
+            agentId: w.agentId,
+            ticketId: null,
+            reason: CEO_BATCH_REASON,
+            note: renderBatch(group, minutes),
+            batchItems: group,
+            priority: w.priority,
+            causationDepth: w.causationDepth,
+            causedByRunId: w.causedByRunId,
+            causedByAgentId: w.causedByAgentId,
+            deployId: w.deployId,
+            resumeRunId: null,
+            waitKind: null,
+            waitOutside: null,
+            status: "deferred",
+            statusReason: reason,
+            notBefore: null,
+          });
+        }
+      }
+    });
+    w.batchItems = allowed;
+    w.note = allowedNote;
+    return { split: true };
+  }
+  /** BOS-4886: can a ChatGPT plan run start on the company's runner (signed in for this account, and runner supports planAuth)? */
+  async function companyChatgptReady(companyId: string, sourceId: string): Promise<boolean> {
+    const [r] = await db.select({ id: runners.id, chatgpt: runners.chatgptSignin, sourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId));
+    if (!r || r.sourceId !== sourceId || r.chatgpt?.state !== "signed_in") return false;
+    return !deps.runners.isConnected(r.id) || deps.runners.can(r.id, CHATGPT_PLAN_AUTH_FEATURE);
   }
 
   /**
@@ -1108,7 +1264,7 @@ export function schedulerService(
     if (w.reason === REVIEW_REASON) {
       // BOS-3262: the screen-change and Surfaces checks are Boss Man's own repo's; another company's reviewers aren't told to apply them.
       const ownRepo = await serverIsGoLive(db, agent.companyId);
-      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE] : []));
+      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE, SITE_SHOTS_REVIEW_GUIDANCE] : []));
       const copy = await reviewCopy(w);
       if (copy) lines.push(`Your working folder is your own copy of "${copy.title}" as its author left it, uncommitted work included, with its packages installed from the shared store. Read the code around the change and run one related test with \`pnpm vitest run <path/to/that.test.ts>\` there (no permission card) before you give your verdict; nothing you change there reaches the ticket. If the install didn't happen (node_modules is missing or the test command can't find vitest), run \`pnpm install --frozen-lockfile --prefer-offline --store-dir "$(pnpm store path)"\` in that folder first, then run the test. For any other ticket listed, use the review tool's diff and tickets read.`);
     }
@@ -1222,10 +1378,10 @@ export function schedulerService(
    * never answered with a Claude subscription. An ordered Claude account still serves Claude models; a source that
    * is a subscription is preferred over a pay-as-you-go one (no extra cost), then the owner's account order, then name.
    */
-  async function servingSourceFor(harness: string, model: string) {
+  async function servingSourceFor(harness: string, model: string, opts: { excludeChatgptPlan?: boolean } = {}) {
     // Funding sources belong to the whole install (they have no company), so any company's agents may use them.
     const rows = await db.select().from(fundingSources);
-    const serving = rows.filter((s) => sourceServesModel(harness, s, model));
+    const serving = rows.filter((s) => sourceServesModel(harness, s, model) && (!opts.excludeChatgptPlan || !isChatgptPlan(s)));
     // A reported model list would narrow this further, but provider+model is the rule that decides attribution here.
     return (
       serving.sort((a, b) => (a.kind === "subscription" ? 0 : 1) - (b.kind === "subscription" ? 0 : 1) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name))[0] ?? null
@@ -1322,6 +1478,11 @@ export function schedulerService(
     if ((t.state === "blocked" || (t.state === "review" && !!t.reviewHeldAt)) && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && (await isHeldBeforeReview(db, w.ticketId))) {
       return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
     }
+    // BOS-4735: the same for the hold after review: approved and waiting to merge, unless the wake asks its agent to act.
+    if (t.state === "review" && t.assignee === w.agentId) {
+      const waiting = await mergeHeldDrop(db, { ticketId: w.ticketId, reason: w.reason, note: w.note }, now());
+      if (waiting) return waiting;
+    }
     // BOS-4201: a watchdog re-wake only makes sense while the ticket is still in an actionable working state
     // (ready, in_progress, blocked) for its assignee. Once it moves to review, watching, done or backlog, or is
     // unassigned/reassigned, launching the queued re-wake only wastes a run.
@@ -1381,7 +1542,10 @@ export function schedulerService(
     const waited = now().getTime() - w.createdAt.getTime();
     // Nor is a note its company's share held (DR-099): that can last days. Read from its own column, for once the hold ends
     // another reason (a busy agent, a full company) takes the place of the share's while the note waits its turn.
-    if (waited > limits.staleWakeMs && !w.shareHeldAt) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
+    // BOS-4886: nor is a client's or portal visitor's message. The ChatGPT plan can't pay for it, so it is held until the agent
+    // has another account, which can be days, and on the CEO it waits by itself rather than in the batch (which never goes stale).
+    // Judged by what the message is, not by its hold reason: once the account is changed, a busy agent's reason takes its place.
+    if (waited > limits.staleWakeMs && !w.shareHeldAt && !(await chatgptPlanForbidForWake(w)).forbidden) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
     if (!w.note) return null;
     const [company] = knownPrefix !== undefined ? [{ prefix: knownPrefix }] : await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, w.companyId));
     const named: Array<{ systemState: string; stateChangedAt: Date | null }> = [];
@@ -1399,7 +1563,10 @@ export function schedulerService(
     // that was already done is something new (a follow-up, a question about the result) and is delivered: on 23 Nov the CEO's
     // nudges to Florence naming finished tickets were dropped silently and she never woke.
     const closedSince = (x: { systemState: string; stateChangedAt: Date | null }) => x.systemState === "done" && (!x.stateChangedAt || w.createdAt.getTime() <= x.stateChangedAt.getTime());
-    return named.length && named.every(closedSince) ? "every ticket it named was finished after it was sent" : null;
+    if (!named.length || !named.every(closedSince)) return null;
+    // BOS-4886: a client's message that mentions a ticket is still theirs to have read once that ticket is finished. A nudge isn't.
+    if (w.reason !== "nudge" && (await chatgptPlanForbidForWake(w)).forbidden) return null;
+    return "every ticket it named was finished after it was sent";
   }
 
   /**
@@ -1512,6 +1679,20 @@ export function schedulerService(
     // null when none applies or the step's account was held (the agent's own model and account are used then).
     const runModel = step?.model ?? agent.model;
     const runSource = onSource ?? (step ? step.fundingSourceId : (agent.fundingSourceId ?? null));
+    // BOS-4886: mark a Codex run paid from an OpenAI subscription so the runner supplies its 1-hour access token and
+    // points Codex at the ChatGPT plan provider. Never fall back to an API key on an older runner.
+    const [runSourceRow] = runSource ? await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, runSource)) : [];
+    const planAuth = agent.agentKind === "codex" && isChatgptPlan(runSourceRow) ? ("chatgpt" as const) : undefined;
+    if (planAuth === "chatgpt" && !deps.runners.can(runner.id, CHATGPT_PLAN_AUTH_FEATURE)) return { ok: false, reason: CHATGPT_PLAN_OLD_RUNNER };
+    // A wake about exactly one ticket starts the run on it (BOS-268), so the Runs list and the
+    // agent's card never say "no ticket" while a reviewer works on one.
+    const onTicket = await wakeTicket(w);
+    // BOS-4886 defense-in-depth (before claiming the wake or moving the ticket to In progress): never launch
+    // provider engagement or portal feedback work on the ChatGPT plan.
+    if (planAuth === "chatgpt") {
+      const forbid = await chatgptPlanForbidForWake(w, onTicket ? [onTicket] : []);
+      if (forbid.forbidden) return { ok: false, reason: forbid.reason };
+    }
 
     const runId = randomUUID();
     // Claim the wake before any side effect, so it can never start two runs.
@@ -1523,10 +1704,15 @@ export function schedulerService(
     if (!claimed.length) return { ok: false, claimed: true };
     // The owner chat runs with board tools only, in its own folder, outside the CEO's chapters.
     const chat = w.reason === CHAT_REASON && deps.chat ? deps.chat : null;
-    // A wake about exactly one ticket starts the run on it (BOS-268), so the Runs list and the
-    // agent's card never say "no ticket" while a reviewer works on one.
-    const onTicket = await wakeTicket(w);
     const runTicketId = onTicket ?? w.ticketId;
+    // BOS-4735: whether the ticket was held as the run starts, for runs history. Read before anything below moves the ticket;
+    // the wake is already claimed, so a read that fails leaves it unrecorded and never stops the start.
+    const hold = runTicketId
+      ? await holdAtStart(db, runTicketId, now()).catch((err) => {
+          deps.log?.(`the hold on ticket ${runTicketId} was not recorded for run ${runId}: ${(err as Error).message}`, w.companyId);
+          return null;
+        })
+      : null;
     // Starting work is for a wake with a ticket of its own; a reviewer was handed a ticket in
     // review, so neither starting nor the start check applies to it.
     const reply = isReplyLane(w.reason);
@@ -1593,16 +1779,16 @@ export function schedulerService(
     // What the run may have, decided here once. It is written on the run (toolServersGiven) as well as used below for what is sent, so the server
     // answers the runner's secrets fetch from this record and never works it out again from the agent's role, duty or the run's purpose (BOS-4547).
     const caps = runCapabilities(agent, !!chat);
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: probeAt ?? now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, holdAtStart: hold?.kind ?? null, holdDetail: hold?.detail ?? null, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: probeAt ?? now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
     const mcpToken = await issueRunToken(db, { companyId: w.companyId, agentId: w.agentId, runId });
     if (w.deployId) await deps.deploys?.bindRun(w.deployId, runId);
-    // Claude can reopen the interrupted ACP session (spike S4); other agents start fresh. A stepped-down run never
-    // reopens a session (nor does a resume of a stepped-down one): the prompt cache and context belong to the session's
-    // own model. An agent with no model set keeps reopening: its run row holds what the runner reported ("default").
-    const [previous] = w.resumeRunId && agent.agentKind === "claude" ? await db.select({ acpSessionId: runs.acpSessionId, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
+    // Claude and Codex (BOS-4886: 1-hour ChatGPT token renewal) can reopen the interrupted ACP session; other agents start
+    // fresh. A stepped-down run never reopens a session (nor does a resume of a stepped-down one): the prompt cache and
+    // context belong to the session's own model. An agent with no model set keeps reopening: its run row holds what the runner reported ("default").
+    const [previous] = w.resumeRunId && (agent.agentKind === "claude" || agent.agentKind === "codex") ? await db.select({ acpSessionId: runs.acpSessionId, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
     // The agent's skills (R71) and tool servers go with every run, whatever woke it. The owner chat is the one exception: the board-only chats
     // (CEO, Scrum Master, PA) have no built-in tools to use them. An ordinary agent's chat has the same set as its ticket runs (BOS-1300).
     const withTools = caps.skillsAndToolServers;
@@ -1677,6 +1863,7 @@ export function schedulerService(
       // The company's fence setting (BOS-325). A runner that can't fence only gets here for an owner-chosen Off or a
       // board-tools-only run (the fence hold in tickOnce, BOS-373), so it is not asked.
       ...(company.fenceMode !== "off" && deps.runners.can(runner.id, "fence") ? { fence: true } : {}),
+      ...(planAuth ? { planAuth } : {}),
     });
     if (!sent) {
       if (w.deployId) await deps.deploys?.unbindRun(w.deployId);
@@ -1907,17 +2094,17 @@ export function schedulerService(
     },
 
     /**
-     * Whether the CEO could run right now (DR-015 A, BOS-469 point 1 and 7): an account with room and no
-     * usage/auth failure standing in the way. Used by the alert ladder so a card that stops at the CEO
-     * waits instead of landing on the owner.
+     * Why the CEO can't run right now, or null when it can (BOS-5088): "usage" clears by itself (a quota
+     * window or used-up hold passes), "refused" is a refused key, sign-in or credit and waits for a new
+     * credential, and "google" waits for Google's tool on the runner.
      */
-    async ceoCanRun(companyId: string): Promise<boolean> {
+    async ceoRunBlock(companyId: string): Promise<"usage" | "refused" | "google" | null> {
       const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, agentKind: agents.agentKind, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (!ceo) return true;
+      if (!ceo) return null;
       // BOS-3730: a CEO on the company's default login can't run while that login is used up.
       if (onDefaultLogin(ceo)) {
         const login = await defaultLogin(db, companyId);
-        if (login && usedUpView(login, now()).state !== "free") return false;
+        if (login && usedUpView(login, now()).state !== "free") return "usage";
       }
       // A clean run since the last usage/auth failure says the account has room again.
       const since = new Date(now().getTime() - 24 * 3_600_000);
@@ -1931,17 +2118,22 @@ export function schedulerService(
       // BOS-3701: a usage-limit refusal is tracked by the used-up hold below, per account, so a CEO whose ranked list still
       // has an account with room can run; the run history decides only for login problems and an agent with no account set.
       const trackedByHold = lastFail !== -1 && !!ceo.fundingSourceId && !isInfiniteModel(ceo.model) && !!usedUpLimit(recent[lastFail]!.outcome);
-      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) return false;
+      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) {
+        const outcome = recent[lastFail]!.outcome ?? "";
+        // A short rate limit and a quota window reset by themselves; a refused key, sign-in or credit does not.
+        return !!usedUpLimit(outcome) || /rate limit/i.test(outcome) ? "usage" : "refused";
+      }
       // The account test the scheduler uses for a routine run: soft hold only, and no window at its limit.
       // A CEO on an Infinite-mode model is never held by the quota (BOS-279), so the plan's reading doesn't stop it.
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          if (source.provider === "google" && !(await companyAgyReady(companyId))) return false;
+          if (source.provider === "google" && !(await companyAgyReady(companyId))) return "google";
+          if (isChatgptPlan(source) && !(await companyChatgptReady(companyId, source.id))) return "refused";
           // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
           // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
           const accounts = await accountsFor(db, source);
-          if (holdOf(accounts, now())) return false;
+          if (holdOf(accounts, now())) return "usage";
           let room = false;
           for (const a of accounts) {
             if (usedUpView(a, now()).state !== "free") continue;
@@ -1949,10 +2141,19 @@ export function schedulerService(
             const full = holdingWindows(a, await sourceSamplesFor(a, await latestQuotaWindows(a), ceo.model), now());
             if (!(full.length && (a.quotaOverage !== "all" || full.some((s) => s.utilization >= 1)))) room = true;
           }
-          if (!room) return false;
+          if (!room) return "usage";
         }
       }
-      return true;
+      return null;
+    },
+
+    /**
+     * Whether the CEO could run right now (DR-015 A, BOS-469 point 1 and 7): an account with room and no
+     * usage/auth failure standing in the way. Used by the alert ladder so a card that stops at the CEO
+     * waits instead of landing on the owner.
+     */
+    async ceoCanRun(companyId: string): Promise<boolean> {
+      return (await this.ceoRunBlock(companyId)) === null;
     },
 
     /**
@@ -2010,6 +2211,17 @@ export function schedulerService(
       if (ticket && !ceoBatchable({ ...facts, urgentTicket: urgent || passesForTicket(ticket) })) return undefined;
       const minutes = await ceoBatchMinutes(db);
       if (minutes <= 0) return undefined;
+      // BOS-4886: when the CEO runs on the ChatGPT plan, keep engagement/portal notes out of the CEO's own-company batch
+      // so one client or portal item never freezes the company's own notes.
+      let ceoOnChatgptPlan = false;
+      if (agent.fundingSourceId) {
+        const [ceoSrc] = await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+        ceoOnChatgptPlan = isChatgptPlan(ceoSrc);
+        if (ceoOnChatgptPlan) {
+          const itemForbid = await chatgptPlanForbidForWake({ companyId: base.companyId, ticketId: base.ticketId, reason: input.reason, note: base.note, batchItems: null, resumeRunId: base.resumeRunId });
+          if (itemForbid.forbidden) return undefined;
+        }
+      }
       const [from] = base.causedByAgentId && base.causedByAgentId !== agent.id ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, base.causedByAgentId)) : [];
       const t = now();
       const item: BatchItem = { reason: input.reason, ticketId: base.ticketId, ticketRef: ticket ? ticketRef(ticket.prefix, ticket.number) : null, ticketTitle: ticket?.title ?? null, fromAgent: from?.name ?? null, note: base.note, at: t.toISOString() };
@@ -2017,13 +2229,30 @@ export function schedulerService(
       // (SELECT ... FOR UPDATE): two notes arriving at the same moment queue behind each other and each reads the
       // other's note, instead of both writing back a list that lacks the other's (BOS-3703 infra review).
       const joined = await db.transaction(async (tx) => {
-        const [open] = await tx
+        const candidates = await tx
           .select()
           .from(wakes)
-          .where(and(eq(wakes.agentId, agent.id), eq(wakes.reason, CEO_BATCH_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+          .where(
+            and(
+              eq(wakes.agentId, agent.id),
+              eq(wakes.reason, CEO_BATCH_REASON),
+              inArray(wakes.status, ["queued", "deferred"]),
+              isNull(wakes.runId),
+              or(isNull(wakes.statusReason), notInArray(wakes.statusReason, [...CHATGPT_PLAN_FORBIDDEN_REASONS])),
+            ),
+          )
           .orderBy(asc(wakes.createdAt))
-          .limit(1)
           .for("update");
+        let open = candidates[0];
+        if (ceoOnChatgptPlan && candidates.length) {
+          open = undefined;
+          for (const candidate of candidates) {
+            if (!(await chatgptPlanForbidForWake(candidate, [], 0, tx)).forbidden) {
+              open = candidate;
+              break;
+            }
+          }
+        }
         if (!open) return undefined;
         const items = [...(open.batchItems ?? []), item];
         const [row] = await tx
@@ -2237,9 +2466,9 @@ export function schedulerService(
         why = w && (!q || w >= q) ? WORKING_HOURS_REASON : "quiet hours";
         quietEnd = t = next;
       }
-      // An urgent ticket's wake takes no wait at all (BOS-253): its window is minutes at most, and
-      // a held wake of the same agent must not keep it out of the queue.
-      const hold = urgent ? undefined : quietEnd && (!input.defer || quietEnd > input.defer.until) ? { until: quietEnd, why } : input.defer;
+      // An urgent ticket's wake takes no batch/quiet wait (BOS-253), except an explicit retry backoff (keepWhenUrgent, BOS-4886).
+      const baseDefer = urgent && !input.defer?.keepWhenUrgent ? undefined : input.defer;
+      const hold = urgent ? baseDefer : quietEnd && (!baseDefer || quietEnd > baseDefer.until) ? { until: quietEnd, why } : baseDefer;
       // BOS-3703: a colleague's note for the CEO waits in the CEO's one open batch instead of starting a run of its own.
       const batched = await this.batchForCeo(agent, input, base, urgent, hold);
       if (batched) return batched;
@@ -2247,6 +2476,14 @@ export function schedulerService(
       // Start it now rather than at the next timer pass (R85).
       if (!hold && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
       return outcomeOf(row!);
+    },
+
+    /** BOS-4886: releases wakes waiting on a transient ChatGPT token-renewal backoff once the runner reports a healthy sign-in. */
+    async releaseChatgptRenewalWaiters(companyId: string): Promise<void> {
+      await db
+        .update(wakes)
+        .set({ status: "queued", statusReason: null, notBefore: null })
+        .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), isNull(wakes.runId), like(wakes.statusReason, `${CHATGPT_RENEWAL_WAIT}%`)));
     },
 
     /** BOS-2356: for a drop outside the scheduler (the owner stops or parks a ticket): tells the senders of any nudges among these dropped wakes. */
@@ -2276,14 +2513,25 @@ export function schedulerService(
         const [who] = ticketId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, agentId)) : [];
         const hasCheckout = ticketId && who?.role !== "ceo" ? sql`not exists (select 1 from ${wakes} where ${wakes.runId} = ${runs.id} and ${wakes.ticketId} is null and ${wakes.reason} <> ${REVIEW_REASON})` : undefined;
         const [live] = await db
-          .select({ id: runs.id })
+          .select({ id: runs.id, companyId: runs.companyId, fundingSourceId: runs.fundingSourceId })
           .from(runs)
           // BOS-1082: a reply run and a watch run name the ticket but have no checkout of it, so work is never steered into them.
           // BOS-4583: a run already stopping (cancelRequestedAt set) takes no steer; the wake queues instead.
           .where(and(eq(runs.agentId, agentId), isNull(runs.endedAt), isNull(runs.cancelRequestedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), ticketId ? or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)) : undefined, ticketId ? eq(runs.ticketId, ticketId) : isNull(runs.ticketId), hasCheckout, input.causedByRunId ? ne(runs.id, input.causedByRunId) : undefined))
           .orderBy(desc(runs.startedAt))
           .limit(1);
-        if (live) return this.wake({ ...input, agentId, steerRunId: live.id });
+        if (live) {
+          // BOS-4886: never steer provider engagement or portal work into a live run funded by the ChatGPT plan.
+          let steerBlockedByPlan = false;
+          if (live.fundingSourceId) {
+            const [liveSrc] = await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, live.fundingSourceId));
+            if (isChatgptPlan(liveSrc)) {
+              const forbid = await chatgptPlanForbidForWake({ companyId: live.companyId, ticketId, reason: input.reason, note, batchItems: null, resumeRunId: input.resumeRunId ?? null });
+              steerBlockedByPlan = forbid.forbidden;
+            }
+          }
+          if (!steerBlockedByPlan) return this.wake({ ...input, agentId, steerRunId: live.id });
+        }
       }
       // How long a reason waits for more of itself; 0 still joins a wake that is already waiting.
       // An urgent ticket's note takes no wait at all (BOS-253): no batch window and no quiet hours.
@@ -2294,15 +2542,35 @@ export function schedulerService(
       // BOS-4355: a "watch trigger" wake and an "after merge" wake for the same ticket on the same go-live update are
       // the same wake: the second joins the one already waiting instead of starting a second run.
       const pairedReason = input.reason === AFTER_MERGE_REASON ? WATCH_TRIGGER_REASON : input.reason === WATCH_TRIGGER_REASON ? AFTER_MERGE_REASON : null;
-      const [waiting] = await db
+      const waitingCandidates = await db
         .select()
         .from(wakes)
         .where(and(eq(wakes.agentId, agentId), pairedReason ? inArray(wakes.reason, [input.reason, pairedReason]) : eq(wakes.reason, input.reason), ticketId ? eq(wakes.ticketId, ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), closed ? (closed.at ? gt(wakes.createdAt, closed.at) : sql`false`) : undefined))
-        .orderBy(asc(wakes.createdAt))
-        .limit(1);
+        .orderBy(asc(wakes.createdAt));
+      // BOS-4886: never merge an own-company note (e.g. non-portal feedback or requester engagement) into a wake held
+      // or forbidden for the ChatGPT plan (e.g. portal feedback or provider engagement), or vice versa.
+      const [ag] = waitingCandidates.length ? await db.select().from(agents).where(eq(agents.id, agentId)) : [];
+      let waiting = waitingCandidates[0];
+      if (waitingCandidates.length) {
+        const [src] = ag?.fundingSourceId ? await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, ag.fundingSourceId)) : [];
+        if (isChatgptPlan(src) || waitingCandidates.some((c) => isChatgptPlanForbiddenReason(c.statusReason))) {
+          const companyId = ag?.companyId ?? waitingCandidates[0]!.companyId;
+          const incomingForbid = await chatgptPlanForbidForWake({ companyId, ticketId, reason: input.reason, note, batchItems: null, resumeRunId: input.resumeRunId ?? null });
+          waiting = undefined;
+          for (const candidate of waitingCandidates) {
+            const candidateForbid = await chatgptPlanForbidForWake(candidate);
+            const samePolarity =
+              candidateForbid.forbidden === incomingForbid.forbidden &&
+              (!incomingForbid.forbidden || (candidateForbid.forbidden && candidateForbid.kind === incomingForbid.kind));
+            if (samePolarity) {
+              waiting = candidate;
+              break;
+            }
+          }
+        }
+      }
       // A note that joins a wake already waiting never reaches wake(), so the reply lane is offered here too.
       if (waiting) {
-        const [ag] = await db.select().from(agents).where(eq(agents.id, agentId));
         const swapped = ag ? await this.replyLane(ag, input) : undefined;
         if (swapped) return swapped;
       }
@@ -2838,7 +3106,7 @@ export function schedulerService(
           ids.length
             ? (
                 await db
-                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, reviewHeldAt: tickets.reviewHeldAt, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
+                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, reviewHeldAt: tickets.reviewHeldAt, engagementId: tickets.engagementId, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
                   .from(tickets)
                   .innerJoin(projects, eq(projects.id, tickets.projectId))
                   .where(inArray(tickets.id, ids))
@@ -2855,14 +3123,14 @@ export function schedulerService(
         passCompanyIds.length
           ? (
               await db
-                .select({ id: companies.id, name: companies.name, prefix: companies.ticketPrefix, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
+                .select({ id: companies.id, name: companies.name, prefix: companies.ticketPrefix, fenceMode: companies.fenceMode, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
                 .from(companies)
                 .where(inArray(companies.id, passCompanyIds))
             ).map((c) => [c.id, c])
           : [],
       );
-      // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // The runner's agy and ChatGPT sign-in states (BOS-3379, BOS-4886) come with it, so wakes read no runner row of their own.
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId, sandbox: runners.sandbox }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -2959,13 +3227,34 @@ export function schedulerService(
           source = row ?? null;
           storedSourceServes = !agent.model || !source || sourceServesModel(agent.agentKind, source, agent.model);
           if (!storedSourceServes) {
-            const serving = await servingSourceFor(agent.agentKind, agent.model!);
-            if (serving) onSource = serving.id;
-            else await flagNoServingSource(w, agent);
+            const forbid = await chatgptPlanForbidForWake(w);
+            const serving = await servingSourceFor(agent.agentKind, agent.model!, { excludeChatgptPlan: forbid.forbidden });
+            if (serving) {
+              onSource = serving.id;
+              if (isChatgptPlan(serving)) {
+                source = serving;
+                storedSourceServes = true;
+              }
+            } else await flagNoServingSource(w, agent);
           }
         } else if (onDefaultLogin(agent)) {
           const c = passCompanies.get(w.companyId);
           defaultTarget = c ? defaultLoginFrom(c) : null;
+        }
+
+        // BOS-4886: work for another company's engagement or a portal visitor is never paid from the owner's ChatGPT plan.
+        if (source && storedSourceServes && isChatgptPlan(source)) {
+          const forbid = await chatgptPlanForbidForWake(w);
+          if (forbid.forbidden) {
+            if (!isStep && w.reason === CEO_BATCH_REASON && w.batchItems?.length) {
+              const split = await splitForbiddenCeoBatch(w);
+              if (!split.split) return fail(split.reason, null);
+              const recheck = await chatgptPlanForbidForWake(w);
+              if (recheck.forbidden) return fail(recheck.reason, null);
+            } else {
+              return fail(forbid.reason, null);
+            }
+          }
         }
 
         // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
@@ -3006,6 +3295,26 @@ export function schedulerService(
             const agyState = runner?.agy ?? null;
             if (agyState !== "signed_in") {
               return fail(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
+            }
+          }
+          // BOS-4886: a ChatGPT plan (OpenAI subscription) runs only on a runner that supports planAuth and holds a signed-in
+          // ChatGPT login for this account; disconnected or unsigned-in work pauses with plain words and never switches to a paid key.
+          if (storedSourceServes && isChatgptPlan(source)) {
+            const runner = passRunners.get(w.companyId);
+            if (runner && !deps.runners.can(runner.id, CHATGPT_PLAN_AUTH_FEATURE)) return fail(CHATGPT_PLAN_OLD_RUNNER, null);
+            const mine = runner?.chatgptSourceId === source.id ? runner.chatgpt : null;
+            if (mine?.state !== "signed_in") {
+              const noPaidKey = "Boss Man won't switch to a paid key by itself.";
+              // A machine that can't fence agents is refused a sign-in, so neither signing in nor turning the fence on helps: this goes first.
+              if (runner?.sandbox?.level === "unavailable") {
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} can't be used on this company's runner, because its computer can't fence agents and one could read your sign-in. Settings → Permissions says what the fence needs, or you can move this agent to another account on the Agents page. ${noPaidKey}`, null);
+              }
+              const fenceFirst = passCompanies.get(w.companyId)?.fenceMode === "off" ? "Turn the agent fence on in Settings → Permissions, then sign in" : "Sign in";
+              if (mine?.state === "sign_in_again") {
+                const why = chatgptWords(mine);
+                return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} stopped working on this company's runner. ${why ? `${why} ` : ""}${fenceFirst} again under Settings → Funding. ${noPaidKey}`, null);
+              }
+              return fail(`${CHATGPT_SIGNIN_NEEDED} ${source.name} is not signed in on this company's runner. ${fenceFirst} under Settings → Funding. ${noPaidKey}`, null);
             }
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so a run on an infinite model never waits for the
@@ -3164,7 +3473,7 @@ export function schedulerService(
         const parked = await parkedTicketWake(w, wt);
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
-          if ((w.reason === WATCHDOG_REWAKE_REASON || w.reason === CHECK_RESULT_REASON) && w.ticketId) {
+          if ((w.reason === WATCHDOG_REWAKE_REASON || w.reason === CHECK_RESULT_REASON || parked.startsWith(WAITING_TO_MERGE_DROP)) && w.ticketId) {
             await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake (${parked}) instead of starting a run`, at: now() });
           }
           await tellNudgeSenders([w.id], parked);
@@ -3619,7 +3928,7 @@ export function schedulerService(
           ticketId: w.id,
           reason: "unblocked",
           causedByRunId,
-          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}${ASKED_ONCE}if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
         });
         woken++;
       }

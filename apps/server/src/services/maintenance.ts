@@ -19,6 +19,7 @@ import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hol
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
 import { wakeUpdateWatchers, type WatchNotify } from "./watch-triggers.js";
+import { switchText } from "./update-stages.js";
 import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN, drainEndsAt, runnerHoldWait, STANDALONE_WRAPUP_MS, SWAP_WHEN_DONE_CAP_MINUTES, WAIT_RULES } from "./update-waits.js";
 
 export const MAINTENANCE_KEY = "maintenance";
@@ -855,6 +856,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const minutes = opts.minutes ?? (deps.drainMinutes ?? 30);
           const up: Hold = { ...have, kind, reason: kind === "settings" ? SETTINGS_REASON : "runner update", minutes, deadline: new Date(now().getTime() + minutes * 60_000).toISOString() };
           await save(up);
+          if (kind === "update") await history.drainBegins(up.since);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return (await getHold(db)) ?? up;
         }
@@ -897,6 +899,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           // The wrap-up's own record ends here (its start time is the key); the update opens a new one below.
           await history.close(have.since, { ok: true, title: "Taken over by a runner update (the wrap-up carries on as part of it)", body: "" });
           await save(up);
+          if (kind === "update") await history.drainBegins(up.since);
           await noteWrap(up);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return up;
@@ -923,6 +926,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const auto = kind === "wrapup" ? opts.auto : undefined;
       const h: Hold = { reason: opts.reason ?? (kind === "settings" ? SETTINGS_REASON : kind === "wrapup" ? (auto ? "Boss Man is wrapping up for the runner update" : forUpdate !== "none" ? `asking agents to wrap up for the ${forUpdate} update` : "asking agents to wrap up") : "runner update"), kind, since: t.toISOString(), deadline: new Date(t.getTime() + minutes * 60_000).toISOString(), minutes, ...(kind === "wrapup" ? { forUpdate, tie, wrapSince: t.toISOString(), ...(auto ? { auto } : {}) } : {}) };
       await save(h);
+      if (kind === "update") await history.drainBegins(h.since);
       // BOS-4360: on 17 Dec nobody could say which setting the 04:49 recreate applied. The caller says what is off, and it is
       // kept in the update's record (Settings → Updates) and in the note below.
       if (opts.why) await history.event(h.since, `Why: ${opts.why}`);
@@ -1159,11 +1163,13 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         // The file's existence is the request; its "reason" says whether it is a setting change (BOS-594).
         asked = kindOf(await readFile(trigger, "utf8").catch(() => ""));
         await rm(trigger, { force: true });
+        if (asked === "building") await history.build(true);
       }
       // BOS-1955: update-runner.sh's build failed: lift its early hold. Only a building hold: a real drain, a settings
       // change and a wrap-up are never ended by this file, so a stale one can't cut off a swap that is under way.
       if (cancelTrigger && (await stat(cancelTrigger).then(() => true, () => false))) {
         await rm(cancelTrigger, { force: true });
+        if (asked !== "update") await history.build(false);
         // Both files in one pass (a build that failed fast): the cancel wins, so no hold starts that nothing would end.
         if (asked === "building") asked = null;
         const cur = await getHold(db);
@@ -1409,6 +1415,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         try {
           // Said before the call, so the runner's next hello is recorded as this, not as a crash (BOS-594).
           if (r.companyId) await expectRestart(db, r.companyId, h.kind === "settings" ? "setting change" : "update", now());
+          await history.event(h.since, switchText(r.slug));
           await deps.recreate(r.slug); // leader-only
           swapped[r.slug] = now().toISOString();
           await history.swapTry(h.since, { slug: r.slug, n: (tries[r.slug]?.n ?? 0) + 1, outcome: "recreated" });
