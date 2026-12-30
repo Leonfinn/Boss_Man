@@ -1912,6 +1912,13 @@
       "when": 1798555364007,
       "tag": "0291_chat_push_handled",
       "breakpoints": true
+    },
+    {
+      "idx": 292,
+      "version": "7",
+      "when": 1798556496434,
+      "tag": "0292_thin_captain_cross",
+      "breakpoints": true
     }
   ]
 }
