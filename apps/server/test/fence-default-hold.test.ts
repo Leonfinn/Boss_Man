@@ -25,9 +25,12 @@ type Company = Parameters<typeof featureStates>[0];
 const company = (o: Partial<Company> = {}): Company => ({
   fenceMode: "watch",
   fenceModeChosenAt: null,
+  fenceOffWhileWorking: false,
+  fenceOffHostId: null,
   fenceOffFingerprint: null,
   fenceKeptStoppedAt: null,
   guardOffChosenAt: null,
+  guardOffHostId: null,
   guardOffFingerprint: null,
   guardKeptStoppedAt: null,
   ...o,
@@ -53,10 +56,12 @@ describe("featureStates (what Settings shows)", () => {
     });
   });
 
-  it("an Off chosen in Settings covers every platform, because it carries no fingerprint", () => {
-    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW });
+  it("an Off chosen while working stays unpinned, while an empty pin never matches", () => {
+    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: true });
     expect(featureStates(chosen, report({ level: "unavailable" })).fence).toMatchObject({ proven: false, runWithout: true });
     expect(featureStates(chosen, report({ level: "unavailable", platform: { ...PLATFORM, kernel: "6.8.0-new" } })).fence).toMatchObject({ proven: false, runWithout: true });
+    const emptyPin = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: false });
+    expect(featureStates(emptyPin, report({ level: "unavailable" })).fence).toMatchObject({ proven: false, runWithout: false });
   });
 
   it("an Off chosen on one platform is kept for that platform only", () => {
@@ -116,10 +121,13 @@ describe("fenceHold (whether agent work waits for the fence)", () => {
     expect(fenceHold(company({ fenceMode: "off" }), "unavailable")).toBe(FENCE_HELD);
   });
 
-  it("an Off chosen in Settings lets the work run on any platform", () => {
-    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW });
+  it("an Off chosen while working lets work run on any platform, while an empty pin holds", () => {
+    const chosen = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: true });
     expect(fenceHold(chosen, "unavailable")).toBeNull();
     expect(fenceHold(chosen, "unavailable", "anything|docker 1|linux")).toBeNull();
+    const emptyPin = company({ fenceMode: "off", fenceModeChosenAt: NOW, fenceOffWhileWorking: false });
+    expect(fenceHold(emptyPin, "unavailable")).toBe(FENCE_HELD);
+    expect(fenceHold(emptyPin, "unavailable", "anything|docker 1|linux")).toBe(FENCE_HELD);
   });
 
   it("an Off pinned to a platform lets the work run only on that platform", () => {

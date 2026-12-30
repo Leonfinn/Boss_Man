@@ -3073,7 +3073,20 @@ export function schedulerService(
       // The fence hold (BOS-373, DR-047): a company's agent work waits while its connected runner can't fence, unless
       // the owner chose Off. An offline runner is left to launch()'s own RUNNER_OFFLINE.
       const fenceRows = await db
-        .select({ companyId: companies.id, fenceMode: companies.fenceMode, fenceModeChosenAt: companies.fenceModeChosenAt, fenceOffFingerprint: companies.fenceOffFingerprint, guardOffChosenAt: companies.guardOffChosenAt, guardOffFingerprint: companies.guardOffFingerprint, runnerId: runners.id, sandbox: runners.sandbox, sandboxCheckedAt: runners.sandboxCheckedAt })
+        .select({
+          companyId: companies.id,
+          fenceMode: companies.fenceMode,
+          fenceModeChosenAt: companies.fenceModeChosenAt,
+          fenceOffWhileWorking: companies.fenceOffWhileWorking,
+          fenceOffHostId: companies.fenceOffHostId,
+          fenceOffFingerprint: companies.fenceOffFingerprint,
+          guardOffChosenAt: companies.guardOffChosenAt,
+          guardOffHostId: companies.guardOffHostId,
+          guardOffFingerprint: companies.guardOffFingerprint,
+          runnerId: runners.id,
+          sandbox: runners.sandbox,
+          sandboxCheckedAt: runners.sandboxCheckedAt,
+        })
         .from(companies)
         .innerJoin(runners, eq(runners.companyId, companies.id));
       const fenceHeld = new Map<string, string>();

@@ -121,16 +121,25 @@ export const companies = pgTable("companies", {
    */
   fenceModeChosenAt: timestamp("fence_mode_chosen_at", { withTimezone: true }),
   /**
-   * The runner platform (kernel, Docker version, OS type) the owner was on when they answered the fence card with
-   * "Run agents without the fence" (DR-049 point 1). A different platform asks again. Null for an Off chosen in Settings.
+   * The runner platform (kernel, Docker version, OS type) last seen for the owner's choice to run without the fence
+   * (DR-049 point 1, BOS-5083). Kept updated across routine same-machine updates; null for a deliberate Off chosen while
+   * the fence was proven working (`fenceOffWhileWorking`).
    */
   fenceOffFingerprint: text("fence_off_fingerprint"),
-  /** When the owner chose to run agents without the network guard, and on which runner platform; a different platform asks again (DR-049 point 1). */
+  /** True only when the owner chose fenceMode="off" while the runner's fence was proven working (BOS-5083). */
+  fenceOffWhileWorking: boolean("fence_off_while_working").notNull().default(false),
+  /** Stable host key (`<32-hex hostId>|<osType>`) the owner's fence-off choice is pinned to (BOS-5083). */
+  fenceOffHostId: text("fence_off_host_id"),
+  /** When the owner chose to run agents without the network guard, and on which runner host/platform (DR-049 point 1, BOS-5083). */
   guardOffChosenAt: timestamp("guard_off_chosen_at", { withTimezone: true }),
   guardOffFingerprint: text("guard_off_fingerprint"),
+  guardOffHostId: text("guard_off_host_id"),
   /** BOS-5076: the owner answered "Keep agents stopped"; while set, nothing asks again. Cleared once the lock works or the owner chooses to run without it. */
   fenceKeptStoppedAt: timestamp("fence_kept_stopped_at", { withTimezone: true }),
   guardKeptStoppedAt: timestamp("guard_kept_stopped_at", { withTimezone: true }),
+  /** BOS-5083: why Boss Man is asking the owner again ("stopped_working" | "different_machine" | "platform_changed_no_host_id"). */
+  fenceAskReason: text("fence_ask_reason"),
+  guardAskReason: text("guard_ask_reason"),
   /** The Scrum Master watchdog's switch and limits (BOS-58), edited by the owner. */
   watchdog: jsonb("watchdog").$type<WatchdogSettings>().notNull().default(DEFAULT_WATCHDOG),
   /** Set when the watchdog hit its hourly cap and switched itself off; cleared when the owner switches it back on. */
