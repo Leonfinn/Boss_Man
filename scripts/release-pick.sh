@@ -145,49 +145,75 @@ cmd_pick() {
   # is known: a walk of hundreds of commits costs no more API calls than before.
   list="$("$GATE" candidates "$DEPTH")" || die "could not list main's commits"
   # BOS-5090: QA's record lands on main after the commit QA walked, so a real run that walked newest first would always
-  # take a commit QA never saw. With a pass for this version, only the passed commit is judged; a rehearsal ignores it.
+  # take a commit QA never saw. With a pass for this version, only the passed commit is judged.
+  # BOS-5160: an unpressed rehearsal also picks that passed commit when it can be released, so the walked commit still
+  # gets its own PASSED line after a later docs-only commit; otherwise the rehearsal picks as usual.
   local walked="" why_not=""
-  if [ "$REHEARSAL" != 1 ] && walked="$("$QA" commit "$version")"; then
-    say "QA passed ${walked:0:12} for $version, so only that commit is looked at"
-    list="$walked"
+  if walked="$("$QA" commit "$version")" && [ -n "$walked" ]; then
+    if [ "$REHEARSAL" != 1 ]; then
+      say "QA passed ${walked:0:12} for $version, so only that commit is looked at"
+      list="$walked"
+    else
+      local qa_why=""
+      if ! git rev-parse --verify -q "$walked^{commit}" >/dev/null || ! git merge-base --is-ancestor "$walked" origin/main 2>/dev/null; then
+        qa_why="it is not on origin/main"
+      elif ! qa_why="$("$GATE" covered "$walked" 2>&1)"; then
+        qa_why="${qa_why:-no docs check covers it}"
+      elif ! git diff --quiet "$walked" origin/main -- .github/workflows/; then
+        qa_why="main's workflow files changed after it"
+      elif ! ci_passed "$walked"; then
+        qa_why="main CI has not passed on it: $CI_WHY"
+      elif ! images_ready "$walked"; then
+        qa_why="its images are not all published and signed"
+      else
+        say "QA passed ${walked:0:12} for $version and it can be released, so this rehearsal picks it"
+        chosen="$walked"
+      fi
+      if [ -z "$chosen" ]; then
+        say "QA passed ${walked:0:12} for $version, but it cannot be released (${qa_why%.}); rehearsing as usual"
+      fi
+      walked=""
+    fi
   fi
-  while read -r sha; do
-    [ -n "$sha" ] || continue
-    # BOS-2666: only a commit whose docs were checked (every commit since the recorded check touches docs only).
-    # The newest green commit that fails it is remembered.
-    if ! why="$("$GATE" covered "$sha" 2>&1)"; then
-      say "${sha:0:12}: $why"
-      why_not="$why"
-      if [ -z "$uncovered" ] && ci_passed "$sha"; then uncovered="$sha"; fi
-      continue
-    fi
-    rc=0; ci_passed "$sha" || rc=$?
-    # A commit that only waits for a CI run, but whose workflow files changed since, can't be released however that run ends:
-    # the workflow check below says so.
-    if [ "$rc" = 1 ] || { [ "$rc" = 3 ] && git diff --quiet "$sha" origin/main -- .github/workflows/; }; then
-      say "${sha:0:12}: main CI has not passed on it: $CI_WHY"
-      why_not="main CI has not passed on it: $CI_WHY"
-      # A commit with no finished green run is waited for, as before. The newest other one is remembered for the end of the
-      # walk: someone must act when its tests really failed (or never really ran), and it is waited for when nothing failed.
-      case "$CI_WHY" in
-        "no green CI run"*) ;;
-        *) [ -n "$ci_bad" ] || { ci_bad="$sha"; ci_bad_why="$CI_WHY"; ci_bad_rc="$rc"; } ;;
-      esac
-      continue
-    fi
-    # BOS-3203 (RCA-012 G1): a commit whose workflow files differ from main's can't be released by this workflow (GitHub
-    # answers 403, BOS-2602; resolve's workflows-match refuses it), so it is never picked, the same rule as
-    # `release-docs-gate.sh newest-covered`. After a workflow change the docs check must name a commit from after it.
-    if ! git diff --quiet "$sha" origin/main -- .github/workflows/; then
-      say "${sha:0:12}: its docs were checked, but main's workflow files changed after it, and GitHub refuses a release there"
-      [ -n "$uncovered" ] || uncovered="$sha"
-      [ -n "$wf_old" ] || wf_old="$sha"
-      continue
-    fi
-    images_ready "$sha" || { why_not="its images are not all published and signed"; continue; }
-    chosen="$sha"
-    break
-  done <<< "$list"
+  if [ -z "$chosen" ]; then
+    while read -r sha; do
+      [ -n "$sha" ] || continue
+      # BOS-2666: only a commit whose docs were checked (every commit since the recorded check touches docs only).
+      # The newest green commit that fails it is remembered.
+      if ! why="$("$GATE" covered "$sha" 2>&1)"; then
+        say "${sha:0:12}: $why"
+        why_not="$why"
+        if [ -z "$uncovered" ] && ci_passed "$sha"; then uncovered="$sha"; fi
+        continue
+      fi
+      rc=0; ci_passed "$sha" || rc=$?
+      # A commit that only waits for a CI run, but whose workflow files changed since, can't be released however that run ends:
+      # the workflow check below says so.
+      if [ "$rc" = 1 ] || { [ "$rc" = 3 ] && git diff --quiet "$sha" origin/main -- .github/workflows/; }; then
+        say "${sha:0:12}: main CI has not passed on it: $CI_WHY"
+        why_not="main CI has not passed on it: $CI_WHY"
+        # A commit with no finished green run is waited for, as before. The newest other one is remembered for the end of the
+        # walk: someone must act when its tests really failed (or never really ran), and it is waited for when nothing failed.
+        case "$CI_WHY" in
+          "no green CI run"*) ;;
+          *) [ -n "$ci_bad" ] || { ci_bad="$sha"; ci_bad_why="$CI_WHY"; ci_bad_rc="$rc"; } ;;
+        esac
+        continue
+      fi
+      # BOS-3203 (RCA-012 G1): a commit whose workflow files differ from main's can't be released by this workflow (GitHub
+      # answers 403, BOS-2602; resolve's workflows-match refuses it), so it is never picked, the same rule as
+      # `release-docs-gate.sh newest-covered`. After a workflow change the docs check must name a commit from after it.
+      if ! git diff --quiet "$sha" origin/main -- .github/workflows/; then
+        say "${sha:0:12}: its docs were checked, but main's workflow files changed after it, and GitHub refuses a release there"
+        [ -n "$uncovered" ] || uncovered="$sha"
+        [ -n "$wf_old" ] || wf_old="$sha"
+        continue
+      fi
+      images_ready "$sha" || { why_not="its images are not all published and signed"; continue; }
+      chosen="$sha"
+      break
+    done <<< "$list"
+  fi
 
   # BOS-4148: code merges after every docs check, so a mid-week rehearsal often has no checked commit to take. It rehearses
   # the newest one this workflow could release apart from that; release.yml's docs gate then says it is not ready.
