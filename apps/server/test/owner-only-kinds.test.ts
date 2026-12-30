@@ -65,6 +65,9 @@ const ALWAYS_OWNER: Record<string, Reason | null> = {
   team_plan: "sign-off",
   risk_review: "sign-off",
   engagement: "sign-off",
+  // Approving, accepting or signing off work with another company. Raised only once the owner chose to do that
+  // themselves ("Straight to me", BOS-3538); at the default the CEO is woken and there is no card.
+  engagement_step: "sign-off",
   goal_check: "sign-off",
   feature_portal_hold: "sign-off",
   budget_limit: "money",
@@ -114,6 +117,8 @@ const DIRECT_INSERTS: Listed = [
   ["services/permission-log.ts decision", "not a card"],
   // Disk cap, low host disk, scratch-total, OpenCode over-cap, prune-failure and combined total-over cards: each warns about host disk use and names the runner settings to change.
   ...Array<Listed[number]>(6).fill(["services/disk.ts onReport", "host step"]),
+  // An engagement_step card (above): its fields are built just before the insert.
+  ["services/engagement-cards.ts put", "sign-off"],
   // The repeated-failure and review-loop fallbacks (null) and the account-limit one: used only with no alert ladder.
   ["services/loop-guards.ts failure", "secret"],
   ["services/loop-guards.ts failure", null],

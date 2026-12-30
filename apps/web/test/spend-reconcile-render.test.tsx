@@ -62,7 +62,7 @@ const flagged: PeriodReconcile = {
   agents: [agent("Florence the Release Manager", 42_000_000_000, 7_000_000_000, true), agent("Brains - Senior Architect", 12_840_000_000, 10_500_000_000, true)],
 };
 
-const html = (recon: PeriodReconcile) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="page-head"><div><p class="label">Boss Man Co</p><h1>Spend</h1></div></div>${renderToStaticMarkup(<ReconcileLine reconciliation={recon} />)}</main></body></html>`;
+const html = (recon: PeriodReconcile) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="page-head"><div><p class="label">Boss Man Co</p><h1>Spend</h1></div></div>${renderToStaticMarkup(<ReconcileLine reconciliation={recon} />)}</main></body></html>`;
 
 const read = () => {
   const el = document.querySelector('[data-testid="spend-reconcile"]') as HTMLElement | null;

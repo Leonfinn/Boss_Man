@@ -495,7 +495,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // GitHub CI failed meanwhile (BOS-1070): the job runs on (a pass is reused next time), but this attempt is over.
           // BOS-3747: unless CI's verdict takes the ticket out of the line (sent back, held): then ciVerdict stops the job.
           if (o.stop?.stopped) {
-            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on for a pass to reuse, unless the ticket left the merge line" });
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on for a pass to reuse, unless the ticket left the merge queue" });
             return { status: "stopped" };
           }
           await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
@@ -1112,10 +1112,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // for good while nothing else is seated (Dougal's round-2 point 1). Lift it, so it is the one merge job the queue serves.
         // Not when it was further back: that job is on a stacked tree it drops now, and the one it queues on main carries the mark.
         await db.update(checkJobs).set({ fixesMain: true }).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "queued")));
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: "Main is broken and this ticket fixes it. It is already first in the merge train, so nothing new joins the train until it lands. Nothing to do." }).catch(() => undefined);
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: "Main is broken and this ticket fixes it. It is already first in the merge queue, so nothing new joins the queue until it lands. Nothing to do." }).catch(() => undefined);
         return;
       }
-      await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Main is broken and this ticket fixes it, so it lands first, alone on main${displaced.length ? `; ${displaced.length} merge${displaced.length > 1 ? "s" : ""} already in the merge train go back to wait, keeping their places, and their checks and GitHub runs are stopped` : ""}. Nothing to do.` }).catch(() => undefined);
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Main is broken and this ticket fixes it, so it lands first, alone on main${displaced.length ? `; ${displaced.length} merge${displaced.length > 1 ? "s" : ""} already in the merge queue go back to wait, keeping their places, and their checks and GitHub runs are stopped` : ""}. Nothing to do.` }).catch(() => undefined);
     };
     let headOnly = false;
     let clash: TrainClash | null = null;
@@ -1287,7 +1287,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const ownStop: CiStop = { stopped: false };
           const activeCi = await ciNow();
           const side = activeCi ? trainCi(prep, ownStop) : null;
-          let haltWhy = "the merge train prepared it again on a new base";
+          let haltWhy = "the merge queue prepared it again on a new base";
           /**
            * The member's own side ends the attempt: GitHub's wait stops first (as alongsideCi's `stop`). If GitHub's verdict
            * was decided meanwhile (it may already have sent the ticket back), that is the answer, so nobody is sent back twice.
@@ -1419,7 +1419,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             r = await round();
             await lineEvent(db, t, { event: "rerun", check: failedCheck, passed: r.status === "passed" ? true : r.status === "check_failed" ? false : null, ...(failedJob ? { failedJobId: failedJob } : {}) });
             if (r.status === "passed") a.flakyCheck = failedCheck;
-            if (r.status === "passed") await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `The merge check \`${failedCheck}\` failed, then passed when run again on the same tree: a flaky failure. It is counted in the merge-line record. Nothing to do.` });
+            if (r.status === "passed") await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `The merge check \`${failedCheck}\` failed, then passed when run again on the same tree: a flaky failure. It is counted in the merge queue record. Nothing to do.` });
           }
           if (r.status === "restack") {
             if (!(await restack(r.why))) return { status: "main_moved" };
@@ -1435,10 +1435,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             }
             if (ce && ce !== "ok") return ce;
             // Only CI stops a train round; never read "stopped" as a pass.
-            throw new Error("A merge-train check round was stopped, but GitHub CI gave no verdict.");
+            throw new Error("A merge queue check round was stopped, but GitHub CI gave no verdict.");
           }
           // The train passes no ciRefresh (BOS-1820): its members' bases are the train's, not main.
-          if (r.status === "refreshed") throw new Error("A merge-train check round was refreshed for a CI wait that the train doesn't run.");
+          if (r.status === "refreshed") throw new Error("A merge queue check round was refreshed for a CI wait that the merge queue doesn't run.");
           if (r.status !== "passed") return settle(r);
           {
             const stop = notMine() ? await goneOrCi() : null;
@@ -1465,7 +1465,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               // quick check passed, the full check runs now, before the push; a failure stands as the head's own.
               if (!why && (await addFullCheckIfSwitched())) {
                 const more = await round(queuedChecks.length - 1);
-                if (more.status === "stopped" || more.status === "refreshed") throw new Error("A merge-train full check round was stopped or refreshed, which the train doesn't run it for.");
+                if (more.status === "stopped" || more.status === "refreshed") throw new Error("A merge queue full check round was stopped or refreshed, which the merge queue doesn't run it for.");
                 if (more.status === "restack") why = more.why;
                 else if (more.status !== "passed") {
                   if (more.status === "check_failed") train.failed(ticketId);
@@ -1525,7 +1525,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (isGone(pushed)) return settle(pushed);
           if ("stop" in pushed) return pushed.stop!;
           if ("stale" in pushed) {
-            haltWhy = "the merge train prepared it again on a new base";
+            haltWhy = "the merge queue prepared it again on a new base";
             if (!(await restack(pushed.stale!))) return { status: "main_moved" };
             continue;
           }
@@ -1536,7 +1536,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           }
           if (fin.status === "main_moved") {
             // Something landed outside the train (a hand merge, a ticket on the old path): prepare again on main.
-            haltWhy = "the merge train prepared it again on a new base";
+            haltWhy = "the merge queue prepared it again on a new base";
             if (!(await restack("main_moved"))) return fin;
             continue;
           }

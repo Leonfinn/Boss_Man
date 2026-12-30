@@ -1926,6 +1926,27 @@
       "when": 1798563893401,
       "tag": "0293_safety_host_pinning",
       "breakpoints": true
+    },
+    {
+      "idx": 294,
+      "version": "7",
+      "when": 1798563893402,
+      "tag": "0294_steady_skreet",
+      "breakpoints": true
+    },
+    {
+      "idx": 295,
+      "version": "7",
+      "when": 1798563893403,
+      "tag": "0295_goofy_robin_chapel",
+      "breakpoints": true
+    },
+    {
+      "idx": 296,
+      "version": "7",
+      "when": 1798636969920,
+      "tag": "0296_decisions_shared_gate_fault",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,1 @@
+CREATE INDEX "decisions_shared_gate_fault" ON "decisions" USING btree ("company_id","created_at") WHERE ("decisions"."context"->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and "decisions"."context"->'fault'->>'kind' = 'shared-gate-fault';

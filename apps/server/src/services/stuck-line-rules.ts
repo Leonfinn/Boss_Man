@@ -324,7 +324,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through to the
       // fault exactly as it did before this change, so an in-flight row from the old code is never quietly excused.
       const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
-      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a merge slot ahead that still runs its check or waits on GitHub CI";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
       // seen is not stuck.
       const [moved] = await db
@@ -332,7 +332,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .from(activity)
         .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, row.startedAt)))
         .limit(1);
-      return moved ? "the ticket moved in the merge line since" : null;
+      return moved ? "the ticket moved in the merge queue since" : null;
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
     blocksOwner: async () => false,
@@ -341,7 +341,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // BOS-3676: a check that ended before the row is named with its true outcome; "no merge check has started" only when none ran.
       const last = await lastMergeCheck(db, row.subject);
       const what = last && last.endedAt.getTime() <= row.startedAt.getTime() ? `no merge check is queued or running for it; ${lastCheckWords(last)}` : "no merge check has started for it";
-      return `${await ticketTitle(db, row.subject)} has held a merge-train seat since ${hhmm(row.startedAt)} and ${what} (a seat should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
+      return `${await ticketTitle(db, row.subject)} has held a merge slot since ${hhmm(row.startedAt)} and ${what} (a merge slot should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
@@ -377,14 +377,14 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // when its clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through
       // to the fault exactly as it did before this change.
       const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
-      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a merge slot ahead that still runs its check or waits on GitHub CI";
       // A row the line writes after the pass (a restack, an attempt) means the seat moved on; the pass's own rows do not.
       const [moved] = await db
         .select({ id: activity.id })
         .from(activity)
         .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), gt(activity.at, row.startedAt), notInArray(sql`${activity.detail}->>'event'`, PASS_EVENTS)))
         .limit(1);
-      return moved ? "the ticket moved in the merge line since" : null;
+      return moved ? "the ticket moved in the merge queue since" : null;
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
     blocksOwner: async () => false,
@@ -395,7 +395,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const lastPass = last ? Math.max(last.endedAt.getTime(), last.ci?.at.getTime() ?? 0) : row.startedAt.getTime();
       // The clock started later than the pass when it waited behind a check ahead: say when that check ended.
       const ahead = row.startedAt.getTime() > lastPass ? `, the merge check ahead of it ended at ${hhmm(row.startedAt)}` : "";
-      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed seat should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge line and server_status mergeTrain before anything is moved.`;
+      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a ticket that has passed its check should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge queue before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
@@ -460,7 +460,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .from(checkJobs)
         .where(and(eq(checkJobs.projectId, p.id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
         .limit(1);
-      if (!live) return "no ticket waits in the merge line";
+      if (!live) return "no ticket waits in the merge queue";
       const landed = await lastLandingAt(db, row.companyId, p.id, now);
       if (landed && landed.getTime() > row.startedAt.getTime()) return `a ticket landed at ${hhmm(landed)}`;
       const [merged] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.projectId, p.id), gte(tickets.mergedAt, new Date(row.startedAt.getTime() + 1)))).limit(1);
@@ -477,8 +477,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       if (str(refOf(row).ciTicketId)) return null;
       const projectId = noLandingProject(row);
       const waits = await ciWaitsOf(db, now, projectId);
-      if (waits.length) return { cause: `${waits.length} seat${waits.length === 1 ? " waits" : "s wait"} on GitHub CI`, until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) };
-      // BOS-4499: one fault per real cause. An open merge-line-stalled card (an empty train seat or thrash) covers this
+      if (waits.length) return { cause: `${waits.length} merge slot${waits.length === 1 ? " waits" : "s wait"} on GitHub CI`, until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) };
+      // BOS-4499: one fault per real cause. An open merge-queue stall card (an empty merge slot or thrash) covers this
       // stall, so the row stays open and is judged again later instead of closing for good.
       if (await openStallCard(db, row.companyId, projectId)) return { cause: "the merge queue's own stall fault covers it", until: new Date(now.getTime() + CI_RECHECK_MIN * 60_000) };
       // A running merge check holds a merge slot: judge it by its own run time (merge-slot-stalled), never this fixed clock.
@@ -489,7 +489,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))
         .limit(1);
       if (slot) return { cause: "a merge check holds a merge slot and is judged by its own progress", until: new Date(now.getTime() + 60_000) };
-      // An empty merge slot counts from when it emptied (its last merge check end or merge-line progress), so the brief
+      // An empty merge slot counts from when it emptied (its last merge check end or merge-queue progress), so the brief
       // gap before the landing or next check starts never raises; past EMPTY_MERGE_SLOT_MIN with tickets waiting it does.
       const emptySince = await emptyMergeSlotSince(db, projectId, row.startedAt, now);
       if (now.getTime() - emptySince.getTime() <= EMPTY_MERGE_SLOT_MIN * 60_000) {
@@ -510,10 +510,10 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         const from = Date.parse(str(ref.ciFrom) ?? "");
         const minutes = Number.isFinite(from) ? Math.max(CI_WAIT_OVER_MIN, Math.round(((now ?? row.dueAt).getTime() - from) / 60_000)) : CI_WAIT_OVER_MIN;
         const who = t ? (ticketRef(t.prefix, t.number) ?? `"${t.title}"`) : "a ticket";
-        return `Waiting on GitHub CI for ${minutes} minutes on ${who} in ${p ? `"${p.name}"` : "a project"}, past the ${CI_WAIT_OVER_MIN} minutes a CI wait should end within. Look at that merge copy's GitHub run and server_status mergeTrain before anything is moved.`;
+        return `Waiting on GitHub CI for ${minutes} minutes on ${who} in ${p ? `"${p.name}"` : "a project"}, past the ${CI_WAIT_OVER_MIN} minutes a CI wait should end within. Look at that merge copy's GitHub run and the merge queue before anything is moved.`;
       }
       const waiting = typeof ref.waiting === "number" ? ref.waiting : null;
-      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? "" : "s"} wait or run in its line` : "tickets wait in its line"} (${NO_LANDING_MIN} minutes). Look at server_status mergeTrain and the merge line before anything is moved.`;
+      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? " is" : "s are"} waiting or running in its queue` : "tickets are waiting in its queue"} (${NO_LANDING_MIN} minutes). Look at the merge queue before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => str(refOf(row).ciTicketId) ?? null,
@@ -666,7 +666,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     closesWhen: "the merge queue is moving again",
     key: (row) => `merge-stall:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "mergeStallGone", projectId: str(ref.projectId) ?? row.subject, cause: str(ref.cause) ?? "" }),
-    fallback: "The merge line has stalled.",
+    fallback: "The merge queue has stalled.",
   }),
   "landing-turn-late": eventRule({
     actByMin: 60,
@@ -690,7 +690,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     closesWhen: "the ticket has merged",
     key: (row) => `line-holder:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
-    fallback: "The ticket that holds the merge line was sent back.",
+    fallback: "The ticket that holds the merge queue was sent back.",
   }),
   // BOS-4010: after a server start the restart cap (sweeps.ts resumeMergesOnPromotion) held an approved merge for over
   // RESTART_CAP_MAX_HOLD_MIN. Boss Man has started it anyway by then, so the card reports a cap that did not free its places,
