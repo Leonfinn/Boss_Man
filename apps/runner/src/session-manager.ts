@@ -3,7 +3,7 @@
 // models are pinned at launch, Codex starts in workspace-write so approvals reach Boss Man,
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
@@ -162,18 +162,39 @@ export function shortValue(v: unknown, max: number): string | undefined {
   return t.length > max ? `${t.slice(0, max).trimEnd()}…` : t;
 }
 
+/** Order-independent JSON so the same raw input hashes the same whatever key order the harness sent (BOS-4739). */
+function canonicalJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return `[${v.map((x) => canonicalJson(x)).join(",")}]`;
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o).filter((k) => o[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(",")}}`;
+}
+
+/**
+ * A digest of the whole raw tool input, so the run repeat watch can tell eight edits of one file with different
+ * content from eight identical calls (BOS-4739). Redacted first, like every other trace field: a hash of a secret
+ * must not leave the runner either.
+ */
+export function inputDigest(rawInput: unknown): string | undefined {
+  if (rawInput == null || isEmpty(rawInput)) return undefined;
+  return createHash("sha256").update(redact(canonicalJson(rawInput))).digest("hex");
+}
+
 /**
  * The Thinking trace fields for one tool call (BOS-1368), redacted and clipped ready to emit. Redaction
  * happens here, before the event leaves the runner, because the server stores every run.update whole in
  * runner_events: a `cat .env` must not put a key in the database (security review). Exported so a test
  * can check a fake token never survives.
  */
-export function traceToolFields(rawInput: unknown, rawText: string, title: string | null): { title: string | null; inputSummary?: string; resultSummary?: { text: string; cut: boolean } } {
+export function traceToolFields(rawInput: unknown, rawText: string, title: string | null): { title: string | null; inputSummary?: string; inputHash?: string; resultSummary?: { text: string; cut: boolean } } {
   const input = shortValue(rawInput, TRACE_CLIP.input);
+  const inputHash = inputDigest(rawInput);
   const result = clipField(redact(rawText), TRACE_CLIP.output);
   return {
     title: title ? redact(title) || null : null,
     ...(input ? { inputSummary: redact(input) } : {}),
+    ...(inputHash ? { inputHash } : {}),
     ...(result.text ? { resultSummary: result } : {}),
   };
 }
@@ -2109,6 +2130,7 @@ export class SessionManager {
           const fields = traceToolFields(rawInput, rawText, typeof u.title === "string" ? u.title : null);
           const title = fields.title;
           const inputSummary = fields.inputSummary;
+          const inputHash = fields.inputHash;
           const resultSummary = fields.resultSummary;
           const stamp = new Date().toISOString();
           emit({
@@ -2122,6 +2144,7 @@ export class SessionManager {
               ...(id ? { toolCallId: id } : {}),
               traceKind: traceKindOf(u.kind as string | null, title),
               ...(inputSummary ? { inputSummary } : {}),
+              ...(inputHash ? { inputHash } : {}),
               ...(resultSummary?.text ? { resultSummary: resultSummary.text, ...(resultSummary.cut ? { resultCut: true } : {}) } : {}),
               at: stamp,
               ...(refused ? { refused: true } : {}),
