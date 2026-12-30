@@ -49,7 +49,7 @@ run() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" READY="$S/r
   RELEASE_CANDIDATE_SH="$S/bin/fake-candidate.sh" RELEASE_DOCS_BRANCH=origin/main "$GATE" "$@" 2>&1); }
 
 out="$(run check)" || fail "a branch naming a good commit should pass: $out"
-echo "$out" | grep -q "can be released now" || fail "the pass line should say so: $out"
+grep -q "can be released now" <<<"$out" || fail "the pass line should say so: $out"
 
 # The 19979be94 case: a branch moves the line to a commit with no green CI run (and no images). Refused, before merge, with
 # the plain reason, and the file is never silently accepted.
@@ -59,8 +59,8 @@ git -C "$G" checkout -q -b branch2
 CL "$BAD" "- A new thing you will notice."
 commit "docs checked up to a commit release cannot use" >/dev/null
 out="$(run check)" && fail "a branch naming a commit with no green CI run must be refused: $out"
-echo "$out" | grep -q "must not name ${BAD:0:12}: no green CI run" || fail "the refusal should give the real reason: $out"
-echo "$out" | grep -q "docs-record-gate: this branch moves" || fail "the gate should say the branch is refused: $out"
+grep -q "must not name ${BAD:0:12}: no green CI run" <<<"$out" || fail "the refusal should give the real reason: $out"
+grep -q "docs-record-gate: this branch moves" <<<"$out" || fail "the gate should say the branch is refused: $out"
 
 # A line that main already had is not re-judged: only a line this branch changes is checked. A branch that leaves an old
 # (now stale) line alone touches code and passes here; the weekly pick is what judges main's line later.
@@ -73,7 +73,7 @@ git -C "$G" update-ref refs/remotes/origin/main "$MAIN2"
 git -C "$G" checkout -q -b branch3
 echo "code 4" >"$G/apps/server/src/a.ts"; commit "a code change only" >/dev/null
 out="$(run check)" || fail "a branch that leaves main's line alone should pass: $out"
-echo "$out" | grep -q "did not change" || fail "the pass should say the line did not change: $out"
+grep -q "did not change" <<<"$out" || fail "the pass should say the line did not change: $out"
 
 # A branch that leaves a stale line where it was is fine, even if that line names a commit the fake now says is bad (main
 # has moved on): the branch did not change it, so it is not this branch's problem.
@@ -89,7 +89,7 @@ CL "$PREV" "- A new thing you will notice."
 printf '\n<!-- Docs checked up to %s -->\n' "$(printf 'a%.0s' $(seq 1 40))" >>"$G/CHANGELOG.md"
 commit "two docs-checked lines" >/dev/null
 out="$(run check)" && fail "two lines must be refused: $out"
-echo "$out" | grep -q "exactly one" || fail "the refusal should say a file has one line: $out"
+grep -q "exactly one" <<<"$out" || fail "the refusal should say a file has one line: $out"
 
 # record: writing the line for a good commit replaces the one line (never adds a second), and refuses a bad commit.
 git -C "$G" checkout -q main
@@ -116,9 +116,9 @@ rec2() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" READY="$S/
 out="$(rec2 record --label 0.1.0-beta.9 "$GOOD")" || fail "record --label should write the line and the labels: $out"
 grep -q "^<!-- Docs checked up to $GOOD -->$" "$G/CHANGELOG.md" || fail "record --label should still write the line"
 grep -q '^\*\*In image 0.1.0-beta.9\*\*$' "$G/CHANGELOG.md" || fail "record --label should write the In image label: $(cat "$G/CHANGELOG.md")"
-echo "$out" | grep -q "commit both in one change" || fail "record --label should say to commit both together: $out"
+grep -q "commit both in one change" <<<"$out" || fail "record --label should say to commit both together: $out"
 # A bad version is refused by the label command, and the caller is told to fix it by hand in the same commit.
 out="$(rec2 record --label not-a-version "$GOOD")" && fail "record --label should refuse a bad version: $out"
-echo "$out" | grep -q "by hand in the same commit" || fail "a refused label should tell the caller to fix it by hand: $out"
+grep -q "by hand in the same commit" <<<"$out" || fail "a refused label should tell the caller to fix it by hand: $out"
 
 echo "docs-record-gate.test.sh: ok"

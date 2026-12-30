@@ -471,7 +471,8 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
       return d!;
     };
     const cards = { ceo: await card(c.ceo.id), worker: await card(c.worker.id) };
-    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
+    // The puts above set In progress directly, which the first-start trigger records; this case is about a ticket never started (BOS-4466).
+    await c.db.update(tickets).set({ systemState: "blocked", firstStartedAt: null }).where(eq(tickets.id, t.id));
     await c.db.delete(wakes);
     for (const who of order) await c.req("POST", `/api/decisions/${cards[who].id}/answer`, { answer: "Approve plan" });
     expect((await c.row(t.id)).systemState).toBe("ready");

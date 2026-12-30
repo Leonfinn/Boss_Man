@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { linkWords } from "@boss-man/shared";
 import { atWords } from "../src/services/closed-notice.js";
-import { shortQuestion } from "../src/services/merge-queue.js";
+import { shortQuestion, shortQuestionWithLinks } from "../src/services/merge-queue.js";
 
 describe("shortQuestion", () => {
   it("returns a short one-line question unchanged, trimmed at both ends", () => {
@@ -44,6 +45,48 @@ describe("shortQuestion", () => {
     const trimmed = shortQuestion(spaced, 80);
     expect(trimmed).toBe(`${"a".repeat(78)}…`);
     expect(trimmed.endsWith(" …")).toBe(false);
+  });
+});
+
+describe("shortQuestion and shortQuestionWithLinks with a wiki link (BOS-4167)", () => {
+  const link = "[Where the 253 GB on the data disk goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)";
+
+  it("shows the page title in a label, never raw or cut-off Markdown", () => {
+    const out = shortQuestion(`Please read ${link} before you answer this card and then reply to it.`, 80);
+    expect(out).toContain("Where the 253 GB on the data disk goes");
+    expect(out).not.toContain("](#/wiki/");
+    expect(out).not.toContain("engineering/bos-3455");
+    expect(out.length).toBeLessThanOrEqual(80);
+    expect(out.endsWith("…")).toBe(true);
+  });
+
+  it("keeps the whole link when a clickable card shortens a long question", () => {
+    const out = shortQuestionWithLinks(`Read ${link} and ${"detail ".repeat(30)}before replying.`, 140);
+    expect(out).toContain(link);
+    expect(out).not.toMatch(/\]\([^)]*$/);
+    expect(linkWords(out).length).toBeLessThanOrEqual(140);
+    expect(out.endsWith("…")).toBe(true);
+  });
+
+  it("stops before a link that would cross the cut rather than splitting it", () => {
+    const out = shortQuestionWithLinks(`${"word ".repeat(23)}${link} after.`, 140);
+    expect(out).not.toContain("](#/wiki/");
+    expect(out).not.toContain("[Where");
+    expect(out.endsWith("…")).toBe(true);
+  });
+
+  it("keeps a short page-linked question whole even when its stored address is long", () => {
+    const q = `Please read ${link} and reply.`;
+    expect(shortQuestionWithLinks(q, 140)).toBe(q);
+  });
+
+  it("keeps a bare #/wiki address whole too", () => {
+    const route = "#/wiki/c1/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
+    const whole = shortQuestionWithLinks(`See ${route} and ${"detail ".repeat(30)}before replying.`, 140);
+    expect(whole).toContain(route);
+    expect(whole).not.toMatch(/#\/wiki\/[^\s]*…$/);
+    const stopped = shortQuestionWithLinks(`${"word ".repeat(30)}${route} after.`, 140);
+    expect(stopped).not.toContain("#/wiki");
   });
 });
 

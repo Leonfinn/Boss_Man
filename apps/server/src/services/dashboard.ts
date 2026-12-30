@@ -10,6 +10,7 @@ import { servedByKind } from "./served-account.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { currentAgents } from "./agents.js";
 import { passedReviewTickets } from "./review-kinds.js";
+import { ticketLaneFacts } from "./ticket-lane.js";
 import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
 
@@ -246,13 +247,27 @@ export function dashboardService(
 
       // BOS-3162: a repeating job parked until its date carries that date (the same rule as the Board's "Parked until" lane), so the list does not tag it Blocked.
       const recentRows = await db
-        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil })
+        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, pullRequestUrl: tickets.pullRequestUrl, companyId: tickets.companyId, projectId: tickets.projectId, risk: tickets.risk })
         .from(tickets)
         .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
         .where(eq(tickets.companyId, companyId))
         .orderBy(desc(tickets.lastActivityAt))
         .limit(10);
-      const recentTickets = recentRows.map(({ parked, blockedUntil, ...t }) => (parked && blockedUntil ? { ...t, parkedUntil: blockedUntil.toISOString() } : t));
+      // BOS-3711: the Dashboard's recent list uses the same lane rule and stage words as the Board and the ticket page:
+      // held before review is not the owner's, a review with no reviewer is, and being checked / merging / held keep their word.
+      const laneFacts = await ticketLaneFacts(
+        db,
+        recentRows.map((r) => ({ id: r.id, systemState: r.state, checkHoldAt: r.checkHoldAt, reviewHeldAt: r.reviewHeldAt, pullRequestUrl: r.pullRequestUrl, companyId: r.companyId, projectId: r.projectId, risk: r.risk })),
+      );
+      const recentTickets = recentRows.map(({ parked, blockedUntil, checkHoldAt, reviewHeldAt, pullRequestUrl, companyId, projectId, risk, ...t }) => {
+        const f = laneFacts.get(t.id);
+        return {
+          ...t,
+          ...(parked && blockedUntil ? { parkedUntil: blockedUntil.toISOString() } : {}),
+          ...(f?.waitingOnOwner ? { waitingOnOwner: true } : {}),
+          ...(f?.reviewStage ? { reviewStage: f.reviewStage } : {}),
+        };
+      });
       const recentActivity = await db
         .select({ id: notifications.id, title: notifications.title, body: notifications.body, link: notifications.link, level: notifications.level, agent: agents.name, createdAt: notifications.createdAt })
         .from(notifications)

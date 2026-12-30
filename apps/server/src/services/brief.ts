@@ -1,7 +1,7 @@
 // The brief an agent gets at every wake (R84): built by code from live tables, no model call.
 // Every section is capped, and says how many more there are.
 import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
-import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
+import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, stateWords, tallestReading, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { getHold } from "./maintenance.js";
 import { ceoPlanText } from "./ceo-plan.js";
@@ -22,6 +22,8 @@ const one = (s: string, n = 160) => {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
 };
+/** BOS-5038: what changed about an open card's ticket since the card was raised, else nothing. The whole brief is wrapped as untrusted. */
+const staleTail = (d: { staleReason: string | null }) => (d.staleReason ? ` (may be out of date: ${one(d.staleReason, 200)})` : "");
 /** BOS-3849: "; Why: …" after a card's recommended answer when it saved a reason (at most 160 characters), else nothing. */
 const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null }) => {
   const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
@@ -162,10 +164,10 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .orderBy(asc(tickets.lastActivityAt));
     const open = await db.select().from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.tier, "ceo"), eq(decisions.status, "open"))).orderBy(asc(decisions.createdAt));
     const needLines = [
-      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})`),
+      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})${staleTail(d)}`),
       ...needs
         .sort((a, b) => Number(b.t.systemState === "review") - Number(a.t.systemState === "review"))
-        .map(({ t, who }) => `- ${t.systemState === "review" ? "In review" : t.systemState === "blocked" ? "Blocked" : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
+        .map(({ t, who }) => `- ${t.systemState === "review" ? stateWords("review") : t.systemState === "blocked" ? stateWords("blocked") : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
     ];
     const done = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "done"))).orderBy(desc(tickets.lastActivityAt)).limit(10);
     const unassigned = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "ready"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false))).orderBy(asc(tickets.createdAt));
@@ -216,6 +218,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const heldReady = await heldReadyTickets(db, companyId);
     const companyRefused = heldReady.filter((h) => h.scope === "company").length;
     const queueHeld = heldReady.filter((h) => h.scope === "queue");
+    const inHandHeld = heldReady.filter((h) => h.scope === "in_hand").length;
     const queueWhy = queueHeld[0] ? queueHeld[0].ticket.stateNote?.replace(/\. It starts by itself.*$/, "") : null;
     const banner = role === "ceo" && mergeLineBanner ? await mergeLineBanner(companyId).catch(() => null) : null;
     body = [
@@ -225,7 +228,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       `Tickets: ${["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"].map((s) => `${s} ${s === "blocked" ? blockedNow.blocked : n(s)}`).join(", ")}${blockedNow.liveCheck ? `, merged and waiting for a live check ${blockedNow.liveCheck} (not stuck)` : ""}.`,
       ...(banner ? [`Merge queue, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`] : []),
       ...(companyRefused ? [`At company limit: ${companyRefused} Ready ticket${companyRefused === 1 ? "" : "s"} refused. Agents may sit idle until one in-progress ticket finishes or the owner raises the limit in Settings.`] : []),
-      ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the merge line or check queue is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; they start by themselves when it is shorter.`] : []),
+      ...(inHandHeld ? [`Work in hand at its limit: ${inHandHeld} Ready ticket${inHandHeld === 1 ? "" : "s"} wait${inHandHeld === 1 ? "s" : ""} to start. New starts resume by themselves when enough started work is merged, done or cancelled: get that work finished first.`] : []),
+      ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the check queue or the owner's list is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; new starts resume by themselves when it is shorter.`] : []),
       ...section("Owner's setup (from the record: say nothing about it that this contradicts)", [...ownerSetupLines(await ownerSetupFacts(db, companyId)), ...(await workerSetupLines(db, companyId).catch(() => []))]),
       ...section("Needs you", capped(needLines, 8)),
       ...section("Merge-queue conflicts (warnings, nothing linked)", capped(conflictLines, 6)),
@@ -271,7 +275,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     body = [
       ...section("My open tickets", capped(myLines, 5)),
       ...section("Your devices (layout tickets: check at these, not a guessed size)", capped(await deviceLines(mine.length > 0), 4)),
-      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})`), 3)),
+      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})${staleTail(d)}`), 3)),
       ...section("Changed since my last run", capped((await changes(relevant)).map(changeLine), 10)),
       ...section("In flight elsewhere", capped(await flightLines(), 8)),
     ];

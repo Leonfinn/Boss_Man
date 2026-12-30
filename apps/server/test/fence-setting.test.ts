@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_DENIED_PATTERN, FENCE_OFF_CONSEQUENCE, type RunnerCommand } from "@boss-man/shared";
+import { FENCE_DENIED_PATTERN, FENCE_OFF_CONSEQUENCE, SAFETY_CHATGPT, SAFETY_WORDS, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, companies, decisions, runners, wakes } from "../src/db/schema.js";
@@ -37,7 +37,12 @@ async function setup(features: string[]) {
     await req("POST", "/api/scheduler/tick");
     return commands[0]!;
   };
-  const report = (level: "full" | "partial" | "unavailable") => built.runners.recordSandbox(runnerRow!.id, { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null }, new Date());
+  const report = (level: "full" | "partial" | "unavailable") =>
+    built.runners.recordSandbox(
+      runnerRow!.id,
+      { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null, platform: { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" } },
+      new Date(),
+    );
   return { ...built, db, close, req, company, runnerRow: runnerRow!, launch, commands, report };
 }
 
@@ -50,6 +55,7 @@ describe("the fence setting (BOS-325)", () => {
 
   it("off asks for no fence, even of a runner that can fence", async () => {
     const c = (ctx = await setup(["fence"]));
+    await c.report("full");
     expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "off" })).statusCode).toBe(200);
     expect(await c.launch()).not.toHaveProperty("fence");
   });
@@ -76,19 +82,25 @@ describe("the fence setting (BOS-325)", () => {
 
   it("refuses watch on a runner that reported it can't fence, and keeps a saved mode (BOS-555)", async () => {
     const c = (ctx = await setup(["fence"]));
-    const report = (level: "full" | "partial" | "unavailable") => c.runners.recordSandbox(c.runnerRow.id, { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null }, new Date());
+    const report = (level: "full" | "partial" | "unavailable") =>
+      c.runners.recordSandbox(
+        c.runnerRow.id,
+        { landlockAbi: level === "unavailable" ? 1 : level === "partial" ? 4 : 6, errno: null, level, missing: [], userns: false, probe: null, platform: { kernel: "6.1.0-test", dockerVersion: "27.0.1", osType: "linux" } },
+        new Date(),
+      );
     // Saved while the host could fence; the host then loses Landlock (a kernel downgrade, a new profile).
     await report("full");
     expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "watch" })).statusCode).toBe(200);
     await report("unavailable");
     expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { name: "Renamed Co" })).statusCode).toBe(200);
     expect((await c.req("GET", "/api/companies")).json()[0]).toMatchObject({ fenceMode: "watch" });
-    // Off stays allowed; switching back to watch is refused with the per-host fix.
+    // Off stays allowed; switching back to watch is refused, naming where to choose and promising no host fix.
     expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "off" })).statusCode).toBe(200);
     const r = await c.req("PATCH", `/api/companies/${c.company.id}`, { fenceMode: "watch" });
     expect(r.statusCode).toBe(400);
     expect(r.json()).toMatchObject({ error: "fence_unavailable" });
-    expect(r.json().message).toMatch(/Watch would do nothing.*5\.19/);
+    expect(r.json().message).toMatch(/Watch would do nothing.*Settings → Server and runner → Runner/);
+    expect(r.json().message).not.toMatch(/kernel|Landlock/);
     expect((await c.req("GET", "/api/companies")).json()[0]).toMatchObject({ fenceMode: "off" });
     // A partial host may watch.
     await report("partial");
@@ -189,7 +201,7 @@ describe("the fence stops being off by unspoken default (DR-049 point 3, BOS-940
     await c.report("unavailable");
     const r = await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: FENCE_TO_WATCH });
     expect(r.statusCode).toBe(422);
-    expect(JSON.stringify(r.json())).toMatch(/can't fence agents right now/);
+    expect(JSON.stringify(r.json())).toMatch(/agent fence isn't working on this machine/);
     expect((await cards(c))[0]!.status).toBe("open");
     expect(await mode(c)).toEqual({ m: "off", at: null });
   });
@@ -290,19 +302,33 @@ describe("no agent run goes unfenced unless the owner chose Off (BOS-373)", () =
     for (let i = 0; i < 3; i++) expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ heldCards: 0 });
     const [card] = await heldCards(c);
     expect(card).toMatchObject({ status: "open", tier: "owner", options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED], recommendedOption: FENCE_KEEP_STOPPED, dedupeKey: fenceUnavailableKey(c.company.id) });
-    expect(card!.question).toContain(FENCE_OFF_CONSEQUENCE);
-    // Chat still works, and both it and the second way out cost the owner a ChatGPT sign-in (BOS-4885).
-    expect(card!.question).toContain(CHAT_OUTSIDE_FENCE);
-    expect(card!.question).toContain(CHATGPT_FENCE_OFF_WARNING);
+    // Each answer says what happens next, and no host fix is promised (BOS-5076).
+    expect(card!.question).toContain(SAFETY_WORDS.fence.keepNext);
+    expect(card!.question).toContain(SAFETY_WORDS.fence.couldThen("App Co"));
+    expect(card!.question).toContain("You can still chat with the CEO.");
+    expect(card!.question).toContain("Settings → Server and runner → Runner");
+    expect(card!.question).toContain(SAFETY_WORDS.fence.cardOther);
+    expect(card!.question).not.toMatch(/kernel|Landlock/);
+    // Not signed in to ChatGPT, so the card says nothing about it (BOS-4885).
+    expect(card!.question).not.toContain(SAFETY_CHATGPT);
     // The CEO can't answer it for the owner.
     const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
     await expect(c.decisions.answer(card!.id, FENCE_RUN_UNFENCED, { settledBy: { agentId: ceo!.id } } as never)).rejects.toThrow(/Only the owner/);
     await c.report("full");
-    expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ released: 1 });
+    // BOS-5083: recordSandbox withdraws the open card immediately upon recovery, so the sweep finds nothing left to release.
     expect((await heldCards(c))[0]).toMatchObject({ status: "withdrawn", dedupeKey: null });
+    expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ released: 0 });
     await c.report("unavailable");
     expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ heldCards: 1 });
     expect((await heldCards(c)).filter((d) => d.status === "open")).toHaveLength(1);
+  });
+
+  it("the fence card warns of the ChatGPT sign-out only when the runner is signed in (BOS-5076)", async () => {
+    const c = (ctx = await setup(["fence"]));
+    await c.db.update(runners).set({ chatgptSignin: { state: "signed_in" } as never }).where(eq(runners.id, c.runnerRow.id));
+    await c.report("unavailable");
+    await fenceDefaultSweep(c.db, new Date());
+    expect((await heldCards(c))[0]!.question).toContain(SAFETY_CHATGPT);
   });
 
   it("\"Run agents without the fence\" is the owner's Off: recorded as chosen, and held work starts unfenced", async () => {
@@ -345,6 +371,7 @@ describe("the activity log for fence, advice and run limit changes (BOS-2063)", 
 
   it("records each changed setting with its new value, and nothing for an unchanged one", async () => {
     const c = (ctx = await setup(["fence"]));
+    await c.report("full");
     const url = `/api/companies/${c.company.id}`;
     // A new company now starts with a default run time limit (BOS-3666, 480 minutes), so 120 is the real change here.
     expect((await c.req("PATCH", url, { fenceMode: "off", permissionJudge: "advise", maxRunMinutes: 120 })).statusCode).toBe(200);

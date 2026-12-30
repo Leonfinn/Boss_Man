@@ -66,7 +66,7 @@ Agents on Synthetic's unlimited models (their names start `infinite:`) are never
 If you have more than one Claude plan, Boss Man can move new runs between them.
 
 1. Add each plan's setup-token under **Settings → Secrets** (kind **Claude setup-token**).
-2. On **Settings → Funding**, add a funding source for each plan with the kind **Subscription (setup-token)** and the provider **Anthropic**.
+2. On **Settings → Funding**, add a funding source for each plan with the kind **Monthly plan** and the provider **Anthropic**.
 3. On each plan's card, under **Switch between Claude accounts**, set **Order** (1 is used first) and choose its token under **Login for this account**. Save.
 
 Each new run then goes to:
@@ -81,7 +81,7 @@ A plan with an empty **Order** is left out of the list. An agent whose funding s
 
 ## Synthetic
 
-Synthetic (synthetic.new) is a model provider for OpenCode agents. Add its key as **Synthetic API key**. Its models are named `synthetic/<model>`. Add a funding source with the kind **Subscription (setup-token)** and the provider **Synthetic**.
+Synthetic (synthetic.new) is a model provider for OpenCode agents. Add its key as **Synthetic API key**. Its models are named `synthetic/<model>`. Add a funding source with the kind **Monthly plan** and the provider **Synthetic**.
 
 The Funding page shows how much of the plan's weekly credits are used. Credits come back 2% at a time. Boss Man reads this at most every 5 minutes. You get a notification at 60%, 80% and 92% used.
 
@@ -95,6 +95,7 @@ OpenCode keeps a history of each agent's sessions on the runner. Boss Man keeps 
 
 - Sessions not used for 3 days are cleared.
 - Each agent's history may take up to 10 GB. Above that, the oldest sessions are cleared, and you get a warning, at most once a day, that names the agent and the size.
+- From 0.1.0-beta.8, the histories of all of a company's agents together may take up to 35 GB. Above that, the oldest sessions are cleared first, whichever agent they belong to, but never one that is in use or was used in the last 24 hours. If the total is still too big afterwards, you get a card, at most once a day, that names the largest histories. Nothing is stopped.
 - Before the first ever clear-out, Boss Man makes one backup and keeps it for 7 days. Later clear-outs make no copy, so those sessions can't be brought back.
 
 An agent's new runs sometimes wait while this happens, then start by themselves:

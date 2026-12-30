@@ -33,6 +33,8 @@ const FIXED_ACTIONS = [
   "spare_capacity_alert",
   "record_spare_capacity_alert",
   "record_auto_step",
+  "rule_card",
+  "record_rule_card",
 ];
 
 describe("WATCHDOG_ACTIONS", () => {

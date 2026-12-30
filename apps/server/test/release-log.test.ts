@@ -420,6 +420,32 @@ describe("owner setup cards (DR-011)", () => {
     expect(again.filter((d) => d.status === "open")).toHaveLength(1);
   });
 
+  // Pins the release-log rule: owner setup cards are only for finished tickets, so a reopened ticket gets none; a
+  // finished ticket still gets its card. The partly-live hold itself is tested on raise_decision (partly-live-go-live.test.ts).
+  it("raises owner setup cards only for finished tickets, never a reopened one", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const svc = releaseLogService(c.db, {
+      createTicket: (pid, input) => c.work.createTicket(pid, input),
+      notify: (agentId, input) => c.scheduler.notify(agentId, input),
+    });
+    const now = Date.now();
+    const t = await doneTicket(c, projectId, { title: "Second account", mergeCommit: B, ownerSetup: "Settings → Funding → Add funding source", at: new Date(now) });
+    // Reopened for more work: not done any more, its old merge B is still the live recorded one, new commits unmerged.
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    await svc.note(companyId, A);
+    await svc.note(companyId, B);
+    await svc.releaseManagerWakes("deployed");
+    expect(await setupCards(c)).toHaveLength(0);
+    // A finished ticket going live on a new commit does get its card (the old behaviour stands).
+    await doneTicket(c, projectId, { title: "Second account", mergeCommit: C, ownerSetup: "Settings → Funding → Add funding source (details on example.com)", at: new Date(now + 60_000) });
+    await svc.note(companyId, C);
+    await svc.releaseManagerWakes("deployed");
+    const cards = await setupCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.status).toBe("open");
+  });
+
   it("BOS-4235: a [reread] marker on a ticket's step reaches the card as a fact to read, and never the owner", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);

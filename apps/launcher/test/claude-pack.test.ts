@@ -113,6 +113,71 @@ describe("the pack installer spec (DR-050)", () => {
   });
 });
 
+/** A host holding only the named images, as Docker does: a create from any other image is refused. */
+function onlyImages(fake: ReturnType<typeof fakeDocker>, ...have: string[]) {
+  const made: string[] = [];
+  const create = fake.docker.create.bind(fake.docker);
+  fake.docker.create = async (name: string, spec: object) => {
+    const image = (spec as { Image: string }).Image;
+    if (name.includes("-claude-pack-")) made.push(image);
+    if (name.includes("-netguard-")) return create(name, spec);
+    if (!have.includes(image)) throw new Error(`No such image: ${image}`);
+    return create(name, spec);
+  };
+  return made;
+}
+
+describe("BOS-5082: the installer runs from the image the runner starts from", () => {
+  const released = `registry.example.com/boss-man/boss-man-runner@sha256:${"a".repeat(64)}`;
+  const set = `registry.example.com/boss-man/boss-man-runner@sha256:${"b".repeat(64)}`;
+  const cases: Array<[string, () => LauncherConfig, string]> = [
+    ["an image install's release file", () => ({ ...config(), runnerImage: set, release: () => ({ runner: released }) }), released],
+    ["an image install's image setting", () => ({ ...config(), runnerImage: set }), set],
+    ["a build from source", config, "boss-man-runner:current"],
+    ["a named stack built from source", () => ({ ...config(), stack: "staging" }), "boss-man-staging-runner:current"],
+  ];
+  it.each(cases)("%s", async (_what, make, image) => {
+    const cfg = make();
+    const fake = fakeDocker(0);
+    const made = onlyImages(fake, image);
+    await launcher(cfg, fake.docker).put("app-co", TOKEN);
+    expect(made).toEqual([image]);
+    expect(containerSpec(cfg, "app-co").Image).toBe(image);
+    expect(readPackFault(path.join(cfg.dataRoot, "app-co"))).toBeNull();
+  });
+
+  it("a runner put back on the previous image gets its pack from that image", async () => {
+    const fake = fakeDocker(0);
+    const made = onlyImages(fake, "boss-man-runner:current", "boss-man-runner:previous");
+    fake.docker.imageId = async () => "img";
+    const api = launcher(config(), fake.docker);
+    await api.put("app-co", TOKEN);
+    await api.rollback("app-co");
+    expect(made).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
+  });
+
+  it("an install from another image waits its turn instead of sharing the result", async () => {
+    const fake = fakeDocker(0);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const wait = fake.docker.wait.bind(fake.docker);
+    fake.docker.wait = async (id: string, ms: number) => {
+      await gate;
+      return wait(id, ms);
+    };
+    const made = onlyImages(fake, "boss-man-runner:current", "boss-man-runner:previous");
+    const cfg = config();
+    const first = ensurePackResult(fake.docker, cfg, "app-co", () => {});
+    const second = ensurePackResult(fake.docker, cfg, "other-co", () => {}, "boss-man-runner:previous");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(made).toEqual(["boss-man-runner:current"]);
+    release();
+    expect(await first).toEqual({ ok: true });
+    expect(await second).toEqual({ ok: true });
+    expect(made).toEqual(["boss-man-runner:current", "boss-man-runner:previous"]);
+  });
+});
+
 describe("ensurePack", () => {
   it("runs the installer and reports a ready pack on exit 0", async () => {
     const fake = fakeDocker(0);

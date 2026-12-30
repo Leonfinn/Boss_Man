@@ -157,7 +157,7 @@ if command -v flock >/dev/null; then
     git -C "$repo" checkout -q -- . ; git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m clean; rm -f "$store"/*.json
     ( cd "$repo" && env CHECK_ALL_LOCK="$t/dlock" CHECK_ALL_PAIR_PROOF="$t/dproof" BOSSMAN_CHECK_STORE="$store" BOSSMAN_CHECK_FORCE=1 \
         CHECK_ALL_SLOT_COMMAND='sleep 2; [ -z "${CHECK_ALL_STARTED_FILE:-}" ] || date +%s >"$CHECK_ALL_STARTED_FILE"' ./scripts/check-all.sh >"$t/out" 2>&1 ) || fail "duration run failed: $(cat "$t/out")"
-    d=$(sed -n 's/.*"duration_seconds":\([0-9]*\).*/\1/p' "$store"/*.json | head -1)
+    d=$(sed -n 's/.*"duration_seconds":\([0-9]*\).*/\1/p' "$store"/*.json | awk 'NR==1')
     [ "${d:-0}" -ge 2 ] || fail "duration_seconds is ${d:-missing}, want the whole run (>= 2): $(cat "$t/out")"
     # BOS-674: without scripts/check-threads.mjs beside it (this copy) the budget falls back to 2 instead of failing the run.
     grep -q "CPU budget 2 threads" "$t/out" || fail "no fallback CPU budget: $(cat "$t/out")"
@@ -189,7 +189,7 @@ if command -v flock >/dev/null; then
   lock() { (cd "$here/.." && PATH="$t/bin:$PATH" CHECK_ALL_LOCK="$t/lock" CHECK_ALL_STOP_AFTER_LOCK=1 CHECK_ALL_QUEUE_REPORT=1 CHECK_ALL_PAIR_PROOF="$t/proof" "$@" ./scripts/check-all.sh 2>&1); }
   # A hold starts counting its seconds only once a waiter has queued behind it (a queue entry newer than the hold),
   # so no case depends on how long check-all takes to reach the lock under load (BOS-563). Hold 3600 and kill for "until released".
-  hold() { local st="$t/stamp.$1.$RANDOM"; : >"$st"; ( exec 8>"$t/lock.slot.$1"; flock 8; for _ in $(seq 1500); do [ -n "$(find "$t/lock.queue" -type f -newer "$st" 2>/dev/null | head -1)" ] && break; sleep 0.1; done; exec sleep "$2" ) & }
+  hold() { local st="$t/stamp.$1.$RANDOM"; : >"$st"; ( exec 8>"$t/lock.slot.$1"; flock 8; for _ in $(seq 1500); do [ -n "$(find "$t/lock.queue" -type f -newer "$st" -print -quit 2>/dev/null)" ] && break; sleep 0.1; done; exec sleep "$2" ) & }
   waitq() { for _ in $(seq 1500); do [ "$(find "$t/lock.queue" -type f 2>/dev/null | wc -l)" -ge "$1" ] && return 0; sleep 0.1; done; return 1; }
 
   # Server-queued job (DR-003): no lock files are touched even while a slot is held, and it does not wait.
@@ -688,13 +688,13 @@ home_case() { # home_case <label> <HOME value>; prints "HOME=.. XDG=.. exists=..
    echo "HOME=$HOME XDG=${XDG_CONFIG_HOME:-none} dir=$([ -d "$HOME/.config" ] && echo yes || echo no)") >"$wt/home-$1" 2>&1 || fail "HOME case $1: $(cat "$wt/home-$1")"
 }
 home_case missing "$wt/no-such-home"
-tail -n 1 "$wt/home-missing" | grep -q "HOME=$wt/no-such-home" && fail "unusable HOME kept: $(cat "$wt/home-missing")"
-tail -n 1 "$wt/home-missing" | grep -q "XDG=.*/.config dir=yes" || fail "no home/XDG folders for a missing HOME: $(cat "$wt/home-missing")"
+tail -n 1 "$wt/home-missing" | grep "HOME=$wt/no-such-home" >/dev/null && fail "unusable HOME kept: $(cat "$wt/home-missing")"
+tail -n 1 "$wt/home-missing" | grep "XDG=.*/.config dir=yes" >/dev/null || fail "no home/XDG folders for a missing HOME: $(cat "$wt/home-missing")"
 fb="$(tail -n 1 "$wt/home-missing" | sed 's/^HOME=\([^ ]*\) .*/\1/')"
 [ ! -e "$fb" ] || fail "fallback HOME not removed at exit: $fb"
 mkdir -p "$wt/good-home"
 home_case good "$wt/good-home"
-tail -n 1 "$wt/home-good" | grep -q "HOME=$wt/good-home XDG=none" || fail "a usable HOME was replaced: $(cat "$wt/home-good")"
+tail -n 1 "$wt/home-good" | grep "HOME=$wt/good-home XDG=none" >/dev/null || fail "a usable HOME was replaced: $(cat "$wt/home-good")"
 # BOS-4461: passing steps print both "check-all: step <name> took Ns" and single-space "PASS check-all:<name>" so
 # existing check workers restart their per-step clock without duplicating stages in createStageTracker (two spaces).
 # Failing steps print only the timed step line, never PASS.

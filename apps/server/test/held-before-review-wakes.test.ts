@@ -221,17 +221,17 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     await markedNotWoken(waitDone.id);
   });
 
-  it("missedWork skips a Ready ticket held by a merge-line start hold, and wakes it once the line drains (BOS-3907 shape)", async () => {
-    await ctx.db.update(companies).set({ holdStartsMergesWaiting: 2 }).where(eq(companies.id, ctx.co.company.id));
-    let mergesWaiting = 5;
-    setStartHoldCounts(async () => ({ merges: mergesWaiting, quickChecks: 0 }));
+  it("missedWork skips a Ready ticket held by a queued-checks start hold, and wakes it once the queue drains (BOS-3907 shape)", async () => {
+    await ctx.db.update(companies).set({ holdStartsQuickChecksQueued: 2 }).where(eq(companies.id, ctx.co.company.id));
+    let checksQueued = 5;
+    setStartHoldCounts(async () => ({ merges: 0, quickChecks: checksQueued }));
 
-    const ready = await mk("Held in Ready by merge line", { systemState: "ready", lastActivityAt: new Date(T0 - 2 * HOUR) });
+    const ready = await mk("Held in Ready by check queue", { systemState: "ready", lastActivityAt: new Date(T0 - 2 * HOUR) });
     expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0 } });
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, ready.id), eq(wakes.reason, MISSED_REASON)))).toEqual([]);
 
-    // Once the merge line drops under the limit, missedWork wakes it again.
-    mergesWaiting = 0;
+    // Once the check queue drops under the limit, missedWork wakes it again.
+    checksQueued = 0;
     expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 1 } });
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, ready.id), eq(wakes.reason, MISSED_REASON)))).toHaveLength(1);
   });

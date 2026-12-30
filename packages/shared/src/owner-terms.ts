@@ -255,6 +255,21 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\blanding turn\b/i,
   },
   {
+    // BOS-3711: the Board lane word for approved work that is merging now OR held behind another merge — a blocker's
+    // label names this ("waits on BOS-10 (approved, waiting to merge)"), so it is explained like the other review words.
+    id: "approved-waiting-to-merge",
+    term: "Approved, waiting to merge",
+    meaning: "Every reviewer approved the work. Boss Man merges it by itself when its turn comes, or when whatever it is held for is finished.",
+    pattern: /\bapproved,? waiting to merge\b/i,
+  },
+  {
+    // BOS-4466: the one count the start limit uses, shown on the limits screen as "Work in hand".
+    id: "work-in-hand",
+    term: "Work in hand",
+    meaning: "A ticket from the first time it starts until it is merged, done or cancelled, whichever column it sits in (in progress, blocked, held or in review). At the limit, no new ticket starts for that agent or company.",
+    pattern: /\bwork in hand\b/i,
+  },
+  {
     // BOS-3462: the lesson card's scope choice, shown as "Every project in this company" on Decisions.
     id: "every-project",
     term: "Every project in this company",
@@ -368,7 +383,7 @@ export const OWNER_FAMILIES: readonly OwnerFamily[] = [
     allowed: [
       // The owner sets this limit on Anthropic's own website, not in Boss Man: it keeps Anthropic's word.
       { file: "apps/web/src/pages/Funding.tsx", text: "set a spending limit in your Claude account", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
-      { file: "apps/web/src/pages/SetupClaude.tsx", text: "Set a spending limit there if the site offers one", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
+      { file: "apps/web/src/pages/SetupClaude.tsx", text: "If the site lets you set a spending limit, set one now", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
     ],
     saysInstead: "Say \"cap\" for a money limit Boss Man sets, and keep \"spending limit\" only for the limit in the owner's Claude account.",
   },
@@ -477,11 +492,41 @@ export function newWordsLine(text: string | null | undefined): { none: boolean; 
   return words.length ? { none: false, words } : null;
 }
 
+/**
+ * BOS-3711: the "New words:" splitter breaks on the commas that separate the names, so a term spelled with its own comma
+ * ("Approved, merging", "Passed, held") arrives as two pieces. Re-join consecutive pieces and keep the phrase when the
+ * whole ("Approved, merging") is a known word, so those terms can be named like any other. Left alone when no re-join
+ * matches, so a real unknown piece is still refused.
+ */
+function knownGroups(pieces: readonly string[], branch: readonly BranchOwnerTerm[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < pieces.length; i++) {
+    let matched = false;
+    for (let n = 2; n <= 3 && i + n <= pieces.length; n++) {
+      const phrase = pieces.slice(i, i + n).join(", ");
+      if (knownWord(phrase, branch)) {
+        out.push(phrase);
+        i += n - 1;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) out.push(pieces[i]!);
+  }
+  return out;
+}
+
+/** The unknown names in a "New words:" line, after re-joining any term spelled with its own comma (BOS-3711). */
+function unknownNewWords(l: { none: boolean; words: string[] }, branch: readonly BranchOwnerTerm[]): string[] {
+  const whole = knownGroups(l.words, branch);
+  return whole.filter((w) => !knownWord(w, branch));
+}
+
 /** Why a "New words:" line is refused, or null when it is fine. Named words must each be in OWNER_TERMS. */
 export function newWordsProblem(text: string | null | undefined, branch: readonly BranchOwnerTerm[] = []): string | null {
   const l = newWordsLine(text);
   if (!l) return NEW_WORDS_REFUSAL;
-  const unknown = l.words.filter((w) => !knownWord(w, branch));
+  const unknown = unknownNewWords(l, branch);
   if (unknown.length) return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and approve again.`;
   return null;
 }
@@ -495,7 +540,7 @@ export function authorNewWordsRefusal(paths: readonly string[], summary: string 
   if (!touchesOwnerScreen(paths)) return null;
   const l = newWordsLine(summary);
   if (!l) return `${NEW_WORDS_REFUSAL.replace("the approval needs a", "your move to review needs a").replace("in your summary", "in the summary you give with it")}`;
-  const unknown = l.words.filter((w) => !knownWord(w, branch));
+  const unknown = unknownNewWords(l, branch);
   if (!unknown.length) return null;
   return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and move to review again.`;
 }

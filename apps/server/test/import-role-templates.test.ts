@@ -93,5 +93,8 @@ describe("import offers a role template per imported agent (BOS-3268)", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ title: "Rewrite Mystic's instructions for Boss Man", assignee: "boss", state: "backlog" });
     expect(rows[0]!.body).toContain("/api/issues each heartbeat");
+    // BOS-4987: Boss Man's own rewrite ticket is not the owner's first task.
+    const checklist = (await req("GET", `/api/companies/${id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "ticket")!.done).toBe(false);
   });
 });

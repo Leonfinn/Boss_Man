@@ -1,3 +1,4 @@
+import { CHATGPT_PLAN_ENV_NAME } from "./chatgpt-signin.js";
 import { SECRET_KINDS, type SecretKind } from "./secrets.js";
 
 /** Who a funding source pays: the provider labels cost and quota, and picks which API lists models for API-key sources. */
@@ -32,6 +33,30 @@ export const PROVIDER_LABELS: Record<FundingProvider, string> = {
   google: "Google",
 };
 export const providerLabel = (value: string) => PROVIDER_LABELS[value as FundingProvider] ?? value;
+
+/** Plain words for a funding source's kind (BOS-3590): how the account charges, never a raw enum value like "api_payg". */
+export function fundingKindLabel(kind: string): string {
+  switch (kind) {
+    case "subscription":
+      return "Fixed monthly plan";
+    case "api_payg":
+      return "Pay as you go";
+    case "api_credit":
+      return "Monthly credit (pay as you go)";
+    case "usage_credits":
+      return "Usage credits (pay as you go)";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
+
+/** How the chosen account charges, in plain words for the form and the agent's row (BOS-3590). */
+export const fundingChargeText = (kind: string | null | undefined): string | null =>
+  !kind ? null : kind === "subscription" ? "Fixed monthly plan (nothing extra per run)." : "Pay as you go (each run is charged to this account).";
+
+/** The same beside the account's name on an agent's row: "Claude Max · fixed monthly plan (nothing extra per run)". */
+export const fundingChargeBeside = (kind: string | null | undefined): string | null =>
+  !kind ? null : kind === "subscription" ? "fixed monthly plan (nothing extra per run)" : "pay as you go (each run is charged to this account)";
 
 /**
  * The daily readback (BOS-3545, generalising BOS-3392): what outside figure Boss Man compares each provider's use with once a
@@ -93,7 +118,7 @@ export const harnessProviders = (harness: string): readonly string[] => HARNESS_
 /** The env variables each program reads as its model login (BOS-4794), matching the runner's command-env lists. */
 export const HARNESS_LOGINS: Record<string, readonly string[]> = {
   claude: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"],
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY", CHATGPT_PLAN_ENV_NAME],
   opencode: ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"],
   antigravity: [],
 };
@@ -269,17 +294,55 @@ export type ConnectOption = {
   notAvailable?: string;
   /** The value's expected start, for the plain error under the box; null when Boss Man can't tell. */
   valueStarts: string | null;
-  /** Who makes it on the web (shown with "confirmed on <date>" or "not yet confirmed" as the site changes it). */
-  steps: { site: string; url: string; checked: string; note: string } | null;
+  /** Steps on the provider's own website (BOS-5078): the address to open, one action per line, and how they were checked. */
+  steps: { site: string; url: string; actions: readonly string[]; spendingLimit: boolean; checkedLine: string } | null;
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
-  signIn: { tool: string; installUrl: string; site: string; url: string; checked: string; note: string } | null;
+  signIn: { tool: string; installUrl: string; noInstall?: boolean; needsFence?: boolean; site: string; url: string; checked: string | null; note: string } | null;
   /** Where the website explains it. */
   guide: string;
 };
 
 const INSTALL = { mac: "curl -fsSL https://claude.ai/install.sh | bash", windows: "irm https://claude.ai/install.ps1 | iex" };
+
+/**
+ * BOS-5078: the values an "Other API provider" account is set up with under Settings → Secrets (Add → Other).
+ * The names are the ones the runner reads (`apps/runner/src/claude-auth.ts`) and the Funding help lists; a test
+ * keeps all three in step.
+ */
+export const OTHER_PROVIDER_INTRO = "These need more than one value, so you set them up in Settings instead of here.";
+export const OTHER_PROVIDER_STEPS = [
+  "Go to Settings → Secrets, choose Other under Add, and add each value below under exactly this name.",
+  "Go to Settings → Funding and add a funding source for the provider.",
+  'Come back to the "What pays for the CEO" step and choose it.',
+] as const;
+export const OTHER_PROVIDER_VALUES = [
+  {
+    provider: "Amazon Bedrock",
+    values: [
+      { name: "CLAUDE_CODE_USE_BEDROCK", value: "1" },
+      { name: "AWS_REGION", value: "your region" },
+      { name: "AWS_BEARER_TOKEN_BEDROCK", value: "your Bedrock API key" },
+    ],
+  },
+  {
+    provider: "Microsoft Foundry",
+    values: [
+      { name: "CLAUDE_CODE_USE_FOUNDRY", value: "1" },
+      { name: "ANTHROPIC_FOUNDRY_RESOURCE", value: "your resource's name" },
+      { name: "ANTHROPIC_FOUNDRY_API_KEY", value: "its key" },
+    ],
+  },
+  {
+    provider: "LLM gateway",
+    values: [
+      { name: "ANTHROPIC_BASE_URL", value: "the gateway's address" },
+      { name: "ANTHROPIC_AUTH_TOKEN", value: "its key" },
+    ],
+    note: " It must serve Claude models.",
+  },
+] as const;
 
 export const CONNECT_OPTIONS: readonly ConnectOption[] = [
   {
@@ -294,7 +357,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     model: null,
     valueStarts: "sk-ant-oat01-",
     steps: null,
-    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
+    command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "28 December 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
     signIn: null,
     guide: "connect-a-claude-account",
   },
@@ -309,7 +372,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "claude",
     model: null,
     valueStarts: "sk-ant-api",
-    steps: { site: "platform.claude.com: Billing (buy credit), then Spend limits (set a monthly cap), then API keys → Create key", url: "https://platform.claude.com/settings/keys", checked: "27 November 2026", note: "Anthropic's help pages; not yet walked through in a signed-in Console." },
+    steps: {
+      site: "platform.claude.com",
+      url: "https://platform.claude.com/settings/keys",
+      actions: ["Go to Billing and buy some credit.", "Go to Spend limits and set the most you want to spend in a month.", "Go to API keys and press Create key."],
+      spendingLimit: false,
+      checkedLine: "Checked against Anthropic's help pages on 27 November 2026, but not in a signed-in account. The page may look different.",
+    },
     command: null,
     signIn: null,
     guide: "connect-a-claude-account",
@@ -318,23 +387,24 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     id: "chatgpt-plan",
     name: "ChatGPT plan",
     cost: "Fixed monthly",
-    needs: "command",
+    needs: "browser",
     kind: "subscription",
     provider: "openai",
     secret: null,
     harness: "codex",
     model: null,
-    notAvailable: "Signing in to Codex on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
     signIn: {
-      tool: "Codex",
-      installUrl: "https://github.com/openai/codex",
-      site: "OpenAI's Codex page: install Codex, then run codex login and sign in with the ChatGPT account your plan is on",
-      url: "https://chatgpt.com/codex",
-      checked: "not yet confirmed",
-      note: "Codex's install and login are set up on the computer the runner runs on; nothing is pasted into this page.",
+      tool: "ChatGPT",
+      installUrl: "https://chatgpt.com/",
+      noInstall: true,
+      needsFence: true,
+      site: "tick \"Agents may use my ChatGPT plan when I'm not here\", press Continue with ChatGPT, approve in your browser, and paste back the address of the page that didn't load",
+      url: "https://chatgpt.com/",
+      checked: null,
+      note: "Boss Man keeps and renews your sign-in only on the runner; nothing is pasted into Secrets.",
     },
     guide: "agents-and-models",
   },
@@ -349,7 +419,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "codex",
     model: null,
     valueStarts: "sk-",
-    steps: { site: "platform.openai.com: Billing (add credit and a monthly limit), then API keys → Create new secret key", url: "https://platform.openai.com/api-keys", checked: "not yet confirmed", note: "OpenAI changes this console often; check the page before following it." },
+    steps: {
+      site: "platform.openai.com",
+      url: "https://platform.openai.com/api-keys",
+      actions: ["Go to Billing and add some credit.", "Go to API keys and press Create new secret key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so OpenAI's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -389,7 +465,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "opencode",
     model: "ollama-cloud/kimi-k3.1-pro",
     valueStarts: null,
-    steps: { site: "ollama.com: Settings → Keys → Create key", url: "https://ollama.com/settings/keys", checked: "not yet confirmed", note: "Ollama's own pages; not yet walked through in a signed-in account." },
+    steps: {
+      site: "ollama.com",
+      url: "https://ollama.com/settings/keys",
+      actions: ["On ollama.com, open Settings, then Keys, and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so Ollama's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -405,7 +487,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "opencode",
     model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
     valueStarts: null,
-    steps: { site: "synthetic.new: API keys → Create key", url: "https://synthetic.new/", checked: "not yet confirmed", note: "Synthetic's own pages; not yet walked through in a signed-in account." },
+    steps: {
+      site: "synthetic.new",
+      url: "https://synthetic.new/",
+      actions: ["Go to API keys and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so Synthetic's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -423,7 +511,13 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     harness: "opencode",
     model: "openrouter/anthropic/claude-sonnet-4",
     valueStarts: null,
-    steps: { site: "openrouter.ai: Credits (buy credit and set a limit), then Keys → Create key", url: "https://openrouter.ai/keys", checked: "not yet confirmed", note: "OpenRouter's own pages; not yet walked through in a signed-in account." },
+    steps: {
+      site: "openrouter.ai",
+      url: "https://openrouter.ai/keys",
+      actions: ["Go to Credits and add some credit.", "Go to Keys and press Create key."],
+      spendingLimit: true,
+      checkedLine: "We haven't walked through these steps in a signed-in account yet, so OpenRouter's page may look different. The key you need is the one it calls an API key.",
+    },
     command: null,
     signIn: null,
     guide: "agents-and-models",
@@ -447,10 +541,10 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     signIn: {
       tool: "Antigravity (Google's agy)",
       installUrl: "https://antigravity.google/",
-      site: "Settings → Funding → Add funding source → Google subscription, then Sign in: open Google's link on any device, sign in with a personal Google Account and paste the code back",
+      site: "Go to Settings → Funding, find Google on the list and press Sign in to Google",
       url: "https://antigravity.google/",
       checked: "not yet confirmed",
-      note: "Boss Man installs Google's agy tool on the runner itself; the sign-in stays in agy's own file there and is never sent to the server.",
+      note: "You don't need to install anything. Your sign-in is kept on the runner and is never sent to the Boss Man server. Not yet confirmed in a real Google account.",
     },
     guide: "agents-and-models",
   },

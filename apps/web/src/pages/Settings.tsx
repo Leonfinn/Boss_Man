@@ -352,7 +352,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         {company ? (
           <div key={company.id} style={{ display: "contents" }}>
-            <Funding company={company} onChanged={onChanged} />
+            <Funding company={company} onChanged={onChanged} inSettings />
             <FundingCards />
             <ProjectBudgets company={company} />
             <BudgetLimits companies={companies} />

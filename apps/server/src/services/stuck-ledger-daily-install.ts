@@ -101,6 +101,7 @@ export const DAILY_INSTALL_RULES: Record<DailyInstallKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "adapter",
+    closesWhen: "a new daily install test has finished and passed",
     met: async () => "a stale daily install test is a reading, not a wait to end",
     // The CEO decides: it is the live website and the newest release, not one agent's work.
     fixer: async () => null,

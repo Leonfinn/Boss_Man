@@ -8,7 +8,7 @@
 // to (kind "branch_overlap", detail { otherTicketId, files }), and a new note needs a file that row doesn't list. So a
 // restart or update never repeats a note.
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
-import { ticketRef, type WorkspaceDiff } from "@boss-man/shared";
+import { stateWords, ticketRef, type WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -84,11 +84,9 @@ export function namedFiles(files: string[]): string {
   return files.length > NAMED_FILES ? `${named} and ${files.length - NAMED_FILES} more` : named;
 }
 
-const stateWords = (s: string) => (s === "review" ? "in review" : s === "blocked" ? "blocked" : "in progress");
-
 export function overlapNoteText(other: { ref: string | null; title: string; state: string }, files: string[]): string {
   const name = other.ref ? `${other.ref} "${other.title}"` : `"${other.title}"`;
-  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the later one waits for it to merge only if their changes really clash (Boss Man tries the merge first). If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
+  return `Changes the same files as ${name} (${stateWords(other.state).toLowerCase()}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the later one waits for it to merge only if their changes really clash (Boss Man tries the merge first). If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
 }
 
 /** The files already noted on `ticketId` about `otherId`: the newest branch_overlap row's list. */

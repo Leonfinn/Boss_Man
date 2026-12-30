@@ -47,6 +47,7 @@ export const FOLDER_RULES: Record<FolderKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "adapter",
+    closesWhen: "the folder is back under its ceiling or has stopped growing",
     met: async () => "a folder over its ceiling is a reading, not a wait to end",
     // The CEO decides who cleans it up (an infrastructure ticket, usually).
     fixer: async () => null,

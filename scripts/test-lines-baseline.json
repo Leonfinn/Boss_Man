@@ -109,7 +109,7 @@
     "packages/shared/test/explain.test.ts": 3,
     "packages/shared/test/permission-judge.test.ts": 1,
     "packages/shared/test/policy.test.ts": 9,
-    "scripts/browser-check.test.sh": 6,
+    "scripts/browser-check.test.sh": 5,
     "scripts/caddy-edge.test.sh": 3,
     "scripts/check-all.test.sh": 52,
     "scripts/check-compose.test.sh": 1,

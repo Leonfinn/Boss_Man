@@ -85,16 +85,28 @@ export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "conta
 
 /** BOS-4108: one container's reading for the Server health memory-by-part list. `part` is set by the host facts from
  * this install's own project/stack labels, so another project's containers stay "other". A null memoryBytes is a
- * container whose memory Docker could not read, never 0. */
-export type ContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
+ * container whose memory Docker could not read, never 0. BOS-4655: `logLimited` is set on image installs so containers
+ * whose log has no size limit are still named even though log size (`logBytes`) is not measured. */
+export type ContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; logLimited?: boolean; part: ContainerPart };
+/** BOS-4655: container readings together with when they were read and whether they are too old to show as current. */
+export type ContainersStatus = {
+  readings: ContainerReading[];
+  readAt: string | null;
+  stale: boolean;
+};
+
 /** BOS-4108: memory in use by part (server, database, each runner, other containers) with the total, and the containers
- * whose log has data but no size limit (they can grow until the disk is full). `missingMemory` names containers whose
+ * whose log has no size limit (they can grow until the disk is full). `missingMemory` names containers whose
  * memory was not read; the total leaves them out and is partial (or null when none could be read). */
 export type MemoryByPart = {
   totalBytes: number | null;
   parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[];
   noLogLimit: string[];
   missingMemory: string[];
+  /** BOS-4655: true on an image install, where container log file size is not measured (Docker API does not report it). */
+  logSizeNotMeasured?: boolean;
+  /** BOS-4655: ISO timestamp when these container readings were taken, when known. */
+  readAt?: string | null;
 };
 
 export type DataHealth = {
@@ -119,6 +131,8 @@ export type DataHealth = {
   /** BOS-4108: why `memory` is null: an image install has no host report yet, or the host deployer has not reported
    * the per-container readings. Null when memory was measured. */
   memoryMissing: "image-install" | "host-report" | null;
+  /** BOS-4655: ISO timestamp of the last container reading when it is too old to present as current ("not read since <time>"). Null when current or never read. */
+  memoryStaleSince: string | null;
   /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first, with their titles, so the Server health
    * runner-folder list names them. Empty when every ticket is under the ceiling or nothing was measured. */
   scratch: { ticketId: string; title: string; bytes: number }[];
@@ -201,6 +215,8 @@ export function dataHealthService(
     /** BOS-4108: each container's memory in use, memory limit, log size and log limit, as the host last reported them
      * (empty when none). Null when no per-container reading was reported. */
     containers?: () => Promise<ContainerReading[] | null>;
+    /** BOS-4655: container readings together with reading time and staleness flag (takes precedence over `containers`). */
+    containersStatus?: () => Promise<ContainersStatus | null>;
     /** BOS-4108: true on an install from ready-made images (BOSSMAN_IMAGE_INSTALL=1), which has no host report yet. */
     imageInstall?: () => boolean;
     /** BOS-3623: each owner screen's typical and slowest load over the last day (owner-route-timing.ts). Absent: not shown. */
@@ -280,9 +296,9 @@ export function dataHealthService(
     }
   }
 
-  /** BOS-4108: the containers' memory grouped into the parts the owner knows (server, database, each runner, other), the
-   * total, and the containers whose log has no size limit. Null when nothing per container was reported. */
-  function memoryByPart(readings: ContainerReading[] | null): MemoryByPart | null {
+  /** BOS-4108 / BOS-4655: the containers' memory grouped into the parts the owner knows (server, database, each runner,
+   * other), the total, and the containers whose log has no size limit. Null when nothing per container was reported. */
+  function memoryByPart(readings: ContainerReading[] | null, imageInstall = false, readAt?: string | null): MemoryByPart | null {
     if (!readings || !readings.length) return null;
     // The part comes from the host report's labels for this install's own project, stack and install label, so another
     // project's containers (Penpot, staging, an unrelated app) land in "Other" rather than being counted as ours.
@@ -321,9 +337,9 @@ export function dataHealthService(
         totalBytes += c.memoryBytes;
         known++;
       }
-      if (c.logBytes !== null && c.logLimitBytes === null) noLogLimit.push(c.name);
+      if (c.logLimited === false || (c.logLimited === undefined && c.logBytes !== null && c.logLimitBytes === null)) noLogLimit.push(c.name);
     }
-    return { totalBytes: known ? totalBytes : null, parts: [...parts.values()], noLogLimit, missingMemory };
+    return { totalBytes: known ? totalBytes : null, parts: [...parts.values()], noLogLimit, missingMemory, ...(imageInstall ? { logSizeNotMeasured: true } : {}), ...(readAt ? { readAt } : {}) };
   }
 
   /** BOS-4051: the kept scratch folders the runner last measured over the per-folder ceiling, biggest first, named so the
@@ -683,7 +699,19 @@ export function dataHealthService(
       const tables = await biggestTables();
       const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo, weekAgoTables } = await recordAndRead(bytes, d, tables);
       const trend = diskTrend(d, diskWeekAgoUsed);
-      const memory = memoryByPart(deps.containers ? await deps.containers().catch(() => null) : null);
+      const isImageInstall = deps.imageInstall?.() ?? false;
+      let memory: MemoryByPart | null = null;
+      let memoryStaleSince: string | null = null;
+      if (deps.containersStatus) {
+        const st = await deps.containersStatus().catch(() => null);
+        if (st?.stale && st.readAt) {
+          memoryStaleSince = st.readAt;
+        } else if (st) {
+          memory = memoryByPart(st.readings, isImageInstall, st.readAt);
+        }
+      } else if (deps.containers) {
+        memory = memoryByPart(await deps.containers().catch(() => null), isImageInstall);
+      }
       return {
         diskHistory,
         diskTrend: trend ? { perDayBytes: Math.round(trend.perDayBytes), growthPercent7d: Math.round(trend.growthOfDisk7d * 1000) / 10, daysToFull: trend.daysToFull === null ? null : Math.floor(trend.daysToFull) } : null,
@@ -695,7 +723,8 @@ export function dataHealthService(
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
         memory,
-        memoryMissing: memory ? null : deps.imageInstall?.() ? "image-install" : "host-report",
+        memoryMissing: memory ? null : isImageInstall ? "image-install" : "host-report",
+        memoryStaleSince,
         scratch: await overCeilingScratch(),
         backups: bkReport ? { ...bkReport, weekAgoBytes: backupsWeekAgo, ceilingBytes: backupsLimit(bkReport) } : null,
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
