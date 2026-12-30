@@ -379,11 +379,12 @@ describe("skills needs-attention ticket (BOS-3614)", () => {
     // Ten previously unreached skills were asked, plus one pinned-commit lookup for the newer skill.
     expect(limitCalls).toBe(41);
     expect(ts).toHaveLength(1);
-    const listed = ts[0]!.body.split("## What to do")[0] ?? "";
-    expect(ts[0]!.body).toContain("skill-35");
-    expect(ts[0]!.body).toMatch(/Newer version available/);
+    const body = ts[0]!.body ?? "";
+    const listed = body.split("## What to do")[0] ?? "";
+    expect(body).toContain("skill-35");
+    expect(body).toMatch(/Newer version available/);
     expect(listed).not.toMatch(/Last fetch failed/);
-    expect(ts[0]!.body).not.toContain("skill-31");
+    expect(body).not.toContain("skill-31");
     expect(await ticketWakes(c, ts[0]!.id)).toHaveLength(1);
   }, 20_000);
 
