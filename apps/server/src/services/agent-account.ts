@@ -29,7 +29,6 @@ export type AccountContext = {
 };
 
 export async function workingAccount(db: Db, companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants?: GrantRow[], pre?: AccountContext): Promise<{ ok: boolean; label?: string; reason?: string }> {
-  const usable = pre?.usable ?? (await usableFundingSources(db, companyId));
   const rows = grants ?? pre?.grants ?? [];
   const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
     const loginProvider = ENV_PROVIDERS[envName];
@@ -39,6 +38,7 @@ export async function workingAccount(db: Db, companyId: string, agent: { agentKi
   };
   const envs = rows.map((g) => g.envName);
   if (agent?.fundingSourceId) {
+    const usable = pre?.usable ?? (await usableFundingSources(db, companyId));
     const source = usable.find((s) => s.id === agent.fundingSourceId);
     if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
     if (source.provider === "google") {

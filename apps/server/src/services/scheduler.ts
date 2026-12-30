@@ -3183,7 +3183,7 @@ export function schedulerService(
           }
           for (const a of passAgents.values()) {
             if (a.fundingSourceId) continue;
-            if (!(await workingAccount(db, a.companyId, a, grantsByCompany.get(a.companyId) ?? [])).ok) noAccountAgents.add(a.id);
+            if (!(await workingAccount(db, a.companyId, a, grantsByCompany.get(a.companyId) ?? [], { usable: [], runner: null })).ok) noAccountAgents.add(a.id);
           }
         }
       }
