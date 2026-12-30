@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { stateWords } from "@boss-man/shared";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { api, type Company, type Plan as PlanData, type PlanNode } from "../api";
@@ -16,6 +17,10 @@ const H = 108;
 const GAP_X = 70;
 const GAP_Y = 18;
 const PAD = 12;
+
+/** A node's state in the owner's words: ticket states from the one shared function, other kinds as they are. */
+const nodeStateWord = (n: Pick<PlanNode, "kind" | "state">) =>
+  n.kind === "ticket" ? stateWords(n.state) : n.state === "signed_off" ? "signed off" : n.state === "in_progress" ? stateWords("in_progress") : n.state;
 
 /** Cards fill the width, within a readable range; many columns still scroll on a phone. */
 function cardWidth(available: number, columns: number) {
@@ -124,7 +129,7 @@ function Graph({ plan, faded }: { plan: PlanData; faded?: Set<string> }) {
                   <span className="label">{KIND[n.kind]}</span>
                   {n.ref && <span className="pl-ref">{n.ref}</span>}
                 </span>
-                <span className="pl-state">{n.state.replace(/_/g, " ")}</span>
+                <span className="pl-state">{nodeStateWord(n)}</span>
               </div>
               <a href={n.link} className="pl-title" title={n.title}>
                 {n.title}
@@ -222,7 +227,7 @@ export function Causes({ plan }: { plan: PlanData }) {
             <li key={c.id}>
               <span className="tag amber">{KIND[c.kind]}</span> <a href={c.link}>{c.title}</a>{" "}
               <span className="muted">
-                ({c.state.replace(/_/g, " ")}
+                ({nodeStateWord(c)}
                 {c.assignee ? `, ${c.assignee}` : ""}) holds up {c.holdingUp}: {waiting.map((w) => byId.get(w.id)!.title).join(", ")}
               </span>
             </li>

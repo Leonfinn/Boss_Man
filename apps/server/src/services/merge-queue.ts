@@ -4,7 +4,7 @@
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, max, ne, or, sql } from "drizzle-orm";
-import { linkWords, type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { linkWords, stateWords, type EstimateUnreliable, type ReviewStage, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
@@ -26,6 +26,7 @@ import { landingEtas, lineClearAt, turnOverdue, usualFullMergeCheck } from "./la
 import { companyReleaseWindows } from "./release-window.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { crowdedBlockers } from "./wait-chain.js";
+import { ticketLaneFacts } from "./ticket-lane.js";
 
 /** BOS-1942: the place a check job's record names: a check worker by its name, or the company runner (the server's own machine). */
 const placeOf = (workerId: string | null, worker: string | null) => (workerId ? (worker ?? "a check worker") : "company runner");
@@ -175,7 +176,7 @@ async function heldBehindFixOf(
       stateText = `assigned to ${name}, ${a?.paused ? "who is paused" : "not started yet"}`;
       stalled = { reason: a?.paused ? `${name} has it but is paused, so nobody will start it` : `${name} has it but has not started a run on it yet` };
     } else {
-      stateText = f.state === "blocked" ? "blocked" : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
+      stateText = f.state === "blocked" ? stateWords("blocked").toLowerCase() : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
       stalled = { reason: `it is ${stateText}, so nobody is working on it` };
     }
     const ownerUpdate = !!f.mergeCommit && !!goLive && goLive !== "own";
@@ -465,7 +466,7 @@ export type RecentRow = {
 };
 
 /** BOS-3715: an open ticket three or more finished tickets are waiting on, as the Merge queue's top section names it. */
-export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
+export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; /** BOS-3711: the ticket's lane facts, so an owner-waiting crowded blocker reads "waiting for you" here too. */ reviewStage: ReviewStage | null; waitingOnOwner: boolean; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 export type MergeQueueView = {
   companyId: string;
@@ -950,14 +951,32 @@ export function mergeQueueService(
       const crowded = await crowdedBlockers(db, { companyId }).catch(() => []);
       const crowdedTickets = crowded.length
         ? await db
-            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assignee: agents.name, urgent: tickets.urgent })
+            .select({
+              id: tickets.id,
+              number: tickets.number,
+              title: tickets.title,
+              state: tickets.systemState,
+              projectId: tickets.projectId,
+              risk: tickets.risk,
+              checkHoldAt: tickets.checkHoldAt,
+              reviewHeldAt: tickets.reviewHeldAt,
+              pullRequestUrl: tickets.pullRequestUrl,
+              assignee: agents.name,
+              urgent: tickets.urgent,
+            })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .where(inArray(tickets.id, crowded.map((c) => c.ticketId)))
         : [];
+      const crowdedLaneFacts = await ticketLaneFacts(
+        db,
+        crowdedTickets.map((x) => ({ id: x.id, systemState: x.state, companyId, projectId: x.projectId, risk: x.risk, checkHoldAt: x.checkHoldAt, reviewHeldAt: x.reviewHeldAt, pullRequestUrl: x.pullRequestUrl })),
+      );
       const crowdedRows: CrowdedBlockerView[] = crowded.flatMap((c) => {
         const t = crowdedTickets.find((x) => x.id === c.ticketId);
-        return t ? [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, assignee: t.assignee ?? null, urgent: t.urgent, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }] : [];
+        if (!t) return [];
+        const lane = crowdedLaneFacts.get(c.ticketId);
+        return [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, assignee: t.assignee ?? null, urgent: t.urgent, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }];
       });
 
       const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf, checkJobOf } = await liveMerges(companyId);

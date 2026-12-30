@@ -1898,6 +1898,34 @@
       "when": 1798555364005,
       "tag": "0289_work_in_hand",
       "breakpoints": true
+    },
+    {
+      "idx": 290,
+      "version": "7",
+      "when": 1798555364006,
+      "tag": "0290_ticket_image_opens",
+      "breakpoints": true
+    },
+    {
+      "idx": 291,
+      "version": "7",
+      "when": 1798555364007,
+      "tag": "0291_chat_push_handled",
+      "breakpoints": true
+    },
+    {
+      "idx": 292,
+      "version": "7",
+      "when": 1798556496434,
+      "tag": "0292_thin_captain_cross",
+      "breakpoints": true
+    },
+    {
+      "idx": 293,
+      "version": "7",
+      "when": 1798563893401,
+      "tag": "0293_safety_host_pinning",
+      "breakpoints": true
     }
   ]
 }

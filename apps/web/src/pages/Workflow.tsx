@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { WorkInHandReport } from "@boss-man/shared";
+import { stateWords, ticketStage, type WorkInHandReport } from "@boss-man/shared";
 import { AddToShortcuts } from "../pinned-pages";
 import { api, type Company, type PricedCoverage } from "../api";
 import { MoneyFigure } from "../components/MoneyFigure";
@@ -102,7 +102,16 @@ type StateWaits = {
   timed: number;
   leftOut: number;
 };
-const WAIT_LABEL: Record<WaitState, string> = { in_progress: "In progress", checking: "Being checked", in_review: "In review", blocked: "Blocked", merging: "Merging" };
+// The "Where tickets wait" table's phases. "in progress", "blocked" and "in review" are the stored states, so they read
+// the one shared word (BOS-3711); "being checked" and "merging" are this table's own time buckets (when a ticket is being
+// checked, or approved and merging), which the stage function also names, so they are taken from it where they overlap.
+const WAIT_LABEL: Record<WaitState, string> = {
+  in_progress: stateWords("in_progress"),
+  checking: ticketStage({ systemState: "review", reviewStage: "checking" }).words,
+  in_review: stateWords("review"),
+  blocked: stateWords("blocked"),
+  merging: "Merging",
+};
 type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[]; /** BOS-3381: how much of the cost behind these figures has a price; missing from an older server. */ pricedCoverage?: PricedCoverage; /** BOS-4468: live work-in-hand count, limit, 7-day merge rate and daily record. */ workInHand?: WorkInHandReport };
 
 /** "45m", "3.5h", "2d"; a dash for no number. */
