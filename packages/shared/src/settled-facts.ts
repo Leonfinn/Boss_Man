@@ -200,9 +200,9 @@ export const SETTLED_FACTS: SettledFact[] = [
     cardLint: true,
     allowed: [
       {
-        file: "apps/server/src/services/wake-classes.ts",
         text: "merge line stalled",
-        why: "BOS-4118: the old wake reason kept as an alias so a wake queued before the rename still gets its class and treatment",
+        exact: true,
+        why: "BOS-4118: the wake reason key \"merge line stalled\" is a code identifier, out of scope for the wording change; only the exact quoted key is allowed anywhere in code, never a sentence that contains the phrase",
       },
       {
         file: "apps/web/src/pages/settings/System.tsx",

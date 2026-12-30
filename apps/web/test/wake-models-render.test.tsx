@@ -129,12 +129,12 @@ describe("the wake model picker offers only payable models (BOS-3726)", () => {
   it("names a merge queue stall wake in plain words, not its stored reason (BOS-4118)", () => {
     const stalled: WakeModelsView = {
       ...view(false),
-      kinds: [{ reason: "merge queue stalled", choice: null, runs: 2, lookOnly: 0, lookOnlyShare: 0, costMicros: 0, looksLikeLookOnly: false }],
+      kinds: [{ reason: "merge line stalled", choice: null, runs: 2, lookOnly: 0, lookOnlyShare: 0, costMicros: 0, looksLikeLookOnly: false }],
     };
     const html = renderToStaticMarkup(createElement(WakeModelsTable, { company, view: stalled }));
     expect(html).toContain("Merging stalled");
     expect(html).toContain('aria-label="Model for Merging stalled"');
-    expect(html).not.toContain("merge queue stalled");
+    expect(html).not.toContain("merge line stalled");
   });
 
   it("does not offer a model on a funding source that can't pay for it", () => {

@@ -20,7 +20,7 @@ import { checkJobs, companies, projects, tickets } from "../db/schema.js";
 import { clashWords } from "./merge-line.js";
 import { TRAIN_RESTACK_BACKOFF_MAX_MS, trainFacts, trainProjects, type TrainFacts } from "./merge-train.js";
 
-export const MERGE_STALL_REASON = "merge queue stalled";
+export const MERGE_STALL_REASON = "merge line stalled";
 export const EMPTY_SEAT_MS = 3 * 60_000;
 export const NO_LANDING_MS = 45 * 60_000;
 

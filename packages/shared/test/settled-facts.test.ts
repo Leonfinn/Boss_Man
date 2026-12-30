@@ -142,6 +142,14 @@ describe("the merge queue ruling catches hyphenated prose and leaves identifiers
       expect(hits(text), text).toBe(false);
     }
   });
+  it("allows exactly the quoted wake-reason key wherever it appears in code, never a sentence or JSX text", () => {
+    for (const source of ['const reason = "merge line stalled";', '  "merge line stalled": "Merging stalled",']) {
+      expect(unaccountedHits([{ file: "apps/server/src/somewhere.ts", source }], fact.banned, fact.allowed), source).toEqual([]);
+    }
+    for (const source of ['const s = "The merge line has stalled.";', 'const s = "merge line stalled again";', "<p>merge line stalled</p>"]) {
+      expect(unaccountedHits([{ file: "apps/web/src/components/Somewhere.tsx", source }], fact.banned, fact.allowed).map(describeHit), source).toHaveLength(1);
+    }
+  });
 });
 
 describe("the guide scan reads Markdown as the reader sees it (BOS-3243)", () => {
