@@ -3,7 +3,7 @@
 // company's own ticket prefix instead of BOS.
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RUN_HELD_REASONS, runHeldWords } from "@boss-man/shared";
+import { isWakeReleaseReason, RUN_HELD_REASONS, runHeldWords } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Runs } from "../src/pages/Runs";
 
@@ -25,6 +25,16 @@ describe("Runs page: held runs in plain words (BOS-3649)", () => {
     for (const reason of RUN_HELD_REASONS) expect(runHeldWords(reason).toLowerCase()).not.toContain("concurrency");
     // A server reason that already starts with "held:" is not shown as "Held: held: ...".
     expect(runHeldWords("held: Claude Code isn't installed on this runner yet")).toBe("Claude Code isn't installed on this runner yet");
+    // Other queued reasons read well after "Held:".
+    expect(runHeldWords("company paused")).toBe("company paused");
+    expect(runHeldWords("agent paused")).toBe("agent paused");
+    expect(runHeldWords("update pending")).toBe("update pending");
+    expect(runHeldWords("wrap-up pending")).toBe("wrap-up pending");
+    expect(runHeldWords("holding while the agent's assigned ticket starts")).toBe("while the agent's assigned ticket starts");
+    // A released hold says so in its stored reason and must not be called held.
+    expect(isWakeReleaseReason("released: the runner update waited 60 minutes with work still going, so new runs are no longer held for it")).toBe(true);
+    expect(isWakeReleaseReason("update pending")).toBe(false);
+    expect(isWakeReleaseReason("waiting for an AI account to be connected")).toBe(false);
 
     const companies = [{ id: "co-1", name: "App Co", agents: [] }] as unknown as Company[];
     vi.stubGlobal(

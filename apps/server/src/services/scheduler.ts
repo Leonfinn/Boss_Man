@@ -56,7 +56,6 @@ import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
 import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON } from "./wake-reasons.js";
 import { RUN_CREDENTIALS, workingAccount } from "./agent-account.js";
-import { usableFundingSources } from "./company-funding.js";
 import { holdAtStart, mergeHeldDrop, WAITING_TO_MERGE_DROP } from "./merge-held-wakes.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
@@ -3170,17 +3169,21 @@ export function schedulerService(
       // never shadow them. The wake stays queued and starts by itself next pass once a plan is saved.
       const noAccountAgents = new Set<string>();
       if (deps.holdNoPlan) {
-        for (const companyId of passCompanyIds) {
-          const companyAgents = [...passAgents.values()].filter((a) => a.companyId === companyId && !a.fundingSourceId);
-          if (!companyAgents.length) continue;
-          const [usable, grants] = await Promise.all([
-            usableFundingSources(db, companyId),
-            db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
-          ]);
-          const runner = passRunners.get(companyId);
-          const accountDeps = { usable, grants, runner: runner ? { state: runner.agy, stop: runner.agyStop, chatgpt: runner.chatgpt, chatgptSourceId: runner.chatgptSourceId } : null };
-          for (const a of companyAgents) {
-            if (!(await workingAccount(db, companyId, a, grants, accountDeps)).ok) noAccountAgents.add(a.id);
+        const needCompanyIds = [...new Set([...passAgents.values()].filter((a) => !a.fundingSourceId).map((a) => a.companyId))];
+        if (needCompanyIds.length) {
+          const grantRows = await db
+            .select({ companyId: secretGrants.companyId, secretId: secretGrants.secretId, envName: secretGrants.envName })
+            .from(secretGrants)
+            .where(and(inArray(secretGrants.companyId, needCompanyIds), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)));
+          const grantsByCompany = new Map<string, { secretId: string; envName: string }[]>();
+          for (const g of grantRows) {
+            const list = grantsByCompany.get(g.companyId) ?? [];
+            list.push({ secretId: g.secretId, envName: g.envName });
+            grantsByCompany.set(g.companyId, list);
+          }
+          for (const a of passAgents.values()) {
+            if (a.fundingSourceId) continue;
+            if (!(await workingAccount(db, a.companyId, a, grantsByCompany.get(a.companyId) ?? [])).ok) noAccountAgents.add(a.id);
           }
         }
       }

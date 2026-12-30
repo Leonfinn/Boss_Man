@@ -72,6 +72,36 @@ describe("Runs page: Waiting to start (BOS-2320)", () => {
     expect(await screen.findByText("Held: waiting for an AI account to be connected")).toBeTruthy();
   });
 
+  it("does not call a queued wake held once its update hold has been released (BOS-5187)", async () => {
+    const released = "released: the runner update waited 60 minutes with work still going, so new runs are no longer held for it";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/api/companies/co-1/wakes/waiting"
+          ? json([
+              {
+                id: "w1",
+                agentId: "a1",
+                agent: "CEO",
+                ticketId: null,
+                ticket: null,
+                ticketRef: null,
+                reason: "host warning",
+                status: "queued",
+                statusReason: released,
+                notBefore: null,
+                createdAt: ago(3),
+              },
+            ])
+          : json([]),
+      ),
+    );
+    render(<Runs companies={companies} />);
+    expect(await screen.findByText("CEO")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Held:");
+    expect(document.body.textContent).not.toContain(released);
+  });
+
   const wake = { id: "w1", agentId: "a1", agent: "Ada", ticketId: null, ticket: null, ticketRef: null, reason: "chat", status: "queued", statusReason: null, notBefore: null, createdAt: ago(3) };
 
   it("Cancel asks for a reason, posts it, and the row goes", async () => {
