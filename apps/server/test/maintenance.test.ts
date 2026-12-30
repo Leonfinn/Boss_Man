@@ -2513,6 +2513,8 @@ describe("image install automatic runner update (BOS-5186)", () => {
 
     await c.maintenance.step();
     expect(await getHold(c.db)).toMatchObject({ kind: "update" });
+    const [holdRow] = await c.db.select().from(updateHolds);
+    expect(holdRow?.events.map((e) => e.text)).toContain("Why: Boss Man updated to 0.1.0-beta.8, so 1 runner on an older version is moving to it.");
     expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
 
     await c.finish(a);

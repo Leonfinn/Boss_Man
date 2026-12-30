@@ -75,8 +75,8 @@ const states: Array<{ name: string; v: Extract<ReleaseWatchView, { active: true 
 ];
 
 // The same markup SelfDeploy renders for an image install with no host deployer (System.tsx), so geometry matches the app.
-const pageHtml = (v: Extract<ReleaseWatchView, { active: true }>, opts: { runnerUpdateInProgress?: boolean; outdatedRunners?: number } = {}) =>
-  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="panel" id="deploy-h"><h3>Updates</h3>${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}<p class="muted" style="font-size:14px" data-testid="updates-image-line">${updatesImageLine(v, opts)}</p>${!opts.runnerUpdateInProgress && (opts.outdatedRunners ?? 0) > 0 ? `<div style="margin:8px 0"><button type="button" class="btn" data-testid="image-update-runners">Update runners</button></div>` : ""}<p style="font-size:14px">${renderToStaticMarkup(<GuideLink slug="how-updates-work">What happens in an update?</GuideLink>)}</p></section></main></body></html>`;
+const pageHtml = (v: Extract<ReleaseWatchView, { active: true }>, opts: { runnerDrainKind?: "update" | "settings" | null; outdatedRunners?: number } = {}) =>
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="panel" id="deploy-h"><h3>Updates</h3>${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}<p class="muted" style="font-size:14px" data-testid="updates-image-line">${updatesImageLine(v, opts)}</p>${!opts.runnerDrainKind && (opts.outdatedRunners ?? 0) > 0 ? `<div style="margin:8px 0"><button type="button" class="btn" data-testid="image-update-runners">Update runners</button></div>` : ""}<p style="font-size:14px">${renderToStaticMarkup(<GuideLink slug="how-updates-work">What happens in an update?</GuideLink>)}</p></section></main></body></html>`;
 
 type Reading = { line: string | null; deployerWord: boolean; runnerScript: boolean; sideways: number; linkHref: string | null; text: string };
 
@@ -129,10 +129,11 @@ describe("Settings → Updates on an image install (BOS-2821, BOS-4811)", () => 
 
   it("never says 'nothing to do now' when runners are updating or still on an older version (BOS-5186)", async () => {
     const v = view(false, null);
-    expect(updatesImageLine(v, { runnerUpdateInProgress: true, outdatedRunners: 1 })).toBe("You run 202611280514. Updating runners to the new version now.");
-    expect(updatesImageLine(v, { runnerUpdateInProgress: false, outdatedRunners: 1 })).toBe("You run 202611280514, but 1 runner is still on an older version.");
-    expect(updatesImageLine(v, { runnerUpdateInProgress: false, outdatedRunners: 2 })).toBe("You run 202611280514, but 2 runners are still on an older version.");
-    expect(updatesImageLine(v, { runnerUpdateInProgress: false, outdatedRunners: 0 })).toBe("You run 202611280514. New releases appear here; nothing to do now.");
+    expect(updatesImageLine(v, { runnerDrainKind: "update", outdatedRunners: 1 })).toBe("You run 202611280514. Updating runners to the new version now.");
+    expect(updatesImageLine(v, { runnerDrainKind: "settings", outdatedRunners: 0 })).toBe("You run 202611280514. Restarting runners with your new settings now.");
+    expect(updatesImageLine(v, { runnerDrainKind: null, outdatedRunners: 1 })).toBe("You run 202611280514, but 1 runner is still on an older version.");
+    expect(updatesImageLine(v, { runnerDrainKind: null, outdatedRunners: 2 })).toBe("You run 202611280514, but 2 runners are still on an older version.");
+    expect(updatesImageLine(v, { runnerDrainKind: null, outdatedRunners: 0 })).toBe("You run 202611280514. New releases appear here; nothing to do now.");
     if (!browser) return;
     for (const width of [1667, 1550, 380]) {
       const page = await browser.newPage({ viewport: { width, height: 900 } });

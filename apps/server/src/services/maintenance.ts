@@ -832,8 +832,12 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     if ((seen?.value as { version?: string } | undefined)?.version === version) return false;
     const value = { version, at: now().toISOString() };
     await db.insert(settings).values({ key: MAINTENANCE_IMAGE_AUTO_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-    deps.log?.(`drain: image install on ${version} found ${outdated.length} runner${outdated.length === 1 ? "" : "s"} on an older image (${outdated.map((r) => r.slug).join(", ")}); starting a runner update`);
-    await self.start({ kind: "update", why: `Boss Man updated to ${version}, so runners still on the previous image are moving to the new one.` });
+    const count = outdated.length;
+    deps.log?.(`drain: image install on ${version} found ${count} runner${count === 1 ? "" : "s"} on an older image (${outdated.map((r) => r.slug).join(", ")}); starting a runner update`);
+    await self.start({
+      kind: "update",
+      why: `Boss Man updated to ${version}, so ${count === 1 ? "1 runner on an older version is" : `${count} runners on an older version are`} moving to it.`,
+    });
     return true;
   }
   /**
