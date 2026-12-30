@@ -2,7 +2,7 @@
 // approved (so nothing re-asks for a review); the hold is a separate fact that every path into a merge checks,
 // that the sweeps and the watchdog skip, and that the board shows as "Held". It ends by release (the normal
 // approve path runs next) or cancel (the reviewer's pass is withdrawn and the work is reviewed again).
-import { and, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
@@ -287,9 +287,23 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
 export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string; at: Date } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
   if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
-  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_DEFERRED_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  const [ended] = await db
+    .select({ at: checkResults.at })
+    .from(checkResults)
+    .where(
+      and(
+        eq(checkResults.ticketId, ticketId),
+        or(
+          and(eq(checkResults.kind, PREFLIGHT_KIND), eq(checkResults.sha, started.sha)),
+          inArray(checkResults.kind, [PREFLIGHT_NA_KIND, PREFLIGHT_DEFERRED_KIND]),
+        ),
+      ),
+    )
+    .orderBy(desc(checkResults.at))
+    .limit(1);
   // BOS-4243: a result row ends the wait, and so does the "not applicable" row a change of the project's GitHub CI setting writes.
   // BOS-4231: a deferral newer than the start ended it too (no run is going while it is held; a retry writes a newer start).
+  // BOS-4423: not-applicable and deferral rows on a newer commit also cancel the older queued push without writing a row on started.sha (matching recover()).
   if (ended && ended.at >= started.at) return null;
   return { id: started.id, commit: started.sha, at: started.at };
 }

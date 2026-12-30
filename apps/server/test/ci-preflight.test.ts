@@ -685,6 +685,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     await r.queued(1); // no quick pass on the newer commit, so its run has not replaced the older one
     expect(await r.preflight.releaseProject(r.t.projectId, "GitHub CI turned off for the project")).toEqual([r.s.ticket]);
     await dropped(r, RELEASED);
+    expect(await pendingPreflight(r.s.db, r.s.ticket)).toBeNull();
     expect(await r.service(r.newLimiter()).recover()).toMatchObject({ launched: 0 });
   });
 
@@ -704,6 +705,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     await r.preflight.start(r.t, r.s.agent, diff([wf], "headcommit2"), "comments only");
     expect(r.settleHold).toHaveBeenCalledWith(r.s.ticket);
     await dropped(r, "the ticket's agent marked GitHub's CI as not needed for this change");
+    expect(await pendingPreflight(r.s.db, r.s.ticket)).toBeNull();
     expect(await r.service(r.newLimiter()).recover()).toMatchObject({ launched: 0 });
   });
 
@@ -716,6 +718,7 @@ describe("BOS-4423: a pre-flight push waiting for GitHub write budget", () => {
     open = ["BOS-4230"];
     await r.preflight.start(r.t, r.s.agent, diff([wf], "headcommit2"));
     await dropped(r, "a newer commit, headcomm");
+    expect(await pendingPreflight(r.s.db, r.s.ticket)).toBeNull();
     expect(await r.service(r.newLimiter()).recover()).toMatchObject({ launched: 0 });
   });
 

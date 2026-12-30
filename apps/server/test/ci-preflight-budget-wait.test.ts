@@ -7,7 +7,7 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { checkJobs, projects, tickets } from "../src/db/schema.js";
+import { checkJobs, tickets } from "../src/db/schema.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: Awaited<ReturnType<typeof buildApp>> | undefined;
@@ -71,9 +71,9 @@ describe("BOS-4423: the ticket says a push before review waits for GitHub budget
     await waits(first.id);
     expect(await onBoard(first.id)).toMatch(WAITING);
     expect(sent).toEqual([]);
-    // The cap is raised, so the slot is open: the push goes and the line goes with it.
-    await db.update(projects).set({ githubWritesPerHour: 2 }).where(eq(projects.id, project.id));
-    await built.githubWrites.refreshCaps();
+    // The cap is raised through Settings (PATCH /api/projects/:id), so the slot opens at once and the line clears.
+    const raised = await req("PATCH", `/api/projects/${project.id}`, { githubWritesPerHour: 2 });
+    expect(raised.statusCode).toBe(200);
     await vi.waitFor(() => expect(sent.length).toBe(1), { timeout: 10_000 });
     expect(await onTicket(first.id)).toBeNull();
 
@@ -84,5 +84,17 @@ describe("BOS-4423: the ticket says a push before review waits for GitHub budget
     await vi.waitFor(async () => expect(await onTicket(second.id)).toBeNull(), { timeout: 10_000 });
     expect(await onBoard(second.id)).toBeNull();
     expect(sent.length).toBe(1);
+
+    // Archiving a sibling project whose stricter cap held the company back also refreshes caps and releases the queued push.
+    const stricter = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Stricter cap" })).json() as { id: string };
+    expect((await req("PATCH", `/api/projects/${project.id}`, { githubCi: "every_merge", githubWritesPerHour: 5 })).statusCode).toBe(200);
+    expect((await req("PATCH", `/api/projects/${stricter.id}`, { githubWritesPerHour: 2 })).statusCode).toBe(200);
+    const third = await checking("Stricter project archived");
+    await built.ciPreflight.start(third, worker.id, DIFF);
+    await waits(third.id);
+    expect(sent.length).toBe(1);
+    expect((await req("PATCH", `/api/projects/${stricter.id}`, { archived: true })).statusCode).toBe(200);
+    await vi.waitFor(() => expect(sent.length).toBe(2), { timeout: 10_000 });
+    expect(await onTicket(third.id)).toBeNull();
   }, 60_000);
 });
