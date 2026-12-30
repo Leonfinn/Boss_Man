@@ -7,6 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import { testMs, waitMs } from "./load-scaled-wait";
 import { API, launch, startVite, stubApi, type Browser } from "./real-page";
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -113,15 +114,15 @@ describe.skipIf(engines.length === 0)("boot.js real-browser recovery under stric
         if (/content security policy/i.test(msg.text())) cspViolations.push(msg.text());
       });
       try {
-        await page.goto(`${srv.url}/`, { waitUntil: "domcontentloaded", timeout: 30_000 });
-        await page.waitForFunction(() => document.getElementById("root")?.textContent === "App mounted on new version", { timeout: 15_000 });
+        await page.goto(`${srv.url}/`, { waitUntil: "domcontentloaded", timeout: waitMs() });
+        await page.waitForFunction(() => document.getElementById("root")?.textContent === "App mounted on new version", undefined, { timeout: waitMs() });
         expect(htmlHits).toBe(2);
         expect(cspViolations).toEqual([]);
       } finally {
         await page.close();
         await srv.close();
       }
-    }, 60_000);
+    }, testMs(60_000));
 
     it(`${engine}: missing script every time reloads once, shows the retry message, and waits 15 s before retrying`, async () => {
       let htmlHits = 0;
@@ -149,42 +150,65 @@ describe.skipIf(engines.length === 0)("boot.js real-browser recovery under stric
       page.on("console", (msg: { text: () => string }) => {
         if (/content security policy/i.test(msg.text())) cspViolations.push(msg.text());
       });
-      // Record the exact retry delay passed to setTimeout, and keep it capped on the 2nd load so we can also
-      // verify a retry fires without waiting a full wall-clock 15 seconds.
+      // Capture every setTimeout delay and callback without auto-firing, so assertions never race a reload
+      // on a slow CPU and any fast retry loop is caught directly via the recorded delays.
       await page.addInitScript(() => {
         const orig = window.setTimeout.bind(window);
         const delays: number[] = [];
-        (window as unknown as { __bootRetryDelays: number[] }).__bootRetryDelays = delays;
+        const callbacks: Array<() => void> = [];
+        (window as unknown as { __bootRetry: { delays: number[]; callbacks: Array<() => void>; trigger: () => void } }).__bootRetry = {
+          delays,
+          callbacks,
+          trigger: () => {
+            const cb = callbacks.shift();
+            if (cb) orig(cb, 0);
+          },
+        };
         window.setTimeout = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
-          if (ms === 15000) {
-            delays.push(ms);
-            return orig(fn, 250, ...rest);
+          if (typeof fn === "function") {
+            delays.push(ms ?? 0);
+            callbacks.push(() => fn(...rest));
+            return callbacks.length;
           }
           return orig(fn, ms, ...rest);
         }) as typeof window.setTimeout;
       });
       try {
-        await page.goto(`${srv.url}/`, { waitUntil: "domcontentloaded", timeout: 30_000 });
-        await page.waitForSelector('#root p[role="alert"]', { timeout: 15_000 });
+        await page.goto(`${srv.url}/`, { waitUntil: "domcontentloaded", timeout: waitMs() });
+        await page.waitForFunction(
+          () =>
+            document.querySelector('#root p[role="alert"]') !== null &&
+            (((window as unknown as { __bootRetry?: { callbacks: unknown[] } }).__bootRetry?.callbacks.length ?? 0) > 0),
+          undefined,
+          { timeout: waitMs() },
+        );
+        expect(htmlHits).toBe(2);
         const text = (await page.textContent('#root p[role="alert"]'))?.trim();
         expect(text).toBe("This page could not load. Trying again in 15 seconds.");
-        const delays = await page.evaluate(() => (window as unknown as { __bootRetryDelays: number[] }).__bootRetryDelays);
-        expect(delays).toContain(15000);
-        // Wait for the scheduled retry (shortened from 15 s to 250 ms above) to fire a 3rd page load,
-        // proving retries continue at the 15 s cadence and never fast-loop.
-        await page.waitForFunction(() => document.querySelector('#root p[role="alert"]') !== null, { timeout: 15_000 });
-        const deadline = Date.now() + 5000;
-        while (htmlHits < 3 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        expect(htmlHits).toBeGreaterThanOrEqual(3);
-        expect(htmlHits).toBeLessThanOrEqual(6);
+        const delays = await page.evaluate(() => (window as unknown as { __bootRetry: { delays: number[] } }).__bootRetry.delays);
+        expect(delays).toEqual([15000]);
+        // Trigger the captured 15 s retry callback once and verify a 3rd page load fires, shows the alert again,
+        // and schedules another 15 s retry without ever fast-looping.
+        await Promise.all([
+          page.waitForEvent("domcontentloaded", { timeout: waitMs() }),
+          page.evaluate(() => (window as unknown as { __bootRetry: { trigger: () => void } }).__bootRetry.trigger()),
+        ]);
+        await page.waitForFunction(
+          () =>
+            document.querySelector('#root p[role="alert"]') !== null &&
+            (((window as unknown as { __bootRetry?: { callbacks: unknown[] } }).__bootRetry?.callbacks.length ?? 0) > 0),
+          undefined,
+          { timeout: waitMs() },
+        );
+        expect(htmlHits).toBe(3);
+        const retryDelays = await page.evaluate(() => (window as unknown as { __bootRetry: { delays: number[] } }).__bootRetry.delays);
+        expect(retryDelays).toEqual([15000]);
         expect(cspViolations).toEqual([]);
       } finally {
         await page.close();
         await srv.close();
       }
-    }, 60_000);
+    }, testMs(60_000));
   }
 });
 
@@ -199,11 +223,11 @@ describe.skipIf(!chromium || !vite)("boot.js on the real Vite app (BOS-4808)", (
       return route.continue();
     });
     try {
-      await page.goto(`${vite!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "domcontentloaded", timeout: 60_000 });
-      await page.waitForSelector(".board-scroll .ticket h3", { timeout: 30_000 });
+      await page.goto(`${vite!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "domcontentloaded", timeout: waitMs() });
+      await page.waitForSelector(".board-scroll .ticket h3", { timeout: waitMs() });
       expect(mainRequests).toBe(2);
     } finally {
       await page.close();
     }
-  }, 60_000);
+  }, testMs(60_000));
 });

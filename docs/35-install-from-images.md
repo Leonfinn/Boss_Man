@@ -384,7 +384,7 @@ Check that the proxy accepted the new configuration (look for `Valid configurati
 docker compose --env-file images.env -f docker-compose.images.yml exec proxy caddy validate --config /tmp/Caddyfile --adapter caddyfile
 ```
 
-Confirmed on an x86 Debian 12 machine with Docker 29.1.2 on 25 December 2026 (`up -d --no-deps proxy` and `caddy validate` printed `Valid configuration`, and during the following in-app update 60 of 60 `/api/health` requests and 40 of 40 page loads answered from the new version, 0 from the old standby). Not yet confirmed on arm64, Proxmox or TrueNAS.
+Not yet confirmed on a real host (proxy config syntax and DNS-flip behaviour were checked locally against Caddy 2.11.7; live host confirmation is pending on x86, arm64, Proxmox and TrueNAS).
 
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 

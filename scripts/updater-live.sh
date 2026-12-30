@@ -199,11 +199,13 @@ busy_loop() {
       "http://${BIND}:${PORT}/api/health" \
       "http://${BIND}:${PORT}/api/ready" \
       "http://${BIND}:${PORT}/" 2>/dev/null || true
+    printf '1\n' >> "$T/busy.log"
     sleep 0.1
   done
 }
 start_busy_workers() {
   local _
+  : > "$T/busy.log"
   for _ in 1 2 3; do
     busy_loop &
     busy_pids+=("$!")
@@ -276,6 +278,11 @@ assert_all_live() { # <label> <want_colour> <want_commit> <want_script> <old_con
   [ "$ws_ok" -eq 5 ] && [ "$ws_bad" -eq 0 ] \
     && ok "BOS-4808 ($label): 5/5 WebSocket upgrade probes to /api/runner/connect reached the leader" \
     || bad "BOS-4808 ($label): WebSocket probe had $ws_bad failures out of 5 (last code=$code body=$(head -c 120 "$T/ws.body" 2>/dev/null))"
+
+  old_running="$(docker inspect -f '{{.State.Running}}' "$old_ctr" 2>/dev/null || echo false)"
+  [ "$old_running" = true ] \
+    && ok "BOS-4808 ($label): standby $old_ctr remained running until the end of the watch check" \
+    || bad "BOS-4808 ($label): standby $old_ctr stopped before the watch check finished (got $old_running)"
 }
 
 rm -f "$T/stop_req"; : > "$T/req.log"
@@ -289,8 +296,8 @@ while [ "$(wc -l < "$T/req.log")" -lt 3 ]; do
   sleep 0.3
 done
 
-# Run the swap in the background with a 35 s soak so we can probe the proxy while BOTH colours are running.
-run_op swap -e LIVE_OP=swap -e SWAP_VERSION=0.0.1-liveupdate -e SWAP_SERVER_DIGEST="$S2" -e SWAP_COMMIT=ci-swap-v2 -e UPDATER_SOAK_SECONDS=35 -e UPDATER_SOAK_POLL_SECONDS=2 > "$T/swap.out" &
+# Run the swap in the background with a 45 s soak so we can probe the proxy while BOTH colours are running.
+run_op swap -e LIVE_OP=swap -e SWAP_VERSION=0.0.1-liveupdate -e SWAP_SERVER_DIGEST="$S2" -e SWAP_COMMIT=ci-swap-v2 -e UPDATER_SOAK_SECONDS=45 -e UPDATER_SOAK_POLL_SECONDS=2 > "$T/swap.out" &
 swap_pid=$!
 
 # Wait until flipAlias has moved server-live onto green (and off blue), while blue is still running in the soak.
@@ -423,7 +430,11 @@ done
 echo "--- BOS-4808: rollback during watch (green -> blue with green still running), then restore green"
 rm -f "$T/stop_req"
 start_busy_workers
-sleep 1
+deadline=$((SECONDS + 15))
+while [ "$(wc -l < "$T/busy.log")" -lt 3 ]; do
+  [ "$SECONDS" -lt "$deadline" ] || break
+  sleep 0.2
+done
 rb_out="$(run_op rollback -e LIVE_OP=handover -e TO_COLOUR=blue -e FROM_COLOUR=green -e STOP_OLD=0)"
 rb_rc=$?
 if [ "$rb_rc" = 0 ] && [ "$(jq -r '.ok // false' <<<"$rb_out")" = true ]; then
