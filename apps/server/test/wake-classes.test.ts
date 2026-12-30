@@ -452,6 +452,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/hold-wording.ts": NEVER_DROPPED + " (stale hold wording is a waiting reason)",
     "services/plan-refs.ts": NEVER_DROPPED + " (the CEO is told a plan names a card that just closed, using the waiting reason \"decision answered\")",
     "services/fence-default.ts": NEVER_DROPPED + " (deps.notify is the owner's notification about a safety choice kept or recovered, not a wake)",
+    "services/work-kind-gate.ts": CHECKS_OUTCOME + " (a dropped daily wiki wake keeps its mark for the next pass; a dropped wake for kept messages is tried again an hour later)",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {
