@@ -7,14 +7,16 @@ import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { recordChatgpt } from "./chatgpt-signin.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { reconcileSandboxSafety, type SafetyNotify } from "./fence-default.js";
 import type { fundingService } from "./funding.js";
-import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
+import { endUsedUpOnCleanRun, giveBackProbe, recordUsedUp } from "./account-used-up.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
@@ -64,13 +66,14 @@ export const RUNNER_SETTLE_MS = 10 * 60_000;
  */
 export const RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS = 60_000;
 
-export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
+export function runnersService(db: Db, funding: ReturnType<typeof fundingService>, deps: { notify?: SafetyNotify } = {}) {
   let onPermission: PermissionHook | null = null;
   // BOS-3726: reads a ticket's branch head when a stepped-down run ends, so a commit is noticed at once (run-changes.ts).
   let branchHead: ((ticketId: string) => Promise<string | null>) | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
   let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
+  let onChatgptSignin: ((companyId: string, lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -144,26 +147,29 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return undefined;
     }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
-    // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
-    // on it ends the hold. Any funding source kind.
-    if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
+    // probe, 30 minutes on and then doubling up to 12 hours), so the scheduler holds its agents' wakes instead of starting
+    // runs that fail at once; a clean run on it ends the hold. Any funding source kind. BOS-4630: a probe that ended with
+    // neither (cut off, or some other error) said nothing about the account, so it gives back the longer wait it claimed.
+    const hdb = tx as unknown as Db;
+    const failed = !!outcome?.startsWith("error:");
+    const cutOff = /^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "");
+    if (ended.fundingSourceId) {
       const sourceId = ended.fundingSourceId;
-      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
-    } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
-      await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
-    } else if (ended && !ended.fundingSourceId && ended.agentId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: sourceId, startedAt: ended.startedAt }, at);
+      else if (!failed || !(await recordUsedUp(hdb, { fundingSourceId: sourceId, text: outcome!, at, runStartedAt: ended.startedAt }, (window) => lastRealReset(hdb, sourceId, limitWindowKey(window.replace(/^the /, "")), at)))) await giveBackProbe(hdb, { fundingSourceId: sourceId }, ended.startedAt, at);
+    } else if (ended.agentId) {
       // BOS-3730: a run with no account used its company's default login; a Claude one records or ends that login's hold.
       const [agent] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
       if (agent && agent.agentKind === "claude") {
-        if (outcome?.startsWith("error:")) await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at });
-        else await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+        if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+        else if (!failed || !(await recordUsedUp(hdb, { companyId: ended.companyId, text: outcome!, at, runStartedAt: ended.startedAt }))) await giveBackProbe(hdb, { companyId: ended.companyId }, ended.startedAt, at);
       }
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.
     if (ended?.fundingSourceId && outcome && /weekly limit/i.test(outcome)) {
-      await funding.recordQuota(ended.fundingSourceId, [{ provider: "anthropic", window: "seven_day", utilization: 1, resetsAt: new Date(at.getTime() + 60 * 60_000), status: "rejected", overageInUse: false }], at, tx);
+      await funding.recordQuota(ended.fundingSourceId, [{ provider: "anthropic", window: "seven_day", utilization: 1, resetsAt: new Date(at.getTime() + 60 * 60_000), status: "rejected", overageInUse: false }], at, tx, ended.startedAt);
     }
     // The run is over, so its token goes with it (BOS-513).
     // On `tx`, never the outer `db`: PGlite has one connection, so an outer-handle statement inside the
@@ -406,7 +412,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
    */
   async function apply(tx: Tx, runner: Runner, event: RunnerEvent, at: Date): Promise<Array<() => Promise<unknown>>> {
     // Any word from a run counts as a sign of life for stall detection (R32).
-    if ("runId" in event && event.type !== "run.started") {
+    if ("runId" in event && event.runId && event.type !== "run.started") {
       await tx.update(runs).set({ lastEventAt: sql`greatest(${runs.lastEventAt}, ${at.toISOString()}::timestamptz)` }).where(eq(runs.id, event.runId));
     }
     switch (event.type) {
@@ -507,13 +513,22 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "run.workspace":
         await tx.update(tickets).set({ branch: event.branch, baseCommit: event.baseCommit }).where(eq(tickets.id, event.ticketId));
         return [];
-      case "run.quota":
-        await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx);
+      case "run.quota": {
+        // BOS-4729: tie the reading to the run that produced it; a run started before the source's account changed
+        // belongs to the old account and its late reading is ignored.
+        const [run] = event.runId ? await tx.select({ startedAt: runs.startedAt }).from(runs).where(eq(runs.id, event.runId)) : [];
+        await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx, run?.startedAt);
         return [];
+      }
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
         return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
+      }
+      case "runner.chatgpt": {
+        // BOS-4885: what the runner says about the owner's ChatGPT sign-in; the card (or its closing) follows after commit.
+        const { lapsed } = await recordChatgpt(tx, runner.id, event);
+        return onChatgptSignin ? [async () => onChatgptSignin?.(runner.companyId, lapsed)] : [];
       }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
@@ -668,9 +683,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return true;
     },
 
-    /** Keeps the runner's latest fence self-test (BOS-321). */
+    /** Keeps the runner's latest fence/guard self-test and reconciles owner safety choices under lock (BOS-321, BOS-5083). */
     async recordSandbox(runnerId: string, report: SandboxReport, at: Date) {
-      await db.update(runners).set({ sandbox: report, sandboxCheckedAt: at }).where(eq(runners.id, runnerId));
+      await reconcileSandboxSafety(db, runnerId, report, at, { notify: deps.notify });
     },
 
     /** Called after the server closes a run the runner doesn't have, so it can be resumed (BOS-583). */
@@ -901,6 +916,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** BOS-3379: a Google agy reading after it is stored. */
     setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
+    },
+    /** BOS-4885: a runner's ChatGPT reading after it is stored, and whether it was a lapse. */
+    setChatgptSigninHook(hook: (companyId: string, lapsed: boolean) => Promise<unknown>) {
+      onChatgptSignin = hook;
     },
     setBranchHead(reader: (ticketId: string) => Promise<string | null>) {
       branchHead = reader;

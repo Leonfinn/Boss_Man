@@ -457,6 +457,25 @@ describe("review round 3 fixes (BOS-3726)", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 1 });
     expect(ctx.commands[0]).toMatchObject({ model: "sonnet", fundingSourceId: ctx.source.id });
   });
+
+  it("a stepped-down run can be the try of the step's used-up account, and one that is cut off gives the grown wait back (BOS-4630)", async () => {
+    ctx = await setup();
+    const HOUR = 3_600_000;
+    const [held] = await ctx.db.insert(fundingSources).values({ name: "Held plan", kind: "subscription", provider: "anthropic" }).returning();
+    const hold = async () => (await ctx.db.select().from(fundingSources).where(eq(fundingSources.id, held!.id)))[0]!;
+    const from = Date.now();
+    await ctx.db.update(fundingSources).set({ usedUpUntil: new Date(from - 60_000), usedUpSince: new Date(from - 16 * HOUR), usedUpResetKnown: false }).where(eq(fundingSources.id, held!.id));
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: held!.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const started = ctx.commands.find((c) => c.agentId === ctx.worker.id)!;
+    expect(started).toMatchObject({ model: "haiku", fundingSourceId: held!.id });
+    // Taking the try moves the next one 12 hours on, counted from the moment the run is recorded as started.
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, started.runId));
+    expect((await hold()).usedUpUntil).toEqual(new Date(run!.startedAt.getTime() + 12 * HOUR));
+    await ctx.runners.endRun(started.runId, "cancelled", new Date(from + HOUR));
+    expect((await hold()).usedUpUntil).toEqual(new Date(from + 1.5 * HOUR));
+  });
 });
 
 describe("review round 4 fixes (BOS-3726)", () => {

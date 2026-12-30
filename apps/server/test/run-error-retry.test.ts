@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, type RunnerEvent } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, WORKSPACE_GONE_PREFIX, workspaceGoneError, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, deployTargets, deploys, runners, runs, tickets, wakes } from "../src/db/schema.js";
@@ -96,6 +96,25 @@ describe("a run that ends on an error (BOS-2357)", () => {
     const cards = await c.cards();
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toMatch(/SSE read timed out/);
+  });
+
+  // BOS-4305: the runner ends a run whose working copy went missing. Fails without the shared start in classifyRunError: the
+  // first ending raised the "does not know it" card and nothing was resumed.
+  it("a run whose working copy disappeared is resumed with no card, twice an hour; the third raises one card with the whole reason", async () => {
+    const c = (ctx = await setup());
+    const gone = workspaceGoneError(c.ticketId);
+    await c.endWith(gone);
+    await c.endWith(gone);
+    const resumes = await c.db.select().from(wakes).where(eq(wakes.reason, "resume"));
+    expect(resumes).toHaveLength(2);
+    expect(resumes.every((w) => w.ticketId === c.ticketId && w.note?.includes(WORKSPACE_GONE_PREFIX))).toBe(true);
+    expect(await c.cards()).toHaveLength(0);
+
+    await c.endWith(gone);
+    expect(await c.resumeCount()).toBe(2);
+    const cards = await c.cards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(gone);
   });
 
   // BOS-4036, review round 1: a run killed for memory was left alone here, so its ticket sat still with nobody told.

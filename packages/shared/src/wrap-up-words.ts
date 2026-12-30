@@ -136,7 +136,7 @@ export type WrapEnd =
   | { how: "in"; server: boolean; runner: boolean }
   | { how: "failed"; step: "server" | "runner"; switchedBack?: boolean }
   | { how: "cancelled"; step: "server" | "runner"; why?: string | null }
-  | { how: "gave-up"; step: "server" | "runner"; didNot: string; minutes?: number }
+  | { how: "gave-up"; step: "server" | "runner"; didNot: string; minutes?: number; why?: string | null }
   | { how: "standalone" };
 
 /** The notice the owner gets when a wrap-up ends by itself. `at` is the time it ended, already formatted. */
@@ -152,6 +152,10 @@ export function wrapUpEndWords(e: WrapEnd, at: string): { title: string; body: s
     return { title: `Wrap-up lifted: the ${e.step} update ${did}`, body: `The ${e.step} update ${did} at ${at}; Boss Man is still on ${earlier}. ${restarted}` };
   }
   if (e.how === "cancelled") return { title: `Wrap-up lifted: the ${e.step} update was cancelled`, body: `${e.why ? e.why.trim() : `The ${e.step} update was cancelled at ${at}.`} ${restarted}` };
-  if (e.how === "gave-up") return { title: `Wrap-up lifted: the ${e.step} update did not ${e.didNot}`, body: `The ${e.step} update it was tied to did not ${e.didNot}${e.minutes ? ` within ${e.minutes} minutes` : ""}, so work has restarted.` };
+  if (e.how === "gave-up") {
+    const base = `The ${e.step} update it was tied to did not ${e.didNot}${e.minutes ? ` within ${e.minutes} minutes` : ""}`;
+    const why = e.why?.trim().replace(/\.$/, "");
+    return { title: `Wrap-up lifted: the ${e.step} update did not ${e.didNot}`, body: why ? `${base}. It was held up: ${why}. ${restarted}` : `${base}, so work has restarted.` };
+  }
   return { title: `Wrap-up lifted after ${STANDALONE_WRAPUP_MINUTES} minutes`, body: `No update was waiting for it, so new runs start again after ${STANDALONE_WRAPUP_MINUTES} minutes. Agents that were still going finish on their own; any that ended cleanly are woken on their tickets.` };
 }

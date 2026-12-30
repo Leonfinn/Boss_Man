@@ -11,9 +11,67 @@ function base64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
     r.onload = () => resolve(String(r.result).split(",")[1] ?? "");
-    r.onerror = () => reject(new Error("Couldn't read that image."));
+    r.onerror = () => reject(new Error("Couldn't read that file."));
     r.readAsDataURL(file);
   });
+}
+
+/** Plain-word error for a failed attachment upload, never blank. */
+export function attachmentErrorMessage(err: unknown): string {
+  const msg = err instanceof Error ? err.message.trim() : typeof err === "string" ? err.trim() : "";
+  return msg || "Couldn't attach that file. Try again.";
+}
+
+/** Uploads one picture or file to a company (and optional ticket) and returns its Markdown link. */
+export async function uploadAttachmentFile(companyId: string | undefined, file: File, ticketId?: string): Promise<string> {
+  if (!companyId) throw new Error("Can't attach a file yet: the company isn't loaded.");
+  if (!file.size) throw new Error(`${file.name || "That file"} is empty, so it couldn't be attached.`);
+  if (file.size > MAX_BYTES) throw new Error(`${file.name || "That file"} is over 10 MB.`);
+  const r = await api<{ markdown?: string }>(`/api/companies/${companyId}/images`, {
+    method: "POST",
+    body: { data: await base64(file), ...(file.name ? { name: file.name } : {}), ...(ticketId ? { ticketId } : {}) },
+  });
+  if (!r?.markdown) throw new Error("Couldn't attach that file. Try again.");
+  return r.markdown;
+}
+
+/**
+ * One "Attach file" button with its own hidden file input (BOS-4967). Keeping the ref inside this
+ * component guarantees that rendering multiple buttons on one page (such as several decision cards)
+ * never makes one button click another card's file input.
+ */
+export function AttachFileButton({ busy, disabled = false, onFiles }: { busy: boolean; disabled?: boolean; onFiles: (files: File[]) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <button
+        type="button"
+        className="btn"
+        disabled={busy || disabled}
+        onClick={() => {
+          if (!input.current) return;
+          // Clearing before opening lets the owner pick the same file again after an error or removal.
+          input.current.value = "";
+          input.current.click();
+        }}
+        title="Or paste a screenshot into the text"
+      >
+        {busy ? "Attaching…" : "Attach file"}
+      </button>
+      <input
+        ref={input}
+        type="file"
+        multiple
+        hidden
+        aria-label="Choose files to attach"
+        onChange={(e) => {
+          const files = [...(e.target.files ?? [])];
+          e.target.value = "";
+          if (files.length) onFiles(files);
+        }}
+      />
+    </>
+  );
 }
 
 /** The line a sent message carries for each attachment: the image's Markdown or the file's link. */
@@ -37,22 +95,24 @@ export function useImageAttach(companyId: string | undefined, ticketId?: string,
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attached, setAttached] = useState<string[]>([]);
-  const input = useRef<HTMLInputElement>(null);
   /** Where this upload belongs: the card being answered, else the box's own ticket. */
   const where = () => opts.ticketIdOf?.() ?? ticketId;
   const upload = async (files: File[]) => {
-    if (!companyId || !files.length) return;
+    if (!files.length) return;
+    if (!companyId) {
+      setError("Can't attach a file yet: the company isn't loaded.");
+      return;
+    }
     const forTicket = where();
     setBusy(true);
     setError(null);
     try {
       for (const f of files) {
-        if (f.size > MAX_BYTES) throw new Error(`${f.name || "That file"} is over 10 MB.`);
-        const r = await api<{ markdown: string }>(`/api/companies/${companyId}/images`, { method: "POST", body: { data: await base64(f), ...(f.name ? { name: f.name } : {}), ...(forTicket ? { ticketId: forTicket } : {}) } });
-        setAttached((all) => [...all, r.markdown]);
+        const markdown = await uploadAttachmentFile(companyId, f, forTicket);
+        setAttached((all) => [...all, markdown]);
       }
     } catch (err) {
-      setError((err as Error).message);
+      setError(attachmentErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -65,7 +125,10 @@ export function useImageAttach(companyId: string | undefined, ticketId?: string,
     void upload(files);
   };
   const remove = (markdown: string) => setAttached((all) => all.filter((m) => m !== markdown));
-  const clear = () => setAttached([]);
+  const clear = () => {
+    setAttached([]);
+    setError(null);
+  };
   /** Attaches text as a .txt file, for what is too long to send as a message. Returns the text file's Markdown. */
   const uploadText = async (text: string, name = "message.txt"): Promise<string> => {
     if (!companyId) throw new Error("Can't attach a file yet: the company isn't loaded.");
@@ -80,24 +143,7 @@ export function useImageAttach(companyId: string | undefined, ticketId?: string,
       setBusy(false);
     }
   };
-  const button = (
-    <>
-      <button type="button" className="btn" disabled={busy || !companyId} onClick={() => input.current?.click()} title="Or paste a screenshot into the text">
-        {busy ? "Attaching…" : "Attach file"}
-      </button>
-      <input
-        ref={input}
-        type="file"
-        multiple
-        hidden
-        aria-label="Choose files to attach"
-        onChange={(e) => {
-          void upload([...(e.target.files ?? [])]);
-          e.target.value = "";
-        }}
-      />
-    </>
-  );
+  const button = <AttachFileButton busy={busy} disabled={!companyId} onFiles={(files) => void upload(files)} />;
   return { onPaste, button, error, busy, attached, remove, clear, setAttached, uploadText };
 }
 

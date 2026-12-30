@@ -18,7 +18,7 @@ cp "$root/scripts/retry-external.sh" "$repo/scripts/retry-external.sh"
 cp "$root/deploy/tailscale.yml" "$repo/deploy/tailscale.yml"
 chmod +x "$repo/scripts/rehearse/tailscale.sh" "$repo/scripts/pull-buildkit.sh" "$repo/scripts/retry-external.sh"
 
-want_image="$(grep -oE 'image:\s*\S*tailscale\S*' "$root/deploy/tailscale.yml" | head -1 | sed -E 's/image:\s*//')"
+want_image="$(grep -m 1 -oE 'image:\s*\S*tailscale\S*' "$root/deploy/tailscale.yml" | sed -E 's/image:\s*//')"
 [ -n "$want_image" ] || fail "could not read tailscale image from deploy/tailscale.yml"
 
 mkdir -p "$t/bin"
@@ -117,7 +117,7 @@ run_case 2 http500 || fail "two 500s on pull failed the rehearsal: $(cat "$t/out
 pulls="$(grep -c -F -- "pull $want_image" "$t/docker.log")"
 [ "$pulls" -eq 3 ] || fail "expected 3 pulls of '$want_image', got $pulls: $(cat "$t/docker.log")"
 last_pull_line="$(grep -n -F -- "pull $want_image" "$t/docker.log" | tail -1 | cut -d: -f1)"
-first_up_line="$(grep -n -E '^compose .* up ' "$t/docker.log" | head -1 | cut -d: -f1)"
+first_up_line="$(grep -n -m 1 -E '^compose .* up ' "$t/docker.log" | cut -d: -f1)"
 [ -n "$first_up_line" ] || fail "docker compose up never ran: $(cat "$t/docker.log")"
 [ "$last_pull_line" -lt "$first_up_line" ] || fail "pull (line $last_pull_line) did not finish before compose up (line $first_up_line): $(cat "$t/docker.log")"
 

@@ -353,6 +353,7 @@ describe("search helpers", () => {
     expect(["error: x", "interrupted", "cancelled", "stopped: limit", "lost: y", "done", null].map((o) => runResultWord(o))).toEqual(["Failed", "Interrupted", "Stopped", "Stopped", "Lost", "Finished", "Running"]);
     expect(decisionTitle("\n  First line \nsecond")).toBe("First line");
     expect(decisionTitle("x".repeat(300))).toHaveLength(160);
+    expect(decisionTitle("The report: [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-goes).")).toBe("The report: Where the 253 GB goes.");
   });
   it("cuts a snippet around the match on one line", () => {
     expect(snippetOf("short\n text", "text")).toBe("short text");

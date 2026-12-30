@@ -114,7 +114,7 @@ run export $U $U $U "$t/board.png" >/dev/null || fail "rejected a relative /asse
 export FAKE_NO_URI=0 FAKE_EXPORT_URI="http://penpot.example/assets/by-id/x" FAKE_FILE_BYTES='\x89PNG\r\n\x1a\n12345'
 : >"$t/curl.log"
 run export $U $U $U "$t/board.png" >/dev/null || fail "rejected an /assets/ link with another spelling"
-if grep '^curl ' "$t/curl.log" | grep -q 'penpot.example'; then fail "contacted the link's own host"; fi
+if grep '^curl ' "$t/curl.log" | grep 'penpot.example' >/dev/null; then fail "contacted the link's own host"; fi
 
 # Export link that is not an asset path: refused, the session is never sent there.
 export FAKE_EXPORT_URI="http://other.example/x.png" FAKE_FILE_BYTES='\x89PNG\r\n\x1a\n12345'

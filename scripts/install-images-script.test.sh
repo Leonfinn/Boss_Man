@@ -52,7 +52,10 @@ case "$*" in
     echo "Setup is done. Two small keys were made, and you need a copy of both:"
     echo "  (umask 077; docker run --rm -v boss-man_config:/from/config:ro tar czf - -C /from . > boss-man-keys.tgz)" ;;
   "compose version") [ -z "${NO_COMPOSE:-}" ] || exit 1 ;;
-  "info") [ -z "${NO_DAEMON:-}" ] || exit 1 ;;
+  "info")
+    [ -z "${NO_DAEMON:-}" ] || exit 1
+    if [ -n "${FAKE_NO_MEMORY_LIMIT:-}" ]; then echo "WARNING: No memory limit support" >&2; echo "WARNING: No swap limit support" >&2; fi
+    if [ -n "${FAKE_NO_SWAP_LIMIT:-}" ]; then echo "WARNING: No swap limit support" >&2; fi ;;
 esac
 exit 0
 FAKE
@@ -66,7 +69,18 @@ while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) u
 case "$url" in
   https://api.github.com/*) echo "curl: (22) The requested URL returned error: 403" >&2; exit 22 ;;
   https://github.com/*/releases.atom) [ -f "$FAKE_DIR/web/releases.atom" ] || exit 22; cat "$FAKE_DIR/web/releases.atom" ;;
-  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; if [ -n "$out" ]; then cp "$FAKE_DIR/web/$f" "$out"; else cat "$FAKE_DIR/web/$f"; fi ;;
+  https://github.com/*/releases/download/*)
+    f="${url##*/}"
+    if [ "$f" = install-images.sh ] && [ -n "${FAKE_SCRIPT_FAIL:-}" ]; then
+      case "$FAKE_SCRIPT_FAIL" in
+        dns) echo "curl: (6) Could not resolve host: github.com" >&2; exit 6 ;;
+        404) echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
+        partial) printf 'touch "%s/partial-ran"\necho PARTIAL_SCRIPT_RAN\n' "$FAKE_DIR"; echo "curl: (18) transfer closed with 12345 bytes remaining to read" >&2; exit 18 ;;
+        empty) exit 0 ;;
+      esac
+    fi
+    [ -f "$FAKE_DIR/web/$f" ] || exit 22
+    if [ -n "$out" ]; then cp "$FAKE_DIR/web/$f" "$out"; else cat "$FAKE_DIR/web/$f"; fi ;;
   http://*/api/health)
     prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
     n=$((prev + 1)); echo "$n" >"$FAKE_DIR/health-calls"
@@ -84,6 +98,10 @@ chmod +x "$T/bin/docker" "$T/bin/curl" "$T/bin/cosign"
 # The script must not need openssl, git or sudo: the PATH here is the fakes plus the bare system tools the script itself uses.
 export PATH="$T/bin:$PATH" FAKE_LOG="$T/log" FAKE_DIR="$T" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_WAIT=30 HOME="$T/home"
 export BOSSMAN_INSTALL_REPO=example/boss-man
+# BOS-4989: controlled memory for the checks: 16 GB and no cgroup limit unless a case says otherwise.
+printf 'MemTotal:       16777216 kB\n' >"$T/meminfo"
+mkdir -p "$T/cgroup"
+export BOSSMAN_INSTALL_MEMINFO="$T/meminfo" BOSSMAN_INSTALL_CGROUP="$T/cgroup"
 # The machine this test runs on may itself be a container: the script must be told what kind of host it is pretending to be.
 export BOSSMAN_INSTALL_HOST=plain
 # A cosign the host may have must not change the result: the script looks for this name, which no host has, until section 3 sets it.
@@ -207,7 +225,7 @@ said "only one of" || fail "no message for one file without the other"
 rm -rf "$D"; mv "$T/web/images.env" "$T/web/images.env.off"
 if run --yes; then fail "passed with a release that has no images.env"; fi
 said "could not download" || fail "no message for a missing release file"
-[ -z "$(find "$D" -mindepth 1 -maxdepth 1 | head -n 1)" ] || fail "files left after a failed download: $(ls -A "$D")"
+[ -z "$(find "$D" -mindepth 1 -maxdepth 1 -print -quit)" ] || fail "files left after a failed download: $(ls -A "$D")"
 mv "$T/web/images.env.off" "$T/web/images.env"
 mv "$T/web/releases.atom" "$T/web/releases.atom.off"
 if run --yes; then fail "passed when GitHub gave no release feed"; fi
@@ -255,24 +273,25 @@ grep -q 'install-images.sh install-images.sh.sigstore.json' "$repo_root/scripts/
 grep -q 'scripts/release-publish.sh prepare' "$rel" || fail "release.yml does not run release-publish.sh prepare, which builds the file list"
 grep -q 'scripts/release-publish.sh public' "$rel" || fail "release.yml does not run release-publish.sh public, which creates the release"
 grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
-# The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
-for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
-  # shellcheck disable=SC2016 # the text searched for holds a literal $V
-  grep -qF '/install-images.sh" | bash -s -- --version "$V"' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
-  grep -qF "V=\$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n \"\$V\" ]; then" "$repo_root/$g" || fail "$g's command does not find the newest release first"
-done
-# BOS-4825: each pasted command, run exactly as written while the API refuses, installs the newest release; when no release can be
-# found it downloads nothing, starts nothing, says so and ends with an error.
+# BOS-4825, BOS-4828: each pasted command, run in a plain shell (no pipefail, as on a user's terminal) while the API refuses,
+# installs the newest release; when the release or script cannot be downloaded (or is cut off part-way), it runs nothing, writes
+# nothing, says nothing was installed and what to do next, and ends with a non-zero exit code.
 cp "$S" "$T/web/install-images.sh"
 printf '#!/usr/bin/env bash\necho "192.168.7.9 172.17.0.1"\n' >"$T/bin/hostname"; chmod +x "$T/bin/hostname"
 echo "" >"$T/answer"
-paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="${PASTE_TTY:-$T/answer}" bash -o pipefail -c "$1") >"$T/out" 2>&1 </dev/null; }
-nothing_downloaded() {
+paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls" "$T/partial-ran"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="${PASTE_TTY:-$T/answer}" bash -c "$1") >"$T/out" 2>&1 </dev/null; }
+nothing_installed() {
+  said "Nothing was installed: the Boss Man installer could not be downloaded. Wait a few minutes and paste the command again." || fail "a failed install download was not said in plain words: $1"
+  grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran after a failed download: $1"
+  [ ! -e "$T/partial-ran" ] || fail "a cut-off download ran a partial script: $1"
+  said "PARTIAL_SCRIPT_RAN" && fail "a cut-off download ran a partial script: $1"
+  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 -print -quit)" ] || fail "something was written after a failed download: $1"
+}
+nothing_downloaded_by_hand() {
   said "Nothing was downloaded: the newest Boss Man release could not be found." || fail "a release that could not be found was not said in plain words: $1"
   logged "releases/download" && fail "something was downloaded with no release found: $1"
   grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran with no release found: $1"
-  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 | head -n 1)" ] || fail "something was written with no release found: $1"
+  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 -print -quit)" ] || fail "something was written with no release found: $1"
 }
 commands=0
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
@@ -283,16 +302,52 @@ for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one
     logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the pasted command did not install the newest release"
     logged "api.github.com" && fail "$g: the pasted command asked GitHub's limited API"
     [ "$(grep -c 'releases\.atom' "$FAKE_LOG")" = 1 ] || fail "$g: the release was looked up again after the command had found it"
+    for mode in dns 404 partial empty; do
+      if FAKE_SCRIPT_FAIL="$mode" paste "$cmd"; then fail "$g: the pasted command ended well when install-images.sh download failed ($mode)"; fi
+      nothing_installed "$cmd ($mode)"
+    done
     mv "$T/web/releases.atom" "$T/web/releases.atom.off"
     if paste "$cmd"; then fail "$g: the pasted command ended well with no release found"; fi
-    nothing_downloaded "$cmd"
+    nothing_installed "$cmd (no feed)"
+    logged "releases/download" && fail "$g: something was downloaded with no release found: $cmd"
     echo "<html>no releases here</html>" >"$T/web/releases.atom"
     if paste "$cmd"; then fail "$g: the pasted command ended well with a feed that names no release"; fi
-    nothing_downloaded "$cmd"
+    nothing_installed "$cmd (empty feed)"
+    logged "releases/download" && fail "$g: something was downloaded with no release in feed: $cmd"
     mv "$T/web/releases.atom.off" "$T/web/releases.atom"
   done < <(grep '^V=.*/install-images\.sh"' "$repo_root/$g")
 done
 [ "$commands" = 5 ] || fail "expected the 5 pasted commands (2 on the website, 3 in docs/35), ran $commands"
+# The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
+  # shellcheck disable=SC2016 # the text searched for holds literal $V and $S
+  grep -qF 'printf '\''%s\n'\'' "$S" | bash -s -- --version "$V"' "$repo_root/$g" || fail "$g does not show the one pasted command"
+  # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
+  # BOS-4828: download the script into $S before piping to bash so a failed or cut-off download never runs a partial script or exits 0.
+  grep -qF "V=\$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n \"\$V\" ] && S=\$(curl -fsSL \"https://github.com/Leonfinn/Boss_Man/releases/download/\$V/install-images.sh\") && [ -n \"\$S\" ]; then" "$repo_root/$g" || fail "$g's command does not download install-images.sh before running bash"
+done
+# BOS-4828: the two public website commands match docs/35 line for line.
+diff -u <(grep '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md") <(grep -m 2 '^V=.*/install-images\.sh"' "$repo_root/docs/35-install-from-images.md") \
+  || fail "the website's two one-command lines differ from docs/35"
+# BOS-4828: the first form still asks its address question on a real terminal (no BOSSMAN_INSTALL_TTY hook),
+# and works under POSIX /bin/sh as well as bash.
+one="$(grep -m1 '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md")"
+: >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"
+printf '%s\n' "$one" >"$T/one-cmd.sh"
+(cd "$T/paste" && printf '192.168.8.8\n' | env -u BOSSMAN_INSTALL_TTY script -qefc "bash '$T/one-cmd.sh'" /dev/null) >"$T/out" 2>&1 \
+  || fail "the first form failed on a real pseudo-terminal"
+said "Which address should the Boss Man web page listen on?" || fail "the first form did not ask its address question on a real terminal"
+grep -qxF "BOSSMAN_BIND=192.168.8.8" "$T/home/boss-man/images.env" || fail "the address typed on the real terminal was not written to images.env"
+# POSIX sh check (dash on Debian/Ubuntu): succeeds normally and fails cleanly on cut-off partial download.
+: >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls" "$T/partial-ran"; mkdir -p "$T/paste" "$T/home"
+(cd "$T/paste" && BOSSMAN_INSTALL_TTY="$T/answer" sh -c "$one") >"$T/out" 2>&1 </dev/null \
+  || fail "the first form failed under /bin/sh"
+said "Boss Man is running" || fail "the first form did not finish under /bin/sh"
+: >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls" "$T/partial-ran"; mkdir -p "$T/paste" "$T/home"
+if (cd "$T/paste" && FAKE_SCRIPT_FAIL=partial BOSSMAN_INSTALL_TTY="$T/answer" sh -c "$one") >"$T/out" 2>&1 </dev/null; then
+  fail "the first form ended well on partial download under /bin/sh"
+fi
+nothing_installed "$one (sh partial)"
 # BOS-4825: with no terminal, what the refusal says to type, typed into the pasted command where it says, is accepted.
 follow() { # follow <command> <placeholder> <value>: sets $followed
   local option anchor
@@ -303,7 +358,6 @@ follow() { # follow <command> <placeholder> <value>: sets $followed
   option=${option//"$2"/$3}
   followed=${1/"$anchor"/$anchor $option}
 }
-one="$(grep -m1 '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md")"
 if PASTE_TTY="$T/no-such-terminal" paste "$one"; then fail "the pasted command went on with no address and no terminal"; fi
 follow "$one" "<address>" 192.168.7.9
 PASTE_TTY="$T/no-such-terminal" paste "$followed" || fail "the address advice, followed, was not accepted: $followed"
@@ -325,7 +379,7 @@ for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/get
   logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the by-hand lines did not fetch the newest release"
   mv "$T/web/releases.atom" "$T/web/releases.atom.off"
   paste "$by_hand" || fail "$g: the by-hand lines ended the reader's shell with an error"
-  nothing_downloaded "$g by hand"
+  nothing_downloaded_by_hand "$g by hand"
   mv "$T/web/releases.atom.off" "$T/web/releases.atom"
 done
 rm -f "$T/bin/hostname" "$T/web/install-images.sh"; rm -rf "$T/paste" "${T:?}/home"
@@ -353,14 +407,14 @@ tn="$repo_root/apps/site/src/guides/install-on-truenas.md"
 grep -qF 'Install via YAML' "$tn" || fail "the TrueNAS guide does not lead with the Apps screen (Install via YAML)"
 grep -q 'Why an app on the Apps screen' "$tn" || fail "the TrueNAS guide does not say why it uses the Apps screen"
 grep -q 'Not yet confirmed on a real TrueNAS' "$tn" || fail "the TrueNAS guide does not say it is not yet confirmed on a real machine"
-if grep -q 'install-images.sh" | bash' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
+if grep -q 'install-images\.sh' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
 grep -q '^#### Preview: the one command' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not label the TrueNAS one command as a preview"
-# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
-grep -qF '/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# shellcheck disable=SC2016 # the text searched for holds literal $S, $V and $PWD
+grep -qF 'printf '\''%s\n'\'' "$S" | bash -s -- --version "$V" --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
 # BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
 # shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
 for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do
-  if grep 'install-images.sh" | bash' "$repo_root/$g" | grep -q '<[^<>]*>'; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
+  if grep 'install-images\.sh' "$repo_root/$g" | grep '| bash' | grep '<[^<>]*>' >/dev/null; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
 done
 if grep -qE '^(cd|mkdir -p) <' "$repo_root/docs/35-install-from-images.md" "$tn"; then fail "docs/35 or the TrueNAS guide has a cd or mkdir command with a <placeholder>"; fi
 # The guides name the same two Proxmox settings the script's sentence names.
@@ -522,9 +576,9 @@ if NO_DAEMON=1 trun --host 127.0.0.1 --dir "$POOLS/tank/x"; then fail "TrueNAS: 
 said "Apps → Configuration → Choose Pool" || fail "TrueNAS: no hint for Docker that does not answer"
 [ ! -e "$POOLS/tank/x" ] || fail "TrueNAS: a folder was made before Docker was checked"
 # --help names the TrueNAS folder rule.
-"$S" --help | grep -q 'TrueNAS' || fail "--help does not mention TrueNAS"
+"$S" --help | grep 'TrueNAS' >/dev/null || fail "--help does not mention TrueNAS"
 # --help works with nothing installed and prints the options.
-"$S" --help | grep -q -- '--host' || fail "--help does not list --host"
+"$S" --help | grep -- '--host' >/dev/null || fail "--help does not list --host"
 
 # 13. Public --host warning (BOS-4208): warn on public IPv4 or 0.0.0.0 with public hostname -I; silent on private, loopback, link-local, Tailscale.
 rm -rf "$D" "$T/key-made"
@@ -567,5 +621,73 @@ rm -rf "$D" "$T/key-made"
 run --host home.example.com || fail "a host name with a private address failed"
 said "WARNING:" && fail "a host name with a private address triggered the public-host warning"
 rm -f "$T/bin/getent"
+
+# 14. Memory (BOS-4989): a machine under 7.5 GB is told its figure and that the install still goes ahead, in stronger words under 2 GB;
+# at 7.5 GB or more, or when the total cannot be read or is zero, there is no memory warning. A container limit below the host's RAM
+# is used. When Docker says it has no memory limit support, one plain-words note explains the repeated Docker warnings, after any
+# low-memory warning; a swap-limit-only warning does not trigger it.
+mk_mem() { printf 'MemTotal:       %s kB\n' "$1" >"$2"; }
+mk_mem 3984589 "$T/meminfo-3.8"
+mk_mem 524288 "$T/meminfo-0.5"
+mk_mem 65536 "$T/meminfo-0.06"
+mk_mem 2097152 "$T/meminfo-2"
+mk_mem 2097151 "$T/meminfo-under-2"
+mk_mem 7864319 "$T/meminfo-under-7.5"
+mk_mem 7864320 "$T/meminfo-7.5"
+mk_mem 8074035 "$T/meminfo-7.7"
+mk_mem 16777216 "$T/meminfo-16"
+mk_mem 0 "$T/meminfo-zero"
+size="What size to choose: https://bossman.website/guides/install-boss-man#what-machine-do-i-need"
+m1() { printf 'install-images: WARNING: this machine has %s GB of memory, and we recommend at least 8 GB. An agent may be slow or stop part-way. The install carries on, and you can try one small task. %s' "$1" "$size"; }
+m2() { printf 'install-images: WARNING: this machine has %s GB of memory, and we recommend at least 8 GB. Boss Man may be very slow or not start at all. The install carries on, but a bigger machine is the better choice. %s' "$1" "$size"; }
+m3="install-images: NOTE: this machine's Docker can't limit how much memory Boss Man uses. If memory runs out, an agent or Boss Man itself may stop. You don't need to do anything now. Docker may print messages below that start \"Your kernel does not support memory\": they mean the same thing."
+line() { grep -qxF -- "$1" "$T/out"; }
+for c in "3.8 m1 3.8" "2 m1 2" "under-7.5 m1 7.4" "under-2 m2 1.9" "0.5 m2 0.5" "0.06 m2 less_than_0.1"; do
+  read -r file msg figure <<<"$c"
+  figure="${figure//_/ }"
+  rm -rf "$D" "$T/key-made"
+  BOSSMAN_INSTALL_MEMINFO="$T/meminfo-$file" run --host 192.168.1.50 || fail "a run with the $file memory file failed"
+  line "$("$msg" "$figure")" || fail "the $file memory file did not print the $msg warning with $figure GB"
+  [ "$(grep -c 'this machine has' "$T/out")" = 1 ] || fail "the $file memory file did not print exactly one memory warning"
+  said "Boss Man is running" || fail "a machine with the $file memory file did not finish installing"
+done
+for file in 7.5 7.7 16; do
+  rm -rf "$D" "$T/key-made"
+  BOSSMAN_INSTALL_MEMINFO="$T/meminfo-$file" run --host 192.168.1.50 || fail "a run on a $file GB machine failed"
+  said "this machine has" && fail "a $file GB machine got a memory warning"
+done
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" run --host 192.168.1.50 || fail "a run on a 16 GB machine failed"
+said "this machine has" && fail "a 16 GB machine got a memory warning"
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-zero" run --host 192.168.1.50 || fail "a run with a zero memory total failed"
+said "this machine has" && fail "a zero memory total got a memory warning"
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/no-such-meminfo" run --host 192.168.1.50 || fail "a run with no readable memory file failed"
+said "this machine has" && fail "a missing memory total got a memory warning"
+# A container memory limit below the host's memory is the machine's memory (an LXC without lxcfs).
+mkdir -p "$T/cgroup-3gb" "$T/cgroup-max"
+printf '3221225472\n' >"$T/cgroup-3gb/memory.max"
+printf 'max\n' >"$T/cgroup-max/memory.max"
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" BOSSMAN_INSTALL_CGROUP="$T/cgroup-3gb" run --host 192.168.1.50 || fail "a run in a 3 GB container failed"
+line "$(m1 3)" || fail "a container memory limit below the host's RAM was not used"
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" BOSSMAN_INSTALL_CGROUP="$T/cgroup-max" run --host 192.168.1.50 || fail "a run with an unlimited cgroup failed"
+said "this machine has" && fail "an unlimited cgroup limit was treated as a small memory figure"
+# Docker warning: no memory limit support gets one plain-words note; swap-limit-only does not.
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" FAKE_NO_MEMORY_LIMIT=1 run --host 192.168.1.50 || fail "a run on a machine with no memory limit support failed"
+line "$m3" || fail "no plain-words note when Docker reports no memory limit support"
+[ "$(grep -cxF -- "$m3" "$T/out")" = 1 ] || fail "the memory-limits note was not printed exactly once"
+said "Boss Man is running" || fail "a machine without memory limit support did not finish installing"
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-3.8" FAKE_NO_MEMORY_LIMIT=1 run --host 192.168.1.50 || fail "a small machine with no memory limit support failed"
+warning_at="$(grep -nxF -- "$(m1 3.8)" "$T/out" | cut -d: -f1)"
+note_at="$(grep -nxF -- "$m3" "$T/out" | cut -d: -f1)"
+[ "${note_at:-0}" -gt "${warning_at:-999999}" ] || fail "the memory-limits note did not follow the low-memory warning"
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_MEMINFO="$T/meminfo-16" FAKE_NO_SWAP_LIMIT=1 run --host 192.168.1.50 || fail "a run on a machine with no swap limit support failed"
+said "Docker can't limit" && fail "a swap-limit-only warning triggered the no-memory-limits note"
 
 echo "install-images-script.test.sh: ok"

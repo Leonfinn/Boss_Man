@@ -661,6 +661,68 @@ describe("stale blockers (R21)", () => {
     expect(row!.status).toBe("withdrawn");
   });
 
+  it("raises no card for an idle blocker in any open state while its CEO plan deadline plus grace is still ahead (BOS-4909)", async () => {
+    ctx = await setup();
+    const deadline = new Date(ctx.clock().getTime() + 25 * HOUR + 10 * 60_000);
+    for (const state of ["ready", "in_progress", "blocked", "review"] as const) {
+      const blocker = await ctx.ticket({ title: `Buy domain (${state})`, assigneeAgentId: ctx.ceo.id });
+      const tls = await ctx.ticket({ title: `Set up TLS (${state})`, state: "blocked", assigneeAgentId: ctx.worker.id });
+      await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
+      await ctx.db.update(tickets).set({ systemState: state, ceoPlan: "Refresh daily", ceoPlanDeadline: deadline }).where(eq(tickets.id, blocker.id));
+    }
+
+    // 10 minutes before the deadline: held by the plans.
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // 5 minutes past the deadline but inside the 30-minute grace: still held.
+    ctx.advance(15 * 60_000);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+  });
+
+  it("raises the card once the deadline plus grace has passed and when the blocker has no CEO plan (BOS-4909)", async () => {
+    ctx = await setup();
+    const planned = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const unplanned = await ctx.ticket({ title: "Point DNS", assigneeAgentId: ctx.ceo.id });
+    for (const blocker of [planned, unplanned]) {
+      const waiting = await ctx.ticket({ title: `Waiting on ${blocker.id}`, state: "blocked", assigneeAgentId: ctx.worker.id });
+      await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: blocker.id });
+    }
+    // At 25 hours this plan is 10 minutes past its deadline, inside its grace.
+    await ctx.db
+      .update(tickets)
+      .set({ ceoPlan: "Refresh daily", ceoPlanDeadline: new Date(ctx.clock().getTime() + 25 * HOUR - 10 * 60_000) })
+      .where(eq(tickets.id, planned.id));
+
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    let rows = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+    expect(rows.map((r) => r.question).join("\n")).toContain('"Point DNS"');
+    expect(rows.map((r) => r.question).join("\n")).not.toContain('"Buy domain"');
+
+    // Past the deadline plus grace: the planned blocker is flagged too.
+    ctx.advance(HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 2, raised: 1 });
+    rows = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+    expect(rows.map((r) => r.question).join("\n")).toContain('"Buy domain"');
+  });
+
+  it("withdraws an open stale-blocker card when its blocker gets a CEO plan whose deadline is still ahead (BOS-4909)", async () => {
+    ctx = await setup();
+    const { domain } = await blockedPair(ctx.ceo.id);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+
+    await ctx.db
+      .update(tickets)
+      .set({ ceoPlan: "Refresh daily", ceoPlanDeadline: new Date(ctx.clock().getTime() + 48 * HOUR) })
+      .where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const [row] = await ctx.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, card!.id));
+    expect(row!.status).toBe("withdrawn");
+  });
+
   it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links that give no reason (BOS-4056)", async () => {
     ctx = await setup();
     // A blocker merged yesterday, its after-merge criterion still open.

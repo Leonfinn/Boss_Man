@@ -15,6 +15,7 @@ import { releaseWindowHold } from "./release-window.js";
 import { openSignoffCard } from "./signoff.js";
 import { reviewHoldKey, type DetectedFault } from "./stuck-ledger-detectors.js";
 import { openHoldingCard, ticketBlockerFinished } from "./ticket-links.js";
+import { checkTimedOutForSlot } from "./check-slot-wait.js";
 
 export type ReviewHold = typeof reviewHolds.$inferSelect;
 export const HOLD_WAKE_REASON = "review hold ready";
@@ -307,9 +308,12 @@ export async function pendingOwnCheck(db: Db, ticketId: string): Promise<{ id: s
  * replaced says nothing about what would merge (the gate's own check covers that).
  */
 export async function failedQuickCheck(db: Db, ticketId: string, head: string): Promise<{ id: string; commit: string; reason: string | null; logTail: string | null } | null> {
-  const jobs = await db.select({ id: checkJobs.id, state: checkJobs.state, reason: checkJobs.reason, logTail: checkJobs.logTail, commit: checkJobs.commit }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"), eq(checkJobs.commit, head))).orderBy(desc(checkJobs.queuedAt));
+  const jobs = await db.select({ id: checkJobs.id, state: checkJobs.state, reason: checkJobs.reason, logTail: checkJobs.logTail, commit: checkJobs.commit, exitCode: checkJobs.exitCode }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"), eq(checkJobs.commit, head))).orderBy(desc(checkJobs.queuedAt));
   if (!jobs.length || jobs[0]!.state !== "failed" || jobs.some((j) => j.state === "passed")) return null;
-  return jobs[0]!;
+  const last = jobs[0]!;
+  // BOS-4902: a check that only gave up waiting for a slot never ran, so nothing in the code failed and there is nothing to send back.
+  if (checkTimedOutForSlot({ exitCode: last.exitCode, output: last.logTail ?? "" })) return null;
+  return last;
 }
 
 /** One thing that holds an approved ticket's merge (DR-061 Q2b). */

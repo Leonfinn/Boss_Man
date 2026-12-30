@@ -20,15 +20,16 @@ export type WaitLineTicket = {
   recurring?: boolean | null;
   checkHoldAt?: string | null;
   /** BOS-4231: its quick check has passed and GitHub's CI before review is held (a refused push or an open merge-check fix). */
-  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
+  checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** The event (WATCH_TRIGGERS) a blocked ticket waits for (BOS-3163). */
   watchTrigger?: string | null;
 };
 
 /** BOS-4231: why a held ticket's GitHub CI before review is deferred, in plain words (one clause, no full stop). */
-export function checkDeferredReason(d: { why: "push" | "fix"; fixes: string[] }): string {
+export function checkDeferredReason(d: { why: "push" | "fix"; fixes: string[]; hostWords?: string }): string {
   if (d.why === "fix") return `it waits on ${d.fixes.length ? d.fixes.join(", ") : "a merge-check fix"} (which fixes the merge check) to be merged and live`;
-  return "GitHub refused Boss Man's push or could not be reached";
+  const host = d.hostWords?.trim();
+  return `GitHub refused Boss Man's push or could not be reached${host ? ` (${host})` : ""}`;
 }
 
 /** BOS-4231: the next step for a deferred ticket, in plain words (one sentence). */
@@ -81,6 +82,8 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
   if (t.systemState === "watching") {
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
+    // BOS-3681: the recorded merge is already live; later commits on the branch still need merging, with no update card.
+    if (t.goLiveWait === "later") return { kind: "go-live", text: "Merged. Waiting for go-live: later commits on its branch still need merging (the recorded merge is already live).", ownerAction: "Nothing is stuck. Its agent still has to merge the later commits; no server update or update card is involved." };
     if (t.goLiveWait) return { kind: "go-live", text: "Merged. Waiting for go-live: the work is not running on your server yet.", ownerAction: "Nothing is stuck. The update card, if one is open, is the only step." };
     // BOS-4626: the server's watch end, criteria-aware and the same date the Board card shows.
     // BOS-3157: with a card open on the ticket, "nothing here asks anything of you" would sit right above "Waiting on your decision".

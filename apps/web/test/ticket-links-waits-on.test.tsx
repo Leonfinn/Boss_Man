@@ -35,6 +35,15 @@ describe("Ticket page: Waits on", () => {
     expect(screen.queryByText("engagement")).toBeNull();
   });
 
+  it("BOS-4167: a decision's page link shows its words in the Waits on list, not raw Markdown", () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json([])));
+    const title = "The report: [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-goes).";
+    render(<TicketLinks t={t} onChanged={() => {}} bare links={links([{ ...wait("decision", title, 1), link: "#/decisions/x1" }])} />);
+    const link = screen.getByRole("link", { name: "The report: Where the 253 GB goes." });
+    expect(link.getAttribute("href")).toBe("#/decisions/x1");
+    expect(document.body.textContent).not.toContain("](#/wiki/");
+  });
+
   it("asks before removing a wait link and sends nothing on Cancel (BOS-2247)", async () => {
     const methods: Array<string | undefined> = [];
     vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => (methods.push(init?.method), json([]))));

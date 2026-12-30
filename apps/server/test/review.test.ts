@@ -113,7 +113,7 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
       }
       if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: answers.migrations }));
       return true;
-    }, opts.queue ? ["carried-check", CHECK_JOBS] : ["carried-check"]);
+    }, opts.queue ? ["carried-check", CHECK_JOBS] : ["carried-check", "verify-commit"]);
   }
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
@@ -1133,7 +1133,9 @@ describe("a branch that carries another open ticket's work (BOS-130)", () => {
     await c.db.update(tickets).set({ systemState: "review", pullRequestNote: null }).where(eq(tickets.id, c.ticket.id));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     // One queued job runs both, the deeper one after the project's check.
-    expect(c.sent.filter((x) => x.type === "check.run").map((x) => (x as { command: string }).command)).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e"]);
+    expect(c.sent.filter((x) => x.type === "check.run").map((x) => (x as { command: string }).command)).toEqual([
+      `export BOSSMAN_MERGE_BASE=${QUEUE_PREPARED.targetSha}; export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e`,
+    ]);
   });
 
   it("never lands a carried ticket that isn't approved, even when this branch holds all of it (BOS-372)", async () => {

@@ -462,6 +462,18 @@ describe("a source is only ever read with its own companies' key", () => {
     const o = await ctx.source("Idle Ollama", "ollama", "subscription", null);
     expect((await ctx.status(o.id)).readback.none).toContain("no run has used this source in the last 7 days");
   });
+
+  it("a deleted company's kept cost row with no company is not a company needing a key", async () => {
+    const o = await ctx.source("Our Ollama", "ollama", "subscription", null);
+    await ctx.run(o.id, "2026-12-01T10:00:00", 1, 1_000_000);
+    await ctx.grant(await ctx.secret("our key", "our-key"), ctx.companyId, "OLLAMA_API_KEY");
+    await ctx.cost(o.id, "2026-12-01T11:00:00", 1, { companyId: null });
+    ctx.ollama([ollamaDay("2026-12-01", 2, 2_000_000)], "our-key");
+    await ctx.built.ledger.pass();
+    expect((await ctx.status(o.id)).readback.none).toBeNull();
+    expect(ctx.ollamaCalls().length).toBeGreaterThan(0);
+    expect(new Set(ctx.ollamaCalls().map((c) => c.auth))).toEqual(new Set(["Bearer our-key"]));
+  });
 });
 
 describe("the daily readback, OpenRouter day on day", () => {
@@ -488,6 +500,29 @@ describe("the daily readback, OpenRouter day on day", () => {
     expect(await ctx.kept(r.id, "2026-12-03")).toMatchObject({ verdict: "unread", words: expect.stringContaining("lower than last time") });
     expect(await ctx.closer().check()).toBe(0);
     expect(await ctx.openCards()).toHaveLength(1);
+  });
+});
+
+describe("the daily readback, Synthetic (BOS-4715)", () => {
+  it("a source with no single key to read is not compared, and raises no card for the reading nobody took", async () => {
+    const other = await ctx.company("Other Co");
+    await ctx.grant(await ctx.secret("Synthetic A", "test-key-a"), ctx.companyId, "SYNTHETIC_API_KEY");
+    await ctx.grant(await ctx.secret("Synthetic B", "test-key-b"), other, "SYNTHETIC_API_KEY");
+    const s = await ctx.source("Synthetic", "synthetic", "subscription", null);
+    await ctx.run(s.id, "2026-12-01T10:00:00", 10, 30_000_000);
+    await ctx.run(s.id, "2026-12-01T11:00:00", 10, 30_000_000, other);
+    await ctx.built.ledger.pass();
+    expect(await ctx.cards()).toHaveLength(0);
+    expect(await ctx.kept(s.id)).toMatchObject({ verdict: "unread", words: expect.stringContaining("different Synthetic API keys") });
+    expect((await ctx.status(s.id)).readback).toEqual({ against: null, none: "No outside figure to check against: no key is picked to read this plan with.", last: null });
+  });
+
+  it("a source with a key and no reading is still a mismatch", async () => {
+    const s = await ctx.source("Synthetic", "synthetic", "subscription");
+    await ctx.run(s.id, "2026-12-01T10:00:00", 10, 30_000_000);
+    await ctx.built.ledger.pass();
+    expect(await ctx.kept(s.id)).toMatchObject({ verdict: "gap", words: expect.stringContaining("no quota reading was stored") });
+    expect(await ctx.cards()).toHaveLength(1);
   });
 });
 

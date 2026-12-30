@@ -37,7 +37,7 @@
 // (a package name, a path built at run time) and whose text does not name the file.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { IMPORT, relatedTests, resolve } from "./related-tests-count.mjs";
+import { IMPORT, packageWideFiles, relatedTests, resolve } from "./related-tests-count.mjs";
 
 const WEB = "apps/web";
 const BROWSER = /real-page|playwright|chromium/;
@@ -234,13 +234,16 @@ export function affectedBrowserTests(repoRoot, changed, { sharedNames } = {}) {
     }
   }
 
-  // 1. the import graph, both ways.
-  for (const t of relatedTests(web, changedWeb)) add(t, "imports a changed file, or is one");
-
-  // A changed helper in test/ that nothing imports is a setup file (browser-setup.ts, a vitest config): it affects every test.
+  // A setup file configured by vite/vitest config (e.g. browser-setup.ts, even when unit-tested directly) or a helper
+  // in test/ that nothing imports affects every test (BOS-5015).
+  const wide = packageWideFiles(web);
   for (const f of inWeb.filter((x) => x.startsWith("test/") && !TEST.test(x) && TS_SOURCE.test(x))) {
+    if (wide.has(path.resolve(web, f))) return { all: true, why: `${WEB}/${f} is loaded by Vitest for every test (setup file)` };
     if (relatedTests(web, [f]).length === 0) return { all: true, why: `${WEB}/${f} is a test helper no test imports (a setup file)` };
   }
+
+  // 1. the import graph, both ways.
+  for (const t of relatedTests(web, changedWeb)) add(t, "imports a changed file, or is one");
 
   // 2. the text names a changed file (a style sheet, a page read by path, a fixture the graph does not read).
   const src = changedWeb.filter((f) => f.startsWith("src/") && !TEST.test(f));

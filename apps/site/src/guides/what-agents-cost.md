@@ -18,6 +18,8 @@ There are two kinds you will meet first:
 
 If you connected Claude in the setup wizard with a setup token, Boss Man has already made the CEO's funding source. To add or change one, open **Settings → Funding**. To choose between a plan and a key, see [Connect a Claude account](/guides/connect-a-claude-account).
 
+From 0.1.0-beta.8, Boss Man says which kind an account is wherever you choose it. A line under **Paid from** reads **Fixed monthly plan (nothing extra per run)** or **Pay as you go (each run is charged to this account)**. The agent's row on the **Agents** page says the same. In **Settings → Funding**, each account's card also lists the agents set to be paid from it.
+
 ## The limits you can set
 
 | Limit | Where | What it counts | At the limit |
@@ -93,7 +95,7 @@ From 0.1.0-beta.8 it also shows the percentage of each weekly limit that each co
 
 **What the provider says.** An OpenRouter key's card also shows OpenRouter's own figure under Boss Man's total, for example "OpenRouter says: $2.75 used (this API key, all time; as of 3 min ago)". It is the key's usage since it was made, or your whole account's when OpenRouter does not report the key's usage, and the line says which. If the key has a spending limit, the line gives that limit too. Boss Man counts only its own runs over its own period, so the two figures differ. A gap between them is spend that did not go through Boss Man, or spend from before Boss Man used the key. Boss Man reads the figure at most every 5 minutes with the key in **Settings → Secrets**, and never shows or stores the key. OpenAI and Anthropic only give an API key's usage to an admin key, so Boss Man can't show their figure.
 
-**Ollama Cloud.** Boss Man works out the cost of each Ollama Cloud run from its tokens and Ollama's published prices. The card's small print gives the date the prices were read. An Ollama plan's card shows the dollar figure **spent through Boss Man on Ollama Cloud**, and the agents that used it under **Who used it, last 7 days**. It is an estimate, not a bill. Off-peak rates and use outside Boss Man are not included. Your usage page on ollama.com has the real figure.
+**Ollama Cloud.** Boss Man works out the cost of each Ollama Cloud run from its tokens and Ollama's published prices. The card's small print gives the date the prices were read. An Ollama plan's card shows the dollar figure **spent through Boss Man on Ollama Cloud**, and the agents that used it under **Who used it, last 7 days**. It is an estimate, not a bill. Off-peak rates and use outside Boss Man are not included. Your usage page on ollama.com has the real figure. Starting a company on an Ollama Cloud plan is planned but not available yet: use an Ollama Cloud API key for now.
 
 **Runs with no known price.** When a card's runs used a model Boss Man has no price for, the card says so, for example "78 runs, no price known for kimi-k3.1-pro: cost not counted (4.2M tokens)". This applies to every provider. Boss Man never guesses a price, so those runs are left out of the dollar total. Check them on your provider's usage page.
 

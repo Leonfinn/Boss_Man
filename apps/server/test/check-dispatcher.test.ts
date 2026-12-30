@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
+import { agents, checkJobs, checkWorkers, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { checkDispatcher, MACHINE_FAULT_MARKER, MACHINE_FAULT_RETRIES } from "../src/services/check-dispatcher.js";
+import { checkHoldService } from "../src/services/check-hold.js";
+import { SLOT_RETRY_ATTEMPTS } from "../src/services/check-slot-wait.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -76,6 +78,21 @@ describe("check dispatcher", () => {
     // A runner that reports nothing (older image) is not capped.
     await s.d.onHello(s.runner.id, s.sent.map((x) => x.command.jobId));
     expect(s.d.runnerSlots(s.runner.id)).toBeUndefined();
+  });
+
+  it("says a merge slot is free only by the slots a connected runner can really run (BOS-4671)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 3 });
+    const free = async () => (await s.d.mergeRoom(s.runner.companyId, new Date(), 20 * 60_000)).free;
+    await s.d.onHello(s.runner.id, [], 1);
+    expect(await free()).toBe(true);
+    await s.req("room-a");
+    await s.d.pump();
+    expect(await free()).toBe(false);
+    await s.d.onHello(s.runner.id, [s.sent[0]!.command.jobId], 3);
+    expect(await free()).toBe(true);
+    s.setConnected(false);
+    expect(await free()).toBe(false);
   });
 
   it("R46: a free runner slot held by the update pause is listed as idle with its reason, keeps its start time, and clears once the job starts", async () => {
@@ -250,12 +267,127 @@ describe("check dispatcher", () => {
     expect(s.woken).toHaveLength(1);
   });
 
-  it("does not retry an exit 75 without the machine-fault marker (the lock wait has its own handling)", async () => {
+  // BOS-4902: a quick check that only timed out waiting for a check slot ran nothing, so it goes back in line at its old
+  // place, up to SLOT_RETRY_ATTEMPTS tries; after the last one it ends and says it never ran.
+  for (const [name, tail] of [
+    ["a plain lock wait", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock"],
+    ["a queue that made no progress", "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock: the queue made no progress for 120 min (place 1 of 1; the check holding the slot has not changed)"],
+  ] as const) {
+    it(`queues a quick check again after ${name}, a stated number of times (BOS-4902)`, async () => {
+      const s = await setup();
+      const a = await s.req("slot1");
+      await s.d.pump();
+      for (let tries = 1; tries < SLOT_RETRY_ATTEMPTS; tries++) {
+        await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+        expect(s.woken).toHaveLength(0);
+        const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+        expect(row!.state).toBe("running");
+        expect(row!.id).toBe(a.id);
+      }
+      expect(s.sent.filter((m) => m.command.type === "check.run")).toHaveLength(SLOT_RETRY_ATTEMPTS);
+      // The last try times out too: the retries are used up, so it ends and the result says nothing was tested.
+      await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+      const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+      expect(row!.state).toBe("failed");
+      expect(s.woken).toHaveLength(1);
+      expect(s.woken[0]!.note).toContain("never ran");
+    });
+  }
+
+  it("with a CEO present, exhausting slot retries wakes only the CEO, not the author (BOS-4902)", async () => {
     const s = await setup();
-    const a = await s.req("mf2");
+    const [ceo] = await s.db.insert(agents).values({ companyId: s.runner.companyId, name: "CEO", role: "ceo", agentKind: "claude", instructions: "x" } as never).returning();
+    const a = await s.req("slot-ceo");
+    let n = 0;
+    const d = checkDispatcher(s.db, {
+      send: () => true,
+      isConnected: () => true,
+      can: () => true,
+      wake: async (agentId, w) => (s.woken.push({ agentId, note: w.note }), { id: `wake-${++n}`, outcome: "ok" }),
+    });
+    await d.pump();
+    const tail = "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock";
+    for (let tries = 1; tries <= SLOT_RETRY_ATTEMPTS; tries++) {
+      await d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail });
+    }
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(row!.state).toBe("failed");
+    expect(s.woken).toHaveLength(1);
+    expect(s.woken[0]!.agentId).toBe(ceo!.id);
+    expect(s.woken[0]!.note).toContain("never ran");
+    expect(s.woken.some((w) => w.agentId !== ceo!.id)).toBe(false);
+  });
+
+  // BOS-4902 / BOS-3955: a server restart partway through the retry/hold loses the in-memory retry count (a few more tries)
+  // but keeps the requeued job's place, tells the CEO once, and settles both a pass and a timeout cleanly.
+  it("a server restart mid-retry keeps the requeued job's place, tells the CEO once, and settles a pass and a timeout cleanly (BOS-4902)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 2 });
+    const [ceo] = await s.db.insert(agents).values({ companyId: s.runner.companyId, name: "CEO", role: "ceo", agentKind: "claude", instructions: "x" } as never).returning();
+    const tail = "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock";
+    const failing = await s.req("restart-fail", { requestedBy: null });
+    const passing = await s.req("restart-pass", { requestedBy: null });
+    for (const job of [failing, passing]) {
+      await s.db.update(checkJobs).set({ requestedBy: null }).where(eq(checkJobs.id, job.id));
+      await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, job.ticketId));
+    }
+    const [beforeFail] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id));
+    const woke: Array<{ agentId: string; ticketId: string; note: string }> = [];
+    const opened: string[] = [];
+    let wakeSeq = 0;
+    const wake = async (agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => (woke.push({ agentId, ticketId: w.ticketId, note: w.note }), { id: `wake-${++wakeSeq}`, outcome: "ok" });
+    const hold1 = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake });
+    const d1 = checkDispatcher(s.db, { send: () => true, isConnected: () => true, can: () => true, wake, onEnded: (job) => hold1.onEnded(job) });
+    await d1.pump();
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id)))[0]!.state).toBe("running");
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, passing.id)))[0]!.state).toBe("running");
+    // First slot timeout: the held quick check goes back in line at its old place and nobody is woken yet.
+    await d1.onDone(s.runner.id, { jobId: failing.id, commit: failing.commit, exitCode: 75, timedOut: false, tail });
+    const [requeued] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id));
+    expect(requeued!.state).toBe("running");
+    expect(requeued!.queuedAt.getTime()).toBe(beforeFail!.queuedAt.getTime());
+    expect(woke).toEqual([]);
+
+    // Server restart: fresh dispatcher and hold service on the same database.
+    const hold2 = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake });
+    const d2 = checkDispatcher(s.db, { send: () => true, isConnected: () => true, can: () => true, wake, onEnded: (job) => hold2.onEnded(job) });
+    await d2.pump();
+    expect(await hold2.sweep()).toEqual({ released: 0, bounced: 0 });
+    expect(woke).toEqual([]);
+    // The other requeued/hold ticket passes: its reviews open, no wake.
+    await d2.onDone(s.runner.id, { jobId: passing.id, commit: passing.commit, exitCode: 0, timedOut: false, tail: "" });
+    expect(opened).toEqual([passing.ticketId]);
+    expect((await s.db.select().from(tickets).where(eq(tickets.id, passing.ticketId)))[0]).toMatchObject({ systemState: "review", checkHoldAt: null });
+    // The restarted dispatcher retries the failing check a few more times (the in-memory count reset), keeping its old place,
+    // then ends it: the CEO is told once and the ticket stays held, never sent back to its author.
+    let finished = false;
+    for (let i = 0; i < SLOT_RETRY_ATTEMPTS + 2 && !finished; i++) {
+      await d2.onDone(s.runner.id, { jobId: failing.id, commit: failing.commit, exitCode: 75, timedOut: false, tail });
+      const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, failing.id));
+      expect(row!.queuedAt.getTime()).toBe(beforeFail!.queuedAt.getTime());
+      finished = row!.state === "failed";
+    }
+    expect(finished).toBe(true);
+    expect(woke).toHaveLength(1);
+    expect(woke[0]!.agentId).toBe(ceo!.id);
+    expect(woke[0]!.ticketId).toBe(failing.ticketId);
+    expect(woke[0]!.note).toContain("never ran");
+    const [held] = await s.db.select().from(tickets).where(eq(tickets.id, failing.ticketId));
+    expect(held).toMatchObject({ systemState: "review" });
+    expect(held!.checkHoldAt).not.toBeNull();
+    // A second restart's sweep does not tell the CEO or bounce the ticket again.
+    const hold3 = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake });
+    expect(await hold3.sweep()).toEqual({ released: 0, bounced: 0 });
+    expect(woke).toHaveLength(1);
+  });
+
+  it("does not requeue a merge check's slot timeout in the dispatcher (the merge gate retries it itself)", async () => {
+    const s = await setup();
+    const [t] = await s.db.insert(tickets).values({ companyId: s.runner.companyId, projectId: (await s.db.select().from(projects).limit(1))[0]!.id, title: "merge", number: 999 }).returning();
+    const m = (await s.q.enqueue({ companyId: s.runner.companyId, projectId: t!.projectId, ticketId: t!.id, kind: "merge", scope: "full", commit: "c-m", tree: "tm" })).job;
     await s.d.pump();
-    await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock" });
-    const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    await s.d.onDone(s.runner.id, { jobId: m.id, commit: m.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock /tmp/x.lock" });
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, m.id));
     expect(row!.state).toBe("failed");
   });
 
@@ -315,4 +447,157 @@ describe("check dispatcher", () => {
     await s.d.cancel(a.id, "Cancelled by the owner.");
     expect(s.woken[0]!.note).toMatch(/Cancelled by the owner/);
   });
+
+  it("exports BOSSMAN_MERGE_BASE at dispatch only for merge jobs with a valid hex SHA, without mutating stored command (BOS-4943)", async () => {
+    const s = await setup();
+    const sha40 = "a1b2c3d4e5".repeat(4);
+    const sha64 = "0123456789abcdef".repeat(4);
+    await s.db.insert(settings).values({ key: "check_slots", value: 6 });
+
+    const m40 = await s.req("mb40", { kind: "merge", command: "scripts/check-quick.sh", mergeBase: sha40 });
+    const m64 = await s.req("mb64", { kind: "merge", command: "scripts/check-quick.sh", mergeBase: sha64 });
+    const mNull = await s.req("mbnull", { kind: "merge", command: "scripts/check-quick.sh" });
+    const mBad = await s.req("mbbad", { kind: "merge", command: "scripts/check-quick.sh", mergeBase: "HEAD^1; echo pwn" });
+    const pre = await s.req("mbpre", { kind: "pre_review", scope: "quick", command: "scripts/check-quick.sh", mergeBase: sha40 });
+    // Even if a pre_review row somehow had mergeBase set in DB, dispatch never exports BOSSMAN_MERGE_BASE on pre_review.
+    await s.db.update(checkJobs).set({ mergeBase: sha40 }).where(eq(checkJobs.id, pre.id));
+
+    await s.d.pump();
+
+    const cmdOf = (jobId: string) => s.sent.find((x) => x.command.jobId === jobId)?.command.command as string | undefined;
+    expect(cmdOf(m40.id)).toBe(`export BOSSMAN_MERGE_BASE=${sha40}; scripts/check-quick.sh`);
+    expect(cmdOf(m64.id)).toBe(`export BOSSMAN_MERGE_BASE=${sha64}; scripts/check-quick.sh`);
+    expect(cmdOf(mNull.id)).toBe("scripts/check-quick.sh");
+    expect(cmdOf(mBad.id)).toBe("scripts/check-quick.sh");
+    expect(cmdOf(pre.id)).toBe("export BOSSMAN_PRE_REVIEW_CHECK=1; scripts/check-quick.sh");
+    expect(cmdOf(pre.id)).not.toContain("BOSSMAN_MERGE_BASE");
+
+    // Stored command stays untouched for queue reuse, isGateRerun, and named().
+    const [stored] = await s.db.select({ command: checkJobs.command }).from(checkJobs).where(eq(checkJobs.id, m40.id));
+    expect(stored!.command).toBe("scripts/check-quick.sh");
+  });
+
+  it("sends a stop when a runner reconnects still listing a check cancelled while it was disconnected (BOS-4839)", async () => {
+    const s = await setup();
+    const a = await s.req("dc1", { kind: "merge" });
+    await s.d.pump();
+    expect(s.sent.map((m) => [m.command.type, m.command.jobId])).toEqual([["check.run", a.id]]);
+    s.sent.length = 0;
+
+    // Runner disconnects; server cancels the check (cancel message cannot be delivered).
+    s.setConnected(false);
+    await s.d.cancel(a.id, "Stopped while disconnected.");
+    expect(s.sent).toHaveLength(0);
+    const [cancelled] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(cancelled!.state).toBe("cancelled");
+
+    // Another check waits in the queue for the freed slot.
+    const b = await s.req("dc2", { kind: "merge" });
+
+    // Runner reconnects still listing the cancelled check: server cancels it and starts the next check.
+    s.setConnected(true);
+    await s.d.onHello(s.runner.id, [a.id], 1, new Date());
+    expect(s.sent.map((m) => [m.runnerId, m.command.type, m.command.jobId])).toEqual([
+      [s.runner.id, "check.cancel", a.id],
+      [s.runner.id, "check.run", b.id],
+    ]);
+  });
+
+  it("keeps a running check on reconnect, including one dispatched just after hello arrived (BOS-4839)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 2 });
+    const before = await s.req("keep1");
+    await s.d.pump();
+    // Simulate a job started well before hello arrived.
+    const helloAt = new Date();
+    await s.db.update(checkJobs).set({ startedAt: new Date(helloAt.getTime() - 5_000) }).where(eq(checkJobs.id, before.id));
+
+    // A concurrent pump dispatches a second check right after hello arrived (startedAt >= helloAt),
+    // so the runner's hello message could not list it yet.
+    const after = await s.req("keep2");
+    await s.d.pump();
+    await s.db.update(checkJobs).set({ startedAt: new Date(helloAt.getTime() + 10) }).where(eq(checkJobs.id, after.id));
+    s.sent.length = 0;
+
+    await s.d.onHello(s.runner.id, [before.id], 2, helloAt);
+    expect(s.sent).toHaveLength(0);
+    const rows = await s.db.select().from(checkJobs);
+    expect(rows.find((r) => r.id === before.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+    expect(rows.find((r) => r.id === after.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+  });
+
+  it("stops a job listed by a reconnecting runner only on that runner when another machine now runs it (BOS-4839)", async () => {
+    const s = await setup();
+    const [worker] = await s.db
+      .insert(checkWorkers)
+      .values({ name: "W1", tokenHash: `w${Math.random()}`, companyIds: [s.runner.companyId], slots: 1, enabled: true })
+      .returning();
+    const runnerSent: Array<{ runnerId: string; command: any }> = [];
+    const workerSent: Array<{ workerId: string; command: any }> = [];
+    const d = checkDispatcher(s.db, {
+      drainPending: async () => false,
+      send: (runnerId, command) => (runnerSent.push({ runnerId, command }), true),
+      isConnected: () => true,
+      can: () => true,
+      workers: {
+        eligible: async () => [],
+        send: (workerId, command) => (workerSent.push({ workerId, command }), true),
+        isConnected: () => true,
+      },
+    });
+
+    const a = await s.req("handoff1", { kind: "merge" });
+    await d.pump();
+    runnerSent.length = 0;
+
+    // Job was handed off to the check worker while the runner was away.
+    await s.db.update(checkJobs).set({ runnerId: null, workerId: worker!.id, state: "running" }).where(eq(checkJobs.id, a.id));
+
+    await d.onHello(s.runner.id, [a.id], 1, new Date());
+    expect(runnerSent.map((m) => [m.runnerId, m.command.type, m.command.jobId])).toEqual([[s.runner.id, "check.cancel", a.id]]);
+    expect(workerSent).toHaveLength(0);
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(row).toMatchObject({ state: "running", runnerId: null, workerId: worker!.id });
+  });
+
+  for (const slots of [1, 3, 5]) {
+    it(`at ${slots} slot(s), after a server restart partway through, stops a cancelled check on reconnect and keeps running ones (BOS-4839 / BOS-3955)`, async () => {
+      const s = await setup();
+      await s.db.insert(settings).values({ key: "check_slots", value: slots });
+      const initial = [];
+      for (let i = 0; i < slots; i++) initial.push(await s.req(`rs-${slots}-${i}`, { kind: i === 0 ? "merge" : "pre_review" }));
+      await s.d.pump();
+      expect(s.sent.filter((m) => m.command.type === "check.run")).toHaveLength(slots);
+
+      // Runner disconnects; first job is cancelled while disconnected, and a new check is queued.
+      s.setConnected(false);
+      await s.d.cancel(initial[0]!.id, "Cancelled while disconnected.");
+      const replacement = await s.req(`rs-${slots}-next`, { kind: "merge" });
+
+      // Server restarts partway through: fresh dispatcher takes over.
+      const afterRestart: Array<{ runnerId: string; command: any }> = [];
+      const d2 = checkDispatcher(s.db, {
+        drainPending: async () => false,
+        send: (runnerId, command) => (afterRestart.push({ runnerId, command }), true),
+        isConnected: () => true,
+        can: () => true,
+      });
+
+      const helloAt = new Date(Date.now() + 1_000);
+      await d2.onHello(
+        s.runner.id,
+        initial.map((j) => j.id),
+        slots,
+        helloAt,
+      );
+
+      expect(afterRestart.filter((m) => m.command.type === "check.cancel").map((m) => m.command.jobId)).toEqual([initial[0]!.id]);
+      expect(afterRestart.filter((m) => m.command.type === "check.run").map((m) => m.command.jobId)).toEqual([replacement.id]);
+      const rows = await s.db.select().from(checkJobs);
+      for (const kept of initial.slice(1)) {
+        expect(rows.find((r) => r.id === kept.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+      }
+      expect(rows.find((r) => r.id === replacement.id)).toMatchObject({ state: "running", runnerId: s.runner.id });
+    });
+  }
 });

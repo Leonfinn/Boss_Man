@@ -44,6 +44,7 @@ const FIXED_SETTINGS_TABS = [
   "Devices and privacy",
   "Import and export",
   "Purpose and toggles",
+  "Delete a company",
 ];
 
 const assertPlainList = (name: string, list: readonly string[]) => {

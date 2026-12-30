@@ -131,9 +131,9 @@ grep -q -- "-p boss-man-staging -f docker-compose.yml -f deploy/staging.yml down
 ! grep -q -- "down.*-v" "$FAKE_LOG" || fail "--stop passed -v (would delete volumes): $(cat "$FAKE_LOG")"
 ! grep -q -- "-p boss-man " "$FAKE_LOG" || fail "--stop touched production project: $(cat "$FAKE_LOG")"
 # Order check: launcher stops before runners are removed, and runners are removed before compose down removes the network.
-l_stop="$(grep -n "stop launcher" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
-l_rm="$(grep -n "^docker rm -f stg-r1" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
-l_down="$(grep -n "down --remove-orphans" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
+l_stop="$(grep -n -m 1 "stop launcher" "$FAKE_LOG" | cut -d: -f1)"
+l_rm="$(grep -n -m 1 "^docker rm -f stg-r1" "$FAKE_LOG" | cut -d: -f1)"
+l_down="$(grep -n -m 1 "down --remove-orphans" "$FAKE_LOG" | cut -d: -f1)"
 ((l_stop < l_rm && l_rm < l_down)) || fail "--stop order wrong (launcher=$l_stop rm=$l_rm down=$l_down): $(cat "$FAKE_LOG")"
 # Idempotent: safe to run twice when staging is already stopped (no running staging runners).
 : >"$FAKE_LOG"

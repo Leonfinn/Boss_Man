@@ -353,10 +353,15 @@ export const releaseLogService = (
     }
     // Only tickets with no card yet get a card now; a group whose tickets all have one is done, and is
     // dropped before its steps are read (a later go-live with earlier tickets still live would otherwise
-    // read an empty group and throw, aborting the whole pass so new tickets raised nothing).
+    // read an empty group and throw, aborting the whole pass so new tickets raised nothing). The card
+    // carries only the steps its own tickets still need: a bigger ticket whose card was already answered
+    // can share a group with a fresh smaller ticket, and its old steps must not be copied onto the new card.
     return cards.flatMap((c) => {
       const fresh = c.tickets.filter((t) => !t.decisionId);
-      return fresh.length ? [{ tickets: fresh, steps: [...c.steps].map((k) => written.get(k) ?? k) }] : [];
+      if (!fresh.length) return [];
+      const needed = new Set<string>();
+      for (const t of fresh) for (const k of t.steps.keys()) needed.add(k);
+      return [{ tickets: fresh, steps: [...c.steps].filter((k) => needed.has(k)).map((k) => written.get(k) ?? k) }];
     });
   }
 

@@ -112,7 +112,9 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
       const page = (await browser!.newPage({ viewport: { width: c.width, height: 900 } })) as Page;
       try {
         const errors: string[] = [];
+        let loads = 0;
         page.on("pageerror", (e: Error) => errors.push(e.message));
+        page.on("load", () => loads++);
         await stubApi(page, api);
         // Register the wait for the request the page needs BEFORE navigating: networkidle can return while the lazy
         // chunk is still blank, and the request may not have started yet. This is the event, not a fixed sleep: the
@@ -124,7 +126,10 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
         if (c.open) {
           // Open every closed <details> / the first secret, so the table inside is drawn. The page may not have drawn
           // the control yet on a slow machine, so open again until it is there; each try only opens what is still closed.
-          const deadline = Date.now() + 20_000;
+          // Keep going until EVERY named wrapper is drawn, not just the last: a reload or remount after the first open
+          // (a lazy page chunk, Vite's cold start) closes the <details> again, and on GitHub that left "Why runs
+          // started" shut for good after the loop had already stopped (BOS-3536, run 48568397320).
+          const deadline = Date.now() + 30_000;
           let opened = false;
           while (!opened && Date.now() < deadline) {
             await page.evaluate((sel: string) => {
@@ -134,7 +139,7 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
                 if (b && b.getAttribute("aria-expanded") !== "true") b.click();
               }
             }, c.open);
-            opened = await page.evaluate((n: string) => Array.from(document.querySelectorAll(".table-wrap")).some((w) => w.getAttribute("aria-label") === n), c.names[c.names.length - 1]);
+            opened = await page.evaluate((ns: string[]) => ns.every((n) => !!document.querySelector(`.table-wrap[aria-label="${n}"]`)), c.names);
             if (!opened) await page.waitForTimeout(250);
           }
         }
@@ -144,8 +149,10 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
           } catch (e) {
             // Say what the page did show, so a failure is not just "timed out".
             const shown = await page.evaluate(() => document.body.innerText.slice(0, 600));
-            const named = await page.evaluate(() => Array.from(document.querySelectorAll(".table-wrap")).map((w) => w.getAttribute("aria-label")).join(" | "));
-            throw new Error(`${name} never appeared on ${c.hash}: ${(e as Error).message.split("\n")[0]}. Wrappers on the page: ${named}. The page showed: ${shown} | console: ${errors.join(" | ").slice(0, 600)}`);
+            // Which wrappers were drawn, how many <details> are still shut and how often the page loaded say whether it
+            // reloaded, remounted or never fetched its data; the visible text alone is cut before the part that shows it.
+            const drawn = await page.evaluate(() => ({ wraps: Array.from(document.querySelectorAll(".table-wrap")).map((w) => w.getAttribute("aria-label")), shut: document.querySelectorAll("details:not([open])").length }));
+            throw new Error(`${name} never appeared on ${c.hash}: ${(e as Error).message.split("\n")[0]}. Drawn: ${JSON.stringify(drawn.wraps)}; closed details: ${drawn.shut}; page loads: ${loads}. The page showed: ${shown} | console: ${errors.join(" | ").slice(0, 600)}`);
           }
         }
         const wraps: Array<{ name: string | null; role: string | null; tab: string | null; overflows: boolean }> = await page.evaluate(() =>

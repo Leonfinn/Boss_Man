@@ -4,7 +4,7 @@
 // merge_message_field, head_commit_id}; merge answers 200, or 405 (not allowed yet: approvals,
 // status checks, permissions) and 409 (conflicts, head out of date) with a message.
 import { strFromU8, unzipSync } from "fflate";
-import { apiBaseFor, parseRepoUrl, redactForModel, type GitHostKind } from "@boss-man/shared";
+import { apiBaseFor, parseRepoUrl, redactForModel, type GitCheckReason, type GitHostKind, type TokenCheckStatus } from "@boss-man/shared";
 import { GithubWriteCancelled, type GithubWriteKind, type GithubWriteLimiter, type GithubWriteMeta } from "./github-write-limiter.js";
 import { classifyGithubHttpResult, RATE_LIMIT_TEXT, type GithubCallEvent, type GithubCallKind } from "./github-calls.js";
 import { parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
@@ -12,6 +12,8 @@ import { parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-ra
 export type GitHostConfig = {
   kind: GitHostKind;
   apiBase: string;
+  /** The host's web address (BOS-5087: where the git smart-HTTP push probe goes); derived from apiBase when absent. */
+  webBase?: string;
   owner: string;
   repo: string;
   /** BOS-4245: optional metadata for hourly GitHub call counting (never holds a token value). */
@@ -575,6 +577,48 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     return m || `HTTP ${status}`;
   };
 
+  const gitWebBase = (cfg: GitHostConfig): string => {
+    if (cfg.webBase) return cfg.webBase.replace(/\/+$/, "");
+    if (cfg.kind === "github") return "https://github.com";
+    return cfg.apiBase.replace(/\/api\/v1\/?$/, "").replace(/\/+$/, "");
+  };
+
+  /**
+   * BOS-5087: whether this token may push to the repo. A repo's `permissions.push` describes the person, not
+   * the token (Soo's second reading), so ask for the first refs of a git push over smart HTTP: it changes nothing.
+   * 200 is a yes; 401/403 means the token can read but not save; anything else means the push check couldn't run.
+   */
+  async function probePush(
+    cfg: GitHostConfig,
+    token: string,
+  ): Promise<{ state: "ok" } | { state: "no_push" } | { state: "rate_limited"; retryAt?: string } | { state: "host_fault"; detail: string } | { state: "unreachable"; detail: string }> {
+    const url = `${gitWebBase(cfg)}/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}.git/info/refs?service=git-receive-pack`;
+    const basic = (username: string, password: string) => `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
+    const attempts = cfg.kind === "github" ? [basic("x-access-token", token), basic(token, "")] : [basic(token, "")];
+    const scrub = (text: string) => (token.length >= 4 ? text.split(token).join("[removed]") : text);
+    const rateLimited = (r: Response) => r.status === 429 || (r.status === 403 && r.headers.get("x-ratelimit-remaining") === "0");
+    let last: Response | null = null;
+    for (const authorization of attempts) {
+      let res: Response;
+      try {
+        res = await http(url, { method: "GET", headers: { authorization, accept: "*/*", "user-agent": "git/2.0" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      } catch (err) {
+        return { state: "unreachable", detail: scrub((err as Error).message) };
+      }
+      await res.text().catch(() => "");
+      last = res;
+      if (res.status === 200) return { state: "ok" };
+      if (rateLimited(res) || (res.status !== 401 && res.status !== 403)) break;
+    }
+    if (!last) return { state: "host_fault", detail: "no answer" };
+    if (rateLimited(last)) {
+      const retryAt = parseGithubRateLimitUntil(last.headers, now());
+      return { state: "rate_limited", ...(retryAt ? { retryAt: retryAt.toISOString() } : {}) };
+    }
+    if (last.status === 401 || last.status === 403) return { state: "no_push" };
+    return { state: "host_fault", detail: `HTTP ${last.status}` };
+  }
+
   const toPull = (p: Record<string, unknown>): PullRequest => ({
     number: Number(p.number),
     url: String(p.html_url ?? ""),
@@ -636,22 +680,44 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
      * Whether a token can reach the repo and push to it (R58, R56): one read of the repo, whose
      * answer carries the token's permissions on both hosts. Gitea needs the write:repository scope.
      */
-    async checkAccess(cfg: GitHostConfig, token: string): Promise<{ ok: boolean; canPush: boolean; canReadChecks?: boolean; defaultBranch?: string; message: string }> {
+    async checkAccess(cfg: GitHostConfig, token: string): Promise<{ ok: boolean; canPush: boolean; canReadChecks?: boolean; defaultBranch?: string; message: string; status: TokenCheckStatus; reason?: GitCheckReason; detail?: string; host: "github" | "gitea"; repo: string; retryAt?: string; actionsRefused?: boolean }> {
+      const host = cfg.kind === "github" ? "GitHub" : "Gitea";
+      const repo = `${cfg.owner}/${cfg.repo}`;
+      const scrub = (text: string) => (token.length >= 4 ? text.split(token).join("[removed]") : text);
+      const readOnlyMessage =
+        cfg.kind === "github"
+          ? `This token can read ${repo} but not save to it, so agents couldn't deliver work. Open the token on GitHub and set Contents, Pull requests and Workflows to Read and write, then test it again.`
+          : `This token can read ${repo} but not save to it, so agents couldn't deliver work. Make a new token with the steps under "How do I get a token?" above, using a Gitea account that can save to this repo.`;
       const res = await call(cfg, token, "GET", "");
-      if (res.status === 401 || res.status === 403) return { ok: false, canPush: false, message: `The host refused the token (HTTP ${res.status}).` };
-      if (res.status === 404) return { ok: false, canPush: false, message: "The token can't see the repo: check its owner and name, and that the token has access to it." };
-      if (!res.ok || !res.json || Array.isArray(res.json)) return { ok: false, canPush: false, message: `The host answered ${res.status}.` };
+      if (res.rateLimited) return { ok: false, canPush: false, status: "not_tested", reason: "rate_limited", host: cfg.kind, repo, ...(res.retryAt ? { retryAt: res.retryAt.toISOString() } : {}), message: `${host} is limiting how often Boss Man can ask it things. Wait an hour, then test it again.` };
+      if (res.status === 401) return { ok: false, canPush: false, status: "refused", reason: "unauthorized", host: cfg.kind, repo, message: `${host} didn't accept this token. It may have expired, or part of it may be missing. Make a new one with the steps under "How do I get a token?" above.` };
+      if (res.status === 403) return { ok: false, canPush: false, status: "refused", reason: "forbidden", host: cfg.kind, repo, detail: scrub(`HTTP ${res.status}: ${messageOf(res.json, res.status)}`), message: `${host} wouldn't let this token open ${repo}. If the repo belongs to an organisation, ask its admin whether it has to approve your token. Then test it again.` };
+      if (res.status === 404) return { ok: false, canPush: false, status: "refused", reason: "not_found", host: cfg.kind, repo, message: `${host} couldn't find ${repo} with this token. Check the repo address in step 2. If it is right, the token has no access to that repo: give it access on ${host}, then test it again.` };
+      if (!res.ok || !res.json || Array.isArray(res.json)) return { ok: false, canPush: false, status: "not_tested", reason: "host_fault", host: cfg.kind, repo, detail: scrub(`HTTP ${res.status}`), message: `Not tested yet. ${host} had a problem of its own. Wait a few minutes, then test it again.` };
       const perms = (res.json.permissions ?? {}) as { push?: boolean; admin?: boolean };
-      const canPush = perms.push === true || perms.admin === true;
-      const message = canPush ? "The token can read and push to the repo." : "The token can read the repo but not push to it, so merges and pull requests would fail.";
-      // GitHub: can the merge gate read CI results (BOS-1070)? It reads them through Actions (BOS-1630), so a fine-grained
-      // token needs Actions: Read-only (Metadata comes with every token). `canReadChecks` keeps its name for the web page.
+      const personCanPush = perms.push === true || perms.admin === true;
       // The repo's own default branch, so the setup wizard can fill it in (BOS-2823).
       const defaultBranch = typeof res.json.default_branch === "string" && res.json.default_branch ? res.json.default_branch : undefined;
-      if (cfg.kind !== "github") return { ok: true, canPush, defaultBranch, message };
+      if (!personCanPush) return { ok: true, canPush: false, defaultBranch, status: "read_only", reason: "read_only", host: cfg.kind, repo, message: readOnlyMessage };
+      // BOS-5087: permissions.push describes the person, so confirm the token itself may push.
+      const push = await probePush(cfg, token);
+      if (push.state === "no_push") return { ok: true, canPush: false, defaultBranch, status: "read_only", reason: "read_only", host: cfg.kind, repo, message: readOnlyMessage };
+      if (push.state === "rate_limited") return { ok: false, canPush: false, status: "not_tested", reason: "rate_limited", host: cfg.kind, repo, ...(push.retryAt ? { retryAt: push.retryAt } : {}), message: `${host} is limiting how often Boss Man can ask it things. Wait an hour, then test it again.` };
+      if (push.state === "unreachable") return { ok: false, canPush: false, status: "not_tested", reason: "unreachable", host: cfg.kind, repo, detail: push.detail, message: `Not tested yet. Boss Man couldn't reach ${host}. Check the repo address and your internet connection, then test it again.` };
+      if (push.state === "host_fault") return { ok: false, canPush: false, status: "not_tested", reason: "host_fault", host: cfg.kind, repo, detail: push.detail, message: `Not tested yet. ${host} had a problem of its own. Wait a few minutes, then test it again.` };
+      const canPush = true;
+      const works = `The token works: Boss Man can read ${repo} and save to it.`;
+      if (cfg.kind !== "github") return { ok: true, canPush, defaultBranch, status: "passed", host: cfg.kind, repo, message: works };
+      // GitHub: can the merge gate read CI results (BOS-1070)? It reads them through Actions (BOS-1630), so a fine-grained
+      // token needs Actions: Read-only (Metadata comes with every token). `canReadChecks` keeps its name for the web page.
       const probe = await call(cfg, token, "GET", "/actions/runs?per_page=1").catch(() => null);
       const canReadChecks = !!probe?.ok;
-      return { ok: true, canPush, canReadChecks, defaultBranch, message: `${message} ${canReadChecks ? "It can read GitHub Actions runs." : `It can't read GitHub Actions runs${probe ? ` (HTTP ${probe.status})` : ""}, so the merge gate can't wait for CI: give it Repository permissions → Actions: Read-only (and Metadata: Read-only).`}` };
+      // BOS-5087: only GitHub's own refusal to show Actions gets the Actions line; a fault or rate limit proves nothing about the token.
+      const actionsRefused = !!probe && !probe.ok && !probe.rateLimited && (probe.status === 401 || probe.status === 403);
+      const message = actionsRefused
+        ? `${works} It can't see the tests GitHub runs on your repo (GitHub Actions). If you use them, open the token on GitHub and set Actions to Read and write, then test it again. If you don't, there is nothing to do.`
+        : works;
+      return { ok: true, canPush, canReadChecks, defaultBranch, status: "passed", host: cfg.kind, repo, ...(actionsRefused ? { reason: "actions_refused" as const, actionsRefused: true } : {}), message };
     },
 
     /**

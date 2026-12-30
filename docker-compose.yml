@@ -74,6 +74,8 @@ x-runner: &runner
     BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
     # Per-database size cap in GB for each OpenCode session database (BOS-4049): empty = 10, 0 = turn size cap off.
     BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+    # Combined size limit in GB across all OpenCode session databases (BOS-4776): empty = 35, 0 = turn the total limit off.
+    BOSSMAN_OPENCODE_TOTAL_MAX_GB: ${BOSSMAN_OPENCODE_TOTAL_MAX_GB:-}
     # Days the runner keeps Claude's transcripts in the agents' homes (BOS-3475): empty = 14, 0 = never.
     BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
     # Each queued check on its own CPUs (BOS-3871): empty or off = as before; on = lanes (docs/34-check-workers.md).
@@ -120,7 +122,7 @@ services:
     # The command exits 0 even when it can't install (no internet, npm down): readiness is proven by the READY
     # marker, not the exit code, and the runner waiting on it must still start with Claude absent (BOS-972).
     restart: "no"
-    command: ["sh", "-c", "node_modules/.bin/tsx src/claude-pack-main.ts || echo '[claude-pack] install did not finish; Claude will be absent until it can'"]
+    command: ["sh", "-c", "node --disable-sigusr1 --import tsx src/claude-pack-main.ts || echo '[claude-pack] install did not finish; Claude will be absent until it can'"]
     environment:
       BOSSMAN_CLAUDE_PACK: /opt/bossman-claude
       BOSSMAN_CLAUDE_PACK_SOURCE: /opt/bossman-claude-pack
@@ -298,6 +300,7 @@ services:
       BOSSMAN_CHECK_SLOTS: ${BOSSMAN_CHECK_SLOTS:-}
       BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
       BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+      BOSSMAN_OPENCODE_TOTAL_MAX_GB: ${BOSSMAN_OPENCODE_TOTAL_MAX_GB:-}
       BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
       BOSSMAN_CHECK_CPU_LANES: ${BOSSMAN_CHECK_CPU_LANES:-}
       # The shared pnpm store (BOS-568). Launcher runners have one writable volume, so this must be a folder under

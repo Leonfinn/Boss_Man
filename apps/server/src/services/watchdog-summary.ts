@@ -44,6 +44,7 @@ const RECORD_WORDS: Record<string, string> = {
   record_quota_held_alert: "CEO alerts about work held by the usage limit",
   record_spare_capacity_alert: "CEO alerts about spare capacity while work waits",
   record_auto_step: "fixed steps Boss Man would have taken itself",
+  record_rule_card: "cards for the CEO listing stuck tickets",
 };
 
 /** Null on a day nothing happened: no new problems, no actions, nothing cleared. Record-only runs always report. */

@@ -110,4 +110,10 @@ describe("deploy/tool-servers.yml: the tool server waits for the guard after a r
     expect(tool.volumes).toContain("tool-server-example-ready:/run/netguard-ready:ro");
     expect(Object.keys(compose.volumes)).toContain("tool-server-example-ready");
   });
+
+  // BOS-4817: crawl4ai 0.9.7 listens on loopback only without CRAWL4AI_API_TOKEN; pass it through from .env when set,
+  // with no token value (real or sample) in the repo, and leave it unset for tool servers that do not use it.
+  it("passes optional CRAWL4AI_API_TOKEN through from .env with no token value in the file", () => {
+    expect(tool.environment).toEqual(["CRAWL4AI_API_TOKEN"]);
+  });
 });

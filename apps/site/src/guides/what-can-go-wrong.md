@@ -44,7 +44,7 @@ Each answer was checked against Boss Man's code on 6 December 2026. Boss Man is 
 
 **The story.** In the same case, weekly costs went from $127 to $891, then $6,240, then $18,400. The write-up suggests an alert when a day's spend is more than three times the average of the week before.
 
-**What Boss Man does.** Not covered yet. Boss Man has caps and limits, but no alert when spending per day or per hour jumps. If you use a Claude or ChatGPT plan, **Settings → Funding** shows when the week's allowance will run out at the current pace, but that is about your plan, not dollars.
+**What Boss Man does.** Not covered yet. Boss Man has caps and limits, but no alert when spending per day or per hour jumps. If you use a Claude plan, **Settings → Funding** shows when the week's allowance will run out at the current pace, but that is about your plan, not dollars. (Running agents on a ChatGPT plan is planned but not available yet: use an OpenAI API key for now.)
 
 ## An agent deleted a live database
 
@@ -119,7 +119,7 @@ Each answer was checked against Boss Man's code on 6 December 2026. Boss Man is 
 - Each ticket has its own copy of the code and its own branch.
 - Every merge is tried in a throwaway copy before it lands, and the project's checks run first. See [the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
 - The sign-off card warns you when a branch clashes with one ahead of it in the merge line, so a sign-off now would likely be needed again.
-- Tickets can wait on other tickets, and **Hold new starts while this many merges are waiting** keeps new work back while merges pile up. It is off by default. See [in-progress limits](/guides/board-and-decisions#in-progress-limits).
+- Tickets can wait on other tickets, and the limit on **work in hand** stops new work starting while too much started work has not been merged. See [work in hand limits](/guides/board-and-decisions#work-in-hand-limits).
 
 **Not covered yet.** Nothing checks, before work starts, whether several tickets should run in parallel at all. That is down to the CEO's planning and to you.
 

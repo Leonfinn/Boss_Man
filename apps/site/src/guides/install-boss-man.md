@@ -50,10 +50,11 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 
 | | Platform |
 |---|---|
-| Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
+| Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer with [Landlock](/guides/what-keeps-agents-fenced-in#check-a-machine-before-you-install). Kernel 6.12 or newer gives the full agent fence. |
+| Installs, but protections are missing | 64-bit Raspberry Pi OS, seen on a Raspberry Pi 4 on 26 December 2026: no agent fence, so agent work waits for your choice, and no memory limits. [What you get](/guides/what-keeps-agents-fenced-in#64-bit-raspberry-pi-os). |
 | Preview | Docker Desktop 4.60 or newer on macOS and Windows. Not yet proven on a real machine. Docker Desktop's enhanced container isolation must be off, or the Boss Man images allowed. |
 | Preview | A Proxmox LXC container, with Nesting and keyctl turned on: agents run only if the network guard loads (a virtual machine is the better choice). Not yet proven on a real machine. |
-| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM (use a 64-bit OS). |
+| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM. |
 
 Boss Man needs the Linux kernel for two safety features: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. On a platform outside the first row, Boss Man refuses to run agents unless both are proven on that machine, or you choose otherwise in **Settings → Server and runner**. **Settings → Permissions → Agent fence** shows whether each one is working. What each one blocks, platform by platform, is in [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
 
@@ -66,7 +67,7 @@ The second option: build every image on your own machine from the code. Use it i
 - a 64-bit Linux machine with Docker Engine and Docker Compose v2 (check with `docker compose version`)
 - `git`, `openssl` and `curl` on that machine
 - only if your agents will work on code: a GitHub or Gitea account, for the repositories they work in. A team that works on documents and research does not need one.
-- an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it. You pay for this account. Boss Man itself is free. To choose between a Claude plan and a key, see [Connect a Claude account](/guides/connect-a-claude-account).
+- an AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it. You pay for this account. Boss Man itself is free. See [which accounts work](/guides/agents-and-models#agent-programs-and-accounts), or [how to choose between a Claude plan and a key](/guides/connect-a-claude-account).
 - a computer with a web browser on the same network
 
 Boss Man needs Linux because two safety features use the Linux kernel: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. **Settings → Permissions → Agent fence** shows whether each one is working on your machine. See [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
@@ -200,6 +201,25 @@ docker compose logs server | grep "One-time setup code"
 In your browser, open `http://`, the address from step 4 and `:3100`, for example `http://192.168.1.20:3100`. Type a username, a password of at least 12 characters, and the **Setup code** from your terminal, then choose **Create owner account**. Once your owner account exists, the setup code stops working.
 
 There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
+
+### Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open a terminal on the machine Boss Man runs on. Type the `B=` line from step 1 again (for example `B=/opt/boss-man`), then `cd $B/src`, and run:
+
+```sh Run in the boss-man source folder
+S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies and work stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command works on a single-server and a blue/green install. Not yet confirmed on a real host.
+
+**If it stops with `Cannot find module`,** your copy of Boss Man is older than this command. Update it first, from the same terminal. You don't need to sign in.
+
+- **Single-server install:** run `cd $B/src && scripts/deploy.sh`. Skip any steps in the update guide that use the browser. When it says "The server is healthy", run the reset command again.
+- **Blue/green install** (`COMPOSE_FILE` in `.env` names `deploy/truenas-bluegreen.yml`): run `cd $B/src && umask 022 && git fetch origin main && git merge --ff-only origin/main && scripts/rebuild-live.sh`. It backs up the database, then Boss Man is away for about 20 to 30 seconds. When it says the server "is in charge", run the reset command again. More about this is in [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md#9d-switch-to-bluegreen-optional).
 
 ### If the build install goes wrong
 

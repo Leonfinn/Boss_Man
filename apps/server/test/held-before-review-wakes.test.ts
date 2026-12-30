@@ -144,15 +144,16 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
 
   it("transitive merge/done behind an urgent yieldTo or manual blocker does not wake the held-before-review ticket", async () => {
     // Shape seen 9-10 Dec (BOS-4010 -> BOS-3889 -> BOS-4026/3475; BOS-4073 -> BOS-3603 -> BOS-3708):
-    // A is approved, urgent U makes A yield (yieldTo: true), and B is held before review behind A.
+    // A is approved and B is held before review behind A; then urgent U makes A yield (yieldTo: true). BOS-4383 releases a
+    // hold whose blocker is itself blocked (A now waits on U) on the next sweep; this test only checks the wake path.
     const a = await mk("Approved A", { diffFiles: FILES, assigneeAgentId: ctx.other.id, stateNote: "Approved and waiting to merge." });
     await approve(a.id);
-    const u = await mk("Urgent U", { diffFiles: FILES, urgent: true, assigneeAgentId: ctx.other.id });
-    await ctx.scheduler.onTicketReview(u.id, null);
     const b = await mk("Held B", { diffFiles: FILES });
     await ctx.scheduler.onTicketReview(b.id, null);
     expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const u = await mk("Urgent U", { diffFiles: FILES, urgent: true, assigneeAgentId: ctx.other.id });
+    await ctx.scheduler.onTicketReview(u.id, null);
     await ctx.db.delete(wakes);
 
     // U merges, then closes: neither A (yielded to U) nor B (held behind A) gets a stale-note wake.
@@ -220,17 +221,17 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     await markedNotWoken(waitDone.id);
   });
 
-  it("missedWork skips a Ready ticket held by a merge-line start hold, and wakes it once the line drains (BOS-3907 shape)", async () => {
-    await ctx.db.update(companies).set({ holdStartsMergesWaiting: 2 }).where(eq(companies.id, ctx.co.company.id));
-    let mergesWaiting = 5;
-    setStartHoldCounts(async () => ({ merges: mergesWaiting, quickChecks: 0 }));
+  it("missedWork skips a Ready ticket held by a queued-checks start hold, and wakes it once the queue drains (BOS-3907 shape)", async () => {
+    await ctx.db.update(companies).set({ holdStartsQuickChecksQueued: 2 }).where(eq(companies.id, ctx.co.company.id));
+    let checksQueued = 5;
+    setStartHoldCounts(async () => ({ merges: 0, quickChecks: checksQueued }));
 
-    const ready = await mk("Held in Ready by merge line", { systemState: "ready", lastActivityAt: new Date(T0 - 2 * HOUR) });
+    const ready = await mk("Held in Ready by check queue", { systemState: "ready", lastActivityAt: new Date(T0 - 2 * HOUR) });
     expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0 } });
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, ready.id), eq(wakes.reason, MISSED_REASON)))).toEqual([]);
 
-    // Once the merge line drops under the limit, missedWork wakes it again.
-    mergesWaiting = 0;
+    // Once the check queue drops under the limit, missedWork wakes it again.
+    checksQueued = 0;
     expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 1 } });
     expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, ready.id), eq(wakes.reason, MISSED_REASON)))).toHaveLength(1);
   });

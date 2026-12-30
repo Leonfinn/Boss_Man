@@ -5,7 +5,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import type { RunnerCommand } from "@boss-man/shared";
+import { BOSS_CALLER_KIND, BOSS_CALLER_LABELS, WAKE_REASON_KIND, WORK_KINDS, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { costEvents, decisions, runs, tickets, wakes } from "../src/db/schema.js";
@@ -104,6 +104,21 @@ describe("wake classes: the table", () => {
     "released: the runner update waited past its deadline and is waiting for the owner's answer; new runs are not held for it",
     // The setup start-block reason shown to people (services/setup.ts, BOS-4794), not a wake reason.
     "the company has no working account to run on yet",
+    // BOS-5087: the result reasons of the setup token tests (routes/projects.ts, services/git-hosts.ts), not wake reasons.
+    "no_host",
+    "no_token",
+    "rate_limited",
+    "host_fault",
+    "unreachable",
+    "runner_offline",
+    "other",
+    "restarted",
+    "timeout",
+    "runner_old",
+    "unauthorized",
+    "forbidden",
+    "read_only",
+    "actions_refused",
   ]);
 
   it("classifies every reason the server uses to wake an agent", () => {
@@ -133,6 +148,36 @@ describe("wake classes: the table", () => {
     expect(["nudge", "assigned", "unblocked", "feedback"].map(wakeClass).every((c) => c === "agent")).toBe(true);
   });
 });
+
+// BOS-3536: every wake reason also belongs to exactly one kind of work (packages/shared/src/work-kinds.ts), so the Funding
+// page can say what it cost. Same guard as the class table: scripts/check-guards.sh wake-classes.
+describe("wake classes: every reason has a kind of work", () => {
+  it("gives every reason in WAKE_CLASS a kind, and no kind to a reason WAKE_CLASS lacks", () => {
+    expect(kindsMissingFor(Object.keys(WAKE_CLASS), WAKE_REASON_KIND)).toEqual(KINDS_OK);
+  });
+
+  it("fails, naming the line to add, for a made-up reason with no kind", () => {
+    const r = kindsMissingFor([...Object.keys(WAKE_CLASS), "made-up reason"], WAKE_REASON_KIND);
+    expect(r).toContain(`  "made-up reason": "<kind>",`);
+  });
+
+  it("gives every Boss Man caller a kind (a new caller with none fails typecheck too)", () => {
+    for (const caller of Object.keys(BOSS_CALLER_LABELS)) expect(WORK_KINDS[BOSS_CALLER_KIND[caller as keyof typeof BOSS_CALLER_KIND]]?.bossOwn, caller).toBe(true);
+  });
+});
+
+const KINDS_OK = "every reason has a kind";
+/** The guard's message: the exact lines to add to (or remove from) WAKE_REASON_KIND. */
+function kindsMissingFor(reasons: string[], table: Readonly<Record<string, string>>): string {
+  const missing = reasons.filter((r) => !(r in table));
+  const extra = Object.keys(table).filter((r) => !reasons.includes(r));
+  if (!missing.length && !extra.length) return KINDS_OK;
+  const kinds = Object.keys(WORK_KINDS).join(", ");
+  return [
+    ...(missing.length ? [`Add to WAKE_REASON_KIND in packages/shared/src/work-kinds.ts (kind: one of ${kinds}):`, ...missing.map((r) => `  ${JSON.stringify(r)}: "<kind>",`)] : []),
+    ...(extra.length ? [`Remove from WAKE_REASON_KIND in packages/shared/src/work-kinds.ts (no longer in WAKE_CLASS): ${extra.map((r) => JSON.stringify(r)).join(", ")}`] : []),
+  ].join("\n");
+}
 
 describe("wake classes: loop protection raises an alert for someone who is waiting", () => {
   it("keeps a card wake past the chain-depth limit (the old code dropped it) and still alerts", async () => {
@@ -393,6 +438,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/ticket-chat.ts": NEVER_DROPPED,
     "services/merge-stall.ts": NEVER_DROPPED + " (merge line stalled is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/milestone-risk.ts": CHECKS_OUTCOME + " (milestone at risk is a waiting reason, sent through tellOnce: a dropped, failed or no-CEO wake is logged and tried again next pass)",
+    "services/wait-chain.ts": NEVER_DROPPED + " (blocker marked urgent is a waiting reason; it is said once per ticket, kept in the activity log)",
     "services/milestone-date.ts": NEVER_DROPPED + " (milestone date answered is a waiting reason: the PM who proposed the date is told the owner's answer)",
     "services/release-watch.ts": NEVER_DROPPED + " (deps.notify is the owner's notification, not a wake)",
     "services/github-ci-setting.ts": NEVER_DROPPED + " (deps.notify is the owner's note about a changed GitHub CI setting, not a wake)",
@@ -401,9 +447,11 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/watchdog.ts": CHECKS_OUTCOME + " (a dropped wake is reported, not counted as sent)",
     "services/secret-scan.ts": NEVER_DROPPED + " (secret scan is scheduled; the match's ticket stays assigned, so a missed wake is picked up by the idle sweeps)",
     "services/run-repeat-watch.ts": CHECKS_OUTCOME + " (run repeating is a waiting reason, sent through tellOnce: a dropped or failed wake leaves the runs unmarked and the next pass tries again)",
+    "services/company-delete.ts": NEVER_DROPPED + " (deps.notify is the owner's notification when a delete is stuck, not a wake)",
     "services/owner-result.ts": NEVER_DROPPED + " (a result for the owner is a waiting reason: the CEO posting an unanswered result is never dropped)",
     "services/hold-wording.ts": NEVER_DROPPED + " (stale hold wording is a waiting reason)",
     "services/plan-refs.ts": NEVER_DROPPED + " (the CEO is told a plan names a card that just closed, using the waiting reason \"decision answered\")",
+    "services/fence-default.ts": NEVER_DROPPED + " (deps.notify is the owner's notification about a safety choice kept or recovered, not a wake)",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {

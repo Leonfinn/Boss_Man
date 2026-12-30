@@ -93,8 +93,9 @@ export function stubFetchByUrl(routes: Routes) {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const a = stub.answer(url, init ?? (typeof input === "object" && "method" in input ? { method: input.method } : undefined));
     if (!a.found) throw new Error(`no stub for ${(init?.method ?? "GET").toUpperCase()} ${url}`);
-    if (a.body instanceof Response) return a.body;
-    return new Response(JSON.stringify(a.body), { status: 200, headers: { "content-type": "application/json" } });
+    const body = await a.body;
+    if (body instanceof Response) return body;
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   });
   vi.stubGlobal("fetch", fn);
   return Object.assign(fn, { stub });

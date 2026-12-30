@@ -16,7 +16,7 @@
 //  - while a project's main is red only jobs fixing main run (merge jobs of other tickets wait, they don't fail); pre-review jobs keep running;
 //  - a passed job on the same tree satisfies a request of equal or narrower scope, so the same tree is never checked twice;
 //  - a job never leaves the queue without a recorded reason (stuck / cancelled / re-queued all carry one).
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, checkJobLogs, checkJobs, checkWorkers, companies, projects, settings, tickets } from "../db/schema.js";
 import { BACKGROUND_LANE_AGE_KEY, checkPriority, isBackgroundLaneTitle, laneAgeMinutes, laneWords, readLaneAgeMinutes } from "./check-gate.js";
@@ -107,6 +107,10 @@ export type EnqueueInput = {
   scope?: CheckScope;
   commit: string;
   tree: string;
+  /** BOS-4943: the merge-queue base commit (`prep.targetSha`) for merge jobs built by `prepare()`; ignored for pre-review jobs and never set when lifting a queued pre-review job. */
+  mergeBase?: string | null;
+  /** BOS-4943: the git tree of `mergeBase` when stacked on a merge-queue member (`train.treeOf(base)`), so a server restart that rebuilds identical code with a new commit timestamp still reuses the queued, running or passed job; ignored when `mergeBase` is null or for pre-review jobs. */
+  mergeBaseTree?: string | null;
   command?: string | null;
   priority?: number;
   fixesMain?: boolean;
@@ -123,6 +127,14 @@ export const MACHINE_RUNNER = "runner";
  * per job, whether another machine would really accept that job (it takes that kind, can get the code, is not draining).
  */
 export type OthersUp = boolean | ((job: CheckJob, thisKey: string) => boolean);
+/** The dispatcher's per-job rules: the code a machine could not get (BOS-1436), and `OthersUp`. */
+export type MachineRules = { skip?: (jobId: string, thisKey: string) => boolean; othersUp?: OthersUp };
+
+/** Does a claim by this machine consider the job at all? The claim and `mergeRoom` both ask this (BOS-4671). */
+function offeredHere(j: CheckJob, thisKey: string, rules: MachineRules): boolean {
+  if (rules.skip?.(j.id, thisKey)) return false;
+  return !(j.avoidMachine === thisKey && (typeof rules.othersUp === "function" ? rules.othersUp(j, thisKey) : !!rules.othersUp));
+}
 
 export type EnqueueResult = { job: CheckJob; reused: "passed" | "live" | null };
 
@@ -204,6 +216,37 @@ export function admits(limit: number, p: SlotPolicy, use: SlotUse, j: Pick<Check
   return true;
 }
 
+/**
+ * BOS-4581: with 2 or more check slots, a merge that does not fix main leaves the last free slot that could run a quick
+ * check open for one. The claim and `mergeRoom` both ask this, so a slot kept this way never reads as left empty (BOS-4671).
+ */
+function keepsQuickSlot(
+  j: Pick<CheckJob, "kind" | "fixesMain">,
+  here: Pick<SlotMachine, "limit" | "policy">,
+  company: { machines: SlotMachine[]; useOf: (m: SlotMachine) => SlotUse; quickWaits: boolean; mergesRunning: number; otherCanTake: () => boolean },
+): boolean {
+  if (j.kind !== "merge" || j.fixesMain) return false;
+  const { machines, useOf } = company;
+  const totalSlots = machines.reduce((n, m) => n + m.limit, 0);
+  const quickCapacity = machines.reduce((n, m) => n + freeQuickSlots(m.limit, m.policy, { merge: 0, check: 0, longCheck: 0 }), 0);
+  if (totalSlots < 2 || quickCapacity < 1) return false;
+  // BOS-4581 (Jane): a lone quick-capable slot on a machine with no merge-only slot may hold a merge only when another
+  // ready machine can really take it; otherwise the runner with 1 slot plus a merge-only worker that can't get the code
+  // (or is avoided) would deadlock. A machine with a kept merge slot already has somewhere for its merges to run.
+  if (quickCapacity < 2 && slotShape(here.limit, here.policy).mergeOnly === 0 && !company.otherCanTake()) return false;
+  // BOS-4581 (Jane): never hold a company's first merge (count its running merges plus those claimed in this pass).
+  // A shared worker kept busy by another company must not leave this company's runner idle with no alarm.
+  if (company.mergesRunning === 0) return false;
+  if (!company.quickWaits) return machines.reduce((n, m) => n + freeQuickSlots(m.limit, m.policy, useOf(m)), 0) <= 1;
+  // Long jobs already occupying quick-capable slots across the company, the company-wide form of DR-056's last-slot count.
+  const longQuickUsed = machines.reduce((n, m) => {
+    const s = slotShape(m.limit, m.policy);
+    const u = useOf(m);
+    return n + (s.checkOnly > 0 ? u.longCheck : Math.max(0, u.merge - s.mergeOnly) + u.longCheck);
+  }, 0);
+  return longQuickUsed >= quickCapacity - 1;
+}
+
 /** Normalise a stored or posted policy; anything unknown reads as the default. */
 export function readPolicy(v: unknown): SlotPolicy {
   const o = (v && typeof v === "object" ? v : {}) as { takes?: unknown; mergeKept?: unknown };
@@ -219,6 +262,8 @@ const declineOf = (j: CheckJob, code: CheckDecline["code"], text: string, expect
 
 /** One machine as the queue view sees it, for "why it waits" (BOS-1602). */
 export type MachineView = { workerId: string | null; limit: number; policy: SlotPolicy };
+
+export type MergeRoom = { free: boolean; fullAt: Date | null; queued: Map<string, Date | null>; waitingOnBusy: boolean };
 
 export function checkQueue(db: Db) {
   async function slots(): Promise<number> {
@@ -292,13 +337,40 @@ export function checkQueue(db: Db) {
     // merge-kind job. A pass or running job of another kind was scanned without the list and must not stand in for the gate.
     // (A queued job lifted to merge below is dispatched as merge, so it does get the list.)
     const listScanned = (j: CheckJob) => input.kind !== "merge" || j.kind === "merge";
-    const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j));
+    // BOS-4943: a merge job with a non-null mergeBase narrowed its web browser tests to that base, so it can only answer
+    // a merge request with the same base (either the same base commit SHA, e.g. main's tip, or the same base tree content
+    // when a server restart re-prepared identical code ahead in the merge queue with a new commit timestamp). An un-narrowed
+    // job (mergeBase === null) compared against origin/main and still covers the whole tree. Pre-review requests want an
+    // un-narrowed check (wantMergeBase === null), so a narrowed merge job never answers them either.
+    const wantMergeBase = input.kind === "merge" ? (input.mergeBase ?? null) : null;
+    let wantMergeBaseTree = wantMergeBase ? (input.mergeBaseTree ?? null) : null;
+    // BOS-4943: after a restart-rebuilt member ahead lands on main, a second restart prepares the ticket behind as head
+    // on main (wantMergeBase = landed commit, wantMergeBaseTree = null). If any candidate on this tree still carries the
+    // old base commit with a mergeBaseTree, resolve wantMergeBase's tree from projects.mainStateTree when mainStateCommit
+    // matches wantMergeBase exactly so queued, running and passed checks stay reusable across any number of restarts.
+    if (
+      wantMergeBase !== null &&
+      wantMergeBaseTree === null &&
+      sameTree.some((j) => j.mergeBase !== null && j.mergeBase !== wantMergeBase && j.mergeBaseTree !== null)
+    ) {
+      const [proj] = await db
+        .select({ commit: projects.mainStateCommit, tree: projects.mainStateTree })
+        .from(projects)
+        .where(eq(projects.id, input.projectId));
+      if (proj?.commit === wantMergeBase && proj.tree) wantMergeBaseTree = proj.tree;
+    }
+    const sameBase = (j: CheckJob) =>
+      j.mergeBase === null ||
+      (wantMergeBase !== null &&
+        (j.mergeBase === wantMergeBase ||
+          (j.mergeBaseTree !== null && wantMergeBaseTree !== null && j.mergeBaseTree === wantMergeBaseTree)));
+    const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j) && sameBase(j));
     if (passed) return { job: passed, reused: "passed" };
     // The same ticket already has a live job on this tree that can answer: it is the answer (BOS-1412). Asking again
     // for code that is already waiting must never cancel or re-queue it: the agent re-reading its own position used to
-    // send the job to the back of a long line. It must be wide enough and, for a merge request, list-scanned unless it is
-    // still queued (it gets lifted to merge below, so it does get the list).
-    const live = sameTree.find((j) => j.ticketId === input.ticketId && j.state !== "passed" && wide(j) && (listScanned(j) || j.state === "queued"));
+    // send the job to the back of a long line. It must be wide enough, cover the same mergeBase, and for a merge request
+    // be list-scanned unless it is still queued (it gets lifted to merge below, so it does get the list).
+    const live = sameTree.find((j) => j.ticketId === input.ticketId && j.state !== "passed" && wide(j) && (listScanned(j) || j.state === "queued") && sameBase(j));
     if (live) {
       // A merge request lifts a live pre-review job on the same tree to merge, so the gate's wait is not spent behind quick checks.
       // BOS-1390: the lift is guarded on state = 'queued' too. A pump holds a different lock (check_jobs_claim), so it can claim
@@ -306,12 +378,30 @@ export function checkQueue(db: Db) {
       // merge reuses as "live", never having been scanned with the owner's list. No row means it was claimed: fall through and
       // queue a fresh merge job, which the gate dispatches with the list.
       if (input.kind === "merge" && live.kind !== "merge" && live.state === "queued") {
+        // BOS-4943: leave mergeBase null on a lifted pre-review job — its commit is still the ticket's own branch commit
+        // (which may be a merge of origin/main), not a merge-queue commit built by prepare().
         const [lifted] = await db
           .update(checkJobs)
           .set({ kind: "merge", fixesMain: live.fixesMain || !!input.fixesMain })
           .where(and(eq(checkJobs.id, live.id), eq(checkJobs.state, "queued")))
           .returning();
         if (lifted) return { job: lifted, reused: "live" };
+      } else if (
+        input.kind === "merge" &&
+        live.kind === "merge" &&
+        live.state === "queued" &&
+        wantMergeBase !== null &&
+        live.mergeBase !== null &&
+        live.mergeBase !== wantMergeBase
+      ) {
+        // BOS-4943: a queued narrowed merge job reused via mergeBaseTree moves commit and mergeBase together (like retarget),
+        // keeping HEAD^1 === BOSSMAN_MERGE_BASE when dispatched and letting later restarts match wantMergeBase directly.
+        const [rebased] = await db
+          .update(checkJobs)
+          .set({ commit: input.commit, mergeBase: wantMergeBase, mergeBaseTree: wantMergeBaseTree })
+          .where(and(eq(checkJobs.id, live.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
+          .returning();
+        return { job: rebased ?? live, reused: "live" };
       } else {
         return { job: live, reused: "live" };
       }
@@ -343,6 +433,8 @@ export function checkQueue(db: Db) {
         scope,
         commit: input.commit,
         tree: input.tree,
+        mergeBase: wantMergeBase,
+        mergeBaseTree: wantMergeBaseTree,
         command: input.command ?? null,
         priority: input.priority ?? 1,
         fixesMain: input.fixesMain ?? false,
@@ -360,8 +452,14 @@ export function checkQueue(db: Db) {
    * guarded on state = 'queued': a job a runner has claimed is never changed under it (null then). The place in line (queuedAt)
    * stays. Nothing here pushes; "finish" still needs the tree to equal the checked one.
    */
-  async function retarget(jobId: string, to: { commit: string; tree: string }): Promise<CheckJob | null> {
-    const [row] = await db.update(checkJobs).set({ commit: to.commit, tree: to.tree }).where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge"))).returning();
+  async function retarget(jobId: string, to: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null }): Promise<CheckJob | null> {
+    const mergeBase = to.mergeBase ?? null;
+    const mergeBaseTree = mergeBase ? (to.mergeBaseTree ?? null) : null;
+    const [row] = await db
+      .update(checkJobs)
+      .set({ commit: to.commit, tree: to.tree, mergeBase, mergeBaseTree })
+      .where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
+      .returning();
     return row ?? null;
   }
 
@@ -697,8 +795,8 @@ export function checkQueue(db: Db) {
     // BOS-2218: an out-of-memory retry stays off the machine that lost its test process, but only while another machine is up;
     // with none, it runs here again rather than wait for ever.
     const thisKey = worker ?? MACHINE_RUNNER;
-    const avoided = (j: CheckJob) => j.avoidMachine === thisKey && (typeof opts.othersUp === "function" ? opts.othersUp(j, thisKey) : !!opts.othersUp);
-    const candidates = ofCompany.filter((j) => !skip?.(j.id) && !avoided(j)).filter((j) => !longHeld || !isLong(j));
+    const rules: MachineRules = { skip: skip && ((id) => skip(id)), othersUp: opts.othersUp };
+    const candidates = ofCompany.filter((j) => offeredHere(j, thisKey, rules)).filter((j) => !longHeld || !isLong(j));
     if (candidates.length === 0) {
       const heldLong = longHeld ? ofCompany.find((j) => isLong(j) && !skip?.(j.id)) : undefined;
       if (heldLong) return no(declineOf(heldLong, "update_hold", `merge and full checks are paused for a ${held ? "server" : "runner"} update`, true));
@@ -730,7 +828,6 @@ export function checkQueue(db: Db) {
         otherUse.set(m.key, await useOn(tx as unknown as Db, machineCond(m.key === MACHINE_RUNNER ? null : m.key, companyId)));
       }
     }
-    const totalSlots = machines.reduce((n, m) => n + m.limit, 0);
     // BOS-4581 (Jane): this company's running merges on any machine, so the kept-slot reserve never holds its first merge.
     // A shared worker can be kept full by another company; without this, this company's runner could sit idle with no alarm.
     let companyMergeRunning = 0;
@@ -744,15 +841,7 @@ export function checkQueue(db: Db) {
       companyMergeRunning = use.merge;
     }
     let claimedMerges = 0;
-    const quickCapacity = machines.reduce((n, m) => n + freeQuickSlots(m.limit, m.policy, { merge: 0, check: 0, longCheck: 0 }), 0);
     const useOf = (m: SlotMachine) => (m.key === currentKey ? use : (otherUse.get(m.key) ?? { merge: 0, check: 0, longCheck: 0 }));
-    const freeQuick = () => machines.reduce((n, m) => n + freeQuickSlots(m.limit, m.policy, useOf(m)), 0);
-    // Long jobs already occupying quick-capable slots across the company, the company-wide form of DR-056's last-slot count.
-    const longInQuick = (limit: number, p: SlotPolicy, u: SlotUse) => {
-      const s = slotShape(limit, p);
-      return s.checkOnly > 0 ? u.longCheck : Math.max(0, u.merge - s.mergeOnly) + u.longCheck;
-    };
-    const longQuickUsed = () => machines.reduce((n, m) => n + longInQuick(m.limit, m.policy, useOf(m)), 0);
     // Another ready machine could really take this job (takes merges, can get the code, is not the avoided one). When the
     // dispatcher supplies `othersUp` that is its per-job test; otherwise fall back to the machine layout alone.
     const otherCanTake = (j: CheckJob) => {
@@ -760,17 +849,7 @@ export function checkQueue(db: Db) {
       if (typeof opts.othersUp === "boolean") return opts.othersUp;
       return machines.some((m) => m.key !== currentKey && m.key !== j.avoidMachine && m.limit > 0 && m.policy.takes !== "checks");
     };
-    const quickSlotKept = (j: CheckJob) => {
-      if (j.kind !== "merge" || j.fixesMain || totalSlots < 2 || quickCapacity < 1) return false;
-      // BOS-4581 (Jane): a lone quick-capable slot on a machine with no merge-only slot may hold a merge only when another
-      // ready machine can really take it; otherwise the runner with 1 slot plus a merge-only worker that can't get the code
-      // (or is avoided) would deadlock. A machine with a kept merge slot already has somewhere for its merges to run.
-      if (quickCapacity < 2 && slotShape(limit, policy).mergeOnly === 0 && !otherCanTake(j)) return false;
-      // BOS-4581 (Jane): never hold a company's first merge (count its running merges plus those claimed in this pass).
-      // A shared worker kept busy by another company must not leave this company's runner idle with no alarm.
-      if (companyMergeRunning + claimedMerges === 0) return false;
-      return quickWaits ? longQuickUsed() >= quickCapacity - 1 : freeQuick() <= 1;
-    };
+    const quickSlotKept = (j: CheckJob) => keepsQuickSlot(j, { limit, policy }, { machines, useOf, quickWaits, mergesRunning: companyMergeRunning + claimedMerges, otherCanTake: () => otherCanTake(j) });
     // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
     const windowRoom = runnerQuick ? runnerQuick - (use.check - use.longCheck) : Infinity;
     if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's trial", true));
@@ -874,12 +953,12 @@ export function checkQueue(db: Db) {
     if (!tip?.commit || tip.commit !== job.commit) return;
     if (ok) {
       const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, job.projectId));
-      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now);
+      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now, job.tree);
       return;
     }
     const f = checkLogFacts(logTail);
     if (timedOut || typeof job.exitCode !== "number" || (!f.steps.length && !f.test)) return;
-    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now, job.tree);
     // BOS-3567: the failing test files are kept with the record, so a branch failing only on them is main's fault (main-rot.ts).
     if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RED_KIND, summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim(), detail: { projectId: job.projectId, commit: job.commit, files: failingTestFiles(logTail, job.id), jobId: job.id }, at: now });
   }
@@ -898,7 +977,7 @@ export function checkQueue(db: Db) {
     if (tip !== job.commit) return void (await note(`The re-run on main of ${named} ended (${verdict}), but main has moved on from ${job.commit.slice(0, 12)} since, so it says nothing about main now. Main's state is unchanged.`, "moved"));
     if (verdict === "passed") return void (await note(`Main (${job.commit.slice(0, 12)}) passed a re-run of ${named}, so main stays as it was: the tickets that failed it are not failing because of main (look at their branches or the machine they ran on).`, verdict));
     if (verdict === "unclear") return void (await note(`The re-run on main of ${named} could not tell (${job.reason ?? "no result"}). Main's state is unchanged.`, verdict));
-    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now, job.tree);
     // The re-run's own vitest output names files relative to their package; keep the repo paths it was asked to run that failed.
     const named2 = failingTestFiles(logTail, job.id);
     const hit = files.filter((f) => named2.some((n) => sameFile(f, n)));
@@ -1024,10 +1103,15 @@ export function checkQueue(db: Db) {
   }
 
   /** Main's state for a project, set by the merge gate: red when a check of main's own tip fails, green on its first pass. */
-  async function setMainState(projectId: string, state: "green" | "red" | "unknown", commit: string | null, now = new Date()): Promise<{ changed: boolean }> {
-    const [cur] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
+  async function setMainState(projectId: string, state: "green" | "red" | "unknown", commit: string | null, now = new Date(), tree?: string | null): Promise<{ changed: boolean }> {
+    const [cur] = await db.select({ s: projects.mainState, commit: projects.mainStateCommit }).from(projects).where(eq(projects.id, projectId));
     if (!cur) return { changed: false };
-    await db.update(projects).set({ mainState: state, mainStateSince: cur.s === state ? undefined : now, mainStateCommit: commit }).where(eq(projects.id, projectId));
+    // BOS-4943: keep mainStateTree bound strictly to mainStateCommit (never carry an older commit's tree onto a new commit).
+    const mainStateTree = tree !== undefined ? tree : cur.commit === commit ? undefined : null;
+    await db
+      .update(projects)
+      .set({ mainState: state, mainStateSince: cur.s === state ? undefined : now, mainStateCommit: commit, ...(mainStateTree !== undefined ? { mainStateTree } : {}) })
+      .where(eq(projects.id, projectId));
     return { changed: cur.s !== state };
   }
 
@@ -1181,6 +1265,92 @@ export function checkQueue(db: Db) {
     };
   }
 
+  /**
+   * BOS-4671: the merge slots on these machines, judged by the dispatcher's own rules (`admits`, `keepsQuickSlot`). `free`:
+   * a merge check could start now.`fullAt`: the latest moment within `withinMs` when none could, whatever filled them (null: one always could).
+   * `queued`: since when each ticket's merge check has waited in line (null: running, or held back, so a free slot would not take it).
+   * A queued job is judged only on the machines whose claim would consider it; `waitingOnBusy`: every queued one has such
+   * machines and all of them are full.
+   */
+  async function mergeRoom(companyId: string, machines: MachineView[], now: Date, withinMs: number, rules: MachineRules & { othersUp?: Exclude<OthersUp, boolean> } = {}): Promise<MergeRoom> {
+    const workers = machines.flatMap((m) => (m.workerId ? [m.workerId] : []));
+    const from = new Date(now.getTime() - withinMs);
+    const rows = await db
+      .select({ workerId: checkJobs.workerId, companyId: checkJobs.companyId, kind: checkJobs.kind, scope: checkJobs.scope, state: checkJobs.state, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt })
+      .from(checkJobs)
+      .where(
+        and(
+          or(eq(checkJobs.companyId, companyId), workers.length ? inArray(checkJobs.workerId, workers) : undefined),
+          or(
+            // A job silent for this long is dead and due for the stuck sweep: it does not count as a slot at work.
+            and(eq(checkJobs.state, "running"), gt(checkJobs.lastOutputAt, new Date(now.getTime() - DEFAULT_NO_OUTPUT_MINUTES * 60_000))),
+            and(inArray(checkJobs.state, ["passed", "failed", "cancelled", "stuck"]), gt(checkJobs.queuedAt, new Date(now.getTime() - 24 * 3_600_000)), gt(checkJobs.endedAt, from)),
+          ),
+        ),
+      );
+    const served = await servable(now);
+    const ids = new Set(served.map((j) => j.id));
+    const quickWaits = served.some((j) => j.companyId === companyId && !isLong(j));
+    const layout = machines.map((m) => ({ key: m.workerId ?? MACHINE_RUNNER, workerId: m.workerId, limit: m.limit, policy: m.policy }));
+    const forMerge = layout.filter((m) => m.policy.takes !== "checks");
+    const merge = { kind: "merge", scope: "full", fixesMain: false } as const;
+    type Slots = (typeof layout)[number];
+    const full = (at: number, j: Pick<CheckJob, "kind" | "scope" | "fixesMain">, among: Slots[], otherCanTake: (m: Slots) => boolean) => {
+      const then = rows.filter((r) => r.startedAt && r.startedAt.getTime() <= at && (r.state === "running" || r.endedAt!.getTime() > at));
+      const uses = new Map<string, SlotUse>();
+      for (const m of layout) {
+        const use: SlotUse = { merge: 0, check: 0, longCheck: 0 };
+        for (const r of then) {
+          if (m.workerId ? r.workerId !== m.workerId : r.workerId !== null || r.companyId !== companyId) continue;
+          if (r.kind === "merge") use.merge++;
+          else {
+            use.check++;
+            if (r.scope === "full") use.longCheck++;
+          }
+        }
+        uses.set(m.key, use);
+      }
+      const company = { machines: layout, useOf: (m: SlotMachine) => uses.get(m.key)!, quickWaits, mergesRunning: then.filter((r) => r.kind === "merge" && r.companyId === companyId).length };
+      return (
+        among.length > 0 &&
+        among.every((m) => {
+          const lastQuickSlot = keepsQuickSlot(j, m, { ...company, otherCanTake: () => otherCanTake(m) });
+          return !admits(m.limit, m.policy, uses.get(m.key)!, j, { quickWaits, lastQuickSlot });
+        })
+      );
+    };
+    // Use only drops when a job ends, so the latest full moment is now or just before an end.
+    const ends = rows.flatMap((r) => (r.state !== "running" && r.startedAt ? [r.endedAt!.getTime()] : [])).sort((a, b) => b - a);
+    const lastFull = (...of: [Pick<CheckJob, "kind" | "scope" | "fixesMain">, Slots[], (m: Slots) => boolean]) => (full(now.getTime(), ...of) ? now.getTime() : ends.find((end) => full(end - 1, ...of)));
+    const anotherOf = (m: Slots) => forMerge.some((o) => o.key !== m.key && o.limit > 0);
+    const fullNow = full(now.getTime(), merge, forMerge, anotherOf);
+    const fullAt = lastFull(merge, forMerge, anotherOf);
+    // With no dispatcher rules (a direct call), an avoided machine is left out while another could take merges.
+    const othersUp = rules.othersUp ?? ((j: CheckJob, thisKey: string) => forMerge.some((m) => m.key !== thisKey && m.key !== j.avoidMachine && m.limit > 0));
+    const live = await db
+      .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, state: checkJobs.state, queuedAt: checkJobs.queuedAt, lastOutputAt: checkJobs.lastOutputAt })
+      .from(checkJobs)
+      .where(and(inArray(checkJobs.state, ["queued", "running"]), eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge")));
+    // A job put back in line (a runner swap) keeps its old queue time; it has waited only since it last wrote.
+    const queued = new Map<string, Date | null>();
+    const busy: boolean[] = [];
+    for (const { id, ticketId, queuedAt, lastOutputAt } of live) {
+      const job = served.find((s) => s.id === id);
+      if (!job) {
+        queued.set(ticketId, null);
+        continue;
+      }
+      // With no machine at all to take it, it is not held back but stuck, so it still counts.
+      const takers = forMerge.filter((m) => offeredHere(job, m.key, { skip: rules.skip, othersUp }));
+      const takerFull = takers.length ? lastFull(job, takers, (m) => othersUp(job, m.key)) : undefined;
+      const heldNow = takerFull === now.getTime();
+      busy.push(heldNow);
+      queued.set(ticketId, heldNow ? null : new Date(Math.max(queuedAt.getTime(), lastOutputAt?.getTime() ?? 0, takerFull ?? 0)));
+    }
+    for (const j of live) if (j.state === "running") queued.set(j.ticketId, null);
+    return { free: forMerge.length > 0 && !fullNow, fullAt: fullAt === undefined ? null : new Date(fullAt), queued, waitingOnBusy: busy.length > 0 && busy.every(Boolean) };
+  }
+
   /** The owner's merge train switch (BOS-1366, DR-059): off unless set to true. */
   async function train(): Promise<boolean> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MERGE_TRAIN_KEY));
@@ -1252,5 +1422,5 @@ export function checkQueue(db: Db) {
     return order[0] ?? null;
   }
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, squeezeFindings, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, mergeRoom, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, squeezeFindings, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }

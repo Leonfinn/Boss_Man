@@ -198,12 +198,14 @@ describe("interrupted or lost review runs are not a missed verdict", () => {
     const reviewer = await ctx.hire("Reviewer", { template: SENIOR_DEV_TEMPLATE });
     const id = await ctx.ticket("Clashing");
     await ctx.db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: reviewer.id, round: 1, createdAt: new Date(Date.now() - 4 * HOUR) });
-    const spy = vi.spyOn(ctx.review, "branchClash").mockResolvedValue(["src/a.ts"]);
+    const spy = vi.spyOn(ctx.review, "branchClash").mockResolvedValue({ files: ["src/a.ts"], why: "the migration and main both change the same part of the schema (`users.email`)" });
     expect((await ctx.sweeps.run()).stalledReviews).toEqual({ woken: 0, gaveUp: 0 });
     expect(await ctx.reviewWakes(reviewer.id)).toHaveLength(0);
     const authorWakes = () => ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.worker.id), eq(wakes.reason, "review clash")));
     expect(await authorWakes()).toHaveLength(1);
     expect((await authorWakes())[0]!.note).toContain("src/a.ts");
+    // BOS-4982: and why the gate couldn't renumber the migration.
+    expect((await authorWakes())[0]!.note).toContain("The gate can't renumber the migration itself: the migration and main both change the same part of the schema (`users.email`).");
     await ctx.sweeps.run();
     expect(await authorWakes()).toHaveLength(1);
     // The runner is asked once per quiet period, not on every sweep (infra review, BOS-426).
@@ -230,7 +232,7 @@ describe("interrupted or lost review runs are not a missed verdict", () => {
     for (const h of [3, 2, 1]) {
       await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: reviewer.id, ticketId: id, reason: REVIEW_REASON, status: "launched", note: `- ${id} "x": r1`, createdAt: new Date(Date.now() - h * HOUR) });
     }
-    const spy = vi.spyOn(ctx.review, "branchClash").mockResolvedValue([]);
+    const spy = vi.spyOn(ctx.review, "branchClash").mockResolvedValue({ files: [] });
     for (let i = 0; i < 5; i++) {
       await ctx.sweeps.run();
       ctx.advance(2 * MIN);

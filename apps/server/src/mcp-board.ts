@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { dateIn, describeRoles, HORIZONS, reviewRolesOf, SENIOR_DEV_TEMPLATE } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
-import { agents, companies, features, milestones, objectives, projects, tickets } from "./db/schema.js";
+import { agents, companies, features, milestones, objectives, projects, tickets, wakes } from "./db/schema.js";
 import { milestoneOfTicket, milestoneOut, sizeOut } from "./mcp-ticket-plan.js";
 import { record } from "./services/activity.js";
 import { WorkError } from "./services/work.js";
@@ -273,15 +273,33 @@ export function registerBoard(server: Pick<McpServer, "registerTool">, db: Db, s
 export function registerListMyWork(server: Pick<McpServer, "registerTool">, db: Db, scope: Scope) {
   server.registerTool(
     "list_my_work",
-    { description: "List the open tickets assigned to you.", inputSchema: {} },
+    {
+      description: "List the open tickets assigned to you. A ticket with a queued or deferred wake for a run of yours shows it in queuedWakes (reason, status, why it is held, and when it was queued), so you can see work that is already waiting for a run instead of asking for another.",
+      inputSchema: {},
+    },
     async () => {
       if (!scope.agentId) return text("[]");
       const rows = await db
         .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, due: tickets.dueDate, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, lastActivityAt: tickets.lastActivityAt })
         .from(tickets)
         .where(and(eq(tickets.assigneeAgentId, scope.agentId), ne(tickets.systemState, "done")));
+      const ids = rows.map((r) => r.id);
+      const queued = ids.length
+        ? await db
+            .select({ ticketId: wakes.ticketId, reason: wakes.reason, status: wakes.status, statusReason: wakes.statusReason, createdAt: wakes.createdAt })
+            .from(wakes)
+            .where(and(eq(wakes.agentId, scope.agentId), inArray(wakes.ticketId, ids), inArray(wakes.status, ["queued", "deferred"])))
+            .orderBy(asc(wakes.createdAt))
+        : [];
+      const queuedByTicket = new Map<string, Array<{ reason: string; status: string; held: string | null; queuedAt: string }>>();
+      for (const w of queued) {
+        if (!w.ticketId) continue;
+        const list = queuedByTicket.get(w.ticketId) ?? [];
+        list.push({ reason: w.reason, status: w.status, held: w.statusReason, queuedAt: w.createdAt.toISOString() });
+        queuedByTicket.set(w.ticketId, list);
+      }
       const ref = await refsOf(db, scope.companyId);
-      return text(JSON.stringify(rows.map((r) => withNote(ref(r)))));
+      return text(JSON.stringify(rows.map((r) => ({ ...withNote(ref(r)), ...(queuedByTicket.has(r.id) ? { queuedWakes: queuedByTicket.get(r.id) } : {}) }))));
     },
   );
 }

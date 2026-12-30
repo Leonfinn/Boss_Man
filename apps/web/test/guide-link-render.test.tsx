@@ -45,11 +45,11 @@ const out = process.env.BOSSMAN_SCRATCH;
 const line = (over: Partial<HealthLine>): HealthLine => ({ key: "runner", tone: "ok", symbol: "✓", state: "Runner connected", pill: "Runner connected", text: "", href: "#/runner", linkText: "Runner settings", refresh: "Updates every 10 s.", ...over });
 const offlineLines = [line({ tone: "bad", symbol: "✕", state: "Runner offline", text: "Since 09:10 (2 minutes). Runs and checks can't start." }), line({ key: "merges", state: "Merges moving" }), line({ key: "usage", state: "No agent held by a usage limit" }), line({ key: "update", state: "No update waiting" })];
 
-const safety = { fingerprint: "6.1.0|docker 27|linux", fence: { proven: false, runWithout: false }, guard: { proven: false, runWithout: false, reason: "connected to the gateway" } };
+const safety = { fence: { proven: false, runWithout: false, keptStopped: false }, guard: { proven: false, runWithout: false, keptStopped: false, reason: "connected to the gateway." } };
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">
 <div id="dash">${renderToStaticMarkup(<RightNow lines={offlineLines} paused={false} companyId="c1" />)}</div>
-<div id="runner" style="margin-top:24px">${renderToStaticMarkup(<SafetyCards companyId="c1" safety={safety} connected onChanged={() => {}} />)}</div>
+<div id="runner" style="margin-top:24px">${renderToStaticMarkup(<SafetyCards company={{ id: "c1", name: "App Co" }} safety={safety} connected onChanged={() => {}} />)}</div>
 </main></body></html>`;
 
 const read = () => {

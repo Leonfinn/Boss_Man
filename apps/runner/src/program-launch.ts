@@ -26,6 +26,14 @@ export const CODEX_PROGRAM = path.join(HARDENED_ROOT, "codex");
 export const HARDENED_ENV = "BOSSMAN_HARDENED_PROGRAMS";
 /** Node's switch that keeps SIGUSR1 from opening its debugger (Node 22.14 and later; the image's Node is newer). */
 export const NO_SIGNAL_DEBUGGER = "--disable-sigusr1";
+/**
+ * BOS-4628: flags Node starts every runner entry point with (`node --disable-sigusr1 --import tsx <entry>`).
+ * One Node process (no tsx CLI wrapper, which is a second Node without the switch), and no NODE_OPTIONS
+ * (which check jobs and a project's older Node would inherit).
+ */
+export const RUNNER_NODE_FLAGS = [NO_SIGNAL_DEBUGGER, "--import", "tsx"] as const;
+/** Line logged to stderr when a runner entry point receives and ignores SIGUSR1 (BOS-4628). */
+export const SIGUSR1_IGNORED_LINE = "[runner] debugger signal ignored";
 
 /** How a hardened runner starts the agent programs. Null: a dev checkout or a test, which starts them as before. */
 export type ProgramLaunch = { privateNode: string; opencode: string; codex?: string };

@@ -15,6 +15,7 @@ Only what you set up yourself:
 | Your ntfy server | Your notifications | Only if you set up phone notifications |
 | ntfy.sh | A wake-up with the message ID only, never its text | Only if you added `NTFY_UPSTREAM_BASE_URL` for an iPhone |
 | Synthetic | A check of your remaining credit | Only if you use a Synthetic account |
+| OpenAI (auth.openai.com) | Your ChatGPT sign-in and its renewals, with the name Boss Man and a made-up number for your install | Only if you press **Continue with ChatGPT** on a Funding card: at sign-in, about once a day after that, and when you press **Disconnect** |
 | The service you name under **Semantic search** on the Wiki page | Wiki text and search words | Only if you tick **Search by meaning as well as words** |
 | GitHub | A request for the skill's files | Only when you add a skill from a GitHub link |
 | GitHub (api.github.com) | Read-only requests for a repo's new issues, discussions and comments, with the read-only `GITHUB_WATCH_TOKEN` you saved under Secrets. Nothing is written to GitHub | Only if you tick **Watch this repo** under **GitHub feedback watcher** for a project on the Projects page (off by default), at the interval you set there |
@@ -23,6 +24,7 @@ Only what you set up yourself:
 ## Things to know
 
 - **The agent programs are made by others.** Claude Code, Codex and OpenCode talk to their own makers' services. Boss Man turns off Claude Code's non-essential traffic for every agent run. For the others, read their own documentation.
+- **A ChatGPT sign-in stays on the runner.** It is a file in the runner's own data folder, which an agent inside the fence can't read. Boss Man's server and database only hold whether you are signed in, your ChatGPT account's email and the times. A backup of the whole machine does include the file.
 - **Agents can read web pages** while they work. What else they may run or reach is set by your permission rules (see Guide 6 on the website).
 - **Installing and updating** downloads Docker images and software packages from their usual public sources, like any other download.
 

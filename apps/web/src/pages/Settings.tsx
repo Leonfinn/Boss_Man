@@ -13,7 +13,7 @@ import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
 import { Funding, ProjectBudgets } from "./settings/Funding";
-import { BudgetLimits, FundingCards } from "./Funding";
+import { BudgetLimits, FundingCards, WorkOutsideTickets } from "./Funding";
 import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 import { Watchdog } from "./settings/Watchdog";
 import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
@@ -26,6 +26,7 @@ import { Devices } from "./settings/Devices";
 import { Account } from "./settings/Account";
 import { NotificationSettings } from "./settings/Notifications";
 import { ExportCompany, ImportCompany } from "./settings/Transfer";
+import { DeleteCompany } from "./settings/DeleteCompany";
 
 export { Section, useAction } from "./settings/shared";
 export { Runner } from "./settings/Runner";
@@ -127,6 +128,9 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
           { id: "recommended-setup-h", label: "Recommended setup" },
         ],
       },
+      // BOS-3869: here, not under Server and runner: an eighth page there made that group scroll on the owner's 724 px tall
+      // foldable when it is the open group (settings-layout.test.ts, BOS-1655).
+      { id: "delete", label: "Delete a company", hint: "Remove another company and its runner for good", help: "Delete a company you no longer want: its work, its runner and its folder on the server. Your other companies are not touched.", allCompanies: true },
     ],
   },
 ];
@@ -348,8 +352,9 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         {company ? (
           <div key={company.id} style={{ display: "contents" }}>
-            <Funding company={company} onChanged={onChanged} />
+            <Funding company={company} onChanged={onChanged} inSettings />
             <FundingCards />
+            <WorkOutsideTickets company={company} />
             <ProjectBudgets company={company} />
             <BudgetLimits companies={companies} />
           </div>
@@ -463,6 +468,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
         <ImportCompany go={go} onChanged={onChanged} />
       </>
     ),
+    delete: <DeleteCompany companies={companies} current={company ?? undefined} onChanged={onChanged} />,
   };
   if (!current) {
     // The menu itself (BOS-1018 §3): the phone's opening screen, and where a bare #/settings lands.
