@@ -5,7 +5,8 @@ import { AGENT_TEMPLATES, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, runs, wakes } from "../src/db/schema.js";
-import { CODE_TEMPLATES, loadsProjectInstructions, type ToolCaller } from "../src/mcp-audience.js";
+import { CODE_TEMPLATES, NON_CODE_TEMPLATES, loadsProjectInstructions, type ToolCaller } from "../src/mcp-audience.js";
+import { SCRUM_MASTER } from "../src/services/run-capabilities.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
 
 // BOS-4253 (trim 2 from BOS-3708): only code-changing developer roles (outside review wakes) receive the
@@ -20,6 +21,7 @@ describe("single-source role table for developer hand-in files (BOS-4253)", () =
       expect(loadsProjectInstructions({ role: tpl.role, template: tpl.id, duty: tpl.duty ?? null }), `template ${tpl.id}`).toBe(EXPECTED_CODE.has(tpl.id));
     }
     expect([...CODE_TEMPLATES].sort()).toEqual([...EXPECTED_CODE].sort());
+    expect([...NON_CODE_TEMPLATES].sort()).toEqual(AGENT_TEMPLATES.map((t) => t.id).filter((id) => !EXPECTED_CODE.has(id)).sort());
   });
 
   const CASES: Array<{ label: string; who: ToolCaller; reviewing?: boolean; expected: boolean }> = [
@@ -35,27 +37,37 @@ describe("single-source role table for developer hand-in files (BOS-4253)", () =
     { label: "writer", who: { role: "worker", template: "writer" }, expected: false },
     { label: "data and analytics", who: { role: "worker", template: "data-analytics" }, expected: false },
     { label: "support", who: { role: "worker", template: "support" }, expected: false },
-    { label: "scrum master", who: { role: "worker", template: "scrum-master", duty: "scrum_master" }, expected: false },
+    { label: "scrum master", who: { role: "worker", template: "scrum-master", duty: SCRUM_MASTER }, expected: false },
+    { label: "scrum master (no duty set)", who: { role: "worker", template: "scrum-master" }, expected: false },
     { label: "assistant", who: { role: "worker", template: "assistant", duty: "assistant" }, expected: false },
     { label: "release manager", who: { role: "worker", template: "release-manager" }, expected: false },
     { label: "designer", who: { role: "worker", template: "designer" }, expected: false },
     { label: "wiki maintainer duty (no template)", who: { role: "worker", template: null, duty: "wiki" }, expected: false },
     { label: "wiki maintainer duty (even with engineer template)", who: { role: "worker", template: "engineer", duty: "wiki" }, expected: false },
-    { label: "custom worker with no template (fails closed)", who: { role: "worker", template: null }, expected: false },
-    { label: "unknown template (fails closed)", who: { role: "worker", template: "engineer-extra" }, expected: false },
+    { label: "assistant duty (even with engineer template)", who: { role: "worker", template: "engineer", duty: "assistant" }, expected: false },
+    { label: "plain second reader duty (no template)", who: { role: "worker", template: null, duty: "second_reader" }, expected: false },
+    { label: "custom worker with no template and scrum-master duty", who: { role: "worker", template: null, duty: SCRUM_MASTER }, expected: false },
     { label: "null caller (fails closed)", who: null, expected: false },
 
-    // Review wakes: even a developer template reviewing a branch does NOT receive the developer hand-in file.
+    // Review wakes: even a developer role reviewing a branch does NOT receive the developer hand-in file.
     { label: "engineer on a review wake", who: { role: "worker", template: "engineer" }, reviewing: true, expected: false },
     { label: "senior developer on a review wake", who: { role: "worker", template: "senior-dev" }, reviewing: true, expected: false },
     { label: "senior infrastructure engineer on a review wake", who: { role: "worker", template: "senior-infra" }, reviewing: true, expected: false },
     { label: "QA on a review wake", who: { role: "worker", template: "qa" }, reviewing: true, expected: false },
+    { label: "Blank developer on a review wake", who: { role: "worker", template: null }, reviewing: true, expected: false },
+    { label: "engineer picked as Scrum Master on a review wake", who: { role: "worker", template: "engineer", duty: SCRUM_MASTER }, reviewing: true, expected: false },
 
     // Developer / code roles on non-review runs: MUST still receive the developer hand-in file.
     { label: "engineer", who: { role: "worker", template: "engineer" }, expected: true },
     { label: "senior developer", who: { role: "worker", template: "senior-dev" }, expected: true },
     { label: "senior infrastructure engineer", who: { role: "worker", template: "senior-infra" }, expected: true },
     { label: "QA", who: { role: "worker", template: "qa" }, expected: true },
+    { label: "Blank / custom worker with no template and no duty", who: { role: "worker", template: null }, expected: true },
+    { label: "unknown template with no duty (only known non-code withheld)", who: { role: "worker", template: "engineer-extra" }, expected: true },
+    { label: "engineer picked as Scrum Master in Settings", who: { role: "worker", template: "engineer", duty: SCRUM_MASTER }, expected: true },
+    { label: "senior developer picked as Scrum Master in Settings", who: { role: "worker", template: "senior-dev", duty: SCRUM_MASTER }, expected: true },
+    { label: "senior infrastructure engineer picked as Scrum Master in Settings", who: { role: "worker", template: "senior-infra", duty: SCRUM_MASTER }, expected: true },
+    { label: "QA picked as Scrum Master in Settings", who: { role: "worker", template: "qa", duty: SCRUM_MASTER }, expected: true },
   ];
 
   for (const c of CASES) {
@@ -85,8 +97,8 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
-  const hire = async (name: string, template: string) =>
-    (await req("POST", `/api/companies/${company.id}/agents`, { name, template })).json() as { id: string };
+  const hire = async (name: string, template?: string) =>
+    (await req("POST", `/api/companies/${company.id}/agents`, template ? { name, template } : { name })).json() as { id: string };
   const starts = () => sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start");
   return { ...built, db, company, ceo, project, req, hire, starts, sent };
 }
@@ -111,6 +123,9 @@ describe("scheduler run.start projectInstructions flag per role (BOS-4253)", () 
     const seniorDev = await c.hire("Brains", "senior-dev");
     const seniorInfra = await c.hire("Zebedee", "senior-infra");
     const qa = await c.hire("Yaffle", "qa");
+    const blankDev = await c.hire("Custom Dev");
+    const smDev = await c.hire("Kit", "engineer");
+    await c.db.update(agents).set({ duty: SCRUM_MASTER }).where(eq(agents.id, smDev.id));
 
     const nonCode: Array<[string, string]> = [
       ["CEO", c.ceo.id],
@@ -131,6 +146,8 @@ describe("scheduler run.start projectInstructions flag per role (BOS-4253)", () 
       ["senior developer", seniorDev.id],
       ["senior infrastructure engineer", seniorInfra.id],
       ["QA", qa.id],
+      ["Blank developer", blankDev.id],
+      ["engineer picked as Scrum Master", smDev.id],
     ];
 
     // Check every non-code role assigned a ticket in a repo project.
