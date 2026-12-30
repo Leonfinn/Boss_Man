@@ -85,6 +85,38 @@ export function isBossmanCall(info: PermissionInfo): boolean {
   return isBossmanTool(info.title);
 }
 
+// BOS-4924: Codex (codex-acp 2.2.2, codex 0.160.1) asks permission for a Boss Man MCP call with
+// title null (or "mcp.bossman.<tool>"), kind "execute", and rawInput { server: "bossman", tool, arguments }.
+// Only an exact allow-listed shape on a Codex agent is turned into the standard mcp__bossman__<tool>
+// shape before judgement; anything else is returned unchanged so it stays judged as today.
+const CODEX_TOOL_NAME = /^[A-Za-z0-9_-]+$/;
+const CODEX_MCP_INPUT_KEYS = new Set(["server", "tool", "arguments"]);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+/**
+ * Normalises a Codex Boss Man MCP permission request into the standard `mcp__bossman__<tool>`
+ * shape (kind `"other"`, rawInput the call's own `arguments` or `{}`). Returns `info` unchanged
+ * for non-Codex agents or any request that doesn't match the exact allow-list (BOS-4924).
+ */
+export function normalizeCodexBossmanCall(info: PermissionInfo, agentKind: string | null | undefined): PermissionInfo {
+  if (agentKind !== "codex") return info;
+  if (info.kind !== "execute") return info;
+  if (!isPlainObject(info.rawInput)) return info;
+  const keys = Object.keys(info.rawInput);
+  if (keys.length < 2 || !keys.includes("server") || !keys.includes("tool") || !keys.every((k) => CODEX_MCP_INPUT_KEYS.has(k))) return info;
+  const server = info.rawInput["server"];
+  const tool = info.rawInput["tool"];
+  if (server !== "bossman") return info;
+  if (typeof tool !== "string" || !CODEX_TOOL_NAME.test(tool)) return info;
+  if (info.title != null && info.title !== `mcp.bossman.${tool}`) return info;
+  const rawArgs = info.rawInput["arguments"];
+  const rawInput = isPlainObject(rawArgs) ? rawArgs : {};
+  return { ...info, title: `mcp__bossman__${tool}`, kind: "other", rawInput };
+}
+
 function editDistance(a: string, b: string): number {
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {

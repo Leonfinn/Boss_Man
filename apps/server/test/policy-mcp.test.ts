@@ -1,6 +1,7 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
@@ -10,7 +11,7 @@ import { Journal, RunnerConnection } from "@boss-man/runner";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, engagements, policyRules, projects, runners, tickets, wakes } from "../src/db/schema.js";
+import { agents, decisions, engagements, permissionDecisions, policyRules, projects, runnerEvents, runners, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 // Each test here makes up to six waits through a real socket and an in-process database. The file-wide 30 s test limit
@@ -226,6 +227,71 @@ describe("permission requests through the policy engine", { timeout: TEST_MS }, 
     ctx.runners.connect(runner!.id, (c) => (commands.push(c), true));
     await waitFor(() => commands.length, (n) => n === 1);
     expect(commands[0]).toEqual({ type: "permission.decide", runId, requestId: "r1", verdict: "allow" });
+  });
+
+  it("BOS-4924: judges a Codex board tool call in a ticket run as Boss Man's own tools, across rules and reconnects", async () => {
+    const fixturePath = fileURLToPath(new URL("../../../packages/shared/test/fixtures/codex-permission-shapes.json", import.meta.url));
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      boardCall: { title: string | null; kind: string | null; rawInput: unknown };
+      disguisedShellCommand: { title: string | null; kind: string | null; rawInput: unknown };
+    };
+    const reg = (await ctx.app.inject({ method: "POST", url: `/api/companies/${ctx.homelab.company.id}/runner`, headers: { cookie: ctx.cookie } })).json();
+    const [runner] = await ctx.db.select().from(runners).where(eq(runners.id, reg.runnerId));
+    const [codexAgent] = await ctx.db.insert(agents).values({ companyId: ctx.homelab.company.id, name: "Codex Dev", role: "worker", agentKind: "codex" }).returning();
+    const [claudeAgent] = await ctx.db.insert(agents).values({ companyId: ctx.homelab.company.id, name: "Claude Dev", role: "worker", agentKind: "claude" }).returning();
+
+    const commands: RunnerCommand[] = [];
+    ctx.runners.connect(runner!.id, (c) => (commands.push(c), true));
+    let seq = 0;
+    const ingest = (event: Parameters<typeof ctx.runners.ingest>[1]["event"]) => ctx.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
+
+    const codexRun = randomUUID();
+    await ingest({ type: "run.started", runId: codexRun, agentId: codexAgent!.id, acpSessionId: "s-codex", model: null });
+
+    // Without company rules: logged as "Boss Man's own tools" with normalised title and kind, while runnerEvents keeps the raw payload.
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-1", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toContainEqual({ type: "permission.decide", runId: codexRun, requestId: "cx-1", verdict: "allow" });
+    const firstLog = await ctx.db.select().from(permissionDecisions).where(eq(permissionDecisions.runId, codexRun));
+    expect(firstLog).toContainEqual(expect.objectContaining({ title: "mcp__bossman__change", kind: "other", rule: "Boss Man's own tools", outcome: "allow" }));
+    const rawStored = (await ctx.db.select().from(runnerEvents).where(eq(runnerEvents.type, "run.permission_request"))).find((e) => (e.payload as { requestId?: string }).requestId === "cx-1");
+    expect(rawStored?.payload).toMatchObject(fixture.boardCall);
+
+    // With a company deny rule on shell commands: Codex board call is still allowed as "Boss Man's own tools", while a disguised shell command is denied.
+    await ctx.db.insert(policyRules).values({ companyId: ctx.homelab.company.id, name: "Deny all shell", trigger: "permission", condition: { kinds: ["execute"] }, outcome: "deny", position: 0 });
+    commands.length = 0;
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-2", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-shell", ...fixture.disguisedShellCommand, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toEqual([
+      { type: "permission.decide", runId: codexRun, requestId: "cx-2", verdict: "allow" },
+      { type: "permission.decide", runId: codexRun, requestId: "cx-shell", verdict: "deny" },
+    ]);
+
+    // Same shape from a Claude agent or a run with no agent is NOT normalised and is caught by the shell deny rule.
+    const claudeRun = randomUUID();
+    const noAgentRun = randomUUID();
+    await ingest({ type: "run.started", runId: claudeRun, agentId: claudeAgent!.id, acpSessionId: "s-claude", model: null });
+    await ingest({ type: "run.started", runId: noAgentRun, agentId: null, acpSessionId: "s-none", model: null });
+    commands.length = 0;
+    await ingest({ type: "run.permission_request", runId: claudeRun, requestId: "cl-1", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    await ingest({ type: "run.permission_request", runId: noAgentRun, requestId: "na-1", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toEqual([
+      { type: "permission.decide", runId: claudeRun, requestId: "cl-1", verdict: "deny" },
+      { type: "permission.decide", runId: noAgentRun, requestId: "na-1", verdict: "deny" },
+    ]);
+
+    // Runner reconnect while a Codex board call waits re-applies normalisation and returns the same answer.
+    commands.length = 0;
+    expect(await ctx.decisions.resume({ id: runner!.id, companyId: ctx.homelab.company.id }, [{ runId: codexRun, requestId: "cx-2" }])).toBe(1);
+    expect(commands).toEqual([{ type: "permission.decide", runId: codexRun, requestId: "cx-2", verdict: "allow" }]);
+
+    // A company deny rule naming ^mcp__bossman__change$ denies the Codex board call on both live ask and reconnect.
+    await ctx.db.insert(policyRules).values({ companyId: ctx.homelab.company.id, name: "Deny board change", trigger: "permission", condition: { titlePattern: "^mcp__bossman__change$" }, outcome: "deny", position: 1 });
+    commands.length = 0;
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-3", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toEqual([{ type: "permission.decide", runId: codexRun, requestId: "cx-3", verdict: "deny" }]);
+    commands.length = 0;
+    expect(await ctx.decisions.resume({ id: runner!.id, companyId: ctx.homelab.company.id }, [{ runId: codexRun, requestId: "cx-3" }])).toBe(1);
+    expect(commands).toEqual([{ type: "permission.decide", runId: codexRun, requestId: "cx-3", verdict: "deny" }]);
   });
 });
 

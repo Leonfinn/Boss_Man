@@ -18,6 +18,7 @@ import {
   evaluatePermission,
   ruleProblems,
   isBossmanCall,
+  normalizeCodexBossmanCall,
   readCriteria,
   criterionText,
   criteriaForCard,
@@ -2441,6 +2442,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     return rows.find((r) => (r.context as { toolTitle?: string | null }).toolTitle === event.title)?.id ?? null;
   }
 
+  /**
+   * BOS-4924: normalise a Codex Boss Man MCP approval request into the standard `mcp__bossman__<tool>`
+   * shape before any judgement, logging, card or repeat check. The original `event` is never mutated,
+   * so stored runner events keep what Codex really sent.
+   */
+  async function judgeEvent(event: PermissionEvent, agentId: string | null): Promise<{ judged: PermissionEvent; info: PermissionInfo }> {
+    const [agent] = agentId ? await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, agentId)) : [];
+    const base: PermissionInfo = { title: event.title, kind: event.kind, rawInput: event.rawInput, agentId };
+    const info = normalizeCodexBossmanCall(base, agent?.agentKind);
+    const judged: PermissionEvent = info === base ? event : { ...event, title: info.title, kind: info.kind, rawInput: info.rawInput };
+    return { judged, info };
+  }
+
   return {
     async onPermissionRequest(runner: { id: string; companyId: string }, event: PermissionEvent) {
       // An agent asking to leave plan mode is presenting its plan for approval (R40).
@@ -2448,14 +2462,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const [r] = await db.select({ purpose: runs.purpose }).from(runs).where(eq(runs.id, event.runId));
         if (r?.purpose !== "chat") return planRequest(runner, event);
       }
-      const [run] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
-      const info: PermissionInfo = { title: event.title, kind: event.kind, rawInput: event.rawInput, agentId: run?.agentId ?? null };
+      const [run] = await db.select({ purpose: runs.purpose, agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
+      const { judged, info } = await judgeEvent(event, run?.agentId ?? null);
       // The owner chat may use Boss Man's own (board) tools and nothing else.
-      const [asking] = await db.select({ purpose: runs.purpose, agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
       // BOS-1300: an ordinary agent's owner chat has its working tools, so it goes through the company's rules like its ticket runs.
       // The CEO, Scrum Master and personal assistant chats stay board-only.
-      const [chatAgent] = asking?.purpose === "chat" && asking.agentId ? await db.select({ role: agents.role, duty: agents.duty }).from(agents).where(eq(agents.id, asking.agentId)) : [];
-      const boardOnlyChat = asking?.purpose === "chat" && (!chatAgent || runCapabilities(chatAgent, true).boardToolsOnly);
+      const [chatAgent] = run?.purpose === "chat" && run.agentId ? await db.select({ role: agents.role, duty: agents.duty }).from(agents).where(eq(agents.id, run.agentId)) : [];
+      const boardOnlyChat = run?.purpose === "chat" && (!chatAgent || runCapabilities(chatAgent, true).boardToolsOnly);
       const { outcome, rule, position } =
         boardOnlyChat
           ? isBossmanCall(info)
@@ -2464,10 +2477,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           : evaluatePermission(info, await rulesFor(runner.companyId), { autoTempCleanup: await autoCleanupOn(runner.companyId) });
       // tier is where a card ended up (the CEO's own requests, or a paused CEO, go to the owner); outcome is what the rule said.
       const record = (decisionId: string | null, tier: string = outcome, ruleName: string = rule) =>
-        permLog.decision({ companyId: runner.companyId, runId: event.runId, agentId: asking?.agentId ?? null, ticketId: asking?.ticketId ?? null, title: event.title, kind: event.kind, rule: ruleName, position, outcome, tier, decisionId });
+        permLog.decision({ companyId: runner.companyId, runId: event.runId, agentId: run?.agentId ?? null, ticketId: run?.ticketId ?? null, title: judged.title, kind: judged.kind, rule: ruleName, position, outcome, tier, decisionId });
       // OpenCode asks twice for one shell command that reaches outside the checkout: first for the folder, then for the command. If the owner or CEO has already allowed this tool call, the second ask is not a new question. The rules still apply first, so a denial stands.
-      if (outcome !== "allow" && outcome !== "deny" && event.toolCallId) {
-        const earlier = await allowedSameToolCall(event);
+      if (outcome !== "allow" && outcome !== "deny" && judged.toolCallId) {
+        const earlier = await allowedSameToolCall(judged);
         if (earlier && send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "allow" })) {
           record(null, "allow", `Same tool call as decision ${earlier}, already allowed`);
           return { outcome: "allow" as const, rule: `Same tool call as decision ${earlier}, already allowed`, decisionId: null };
@@ -2477,8 +2490,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // command (`G="git -C $R"; $G grep x`) is refused at once, with the rewrite, and raises no card: nobody approves these.
       // Anything else about the command (another risk, `read`, `$(...)`, a variable set twice) keeps its card.
       // BOS-4417: never swallow a Protected-file write; it must reach the company's CEO first.
-      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
-        const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && judged.kind === "execute") {
+        const shell = (judged.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? selfSetVariableRefusal(shell) : null;
         if (refusal) {
           // The text goes first, so the agent picks it up as its next turn, as with a plan that wasn't approved.
@@ -2493,8 +2506,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // one fixed hint and raises no card: the rule is to use the Write or Edit tool. Like the refusal above it only replaces a card.
       // A plain `echo >> f` is a built-in allow (no card), so the rule applies to an allow too: the agent is sent to its Write tool either way.
       // BOS-4417: redirects/edits targeting Protected permission, hook, git config or start-up files must reach the company's CEO first, never silently.
-      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
-        const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
+      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && judged.kind === "execute") {
+        const shell = (judged.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? shellFileWriteRefusal(shell) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2507,12 +2520,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // with one fixed hint telling the agent to write the script to $BOSSMAN_SCRATCH and run it by literal path, raising no card.
       // If the runner dropped off, fall through to the card path, where INLINE_CODE_RULE routes it to the company's CEO first.
       if (outcome !== "allow" && outcome !== "deny" && rule === INLINE_CODE_RULE) {
-        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const raw = judged.rawInput && typeof judged.rawInput === "object" ? (judged.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
           Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+            : commandOf(judged.rawInput) ?? (judged.kind === "execute" && judged.title ? judged.title : null);
         const refusal = rawCmd ? inlineCodeRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2527,12 +2540,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // or inline code held in a shell variable, or syntax it couldn't parse) is refused at once with how to retype it in full,
       // raising no card. Kept after PROTECTED_FILE_RULE and falls through to today's card if the runner is offline.
       if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE) {
-        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const raw = judged.rawInput && typeof judged.rawInput === "object" ? (judged.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
           Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+            : commandOf(judged.rawInput) ?? (judged.kind === "execute" && judged.title ? judged.title : null);
         const refusal = rawCmd ? unreadableCommandRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2550,10 +2563,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // a rule's denial or the private-network block, both of which the rules engine returns as deny above.
       // Two asks are the same only when the run, the tool title and the whole input match, so a fetch of a
       // home-network address can't reuse the Allow once given for a public one.
-      if (event.kind !== "switch_mode" && outcome !== "allow" && outcome !== "deny") {
-        const fingerprint = inputFingerprint(event.rawInput);
+      if (judged.kind !== "switch_mode" && outcome !== "allow" && outcome !== "deny") {
+        const fingerprint = inputFingerprint(judged.rawInput);
         // A repeat of a card still waiting rides on it: one card, and the answer settles both.
-        const waiting = await openSameAsk(event, fingerprint);
+        const waiting = await openSameAsk(judged, fingerprint);
         if (waiting) {
           const ctx = waiting.context as Extract<DecisionContext, { type: "permission" }>;
           const repeats = [...(ctx.repeats ?? []), { requestId: event.requestId, runnerId: runner.id, at: now().toISOString() }].slice(-20);
@@ -2564,7 +2577,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           record(waiting.id, "ceo", "A repeat of a card already waiting");
           return { outcome: "ceo" as const, rule: "A repeat of a card already waiting", decisionId: waiting.id };
         }
-        const decided = await repeatAnswer(event, fingerprint);
+        const decided = await repeatAnswer(judged, fingerprint);
         if (decided.allow && send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "allow" })) {
           await db.update(decisions).set({ context: mergeContext({ settledByRepeat: { sameAs: decided.allow, at: now().toISOString() } }) }).where(eq(decisions.id, decided.allow));
           record(null, "allow", `Same request as decision ${decided.allow}, already allowed`);
@@ -2577,9 +2590,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
-          const [who] = asking?.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, asking.agentId)) : [];
+          const [who] = run?.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId)) : [];
           const command = commandOf(info.rawInput) ?? "";
-          await recordActivity(db, { companyId: runner.companyId, agentId: asking?.agentId ?? null, ticketId: asking?.ticketId ?? null, kind: "temp_cleanup_allowed", summary: `Allowed a temp-file cleanup by ${who?.name ?? "an agent"} without asking (only entries directly in /tmp): ${command.slice(0, 300)}`, detail: { command: command.slice(0, 2000), rule }, at: now() });
+          await recordActivity(db, { companyId: runner.companyId, agentId: run?.agentId ?? null, ticketId: run?.ticketId ?? null, kind: "temp_cleanup_allowed", summary: `Allowed a temp-file cleanup by ${who?.name ?? "an agent"} without asking (only entries directly in /tmp): ${command.slice(0, 300)}`, detail: { command: command.slice(0, 2000), rule }, at: now() });
         }
         if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: outcome })) return { outcome, rule, decisionId: null };
         // The runner dropped off between sending the request and getting the verdict. The event
@@ -2590,7 +2603,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .values({
             companyId: runner.companyId,
             kind: "permission",
-            question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (event.rawInput as { command?: unknown } | null)?.command === "string" ? (event.rawInput as { command: string }).command : (event.title ?? "a tool")}`,
+            question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (judged.rawInput as { command?: unknown } | null)?.command === "string" ? (judged.rawInput as { command: string }).command : (judged.title ?? "a tool")}`,
             options: [ALLOW, DENY],
             recommendedOption: outcome === "allow" ? ALLOW : DENY,
             status: "answered",
@@ -2622,7 +2635,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // command somewhere else (BOS-120 adversarial review).
       let workingCopy: WorkingCopy | undefined;
       if (tier === "ceo" && rule === WORKING_COPY_RULE) {
-        const raw = (event.rawInput ?? {}) as Record<string, unknown>;
+        const raw = (judged.rawInput ?? {}) as Record<string, unknown>;
         const files = Object.keys(raw).every((k) => SHELL_INPUT_KEYS.has(k)) ? (cleanupScope(typeof raw["command"] === "string" ? raw["command"] : "")?.workingCopy ?? []) : [];
         const [ws] = run?.ticketId && files.length
           ? await db.select({ payload: runnerEvents.payload }).from(runnerEvents).where(and(eq(runnerEvents.runnerId, runner.id), eq(runnerEvents.type, "run.workspace"), sql`(${runnerEvents.payload}->>'runId') = ${event.runId}`, sql`(${runnerEvents.payload}->>'ticketId') = ${run.ticketId}`)).orderBy(desc(runnerEvents.seq)).limit(1)
@@ -2666,7 +2679,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const actNeedsModel = judgeMode === "act" && tier === "ceo" && !!reading && reading.verdict === "allow" && !fenced;
       const askSecond = modelOn && (judgeMode !== "act" || actNeedsModel);
       const judge: JudgeNote | undefined = reading && judgeMode !== "off" ? { mode: judgeMode, verdict: reading.verdict, row: reading.row, reason: reading.reasonLabel, ...(askSecond ? { second: { state: "pending" as const } } : {}) } : undefined;
-      const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}), toolTitle: event.title, toolInput: inputFingerprint(event.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
+      const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(judged.toolCallId ? { toolCallId: judged.toolCallId } : {}), toolTitle: judged.title, toolInput: inputFingerprint(judged.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
       // workingCopy stays when it falls to the owner (CEO paused), so the card and the audit still say so.
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
       const [row] = await db
@@ -2997,24 +3010,24 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .limit(1);
         if (!ev) continue;
         const payload = ev.payload as PermissionEvent;
-        const fingerprint = inputFingerprint(payload.rawInput);
         // A repeat of the same request this run was already allowed (BOS-376): the old answer reaches the
         // runner again, and the ask gets no second card. Only when the rules would instead raise a card: a
         // replayed request the rules deny (a home-network fetch) must still be denied, never allowed by an
         // earlier Allow for a different request (security review).
         // The asking agent counts too: a rule limited to one agent must apply here as it did at the first ask (BOS-598).
         const [asker] = await db.select({ agentId: runs.agentId }).from(runs).where(eq(runs.id, p.runId));
-        const info: PermissionInfo = { title: payload.title, kind: payload.kind, rawInput: payload.rawInput, agentId: asker?.agentId ?? null };
+        const { judged, info } = await judgeEvent(payload, asker?.agentId ?? null);
+        const fingerprint = inputFingerprint(judged.rawInput);
         const { outcome } = evaluatePermission(info, await rulesFor(runner.companyId), { autoTempCleanup: await autoCleanupOn(runner.companyId) });
         const mayRepeat = outcome !== "allow" && outcome !== "deny";
-        const allowed = mayRepeat ? await allowedCommandOnRun(p.runId, payload, fingerprint) : null;
+        const allowed = mayRepeat ? await allowedCommandOnRun(p.runId, judged, fingerprint) : null;
         if (allowed && send(runner.id, { type: "permission.decide", runId: p.runId, requestId: p.requestId, verdict: "allow" })) {
           resent++;
           continue;
         }
         // A request that never got a row of its own because its first card is still open (BOS-376): it
         // rides on that card, so the runner waits for the same answer, not a new decision.
-        if (mayRepeat && (await openSameAsk(payload, fingerprint))) continue;
+        if (mayRepeat && (await openSameAsk(judged, fingerprint))) continue;
         const r = await this.onPermissionRequest(runner, payload);
         if (r && (r.outcome === "allow" || r.outcome === "deny")) resent++;
       }

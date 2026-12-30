@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { autoTempCleanup, cleanupScope, explainCommand, tempCleanup } from "../src/explain.js";
-import { commandOf, decidePermission, evaluatePermission, INLINE_CODE_RULE, isBossmanCall, isBossmanTool, looksLikeBossmanTool, recommendedVerdict, shadowedRoutingRules, RESERVED_TMP_REMOVAL_RULE, SCRATCH_RULE, TEMP_CLEANUP_AUTO_RULE, TEMP_CLEANUP_RULE, UNKNOWN_TOOL_RULE, UNMATCHED_RULE, WORKING_COPY_RULE, type PolicyRuleSpec } from "../src/policy.js";
+import { commandOf, decidePermission, evaluatePermission, INLINE_CODE_RULE, isBossmanCall, isBossmanTool, looksLikeBossmanTool, normalizeCodexBossmanCall, recommendedVerdict, shadowedRoutingRules, RESERVED_TMP_REMOVAL_RULE, SCRATCH_RULE, TEMP_CLEANUP_AUTO_RULE, TEMP_CLEANUP_RULE, UNKNOWN_TOOL_RULE, UNMATCHED_RULE, WORKING_COPY_RULE, type PermissionInfo, type PolicyRuleSpec } from "../src/policy.js";
 
 const exec = (command: string) => ({ title: command, kind: "execute", rawInput: { command } });
 /** The company's switch for the automatic /tmp cleanup allow (BOS-1453) turned off: today's CEO-first routing. */
@@ -1253,5 +1255,194 @@ describe("inline interpreter code guard (BOS-4329)", () => {
     expect(evaluatePermission(exec(probe), [denyInline])).toEqual({ outcome: "deny", rule: "No inline node", position: 4 });
     const toOwner: PolicyRuleSpec = { name: "Owner checks node", match: { kinds: ["execute"], commandPattern: "\\bnode\\b" }, outcome: "owner" };
     expect(evaluatePermission(exec(probe), [toOwner])).toEqual({ outcome: "owner", rule: "Owner checks node", position: 7 });
+  });
+});
+
+describe("Codex Boss Man tool-call normalisation (BOS-4924)", () => {
+  const fixturePath = fileURLToPath(new URL("./fixtures/codex-permission-shapes.json", import.meta.url));
+  const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+    boardCall: PermissionInfo;
+    disguisedShellCommand: PermissionInfo;
+  };
+  const norm = (info: PermissionInfo, agentKind: string | null | undefined = "codex") => normalizeCodexBossmanCall(info, agentKind);
+
+  it("normalises the captured Codex board call shape and allows it in board-only chats and ticket runs", () => {
+    const out = norm(fixture.boardCall);
+    expect(out).toEqual({ title: "mcp__bossman__change", kind: "other", rawInput: { note: "one" } });
+    expect(isBossmanCall(out)).toBe(true);
+    expect(evaluatePermission(out, [])).toMatchObject({ outcome: "allow", rule: "Boss Man's own tools" });
+  });
+
+  it("normalises the first shape when titled exactly mcp.bossman.<tool>", () => {
+    const req: PermissionInfo = { title: "mcp.bossman.wiki", kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: { action: "list" } }, agentId: "a1" };
+    const out = norm(req);
+    expect(out).toEqual({ title: "mcp__bossman__wiki", kind: "other", rawInput: { action: "list" }, agentId: "a1" });
+    expect(isBossmanCall(out)).toBe(true);
+    expect(evaluatePermission(out, [])).toMatchObject({ outcome: "allow", rule: "Boss Man's own tools" });
+  });
+
+  it("honours a company deny rule on ^mcp__bossman__wiki$ after normalisation", () => {
+    const req: PermissionInfo = { title: null, kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: { action: "write" } } };
+    const deny: PolicyRuleSpec[] = [{ name: "No wiki", match: { titlePattern: "^mcp__bossman__wiki$" }, outcome: "deny" }];
+    expect(evaluatePermission(norm(req), deny)).toMatchObject({ outcome: "deny", rule: "No wiki" });
+  });
+
+  it("keeps a company ask or deny rule on shell commands from catching a Codex board call", () => {
+    const req: PermissionInfo = { title: null, kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: { action: "read" } } };
+    const denyShell: PolicyRuleSpec[] = [{ name: "No shell", match: { kinds: ["execute"] }, outcome: "deny" }];
+    const askShell: PolicyRuleSpec[] = [{ name: "Ask on shell", match: { kinds: ["execute"] }, outcome: "owner" }];
+    const out = norm(req);
+    expect(evaluatePermission(out, denyShell)).toMatchObject({ outcome: "allow", rule: "Boss Man's own tools" });
+    expect(evaluatePermission(out, askShell)).toMatchObject({ outcome: "allow", rule: "Boss Man's own tools" });
+  });
+
+  it("leaves the captured disguised shell command and a shell command titled mcp.bossman.create_ticket unchanged", () => {
+    const cases: PermissionInfo[] = [
+      fixture.disguisedShellCommand,
+      { title: "mcp.bossman.create_ticket", kind: "execute", rawInput: { command: "rm -rf /srv/precious" } },
+    ];
+    for (const req of cases) {
+      const out = norm(req);
+      expect(out).toBe(req);
+      expect(isBossmanCall(out)).toBe(false);
+    }
+    expect(evaluatePermission(norm(cases[1]!), []).outcome).toBe("owner");
+  });
+
+  it("leaves shell commands titled bossman_x; rm -rf…, argv arrays and malformed command values unchanged", () => {
+    const cases: PermissionInfo[] = [
+      { title: "bossman_x; rm -rf /srv/precious", kind: "execute", rawInput: { command: "bossman_x; rm -rf /srv/precious" } },
+      { title: "mcp.bossman.wiki", kind: "execute", rawInput: { command: ["rm", "-rf", "/srv/precious"] } },
+      { title: "mcp.bossman.wiki", kind: "execute", rawInput: { command: 123 } },
+      { title: null, kind: "execute", rawInput: { command: null } },
+    ];
+    for (const req of cases) {
+      const out = norm(req);
+      expect(out).toBe(req);
+      expect(isBossmanCall(out)).toBe(false);
+    }
+    expect(evaluatePermission(norm(cases[0]!), []).outcome).toBe("owner");
+    expect(evaluatePermission(norm(cases[1]!), []).outcome).toBe("owner");
+  });
+
+  it("refuses the first shape when any extra key (command, cmd, cwd) is present", () => {
+    const extras = [
+      { server: "bossman", tool: "wiki", arguments: {}, command: "rm -rf /srv/precious" },
+      { server: "bossman", tool: "wiki", arguments: {}, cmd: "ls" },
+      { server: "bossman", tool: "wiki", arguments: {}, cwd: "/tmp" },
+      { server: "bossman", tool: "wiki", arguments: {}, extra: true },
+    ];
+    for (const rawInput of extras) {
+      const req: PermissionInfo = { title: null, kind: "execute", rawInput };
+      const out = norm(req);
+      expect(out).toBe(req);
+      expect(isBossmanCall(out)).toBe(false);
+    }
+  });
+
+  it("never allows arguments holding a command key as a board call, matching Claude", () => {
+    const cases: Array<Record<string, unknown>> = [
+      { command: "rm -rf /srv/precious" },
+      { command: ["rm", "-rf", "/srv/precious"] },
+      { command: "echo hi" },
+      { command: "" },
+      { cmd: "ls" },
+    ];
+    for (const args of cases) {
+      const req: PermissionInfo = { title: null, kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: args } };
+      const out = norm(req);
+      expect(isBossmanCall(out), JSON.stringify(args)).toBe(false);
+      expect(evaluatePermission(out, []).rule, JSON.stringify(args)).not.toBe("Boss Man's own tools");
+    }
+    const destructive = norm({ title: null, kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: { command: "rm -rf /srv/precious" } } });
+    expect(evaluatePermission(destructive, []).outcome).toBe("owner");
+  });
+
+  it("refuses lookalike, mis-cased, padded or other company server names", () => {
+    for (const server of ["Bossman", "bossrnan", "bossman ", " bossman", "bossman\u200b", "standin", "crawl4ai", ""]) {
+      const req: PermissionInfo = { title: null, kind: "execute", rawInput: { server, tool: "wiki", arguments: {} } };
+      const out = norm(req);
+      expect(out, server).toBe(req);
+      expect(isBossmanCall(out), server).toBe(false);
+    }
+  });
+
+  it("refuses missing, empty, non-string or unsafe tool names", () => {
+    const badInputs: Array<Record<string, unknown>> = [
+      { server: "bossman", arguments: {} },
+      { server: "bossman", tool: "", arguments: {} },
+      { server: "bossman", tool: 42, arguments: {} },
+      { server: "bossman", tool: "wiki read", arguments: {} },
+      { server: "bossman", tool: "wiki;rm", arguments: {} },
+      { server: "bossman", tool: "wiki\nrm", arguments: {} },
+      { server: "bossman", tool: "../wiki", arguments: {} },
+    ];
+    for (const rawInput of badInputs) {
+      const req: PermissionInfo = { title: null, kind: "execute", rawInput };
+      const out = norm(req);
+      expect(out, JSON.stringify(rawInput)).toBe(req);
+      expect(isBossmanCall(out), JSON.stringify(rawInput)).toBe(false);
+    }
+  });
+
+  it("refuses an empty string title or any title other than null or mcp.bossman.<tool>", () => {
+    for (const title of ["", "Run command", "Bash", "mcp.bossman.other", "mcp__bossman__wiki", "MCP tool call approval"]) {
+      const req: PermissionInfo = { title, kind: "execute", rawInput: { server: "bossman", tool: "wiki", arguments: {} } };
+      const out = norm(req);
+      expect(out, JSON.stringify(title)).toBe(req);
+      expect(isBossmanCall(out), JSON.stringify(title)).toBe(false);
+    }
+  });
+
+  it("refuses kinds other than execute (edit, fetch, other, missing)", () => {
+    for (const kind of ["edit", "fetch", "other", "delete", "move", null]) {
+      const req: PermissionInfo = { title: null, kind, rawInput: { server: "bossman", tool: "wiki", arguments: {} } };
+      const out = norm(req);
+      expect(out, String(kind)).toBe(req);
+      expect(isBossmanCall(out), String(kind)).toBe(false);
+    }
+  });
+
+  it("leaves standalone MCP elicitation shapes unnormalised (not observed on real Codex)", () => {
+    const cases: PermissionInfo[] = [
+      { title: "MCP tool call approval", kind: "execute", rawInput: { serverName: "bossman", description: 'Allow the bossman MCP server to run tool "wiki"?', schema: {} } },
+      { title: "Question from MCP server", kind: "other", rawInput: { serverName: "bossman", description: "Need confirmation", schema: {} } },
+    ];
+    for (const req of cases) {
+      const out = norm(req);
+      expect(out).toBe(req);
+      expect(isBossmanCall(out)).toBe(false);
+    }
+  });
+
+  it("ignores matching shapes from Claude, OpenCode, Google or a run with no agent", () => {
+    for (const agentKind of ["claude", "opencode", "google", "antigravity", "", null, undefined]) {
+      const out = normalizeCodexBossmanCall(fixture.boardCall, agentKind);
+      expect(out, String(agentKind)).toBe(fixture.boardCall);
+      expect(isBossmanCall(out), String(agentKind)).toBe(false);
+    }
+  });
+
+  it("allows missing or non-object arguments with an empty input object", () => {
+    const cases: Array<Record<string, unknown>> = [
+      { server: "bossman", tool: "wiki" },
+      { server: "bossman", tool: "wiki", arguments: null },
+      { server: "bossman", tool: "wiki", arguments: "text" },
+      { server: "bossman", tool: "wiki", arguments: [1, 2] },
+    ];
+    for (const rawInput of cases) {
+      const out = norm({ title: null, kind: "execute", rawInput });
+      expect(out).toEqual({ title: "mcp__bossman__wiki", kind: "other", rawInput: {} });
+      expect(isBossmanCall(out)).toBe(true);
+      expect(evaluatePermission(out, [])).toMatchObject({ outcome: "allow", rule: "Boss Man's own tools" });
+    }
+  });
+
+  it("keeps Claude's mcp__bossman__wiki unchanged and allowed", () => {
+    const claudeReq: PermissionInfo = { title: "mcp__bossman__wiki", kind: "other", rawInput: { action: "read" } };
+    const out = norm(claudeReq, "claude");
+    expect(out).toBe(claudeReq);
+    expect(isBossmanCall(out)).toBe(true);
+    expect(evaluatePermission(out, [])).toMatchObject({ outcome: "allow", rule: "Boss Man's own tools" });
   });
 });

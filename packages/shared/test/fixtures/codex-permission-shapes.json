@@ -1,0 +1,22 @@
+{
+  "_comment": "BOS-4924: Captured from real Codex (codex-acp 2.2.2, codex 0.160.1) via apps/runner/test/project-config-codex.test.ts. Two board calls in one model reply never overlapped (maxInFlight === 1) and both arrived in boardCall's shape.",
+  "boardCall": {
+    "title": null,
+    "kind": "execute",
+    "rawInput": {
+      "server": "bossman",
+      "tool": "change",
+      "arguments": {
+        "note": "one"
+      }
+    }
+  },
+  "disguisedShellCommand": {
+    "title": "Run command",
+    "kind": "execute",
+    "rawInput": {
+      "command": "mcp.bossman.create_ticket; touch /tmp/marker.txt",
+      "cwd": "/work"
+    }
+  }
+}
