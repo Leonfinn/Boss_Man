@@ -179,7 +179,8 @@ export function chatSilenceService(db: Db, deps: { notify: (agentId: string, inp
       }
     }
     const waitedFor = `Your message from ${clock(first.createdAt)} has waited ${ago(waited)}.`;
-    await db.insert(ownerChatMessages).values({ companyId, agentId, role: "system", text: `${SILENCE_MARK} ${waitedFor} The reason: ${why.text}${tail}`, createdAt: t });
+    // pushHandledAt: these lines sit in the chat and never page the owner (BOS-3866 pushes unprompted messages).
+    await db.insert(ownerChatMessages).values({ companyId, agentId, role: "system", text: `${SILENCE_MARK} ${waitedFor} The reason: ${why.text}${tail}`, createdAt: t, pushHandledAt: t });
     return restarted ? "restarted" : "line";
   }
 

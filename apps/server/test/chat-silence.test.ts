@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, ownerChatMessages, runs, wakes } from "../src/db/schema.js";
+import { agents, companies, notifications, ownerChatMessages, runs, wakes } from "../src/db/schema.js";
 import { CHAT_REASON, CHAT_RETRY_GIVE_UP_MS, chatService, NO_REPLY_NOTE, RUNNER_OFFLINE, SILENCE_MARK } from "../src/services/chat.js";
 import { chatSilenceService, MAX_RESTARTS, RESTARTED_WORDS } from "../src/services/chat-silence.js";
 import { HELD_CHAT } from "../src/services/fair-share.js";
@@ -31,7 +31,7 @@ async function setup() {
   ctx = { close: async () => (await built.app.close(), await close()) };
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PUT" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string; name: string } };
   const other = (await req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const pa = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Pip" })).json() as { id: string };
@@ -301,6 +301,24 @@ describe("owner chat silence line (BOS-3659)", () => {
     const prompt = await chatService(c.db, { notify: async () => {}, workspaceRoot: "/ws" }).prompt(c.company.id, c.ceo.id);
     expect(prompt).toContain("Owner: Where are we on the update?");
     expect(prompt).not.toContain(SILENCE_MARK);
+  });
+
+  it("marks its lines as push-handled so the chat push sweep never pages the owner for them", async () => {
+    const c = await setup();
+    // A quiet-hours window that does not cover now, so a silence line left unmarked would be pushed (or flagged) by chat-push.
+    const hour = T0.getUTCHours();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    await c.req("PUT", "/api/notification-settings", { quietHours: { start: `${pad((hour + 1) % 24)}:00`, end: `${pad((hour + 2) % 24)}:00`, timeZone: "UTC" } });
+    await c.owner(c.company.id, c.ceo.id, 0);
+    await c.silence.sweep(at(185));
+    const [row] = await c.db.select().from(ownerChatMessages).where(and(eq(ownerChatMessages.companyId, c.company.id), eq(ownerChatMessages.role, "system")));
+    expect(row!.text).toContain(SILENCE_MARK);
+    expect(row!.pushHandledAt).toEqual(at(185));
+
+    // Past the two-minute batch window: BOS-3866's push sweep has nothing to push or flag for the line.
+    c.setClock(600);
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0 });
+    expect(await c.db.select().from(notifications)).toEqual([]);
   });
 
   it("is part of the minute sweep, and runs while a runner is being restarted", async () => {
