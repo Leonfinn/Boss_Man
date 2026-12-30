@@ -5,10 +5,10 @@
 // One table, one row per kind of thing, recognised from the record (never a hand list of instances); matching is literal and
 // case-insensitive, so it needs no ranking; newest answer first; at most MAX_LINES lines. Nothing is stored.
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { stateWords, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkWorkers, companies, decisions, tickets } from "../db/schema.js";
-import { ADDON_LABELS, ADDONS, type AddonFacts } from "./addons.js";
+import { ADDON_LABELS, ADDON_STATE_WORDS, ADDONS, type AddonFacts } from "./addons.js";
 import { isWorkerOnline } from "./check-workers.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
 import { clip, day, searchOwnerAnswers, type OwnerAnswerHit } from "./owner-answers.js";
@@ -76,7 +76,7 @@ const KINDS: Kind[] = [
       return rows.map((t) => {
         const ref = ticketRef(prefix, t.number) ?? `${prefix}-${t.number}`;
         const merged = t.mergedAt ? `merged ${day(t.mergedAt).slice(0, 10)}, ${t.liveAt ? "live" : "not recorded as live"}` : "not merged";
-        return { kind: "Ticket", name: ref, needles: [ref], record: `${clip(t.title, 80)} · ${t.state.replace(/_/g, " ")} · ${merged}` };
+        return { kind: "Ticket", name: ref, needles: [ref], record: `${clip(t.title, 80)} · ${stateWords(t.state)} · ${merged}` };
       });
     },
   },
@@ -103,7 +103,7 @@ const KINDS: Kind[] = [
       const facts = await sources.addons?.().catch(() => undefined);
       return named.map((a) => {
         const f = facts?.[a];
-        return { kind: "Add-on", name: ADDON_LABELS[a], needles: [ADDON_LABELS[a]], record: f && f.state !== "unknown" ? `${f.state.replace(/_/g, " ")}${f.since ? ` since ${day(new Date(f.since)).slice(0, 10)}` : ""}` : null };
+        return { kind: "Add-on", name: ADDON_LABELS[a], needles: [ADDON_LABELS[a]], record: f && f.state !== "unknown" ? `${ADDON_STATE_WORDS[f.state]}${f.since ? ` since ${day(new Date(f.since)).slice(0, 10)}` : ""}` : null };
       });
     },
   },

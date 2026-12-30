@@ -1,7 +1,7 @@
 // The brief an agent gets at every wake (R84): built by code from live tables, no model call.
 // Every section is capped, and says how many more there are.
 import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
-import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
+import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, stateWords, tallestReading, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { getHold } from "./maintenance.js";
 import { ceoPlanText } from "./ceo-plan.js";
@@ -13,6 +13,7 @@ import { activity, agents, decisions, deviceProfiles, engagements, features, mil
 import { runOriginQuery } from "./runs.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { CHECK_REUSED_KIND } from "./check-request.js";
+import { PUSH_COVERAGE_BYPASSED_KIND, PUSH_HELD_KIND } from "./push-coverage.js";
 import { UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { ownerSetupFacts, ownerSetupLines, workerSetupLines } from "./owner-record.js";
 import { getStandingRules, standingRulesSection } from "./standing-rules.js";
@@ -99,8 +100,12 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       : sql`${activity.agentId} is distinct from ${agentId}`
     : undefined;
 
+  const actorOf = (c: { agent: string | null; fromCompanyName?: string | null; kind: string }) =>
+    c.agent ?? (c.fromCompanyName ? `company ${c.fromCompanyName}` : c.kind === PUSH_HELD_KIND || c.kind === PUSH_COVERAGE_BYPASSED_KIND ? "Boss Man" : "owner");
   const changeLine = (c: { at: Date; agent: string | null; fromCompanyName?: string | null; kind: string; summary: string; title: string | null }) =>
-    `- ${age(c.at)} ${c.agent ?? (c.fromCompanyName ? `company ${c.fromCompanyName}` : "owner")}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, c.kind === UNDELIVERED_MESSAGE_KIND ? 220 : 100)}`;
+    `- ${age(c.at)} ${actorOf(c)}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, c.kind === UNDELIVERED_MESSAGE_KIND ? 220 : 100)}`;
+  // BOS-4266: held-push and coverage-bypass rows are for the CEO's brief (and held rows carry owner-chat headlines), so keep them out of non-CEO briefs.
+  const excludedKinds = role === "ceo" ? [MERGE_LINE_KIND, CHECK_REUSED_KIND] : [MERGE_LINE_KIND, CHECK_REUSED_KIND, PUSH_HELD_KIND, PUSH_COVERAGE_BYPASSED_KIND];
   const changes = async (relevant: string[] | null) => {
     if (relevant && !relevant.length && !undeliveredForMe) return [];
     const scope = relevant === null ? undefined : relevant.length ? (undeliveredForMe ? or(inArray(activity.ticketId, relevant), undeliveredForMe) : inArray(activity.ticketId, relevant)) : undeliveredForMe;
@@ -121,7 +126,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .leftJoin(agents, eq(agents.id, activity.agentId))
       .leftJoin(tickets, eq(tickets.id, activity.ticketId))
       // The merge-line timeline (BOS-769) is a record for measuring jams, not news: the "state" rows already say it moved.
-      .where(and(eq(activity.companyId, companyId), timeScope, notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, scope))
+      .where(and(eq(activity.companyId, companyId), timeScope, notInArray(activity.kind, excludedKinds), notMe, scope))
       .orderBy(desc(activity.at));
     if (!agentId) return rows;
     // Prioritise undelivered messages addressed to this agent ahead of the Changes cap so busy activity cannot hide them.
@@ -167,7 +172,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})${staleTail(d)}`),
       ...needs
         .sort((a, b) => Number(b.t.systemState === "review") - Number(a.t.systemState === "review"))
-        .map(({ t, who }) => `- ${t.systemState === "review" ? "In review" : t.systemState === "blocked" ? "Blocked" : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
+        .map(({ t, who }) => `- ${t.systemState === "review" ? stateWords("review") : t.systemState === "blocked" ? stateWords("blocked") : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
     ];
     const done = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "done"))).orderBy(desc(tickets.lastActivityAt)).limit(10);
     const unassigned = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "ready"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false))).orderBy(asc(tickets.createdAt));

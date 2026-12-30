@@ -24,39 +24,62 @@ export function modelsService(db: Db, deps: { reveal: (secretId: string) => Prom
     return ((g && (await deps.reveal(g.secretId))) || "https://openrouter.ai/api").trim().replace(/\/+$/, "");
   }
 
-  async function fetchApi(source: typeof fundingSources.$inferSelect, companyId: string): Promise<ApiList> {
-    const base0 = { fundingSourceId: source.id, name: source.name, provider: source.provider, fetchedAt: now().toISOString() };
+  async function fetchApi(listed: typeof fundingSources.$inferSelect, companyId: string): Promise<ApiList> {
+    const base0 = { fundingSourceId: listed.id, name: listed.name, provider: listed.provider, fetchedAt: now().toISOString() };
+    // BOS-4729: re-read the source before sending a key; its provider or attached key may have changed since the
+    // list was loaded. Never send the old provider's key to a source that has moved on.
+    const [source] = await db
+      .select({ id: fundingSources.id, name: fundingSources.name, provider: fundingSources.provider, secretId: fundingSources.secretId, accountChangedAt: fundingSources.accountChangedAt })
+      .from(fundingSources)
+      .where(eq(fundingSources.id, listed.id));
+    if (!source) return { ...base0, models: [], error: "No API key is stored with this funding source." };
+    const base = { fundingSourceId: source.id, name: source.name, provider: source.provider, fetchedAt: now().toISOString() };
     const key = source.secretId ? await deps.reveal(source.secretId) : null;
-    if (!key) return { ...base0, models: [], error: "No API key is stored with this funding source." };
+    if (!key) return { ...base, models: [], error: "No API key is stored with this funding source." };
+    const stillCurrent = async () => {
+      const [cur] = await db
+        .select({ provider: fundingSources.provider, secretId: fundingSources.secretId, accountChangedAt: fundingSources.accountChangedAt })
+        .from(fundingSources)
+        .where(eq(fundingSources.id, source.id));
+      return (
+        !!cur &&
+        cur.provider === source.provider &&
+        cur.secretId === source.secretId &&
+        (cur.accountChangedAt?.getTime() ?? null) === (source.accountChangedAt?.getTime() ?? null)
+      );
+    };
     try {
       if (source.provider === "anthropic") {
+        if (!(await stillCurrent())) return { ...base, models: [], error: "The funding source's key changed while its models loaded." };
         const res = await http("https://api.anthropic.com/v1/models?limit=1000", { headers: { "x-api-key": key, "anthropic-version": "2023-06-01" }, signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) return { ...base0, models: [], error: `Anthropic answered ${res.status}.` };
+        if (!res.ok) return { ...base, models: [], error: `Anthropic answered ${res.status}.` };
         const body = (await res.json()) as { data?: Array<{ id: string; display_name?: string }> };
-        return { ...base0, models: (body.data ?? []).map((m) => ({ value: m.id, name: m.display_name ?? m.id })), error: null };
+        return { ...base, models: (body.data ?? []).map((m) => ({ value: m.id, name: m.display_name ?? m.id })), error: null };
       }
       if (source.provider === "gateway") {
         // OpenRouter and LiteLLM both list at {base}/v1/models; send the key both ways a gateway might read it.
-        const base = await gatewayBase(companyId);
-        const res = await http(`${base}/v1/models`, { headers: { authorization: `Bearer ${key}`, "x-api-key": key }, signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) return { ...base0, models: [], error: `The gateway answered ${res.status}.` };
+        const baseUrl = await gatewayBase(companyId);
+        if (!(await stillCurrent())) return { ...base, models: [], error: "The funding source's key changed while its models loaded." };
+        const res = await http(`${baseUrl}/v1/models`, { headers: { authorization: `Bearer ${key}`, "x-api-key": key }, signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) return { ...base, models: [], error: `The gateway answered ${res.status}.` };
         const body = (await res.json()) as { data?: Array<{ id: string; name?: string; supported_parameters?: string[] }> };
         // Agents need tool calls; OpenRouter says which models take them. Claude first: Claude Code is only supported on Claude.
         const ids = (body.data ?? []).filter((m) => !m.supported_parameters || m.supported_parameters.includes("tools"));
         const claude = (m: { id: string }) => /claude/i.test(m.id);
         return {
-          ...base0,
+          ...base,
           models: [...ids.filter(claude), ...ids.filter((m) => !claude(m))].map((m) => ({ value: m.id, name: claude(m) ? (m.name ?? m.id) : `${m.name ?? m.id} (not Claude: may not work)` })),
           error: null,
         };
       }
+      if (!(await stillCurrent())) return { ...base, models: [], error: "The funding source's key changed while its models loaded." };
       const res = await http("https://api.openai.com/v1/models", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) return { ...base0, models: [], error: `OpenAI answered ${res.status}.` };
+      if (!res.ok) return { ...base, models: [], error: `OpenAI answered ${res.status}.` };
       const body = (await res.json()) as { data?: Array<{ id: string }> };
       const ids = (body.data ?? []).map((m) => m.id).filter((id) => !NOT_FOR_AGENTS.test(id));
-      return { ...base0, models: ids.sort().map((id) => ({ value: id, name: id })), error: null };
+      return { ...base, models: ids.sort().map((id) => ({ value: id, name: id })), error: null };
     } catch (err) {
-      return { ...base0, models: [], error: `Couldn't reach the provider: ${(err as Error).message}` };
+      return { ...base, models: [], error: `Couldn't reach the provider: ${(err as Error).message}` };
     }
   }
 

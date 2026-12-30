@@ -374,6 +374,8 @@ function items(): Record<string, () => Promise<unknown>> {
     "route: notifications": get("/api/notifications"),
     "route: live runs": get("/api/runs"),
     "route: recent runs": get("/api/runs/recent"),
+    // BOS-3536: Settings → Funding's "Work outside tickets" reads 14 days of runs by wake reason and account.
+    "route: work outside tickets": get(`/api/companies/${cid}/work-kinds?days=14`),
     // BOS-3415/BOS-4258: the readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request, then
     // still scanned every cost event (audit) and every runner event (quota check) on each open. It now serves the stored
     // figures, audit and quota (settings cost_repair_3206_figures); the setup writes them, so this measures the served
