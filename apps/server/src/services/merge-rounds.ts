@@ -23,7 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds, mergeWaits } from "./review-holds.js";
-import { gateFaultPlace, gatePushSucceeded } from "./gate-fault-hold.js";
+import { gateFaultPlace, gatePushSucceeded, standingProjectGateFault } from "./gate-fault-hold.js";
 import { currentUpdateHold, liveSeatWaitReason } from "./seat-wait-reason.js";
 import { readyToMerge, urgentYieldBlockers } from "./overlap-hold.js";
 import { CHECK_JOB_POLL_MS, checkCommands, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
@@ -1176,8 +1176,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const stop = await gone();
             if (stop) return stop;
           }
-          // BOS-4262: if a project-wide gate fault opened while this ticket waited for a seat, exit and enter "Passed, held" immediately.
-          await refuseIfHeld(ticketId, holdBypass);
+          // BOS-4262: if a project-wide gate fault opened while this ticket waited for a merge slot, exit and enter "Passed, held" immediately.
+          const openFault = await standingProjectGateFault(db, t.companyId, t.projectId);
+          if (openFault && openFault.id !== opts?.gateFaultProbe) await refuseIfHeld(ticketId, holdBypass);
           // BOS-1516: Priority 1 set (or Move to front) after this ticket joined: the tier was fixed at join, so read it again.
           // A copy that missed the owner's switch (another server copy, a restart) still picks it up here.
           {
