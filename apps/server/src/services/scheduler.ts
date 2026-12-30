@@ -446,6 +446,8 @@ export function schedulerService(
      * BOS-938). The server's main.ts turns this on; tests that connect a stand-in runner with no report leave it off.
      */
     requireRunnerProof?: boolean;
+    /** BOS-5187: hold wakes for an agent with no account connected until an AI plan is connected. main.ts turns it on; tests that build without an account leave it off. */
+    holdNoPlan?: boolean;
     /** Server errors; a company id files the line under that company's recent errors in server_status. */
     log?: (msg: string, companyId?: string) => void;
     /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */
@@ -2054,7 +2056,7 @@ export function schedulerService(
         .where(
           and(
             or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t)), sql`not ${quotaHeldSql()}`)),
-            sql`coalesce(${wakes.statusReason}, '') <> 'agent paused'`,
+            sql`coalesce(${wakes.statusReason}, '') not in ('agent paused', ${NO_PLAN_REASON})`,
             ne(wakes.reason, CHAT_REASON),
             notInArray(wakes.reason, [...REPLY_LANE_REASONS]),
           ),
@@ -3161,20 +3163,25 @@ export function schedulerService(
         const snap = await deps.packFault?.(r.companyId).catch(() => null);
         claudePackHeld.set(r.companyId, claudePackHoldReason(snap?.fault ?? null));
       }
-      // BOS-5187: a new install's company (the setup wizard's company) holds wakes for an agent with no working account,
-      // so no run starts and fails before an AI plan is connected. The wake stays queued and starts by itself next pass.
-      const wizardCompanyId = passCompanyIds.length ? (((await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "setup")))[0]?.value as { companyId?: string | null } | null)?.companyId ?? null) : null;
+      // BOS-5187: hold wakes for any agent with no account connected at all (no "Paid from" source and no usable granted
+      // credential), whatever company it belongs to and however the company was created, so a fresh install starts no
+      // run (and none fails "Authentication required") until an AI plan is connected. An agent with a linked funding
+      // source is left to chooseFunding()'s own holds (Google/ChatGPT sign-in, quota, serving-source fallback), so these
+      // never shadow them. The wake stays queued and starts by itself next pass once a plan is saved.
       const noAccountAgents = new Set<string>();
-      if (wizardCompanyId && passCompanyIds.includes(wizardCompanyId)) {
-        const [usable, grants] = await Promise.all([
-          usableFundingSources(db, wizardCompanyId),
-          db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, wizardCompanyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
-        ]);
-        const runner = passRunners.get(wizardCompanyId);
-        const accountDeps = { usable, grants, runner: runner ? { state: runner.agy, stop: runner.agyStop, chatgpt: runner.chatgpt, chatgptSourceId: runner.chatgptSourceId } : null };
-        for (const a of passAgents.values()) {
-          if (a.companyId !== wizardCompanyId) continue;
-          if (!(await workingAccount(db, wizardCompanyId, a, grants, accountDeps)).ok) noAccountAgents.add(a.id);
+      if (deps.holdNoPlan) {
+        for (const companyId of passCompanyIds) {
+          const companyAgents = [...passAgents.values()].filter((a) => a.companyId === companyId && !a.fundingSourceId);
+          if (!companyAgents.length) continue;
+          const [usable, grants] = await Promise.all([
+            usableFundingSources(db, companyId),
+            db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
+          ]);
+          const runner = passRunners.get(companyId);
+          const accountDeps = { usable, grants, runner: runner ? { state: runner.agy, stop: runner.agyStop, chatgpt: runner.chatgpt, chatgptSourceId: runner.chatgptSourceId } : null };
+          for (const a of companyAgents) {
+            if (!(await workingAccount(db, companyId, a, grants, accountDeps)).ok) noAccountAgents.add(a.id);
+          }
         }
       }
       const changedAgents = new Set<string>();
@@ -3495,9 +3502,9 @@ export function schedulerService(
           await wait(fenceWhy);
           continue;
         }
-        // BOS-5187: hold every wake (alerts, chats and work) for an agent on a new install with no working account,
-        // until an AI plan is connected; it then starts by itself. No run is started and none fails before that.
-        if (noAccountAgents.has(w.agentId)) {
+        // BOS-5187: hold every wake (alerts, chats and work) for an agent with no account connected, until an AI plan
+        // is connected; it then starts by itself. A wake with its own step model account is left to that path.
+        if (noAccountAgents.has(w.agentId) && !stepByWake.has(w.id)) {
           await wait(NO_PLAN_REASON);
           continue;
         }

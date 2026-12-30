@@ -239,7 +239,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     const wakeCode = holdFromWakeReason(wake.statusReason);
     // A stored gate reason can outlive the state it named (an owner's choice or a working fence clears the gate at once,
     // before the scheduler rewrites the wake): the live company answer above wins, so show the task starting instead.
-    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "update", "wrapup", "claude_code"];
+    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "account", "update", "wrapup", "claude_code"];
     if (wakeCode && gateCodes.includes(wakeCode)) {
       out.set(t.id, hold("starting"));
       continue;
