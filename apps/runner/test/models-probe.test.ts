@@ -93,6 +93,27 @@ describe("models.probe", () => {
     await expect(probeModels("opencode", {}, { adapterBin: crash, timeoutMs: 10_000 })).rejects.toThrow(/exited \(code 1\)\. EACCES: permission denied, mkdir/);
   });
 
+  it("reports GPT-6.3 Astra from the real Codex bundled catalogue without inference", async () => {
+    const model = await startCanaryModel();
+    const home = mkdtempSync(path.join(tmpdir(), "bm-codex-models-"));
+    try {
+      const models = await probeModels(
+        "codex",
+        {
+          CODEX_HOME: home,
+          OPENAI_API_KEY: "not-a-real-credential",
+          CODEX_CONFIG: JSON.stringify({ model_provider: "catalogue", model_providers: { catalogue: { name: "catalogue", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY", requires_openai_auth: false } } }),
+        },
+        { baseEnv: { PATH: process.env.PATH }, programLaunch: null, timeoutMs: 120_000 },
+      );
+      expect(models.some((choice) => choice.value === "gpt-6.3-astra")).toBe(true);
+      expect(model.requests()).toBe(0);
+    } finally {
+      await model.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 150_000);
+
   it.skipIf(!realClaudeAdapter)("against the real claude-agent-acp, lists models and makes no model request", async () => {
     const model = await startCanaryModel();
     try {
