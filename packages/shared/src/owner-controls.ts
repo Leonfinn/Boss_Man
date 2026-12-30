@@ -514,6 +514,8 @@ export const OWNER_FIELDS = {
     "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "OpenRouter account key", "Synthetic account key", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly cap (its Budget tab, BOS-1564).
     "Cap per month (USD)", "At the limit",
+    // The picker on "Work outside tickets, last 14 days" (BOS-3536).
+    "Funding source",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
     // Signing in with ChatGPT (BOS-4885): the pasted address, and the tick box asked for before it.
@@ -549,7 +551,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies"],
+  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies", "Checks and chasers on tickets, last 14 days"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],

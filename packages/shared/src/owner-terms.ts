@@ -108,6 +108,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bnot itemised\b/i,
   },
   {
+    // BOS-3536: the second group on Funding's "Work outside tickets" section.
+    id: "chaser",
+    term: "Chaser",
+    meaning: "A run Boss Man starts because work on a ticket has stopped or is late.",
+    pattern: /\bchasers?\b/i,
+  },
+  {
     // BOS-3455: a part of the Server health disk card.
     id: "reserved-by-the-filesystem",
     term: "Reserved by the filesystem",
