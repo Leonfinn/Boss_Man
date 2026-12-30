@@ -37,6 +37,8 @@ export type RunnerLive = {
   guard?: { reason: string; since: string | null } | null;
   /** BOS-2533: this company's place in the update, in one field (see phaseFor); null when no hold affects it. */
   phase?: SwapPhase | null;
+  /** BOS-5186: whether this runner's container runs the launcher's current image; null when unknown or no container. */
+  current?: boolean | null;
 };
 
 /** What the panel shows now: drives the tag colour and whether Start runner may be pressed. */
@@ -176,7 +178,7 @@ export type RunnerReportDeps = {
   /** When its current connection opened (runnersService.connectedSince). */
   connectedSince: (runnerId: string) => Date | null;
   /** The launcher's view of a company's container; absent or null when the launcher is off (launcherService.status). */
-  launcher?: (companyId: string) => Promise<{ slug: string; container: { state: string; status: string; image: string; guardReason?: string; guardSince?: string } | null; error?: string } | null>;
+  launcher?: (companyId: string) => Promise<{ slug: string; container: { state: string; status: string; image: string; current?: boolean; guardReason?: string; guardSince?: string } | null; error?: string } | null>;
   /** BOS-1486: whether the launcher is on. Start runner, Restart and Stop exist only then; absent counts as on. */
   launcherOn?: () => boolean;
 };
@@ -195,15 +197,17 @@ export function runnerReportService(db: Db, maintenance: MaintenanceLike, deps: 
   async function liveOne(companyId: string, runner: (typeof runnersTable.$inferSelect) | null, slug?: string, hold?: Hold | null): Promise<RunnerLive> {
     let fault: string | null = null;
     let guard: RunnerLive["guard"] = null;
+    let current: boolean | null = null;
     if (deps.launcher) {
       const l = await deps.launcher(companyId).catch(() => null);
       fault = l?.error ?? null;
       if (l?.container?.guardReason) guard = { reason: l.container.guardReason, since: l.container.guardSince ?? null };
+      if (typeof l?.container?.current === "boolean") current = l.container.current;
     }
-    if (!runner) return { registered: false, connected: false, at: null, imageVersion: null, fault };
+    if (!runner) return { registered: false, connected: false, at: null, imageVersion: null, fault, current };
     const connected = deps.isConnected(runner.id);
     const since = connected ? deps.connectedSince(runner.id) : null;
-    return { registered: true, connected, at: (since ?? runner.lastSeenAt)?.toISOString() ?? null, imageVersion: runner.imageVersion, fault, guard, ...swapFor(hold ?? null, slug, nowMs(), connected), phase: phaseFor(hold ?? null, slug, nowMs(), connected) };
+    return { registered: true, connected, at: (since ?? runner.lastSeenAt)?.toISOString() ?? null, imageVersion: runner.imageVersion, fault, guard, current, ...swapFor(hold ?? null, slug, nowMs(), connected), phase: phaseFor(hold ?? null, slug, nowMs(), connected) };
   }
 
   return {

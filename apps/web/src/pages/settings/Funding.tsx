@@ -28,6 +28,7 @@ const providerFits = (kind: string, provider: string) =>
 type KeyProvider = "ollama" | "openrouter" | "synthetic";
 const isKeyProvider = (p: string): p is KeyProvider => p === "ollama" || p === "openrouter" || p === "synthetic";
 const KEY_ENV: Record<KeyProvider, string> = { ollama: "OLLAMA_API_KEY", openrouter: "OPENROUTER_API_KEY", synthetic: "SYNTHETIC_API_KEY" };
+const withArticle = (label: string) => `${/^[aeiou]/i.test(label) ? "an" : "a"} ${label}`;
 
 /**
  * The key picker for a source whose provider figure the card reads with a key attached to it (BOS-4260): Ollama's
@@ -163,7 +164,7 @@ export function Funding({ company, onChanged, inSettings }: { company: Company; 
           ))}
         </ul>
       )}
-      <form onSubmit={add} style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", alignItems: "end" }}>
+      <form onSubmit={add} style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", alignItems: "start" }}>
         <div className="field">
           <label htmlFor="fs-name">{editing ? `Editing ${editing.name}` : "New funding source"}</label>
           <input id="fs-name" required placeholder="Claude Max" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
@@ -202,6 +203,16 @@ export function Funding({ company, onChanged, inSettings }: { company: Company; 
             secrets={secrets.data ?? []}
             onChange={(secretId) => setForm({ ...form, secretId })}
           />
+        )}
+        {editing?.secretId && editing.provider !== form.provider && (
+          <p className="card-warning" role="status" data-testid="funding-key-removed-warning" style={{ gridColumn: "1 / -1", margin: 0 }}>
+            The current key belongs to {providerLabel(editing.provider)} and will be taken off when you save.
+            {form.secretId
+              ? ` The ${providerLabel(form.provider)} key you chose will be attached instead.`
+              : keyProvider
+                ? ` Choose a key for ${providerLabel(form.provider)} if you want one attached to this source.`
+                : ` This form can't attach a key to ${withArticle(providerLabel(form.provider))} source.`}
+          </p>
         )}
         <details style={{ gridColumn: "1 / -1" }}>
           <summary>What the provider controls</summary>

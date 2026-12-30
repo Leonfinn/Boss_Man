@@ -55,7 +55,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const nextAt = new Date(2026, 11, 8, 9, 0).toISOString();
 const noop = async () => true;
 const panel = (props: Partial<Parameters<typeof RegularJob>[0]>) => <RegularJob schedule={null} nextAt={null} paused={false} state="done" busy={false} save={noop} {...props} />;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">
 <div class="card" id="tag-row"><div class="meta">${renderToStaticMarkup(<RecurringTag schedule={{ kind: "weekly", weekday: 1, time: "09:00" }} nextAt={nextAt} paused={false} />)} ${renderToStaticMarkup(<RecurringTag schedule={{ kind: "hours", every: 48 }} nextAt={nextAt} paused />)} ${renderToStaticMarkup(<RecurringTag />)}</div></div>
 <div id="weekly">${renderToStaticMarkup(panel({ schedule: { kind: "weekly", weekday: 1, time: "09:00" }, nextAt }))}</div>
 <div id="paused">${renderToStaticMarkup(panel({ schedule: { kind: "hours", every: 48 }, nextAt, paused: true }))}</div>

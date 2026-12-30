@@ -60,7 +60,7 @@ const codeRoles: StarterRole[] = [
   { id: "senior-infra" as StarterRole["id"], name: "Senior Infrastructure Engineer and Backup Keeper", why: "Owns the machines, services, backups and deploys you run." },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(<StarterRolesPanel roles={codeRoles} unticked={new Set()} onToggle={() => {}} busy={false} onHire={() => {}} note={null} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(<StarterRolesPanel roles={codeRoles} unticked={new Set()} onToggle={() => {}} busy={false} onHire={() => {}} note={null} />)}</main></body></html>`;
 
 const read = () => {
   const card = document.querySelector(".starter-team-card") as HTMLElement | null;

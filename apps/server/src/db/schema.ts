@@ -286,6 +286,8 @@ export const runners = pgTable("runners", {
    * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
    */
   diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
+  /** BOS-4561: this company's own ticket copy sizes from its runner's last disk report, biggest first and capped at WORKSPACE_DISK_TICKET_LIMIT, with the total count found; null until a report arrives. */
+  diskTickets: jsonb("disk_tickets").$type<{ total: number; tickets: { ticketId: string; bytes: number }[] }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -1153,6 +1155,11 @@ export const fundingSources = pgTable("funding_sources", {
   usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
   /** The limit the refusal named, in words ("the weekly limit"). */
   usedUpWindow: text("used_up_window"),
+  /**
+   * BOS-4729: when this source's key or provider last changed to a different account. A run, quota event or refusal
+   * that started before this belongs to the old account and must not write its readings or holds back.
+   */
+  accountChangedAt: timestamp("account_changed_at", { withTimezone: true }),
   createdAt: createdAt(),
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
   // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.

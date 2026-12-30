@@ -64,7 +64,7 @@ const list = {
   ],
 } as const as import("../src/components/ImportChecklist").ImportChecklistView;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ImportChecklistBody list={list} onSkip={() => {}} onDismiss={() => {}} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ImportChecklistBody list={list} onSkip={() => {}} onDismiss={() => {}} />)}</main></body></html>`;
 
 /** What the owner sees in the block, read from the rendered page. */
 const read = () => {

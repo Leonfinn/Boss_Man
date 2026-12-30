@@ -129,6 +129,29 @@ describe("the promo video ruling catches the claim and lets the honest wording t
   });
 });
 
+describe("the merge queue ruling catches hyphenated prose and leaves identifiers alone (BOS-4118)", () => {
+  const fact = SETTLED_FACTS.find((f) => f.id === "merge-queue-words")!;
+  const hits = (text: string) => settledFactHits(text, (f) => f.id === fact.id).length > 0;
+  it("refuses the hyphenated prose forms", () => {
+    for (const text of ["The merge-line scan runs nightly.", "A merge-train seat was empty.", "open the merge-line."]) {
+      expect(hits(text), text).toBe(true);
+    }
+  });
+  it("lets identifiers and file names through", () => {
+    for (const text of ['import { x } from "./merge-line.js";', 'ledger.found("merge-line-stalled", {});', 'import { trainFor } from "./merge-train.js";', "data-testid=\"merge-train-old-runner\""]) {
+      expect(hits(text), text).toBe(false);
+    }
+  });
+  it("allows exactly the quoted wake-reason key wherever it appears in code, never a sentence or JSX text", () => {
+    for (const source of ['const reason = "merge line stalled";', '  "merge line stalled": "Merging stalled",']) {
+      expect(unaccountedHits([{ file: "apps/server/src/somewhere.ts", source }], fact.banned, fact.allowed), source).toEqual([]);
+    }
+    for (const source of ['const s = "The merge line has stalled.";', 'const s = "merge line stalled again";', "<p>merge line stalled</p>"]) {
+      expect(unaccountedHits([{ file: "apps/web/src/components/Somewhere.tsx", source }], fact.banned, fact.allowed).map(describeHit), source).toHaveLength(1);
+    }
+  });
+});
+
 describe("the guide scan reads Markdown as the reader sees it (BOS-3243)", () => {
   it("finds a hedge in guide prose, and skips commands in a fenced block and HTML comments", () => {
     const md = ["# Updating", "If the runners need it, press the button.", "```sh", "echo if the runners need it", "```", "<!-- if the runners need it -->"].join("\n");
