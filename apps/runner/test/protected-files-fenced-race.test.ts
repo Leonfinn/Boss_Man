@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fencedCommand, fenceProfile, levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { ticketProject } from "./ticket-project.js";
 
 const SWAPPER = path.join(import.meta.dirname, "fake-swapper.mjs");
@@ -24,14 +25,14 @@ const temp = () => {
   return d;
 };
 
-afterEach(() => {
+afterEach(async () => {
   for (const d of dirs.splice(0)) {
     try {
       chmodSync(d, 0o755);
     } catch {
       // ignore
     }
-    rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await retryRemoveFolder(d);
   }
 });
 

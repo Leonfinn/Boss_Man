@@ -79,16 +79,14 @@ if (checkSlots > 1) {
 // the old ones are left behind. Refused when it is the workspaces volume's root or outside it (BOS-633).
 const storeDir = pnpmStoreDir(workspacesRoot, env.PNPM_STORE_DIR);
 mkdirSync(storeDir, { recursive: true });
-// The merge gate runs unfenced, so it installs from a store of its own that the fence never grants (BOS-568 review):
-// a poisoned package in the shared store must not run in the gate, as the runner's own user.
+// The gate's own store, which the fence never grants (BOS-568 review), from when the gate ran checks unfenced.
 const gateStore = gateStoreDir(storeDir);
 assertSeparateStore(storeDir, gateStore);
 mkdirSync(gateStore, { recursive: true });
 // The runner's own installs use the shared store too, so the runner's ~1.3 GB isn't in a second store on the root disk.
 Object.assign(env, storeEnv(storeDir));
-// The 4th argument is the unfenced merge gate's store, so it gets its own (gateStore); agents can write the
-// shared store, and a poisoned package there must not run in the gate as the runner's user. Server-queued check
-// jobs are fenced like agents, so they use the shared store (BOS-316, BOS-568).
+// The 4th argument is the gate's own store. Since BOS-4700 no check installs from it (every check runs as a check job
+// does, fenced like agents and from the shared store: BOS-316, BOS-568); it is still passed so its disk use is counted.
 const workspaces = new Workspaces(workspacesRoot, process.env, coordDir, gateStore, { level: sandbox.level, pnpmStore: storeDir });
 // What this host can fence agents with (DR-004, BOS-321): reported to the server below, and it
 // decides whether a run asked to be fenced can be. Each agent's own home lives in the data volume.
@@ -97,8 +95,6 @@ workspaces.fenceCloneGit = sandbox.level !== "unavailable";
 // BOS-3871: opt-in CPU lanes for queued checks on this shared runner (off unless BOSSMAN_CHECK_CPU_LANES=on): each check
 // then runs on its own CPUs, so N checks use at most N x T threads and leave the rest to agents and the server.
 workspaces.cpuLanes = CpuLanes.create({ slots: Math.max(1, checkSlots), env, log, optIn: true });
-// A merge check asked to run fenced gets a home of its own beside the agents', and the shared pnpm store.
-if (sandbox.level !== "unavailable") workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check"), pnpmStore: storeDir, tmpRoot: path.join(dataDir, "ct") };
 log(`agent fence: ${sandbox.level} (Landlock ABI ${sandbox.landlockAbi}${sandbox.errno ? `, ${sandbox.errno}` : ""}${sandbox.missing.length ? `; missing: ${sandbox.missing.join(", ")}` : ""})`);
 log(cleanUpFenceLine(sandbox.level !== "unavailable"));
 

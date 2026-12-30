@@ -1,0 +1,67 @@
+{
+  "/api/setup": { "needsSetup": false },
+  "/api/me": { "username": "owner" },
+  "/api/companies": [
+    {
+      "id": "c1",
+      "name": "Harbour Studio",
+      "mission": null,
+      "paused": false,
+      "ticketPrefix": "HAR",
+      "agents": [
+        {
+          "id": "a-ceo",
+          "companyId": "c1",
+          "name": "Maeve",
+          "role": "ceo",
+          "agentKind": "claude",
+          "model": null,
+          "fundingSourceId": null,
+          "paused": false,
+          "starred": false,
+          "duty": null
+        }
+      ]
+    }
+  ],
+  "/api/companies/c1/projects": [
+    {
+      "id": "p1",
+      "companyId": "c1",
+      "name": "Client reports",
+      "repoUrl": null,
+      "defaultBranch": "main",
+      "verifyCommand": null,
+      "deepVerifyCommand": null,
+      "landing": "merge",
+      "gitHost": null,
+      "gitApiBase": null,
+      "starred": false,
+      "ticketCostCapMicros": null,
+      "monthlyCapMicros": null,
+      "archivedAt": null
+    }
+  ],
+  "/api/companies/c1/setup-checklist": [{ "id": "ticket", "label": "Write a first ticket", "done": false }],
+  "/api/companies/c1/start-block": { "items": [], "noFunding": [] },
+  "/api/setup-progress": { "dismissed": false, "step": 7, "companyId": "c1" },
+  "/api/decisions": [],
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/runs": [],
+  "/api/notifications": { "items": [], "unread": 0 },
+  "/api/maintenance": {},
+  "/api/feedback/unprocessed": {},
+  "/api/companies/c1/merge-queue": { "waitingCount": 0, "stuckCount": 0 },
+  "/api/companies/c1/features": { "features": [], "criteria": [] },
+  "/api/companies/c1/objectives": { "objectives": [], "keyResults": [] },
+  "/api/companies/c1/review-policy": {},
+  "/api/companies/c1/watchdog": { "settings": { "enabled": false }, "lastSweepAt": null, "trippedAt": null, "trippedReason": null, "openFlags": 0 },
+  "/api/policy": {},
+  "/api/funding-sources": [],
+  "/api/budgets": [],
+  "/api/secrets": [],
+  "/api/decisions/tally": {},
+  "/api/kill-switch": {}
+}

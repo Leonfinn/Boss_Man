@@ -2,7 +2,8 @@
 # Container tests for the built images, run natively on each CPU architecture by CI's `images` job (BOS-971).
 # Needs Docker and the images boss-man-runner:ci and boss-man-netguard:current (build them first).
 #   scripts/image-tests.sh                 all tests
-#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, sigusr1, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
+#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, sigusr1, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci),
+#                                          setup-keys (needs boss-man-updater:ci and boss-man-launcher:current)
 # The no-Anthropic check is a normal one now that the Claude pack has landed (BOS-972). XFAIL_NO_ANTHROPIC=1
 # still marks it as expected to fail, for trying an old image.
 # Safe to run twice: it removes the containers and the network it makes, even when a test fails.
@@ -28,9 +29,40 @@ cleanup() {
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 
+# BOS-5032: pulls a short, names-only summary of every failing session/check out of canary-main.ts's JSON output.
+# Without this, a failure after sessions.codex is cut off by CI log-line clipping and shows only "exit code 1".
+canary_failure_summary() {
+  node -e '
+    const raw = process.argv[1] || "";
+    const line = raw.split(/\r?\n/).find((l) => l.startsWith("{"));
+    if (!line) process.exit(0);
+    let r;
+    try { r = JSON.parse(line); } catch { process.exit(0); }
+    const parts = [];
+    if (r.managedPolicies && !r.managedPolicies.ok) parts.push("managedPolicies: " + (r.managedPolicies.errors || []).join("; "));
+    for (const [group, map] of [["sessions", r.sessions], ["fenceOff", r.fenceOff]]) {
+      for (const [kind, res] of Object.entries(map || {})) {
+        if (res && !res.ok) parts.push(group + "." + kind + ": " + res.detail + " [" + (res.report || []).join(" | ") + "]");
+      }
+    }
+    if (r.addons && !r.addons.ok) parts.push("addons: " + (r.addons.failures || []).join("; "));
+    if (parts.length) console.log(parts.join(" ; ").replace(/[\r\n%]/g, " ").slice(0, 1500));
+  ' "$1" 2>/dev/null || true
+}
+
 # The same canary update-runner.sh gates a rebuild on: a session of each agent kind works with no network.
 test_canary() {
-  docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true "$RUNNER_IMAGE" node --disable-sigusr1 --import tsx src/canary-main.ts
+  local out rc=0 summary=""
+  out="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true "$RUNNER_IMAGE" node --disable-sigusr1 --import tsx src/canary-main.ts)" || rc=$?
+  printf '%s\n' "$out"
+  if ((rc != 0)); then
+    summary="$(canary_failure_summary "$out")"
+    if [[ -n "$summary" ]]; then
+      echo "image-tests[$ARCH]: canary failure summary: $summary" >&2
+      if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::error title=canary failed ($ARCH)::$summary"; fi
+    fi
+    return "$rc"
+  fi
   say "canary ok"
 }
 
@@ -231,9 +263,16 @@ test_hardened() {
     test "$(id -u)" = 1000 || bad "not uid 1000"
     test "${BOSSMAN_HARDENED_PROGRAMS:-}" = 1 || bad "BOSSMAN_HARDENED_PROGRAMS is not 1"
     t=$(case "$(dpkg --print-architecture)" in amd64) echo x86_64-unknown-linux-musl;; arm64) echo aarch64-unknown-linux-musl;; esac)
-    files=("$h/node-private/node" "$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe")
+    files=("$h/node-private/node" "$h/sh-private/sh" "$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe")
     for f in "$h"/app/node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/*; do files+=("$f"); done
-    test "${#files[@]}" -ge 4 || bad "expected the private Node, OpenCode and at least two Codex programs, found ${#files[@]}"
+    test "${#files[@]}" -ge 5 || bad "expected the private Node, private sh, OpenCode and at least two Codex programs, found ${#files[@]}"
+    # BOS-5032: OpenCode'\''s command wrapper is root-owned 0755 and runs on the execute-only shell above.
+    wrap="$h/app/apps/runner/src/fence/strip-env-shell.sh"
+    test "$(stat -c "%a %U %G" "$wrap")" = "755 root root" || bad "$wrap is $(stat -c "%a %U %G" "$wrap"), not 755 root root"
+    test "$(head -n 1 "$wrap")" = "#!$h/sh-private/sh" || bad "$wrap shebang is $(head -n 1 "$wrap"), not #!$h/sh-private/sh"
+    if chmod 0700 "$wrap" 2> /dev/null; then bad "$wrap mode could be changed"; fi
+    if (: > "$wrap") 2> /dev/null; then bad "$wrap could be overwritten"; fi
+    if mv "$wrap" "$wrap.x" 2> /dev/null; then bad "$wrap could be renamed"; fi
     # The link codex-acp is pointed at (CODEX_PATH): root-owned, and it leads to one of the execute-only Codex programs above.
     test "$(stat -c %U "$h/codex")" = root || bad "$h/codex is not root-owned"
     case "$(readlink -f "$h/codex")" in "$h"/app/node_modules/.pnpm/*/vendor/"$t"/bin/codex) ;; *) bad "$h/codex does not lead to Codex'"'"'s program for $t" ;; esac
@@ -244,13 +283,13 @@ test_hardened() {
       if (: > "$f") 2> /dev/null; then bad "$f could be overwritten"; fi
       if mv "$f" "$f.x" 2> /dev/null; then bad "$f could be renamed"; fi
     done
-    d="$(dirname "${files[1]}")"
+    d="$(dirname "${files[2]}")"
     while [ "$d" != / ]; do
       test "$(stat -c %U "$d")" = root || bad "$d is not root-owned"
       if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
       d="$(dirname "$d")"
     done
-    for d in "$h" "$h/app" "$h/app/node_modules" "$h/node-private" "$h/opencode"; do
+    for d in "$h" "$h/app" "$h/app/node_modules" "$h/node-private" "$h/sh-private" "$h/opencode"; do
       if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
     done
     test -z "$(find "$h" -xdev ! -user root -print -quit)" || bad "a file under $h is not root-owned"
@@ -266,6 +305,17 @@ test_hardened() {
     kill "$p"
     self="$("$h/node-private/node" -e "try { require(\"fs\").readFileSync(\"/proc/self/environ\"); console.log(\"read\") } catch (e) { console.log(e.code) }")"
     test "$self" = EACCES || bad "the private Node program could read its own environment ($self)"
+    # 2b (BOS-5032): the private sh keeps its environment and memory refused while strip-env-shell.sh unsets logins, and execs the real shell with them gone.
+    FAKE_LOGIN=dummy "$h/sh-private/sh" -c "sleep 20; true" &
+    p=$!
+    for _ in $(seq 100); do grep -qx sh "/proc/$p/comm" 2> /dev/null && break; sleep 0.1; done
+    grep -qx sh "/proc/$p/comm" || bad "the private sh did not start"
+    if tr "\0" "\n" < "/proc/$p/environ" 2> /dev/null | grep -q FAKE_LOGIN; then bad "the private sh'\''s environment can be read"; fi
+    if (exec < "/proc/$p/mem") 2> /dev/null; then bad "the private sh'\''s memory can be opened"; fi
+    kill "$p" 2> /dev/null || true
+    wait "$p" 2> /dev/null || true
+    stripped="$(BOSSMAN_REAL_SHELL=/bin/bash BOSSMAN_STRIP_NAMES=FAKE_LOGIN FAKE_LOGIN=dummy "$wrap" -c '\''printf "%s:%s" "${FAKE_LOGIN:-gone}" "$SHELL"'\'')"
+    test "$stripped" = "gone:/bin/bash" || bad "strip-env-shell.sh did not strip FAKE_LOGIN and exec /bin/bash (got: $stripped)"
     # 3: the private Node as the runner starts an adapter (--disable-sigusr1) opens no debugger on SIGUSR1 (the signal then
     # ends it, which is fine: no login leaves it). Node opens a debugger within milliseconds; the watch is 3 s. The control,
     # without the switch, must open one, so a probe that sees nothing proves something. Each Node is signalled only once it
@@ -353,6 +403,28 @@ test_updater() {
   say "updater ok (group 0 writes nothing; settings are required; /status needs the key)"
 }
 
+# BOS-5125: TrueNAS starts the app with a plain `up -d`, which makes every container before setup runs, so the new updater-key volume
+# takes the owner of the updater image's /run/updater. setup, run as the compose file runs it, must still write the key there.
+test_setup_keys() {
+  local launcher="${LAUNCHER_IMAGE:-boss-man-launcher:current}" updater="${UPDATER_IMAGE:-boss-man-updater:ci}"
+  local key="$tag-key" cfg="$tag-config" db="$tag-db" c="$tag-key-holder" owner out
+  vols+=("$key" "$cfg" "$db")
+  made+=("$c")
+  docker create --name "$c" -v "$key:/run/updater" "$updater" >/dev/null
+  owner="$(docker run --rm --entrypoint stat -v "$key:/k" "$updater" -c %u:%g /k)"
+  [[ "$owner" == 1000:1000 ]] || fail "setup-keys no longer reproduces a TrueNAS start: the new volume is owned by $owner, not 1000:1000"
+  # The output holds the one-time setup code, so only its other lines are ever printed.
+  out="$(docker run --rm --user 0:0 --network none --read-only --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges:true \
+    -v "$cfg:/config" -v "$db:/db-secret" -v "$key:/updater-key" "$launcher" node dist/setup.js 2>&1)" ||
+    fail "setup failed on a volume the updater image made first: $(grep -v 'setup code' <<<"$out" | tail -5)"
+  grep -q '^Created updater key$' <<<"$out" || fail "setup did not say it made the updater key"
+  docker run --rm --user 1000:1000 --cap-drop ALL --entrypoint sh -v "$key:/run/updater:ro" "$updater" -c 'cat /run/updater/key >/dev/null' ||
+    fail "the updater's user cannot read the key setup made"
+  owner="$(docker run --rm --entrypoint stat -v "$key:/k" "$updater" -c %u:%g /k)"
+  [[ "$owner" == 1000:1000 ]] || fail "setup did not give the key folder back: it is owned by $owner"
+  say "setup-keys ok (a TrueNAS-style start: setup writes the updater's key and the updater reads it)"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   ARCH="${ARCH:-$(docker version --format '{{.Server.Arch}}' 2>/dev/null || uname -m)}"
   trap cleanup EXIT
@@ -369,7 +441,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       netguard) test_netguard ;;
       no-anthropic) test_no_anthropic ;;
       updater) test_updater ;;
-      *) fail "unknown test $t (canary, hardened, sigusr1, fence, netguard, no-anthropic, updater)" ;;
+      setup-keys) test_setup_keys ;;
+      *) fail "unknown test $t (canary, hardened, sigusr1, fence, netguard, no-anthropic, updater, setup-keys)" ;;
     esac
   done
   say "all requested tests passed"

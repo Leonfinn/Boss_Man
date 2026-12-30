@@ -9,6 +9,7 @@
 // separately and hid the gap. Each builder below goes through the one `breakdown()`; no card adds its own sum.
 import { breakdown, type Breakdown, type BreakdownPart } from "./breakdown.js";
 import { diskBreakdown, type DiskBreakdownInput } from "./disk-breakdown.js";
+import { stateWords } from "./stage-words.js";
 
 export type TokenKinds = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 
@@ -240,9 +241,9 @@ export const TOTALS_CARDS: readonly TotalsCard[] = [
     fixture: () =>
       boardLaneBreakdown(
         [
-          { key: "ready", label: "Ready", count: 4 },
-          { key: "in_progress", label: "In progress", count: 2 },
-          { key: "done", label: "Done", count: 20 },
+          { key: "ready", label: stateWords("ready"), count: 4 },
+          { key: "in_progress", label: stateWords("in_progress"), count: 2 },
+          { key: "done", label: stateWords("done"), count: 20 },
         ],
         180,
       ),

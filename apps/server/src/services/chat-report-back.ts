@@ -22,7 +22,8 @@ const REPORTS_MAX = 5;
 // one click and still sees the page's name. The address is the page's stored slug, folder and all (engineering/bos-3455-…),
 // with the company id so the link opens on every screen a card shows (Decisions, the board's Your review lane, the
 // ticket page). Balanced square brackets in a title stay as written; an unbalanced one is softened so it can never break
-// the link. Cards raised before this still carry the old plain "(page <slug>)" text, which the card renderer leaves plain.
+// the link. Cards raised before this still carry the old plain "(page <slug>)" text; the shared card renderer (links.ts)
+// links that literal address too (BOS-4494), without making the number inside the slug a ticket link.
 const balancedBrackets = (title: string) => {
   let depth = 0;
   for (const ch of title) {

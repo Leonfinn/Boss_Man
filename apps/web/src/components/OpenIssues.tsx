@@ -15,7 +15,8 @@ export type OpenIssue = {
   ticketTitle: string;
   warning: string;
   rule: string | null;
-  holder: "scrum_master" | "ceo" | "owner";
+  /** "boss_man": nobody is picked as Scrum Master, so Boss Man's own fixed steps have it (BOS-5038). */
+  holder: "scrum_master" | "ceo" | "owner" | "boss_man";
   since: string;
   done: Array<{ label: string; reason: string; at: string }>;
   nextAt: string | null;
@@ -24,7 +25,7 @@ export type OpenIssue = {
 };
 
 // BOS-3447: who has the warning is actsNext's answer for the rung it is on; the page words nothing of its own.
-const holderLabel = (h: OpenIssue["holder"]): string => actsNext({ open: true, rung: h, viewer: "owner" }, new Date()).label;
+const holderLabel = (h: OpenIssue["holder"]): string => (h === "boss_man" ? "Boss Man" : actsNext({ open: true, rung: h, viewer: "owner" }, new Date()).label);
 const holderCsv = (h: OpenIssue["holder"]): string => holderLabel(h).replace(/^the /, "");
 
 /** The warnings as a spreadsheet: one row each, in the order shown. */

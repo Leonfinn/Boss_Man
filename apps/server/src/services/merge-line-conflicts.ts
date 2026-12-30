@@ -8,6 +8,7 @@
 //
 // Nothing here links tickets, holds a card or changes a merge. The words a note ends with are waits-on advice
 // (the same suggestion the CEO would make by hand), so the two warnings and the tools tell one story.
+import { stateWords } from "@boss-man/shared";
 import { and, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, tickets } from "../db/schema.js";
@@ -88,7 +89,7 @@ export async function planOverlaps(db: Db, t: Ticket, plan: string): Promise<Pla
  */
 export function planOverlapNote(overlaps: PlanOverlap[]): string {
   if (!overlaps.length) return "";
-  const named = overlaps.slice(0, 5).map((o) => `${o.ref ? `${o.ref} "${o.title}"` : `"${o.title}"`} (${o.urgent ? "urgent, " : ""}${o.state === "review" ? "in review" : o.state === "blocked" ? "blocked" : "in progress"})`);
+  const named = overlaps.slice(0, 5).map((o) => `${o.ref ? `${o.ref} "${o.title}"` : `"${o.title}"`} (${o.urgent ? "urgent, " : ""}${stateWords(o.state).toLowerCase()})`);
   const more = overlaps.length > named.length ? ` and ${overlaps.length - named.length} more` : "";
   const files = [...new Set(overlaps.flatMap((o) => o.files))].slice(0, 6).join(", ");
   return `Plan overlap: this plan's files (${files}) are also being changed by ${named.join(", ")}${more}. Nothing has been linked. If they should land first, add a waits-on link with update_ticket waitsOn (until merged), and agree the order with the CEO.`;

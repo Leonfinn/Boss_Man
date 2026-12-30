@@ -144,15 +144,22 @@ export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: s
  * never count (`notOwnCheck`).
  */
 export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocker[]> {
+  return (await openBlockersForTickets(db, [ticketId])).get(ticketId) ?? [];
+}
+
+/** BOS-5074: openBlockers for many tickets in one query, so a Board read does not ask once per unstarted task. */
+export async function openBlockersForTickets(db: Db, ticketIds: string[]): Promise<Map<string, OpenBlocker[]>> {
+  const out = new Map<string, OpenBlocker[]>(); // not state: local to this call
+  if (!ticketIds.length) return out;
   const deps = await db
-    .select({ blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, ticketNumber: tickets.number, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
+    .select({ blockedId: ticketDependencies.blockedTicketId, blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, ticketNumber: tickets.number, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
-    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), notOwnCheck));
-  const open: OpenBlocker[] = [];
+    .where(and(inArray(ticketDependencies.blockedTicketId, ticketIds), notOwnCheck));
   for (const d of deps) {
+    const open = out.get(d.blockedId) ?? [];
     if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber, ticketId: d.blockerId });
     // BOS-3414: a blocker that merged once, was reopened and approved again has not made the merge a same-file hold waits
     // for: its stored merge commit is the old one. The hold (overlap-hold.ts) and this lift read the same line, so a held
@@ -160,8 +167,9 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
     else if (d.ticketState && d.ticketState !== "done" && d.until === "merged" && d.blockerId && (await remergePending(db, d.blockerId, d.mergedAt))) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber, ticketId: d.blockerId });
     else if (d.engagementStatus && d.engagementStatus !== "signed_off") open.push({ kind: "engagement", title: null });
     else if (d.decisionStatus === "open") open.push({ kind: "decision", title: null });
+    if (open.length) out.set(d.blockedId, open);
   }
-  return open;
+  return out;
 }
 
 /** The open cards that name this ticket (a plan card, a permission card or a question), linked or not. */

@@ -62,9 +62,11 @@ reads:
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/projects/:id/board
   - /api/projects/:id/brief
   - /api/projects/:id/spend
@@ -298,7 +300,7 @@ sections:
   - Agents at once
   - Check workers
   - Checks
-  - Tickets in progress
+  - Work in hand and in progress
 reads: 
   - /api/companies
   - /api/host-facts
@@ -308,6 +310,7 @@ reads:
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
   - /api/wip-limits
+  - /api/work-in-hand-limits
 
 ## #/settings/<company>/notifications
 sections: 
@@ -478,6 +481,7 @@ reads:
   - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/secrets
   - /api/setup-progress
 

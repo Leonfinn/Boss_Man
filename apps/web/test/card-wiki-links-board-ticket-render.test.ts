@@ -24,6 +24,7 @@ const ARCH = "engineering/architecture/cock-ups-answer-3-dec-2026";
 const now = Date.now();
 
 const reportQuestion = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}). Please read both pages before you answer so the whole plan and the notes are in front of you while you decide, and check the disk figures against the report.`;
+const legacyQuestion = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: "Where the 253 GB goes" (page ${SLUG}). Please read the report before you answer so the disk figures are in front of you.`;
 const agentQuestion = `The plan is on [[${SLUG}]] and the notes are at #/wiki/${COMPANY}/${ARCH}. Shall I go ahead? Please read them both and check the figures against the latest report before you answer this card.`;
 
 const boardTicket = (id: string, number: number, title: string, over: Record<string, unknown> = {}) => ({
@@ -52,6 +53,7 @@ const boardTicket = (id: string, number: number, title: string, over: Record<str
 });
 
 const reportCard = boardTicket("t-report", 4167, "Where the 253 GB on the data disk goes", { ownerQuestion: reportQuestion, ownerQuestionId: "d-done" });
+const legacyCard = boardTicket("t-old", 4169, "Older saved report card", { ownerQuestion: legacyQuestion, ownerQuestionId: "d-old" });
 const agentCard = boardTicket("t-agent", 4168, "Plan the importer", { ownerQuestion: agentQuestion, ownerQuestionId: "d-agent" });
 const referenced = boardTicket("t3455", 3455, "Where the 253 GB on the data disk goes", { systemState: "done", outcome: "completed", waitingOnOwner: false, ownerQuestion: null, ownerQuestionId: null });
 
@@ -64,7 +66,7 @@ const board = {
     { id: "col-ready", name: "Ready", systemState: "ready", wipLimit: null, tickets: [] },
     { id: "col-progress", name: "In progress", systemState: "in_progress", wipLimit: null, tickets: [] },
     { id: "col-blocked", name: "Blocked", systemState: "blocked", wipLimit: null, tickets: [] },
-    { id: "col-review", name: "Review", systemState: "review", wipLimit: null, tickets: [reportCard, agentCard] },
+    { id: "col-review", name: "Review", systemState: "review", wipLimit: null, tickets: [reportCard, legacyCard, agentCard] },
     { id: "col-done", name: "Done", systemState: "done", wipLimit: null, tickets: [referenced] },
   ],
 };
@@ -138,6 +140,16 @@ const ticketApi = {
         link: "#/decisions/d-done",
         refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" } },
       },
+      {
+        dependencyId: "d3",
+        kind: "decision",
+        id: "d-old",
+        title: legacyQuestion,
+        state: "open",
+        open: true,
+        link: "#/decisions/d-old",
+        refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" } },
+      },
       { dependencyId: "d2", kind: "decision", id: "d-agent", title: agentQuestion, state: "open", open: true, link: "#/decisions/d-agent" },
     ],
     blocks: [],
@@ -198,13 +210,14 @@ describe.skipIf(!browser || !server)("BOS-4167 page links on the Board's Your re
           expect(tip).not.toContain("]]");
         }
         // The cards start clamped when their note is long; open them so a screenshot shows the whole note and its links.
-        for (const label of ["Show all of BOS-4167", "Show all of BOS-4168"]) {
+        for (const label of ["Show all of BOS-4167", "Show all of BOS-4169", "Show all of BOS-4168"]) {
           const button = page.getByRole("button", { name: label }).first();
           if (await button.count()) await button.click();
         }
         const got = (await page.evaluate(read, "article.ticket.mine .note")) as { links: Array<{ href: string; text: string; visible: boolean }>; nested: number; overflow: number };
         const hrefs = got.links.map((l) => l.href);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/${SLUG}`);
+        expect(got.links.find((l) => l.text === `(page ${SLUG})`)?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs, JSON.stringify(got.links)).toContain(`#/wiki/${COMPANY}/${ARCH}`);
         // The one ticket link is the real BOS-3455 reference; no ticket link is built from the "bos-3455" in the slug.
         expect(new Set(hrefs.filter((h) => h.startsWith("#/tickets/")))).toEqual(new Set(["#/tickets/t3455"]));
@@ -230,6 +243,7 @@ describe.skipIf(!browser || !server)("BOS-4167 page links on the Board's Your re
         const got = (await page.evaluate(read, "[data-testid='ticket-open-cards']")) as { links: Array<{ href: string; text: string; visible: boolean }>; nested: number; overflow: number };
         const hrefs = got.links.map((l) => l.href);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/${SLUG}`);
+        expect(got.links.find((l) => l.text === `(page ${SLUG})`)?.href).toBe(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs, JSON.stringify(got.links)).toContain(`#/wiki/${COMPANY}/${ARCH}`);
         // A standalone BOS-3455 links its ticket; the "bos-3455" inside the page address never becomes another ticket link.
         expect(new Set(hrefs.filter((h) => h.startsWith("#/tickets/")))).toEqual(new Set(["#/tickets/t3455"]));

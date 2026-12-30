@@ -6,7 +6,7 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { type Docker } from "./docker.js";
-import { CLAUDE_PACK_TARGET, LOG_CONFIG, claudePackVolume, claudePackVolumeOf, installLabels, runnerImage, type LauncherConfig } from "./spec.js";
+import { CLAUDE_PACK_TARGET, LOG_CONFIG, claudePackVolume, claudePackVolumeOf, installLabels, runnerImageOf, type LauncherConfig } from "./spec.js";
 
 /** Where the runner image copies the pinned package.json and lockfile (root-owned). */
 export const PACK_SOURCE = "/opt/bossman-claude-pack";
@@ -30,9 +30,9 @@ export const PACK_INSTALL_TIMEOUT_MS = 15 * 60_000;
  * the image itself. It joins the stack network so npm ci can reach the registry (honouring a proxy/extra CA
  * the network already provides), and holds no capability. Snapshot-tested: change it on purpose only.
  */
-export function packInstallerSpec(cfg: LauncherConfig, slug: string) {
+export function packInstallerSpec(cfg: LauncherConfig, slug: string, image: string = runnerImageOf(cfg)) {
   return {
-    Image: runnerImage(cfg.stack),
+    Image: image,
     User: "1000:1000",
     Cmd: ["node", "--disable-sigusr1", "--import", "tsx", "src/claude-pack-main.ts"],
     Env: [`BOSSMAN_CLAUDE_PACK=${PACK_ROOT}`, `BOSSMAN_CLAUDE_PACK_SOURCE=${PACK_SOURCE}`],
@@ -92,7 +92,7 @@ export function readPackFault(companyFolder: string): PackFault | null {
  * would wipe each other's half-done `npm ci` and can delete a finished pack a runner has mounted. The
  * second caller waits for the first and shares its result instead of starting another install.
  */
-const installs = new Map<string, Promise<PackResult>>();
+const installs = new Map<string, { image: string; run: Promise<PackResult> }>();
 
 /**
  * BOS-3777: what an install came to. A failure carries a few plain words for the owner's Settings page (why Claude Code
@@ -112,17 +112,23 @@ export async function ensurePack(docker: Docker, cfg: LauncherConfig, slug: stri
   return (await ensurePackResult(docker, cfg, slug, log)).ok;
 }
 
-/** The same install, with the plain reason when it failed (BOS-3777). Companies that share an install share its result. */
-export function ensurePackResult(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void = () => {}): Promise<PackResult> {
+/**
+ * The same install, with the plain reason when it failed (BOS-3777). `image` is the one the runner is about to start from: its
+ * lockfile names the pack that runner needs. Companies on the same image share an install and its result; another image waits.
+ */
+export function ensurePackResult(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void = () => {}, image: string = runnerImageOf(cfg)): Promise<PackResult> {
   const key = cfg.stack ?? "";
   const busy = installs.get(key);
-  if (busy) return busy;
-  const run = installPack(docker, cfg, slug, log).finally(() => installs.delete(key));
-  installs.set(key, run);
+  if (busy?.image === image) return busy.run;
+  const start = () => installPack(docker, cfg, slug, image, log);
+  const run: Promise<PackResult> = (busy ? busy.run.then(start) : start()).finally(() => {
+    if (installs.get(key)?.run === run) installs.delete(key);
+  });
+  installs.set(key, { image, run });
   return run;
 }
 
-async function installPack(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void): Promise<PackResult> {
+async function installPack(docker: Docker, cfg: LauncherConfig, slug: string, image: string, log: (msg: string) => void): Promise<PackResult> {
   const name = packContainerName(slug, cfg.stack);
   // A leftover installer from a crash would clash on the name: remove it first (it holds nothing worth keeping).
   const old = await docker.inspect(name).catch(() => null);
@@ -132,7 +138,7 @@ async function installPack(docker: Docker, cfg: LauncherConfig, slug: string, lo
   if (Object.keys(installLabels(cfg)).length) await docker.createVolume(claudePackVolumeOf(cfg), installLabels(cfg)).catch((err) => log(`couldn't label the Claude pack volume: ${String((err as Error)?.message ?? err)}`));
   let id: string;
   try {
-    id = await docker.create(name, packInstallerSpec(cfg, slug));
+    id = await docker.create(name, packInstallerSpec(cfg, slug, image));
   } catch (err) {
     log(`the Claude pack installer couldn't start for ${slug}: ${String((err as Error)?.message ?? err)}`);
     return { ok: false, reason: "the installer couldn't start" };

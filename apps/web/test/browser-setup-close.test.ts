@@ -6,13 +6,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import viteConfig from "../vite.config";
-import { browserTestTimeout, CLOSE_HOOK_LIMIT_MS, CLOSE_LIMIT_MS, patchPlaywright, wrapBrowserClose, type PlaywrightLike } from "./browser-setup";
+import { browserTestTimeout, CLOSE_HOOK_LIMIT_MS, CLOSE_LIMIT_MS, DETACHED_REAP_DELAYS_MS, patchPlaywright, wrapBrowserClose, type PlaywrightLike } from "./browser-setup";
 
 const PLAYWRIGHT_FORCE_KILL_MS = 30_000;
 
 describe("web browser close limits (BOS-5015)", () => {
   it("gives browser close room above Playwright's 30 s force-kill, and gives hookTimeout and browser testTimeout room above that", () => {
     expect(CLOSE_LIMIT_MS).toBeGreaterThan(PLAYWRIGHT_FORCE_KILL_MS);
+    expect(DETACHED_REAP_DELAYS_MS.some((d) => d > PLAYWRIGHT_FORCE_KILL_MS && d < CLOSE_LIMIT_MS)).toBe(true);
     const hookTimeout = (viteConfig as { test?: { hookTimeout?: number } }).test?.hookTimeout;
     expect(hookTimeout).toBe(CLOSE_HOOK_LIMIT_MS);
     expect(hookTimeout).toBeGreaterThan(CLOSE_LIMIT_MS);
@@ -65,10 +66,16 @@ describe("web browser close limits (BOS-5015)", () => {
   });
 
   it("patches chromium, webkit and firefox launches so every engine gets the named close limit without leaking Chromium flags to WebKit", async () => {
+    const chromiumArgs: string[][] = [];
     const webkitArgs: unknown[] = [];
     const firefoxArgs: unknown[] = [];
     const pw: PlaywrightLike = {
-      chromium: { launch: async () => ({ close: () => new Promise<void>(() => {}) }) },
+      chromium: {
+        launch: async (opts) => {
+          chromiumArgs.push(opts?.args ?? []);
+          return { close: () => new Promise<void>(() => {}) };
+        },
+      },
       webkit: {
         launch: async (...args) => {
           webkitArgs.push(...args);
@@ -89,11 +96,71 @@ describe("web browser close limits (BOS-5015)", () => {
     const c = await pw.chromium!.launch({});
     const w = await pw.webkit!.launch();
     const f = await pw.firefox!.launch();
+    expect(chromiumArgs[0]).not.toContain("--disable-crashpad-for-testing");
+    expect(pw.chromium!.__bossmanWarmed).toBe(true);
     expect(webkitArgs).toEqual([]);
     expect(firefoxArgs).toEqual([]);
     await expect(c.close()).rejects.toThrow("Chromium browser close did not finish within 0.05 s");
     await expect(w.close()).rejects.toThrow("WebKit browser close did not finish within 0.05 s");
     await expect(f.close()).rejects.toThrow("Firefox browser close did not finish within 0.05 s");
+  });
+
+  it("reaps a detached crashpad helper after Playwright's force-kill mark while still failing a genuinely stuck browser (BOS-5048)", async () => {
+    const writes: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    try {
+      // Case 1: root Chromium is already gone; reaping the detached crashpad helper lets close() finish.
+      let releaseClose!: () => void;
+      const unblockable = wrapBrowserClose(
+        { close: () => new Promise<void>((r) => { releaseClose = r; }) },
+        "Chromium",
+        500,
+        10_000,
+        (allowKill) => {
+          if (allowKill) {
+            releaseClose();
+            return { rootAlive: false, killed: 1, detachedComms: ["chrome_crashpad"] };
+          }
+          return { rootAlive: false, killed: 0, detachedComms: [] };
+        },
+        [20],
+      );
+      await unblockable.close();
+      expect(writes.some((line) => line.includes("killed 1 detached crashpad helper(s)"))).toBe(true);
+
+      // Case 2: root Chromium is still alive; reaper kills nothing and close() still fails by name with diagnostics.
+      const stuck = wrapBrowserClose(
+        { close: () => new Promise<void>(() => {}) },
+        "Chromium",
+        60,
+        10_000,
+        () => ({ rootAlive: true, killed: 0, detachedComms: [] }),
+        [20],
+      );
+      await expect(stuck.close()).rejects.toThrow("Chromium browser close did not finish within 0.06 s");
+      expect(writes.some((line) => line.includes("rootAlive=true, detachedStdio=none"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps __bossmanWarmed false when a candidate launch fails before a real browser starts (BOS-5048)", async () => {
+    const pw: PlaywrightLike = {
+      chromium: {
+        launch: async (opts) => {
+          if (opts?.executablePath === "/missing") throw new Error("Executable doesn't exist");
+          return { close: async () => {} };
+        },
+      },
+    };
+    patchPlaywright(pw, 50);
+    await expect(pw.chromium!.launch({ executablePath: "/missing" })).rejects.toThrow("Executable doesn't exist");
+    expect(pw.chromium!.__bossmanWarmed).toBe(false);
+    await pw.chromium!.launch({ executablePath: "/real" });
+    expect(pw.chromium!.__bossmanWarmed).toBe(true);
   });
 
   it("no apps/web test file sets its own afterAll or afterEach timeout at or below 30 s", () => {

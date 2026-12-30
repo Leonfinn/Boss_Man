@@ -71,6 +71,29 @@ describe("docker removeVolume", () => {
   });
 });
 
+describe("docker hostInfo memory limits (BOS-5070)", () => {
+  const serveInfo = (info: unknown) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-info-"));
+    const sock = path.join(dir, "d.sock");
+    const server = http.createServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(info));
+    });
+    server.listen(sock);
+    cleanup.push(() => {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    return sock;
+  };
+  it("reads MemoryLimit from /info, or a no-memory-limit warning when the field is absent", async () => {
+    expect(await dockerClient(serveInfo({ ServerVersion: "27.0.1", OSType: "linux", MemoryLimit: false })).hostInfo()).toEqual({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false });
+    expect(await dockerClient(serveInfo({ ServerVersion: "27.0.1", OSType: "linux", Warnings: ["WARNING: No memory limit support"] })).hostInfo()).toEqual({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false });
+    expect(await dockerClient(serveInfo({ ServerVersion: "27.0.1", OSType: "linux", Warnings: ["WARNING: No swap limit support"] })).hostInfo()).toEqual({ dockerVersion: "27.0.1", osType: "linux" });
+  });
+});
+
 /** A Docker socket that answers every call with one status and message, and records the calls and bodies. */
 function fixedSocket(status: number, message?: string) {
   const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-net-"));

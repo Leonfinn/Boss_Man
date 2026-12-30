@@ -1,6 +1,15 @@
 // A minimal Docker Engine API client over the unix socket, with only the calls the launcher
 // makes. Paths are unversioned, so the daemon answers with its own API version.
+import { createHash } from "node:crypto";
 import http from "node:http";
+
+/** Domain-separated 32-hex SHA-256 of Docker's persistent daemon ID (BOS-5083); null when absent, empty or "unknown". */
+export function hashDockerHostId(rawId: unknown): string | null {
+  if (typeof rawId !== "string") return null;
+  const trimmed = rawId.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") return null;
+  return createHash("sha256").update(`boss-man-host-v1:${trimmed}`).digest("hex").slice(0, 32);
+}
 
 export class DockerError extends Error {
   constructor(
@@ -65,11 +74,17 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       if (r.status === 404) return null;
       return r.status === 200 && r.json ? r.json : fail(r, "Inspecting the container failed");
     },
-    /** The daemon's version and OS type, for the runner's platform fingerprint (DR-049); null if it won't say. */
-    async hostInfo(): Promise<{ dockerVersion: string; osType: string } | null> {
-      const r = await call<{ ServerVersion?: string; OSType?: string }>("GET", "/info");
+    /** The daemon's version, OS type and hashed persistent ID, for same-machine recognition (DR-049, BOS-5083); null if it won't say. */
+    async hostInfo(): Promise<{ dockerVersion: string; osType: string; hostId?: string; memoryLimit?: boolean } | null> {
+      const r = await call<{ ID?: string; ServerVersion?: string; OSType?: string; MemoryLimit?: boolean; Warnings?: string[] }>("GET", "/info");
       if (r.status !== 200 || !r.json) return null;
-      return { dockerVersion: r.json.ServerVersion ?? "unknown", osType: r.json.OSType ?? "unknown" };
+      const j = r.json;
+      const hostId = hashDockerHostId(j.ID);
+      // BOS-5070: Docker reports whether this host can apply memory limits (the kernel may have them turned off). A host
+      // without them discards every limit it is given, so the launcher can say that instead of promising a size next restart.
+      const warned = Array.isArray(j.Warnings) && j.Warnings.some((w) => typeof w === "string" && /memory limit/i.test(w) && /no memory limit|not support|does not|discard/i.test(w));
+      const memoryLimit = typeof j.MemoryLimit === "boolean" ? j.MemoryLimit : warned ? false : undefined;
+      return { dockerVersion: j.ServerVersion ?? "unknown", osType: j.OSType ?? "unknown", ...(hostId ? { hostId } : {}), ...(memoryLimit !== undefined ? { memoryLimit } : {}) };
     },
     /** The id an image tag points at now, or null if there is no such image. */
     async imageId(ref: string): Promise<string | null> {

@@ -12,13 +12,14 @@
 // State lives in the settings table, one row per repository (releaseResultKey), never in memory: a restart or a second
 // server reads the same list of result files already woken for, so a second look at a file never wakes again, and two
 // projects on one repository share the row.
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
-import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
+import { and, eq, inArray, isNull, like, ne } from "drizzle-orm";
+import { formatDate, parseRepoUrl, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, settings, tickets, wakes } from "../db/schema.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { findReleaseManager, releasesProjectIdOf, RELEASE_REASON } from "./release-log.js";
 import { VERSION_RE } from "./release-watch.js";
+import type { AlertInput } from "./alert-ladder.js";
 import type { GitHostConfig, PublishedRelease, gitHostService } from "./git-hosts.js";
 
 /** The file the Install test workflow attaches to the release once the test is done, pass or fail. */
@@ -27,10 +28,14 @@ export const INSTALL_RESULT_ASSET = "install-result.json";
 export const SITE_TICKET_PREFIX = "Release site: publish v";
 /** A result file uploaded longer ago than this with no record is old news (a watch started long after it): no wake. */
 export const NEWS_WINDOW_MS = 7 * 24 * 3_600_000;
+/** How long the releases list may stay unreadable before one alert is raised (BOS-4769). */
+export const FAILED_ALERT_MS = 24 * 3_600_000;
 /** How many entries the list of result files already woken for keeps. */
 const SEEN_MAX = 100;
 
-export const releaseResultKey = (companyId: string, owner: string, repo: string) => `release_result_watch:${companyId}:${owner}/${repo}`.toLowerCase();
+const RELEASE_RESULT_WATCH_PREFIX = "release_result_watch:";
+export const releaseResultKey = (companyId: string, owner: string, repo: string) => `${RELEASE_RESULT_WATCH_PREFIX}${companyId}:${owner}/${repo}`.toLowerCase();
+export const releaseResultWatchAlertKey = (key: string) => `alert:release-result-watch:${key}`;
 
 export type ReleaseResultState = {
   /** `tag@upload time` of each result file already woken for (or present at the first look), newest first. Absent until a read has succeeded. */
@@ -38,7 +43,21 @@ export type ReleaseResultState = {
   checkedAt: string;
   /** The last read failed with this; cleared by the next good one. Logged once per change, not on every pass. */
   error?: string;
+  /** When the current spell of failed reads began; cleared by the next good read. */
+  failedSince?: string;
+  /** When the alert for this failing spell was raised, so it is raised once; cleared by the next good read. */
+  alertedAt?: string;
+  /** When the repository dropped out of the watched set (project archived, address changed); cleared if it is watched again. */
+  unwatchedAt?: string;
 };
+
+/** For the alert's closer: null while the list is still failing, otherwise why the card can close. */
+export async function releaseResultWatchOkReason(db: Db, key: string): Promise<string | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
+  const state = row?.value as ReleaseResultState | undefined;
+  if (!state || state.unwatchedAt) return "the release-result watch no longer watches that repository";
+  return state.error ? null : `the GitHub releases list was read successfully at ${state.checkedAt}`;
+}
 
 type Project = { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null };
 
@@ -54,6 +73,8 @@ export function releaseResultWatchService(
     createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; state: "ready"; noCode: true; risk: "trivial" }) => Promise<{ id: string; title: string }>;
     /** Queues the wake on that ticket (scheduler.notify). */
     notify: (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<{ status?: string; statusReason?: string | null } & Record<string, unknown>>;
+    /** Raises Boss Man's own alert when the releases list stays unreadable for a day (alerts.raise). */
+    alert?: (input: AlertInput) => Promise<unknown>;
     now?: () => Date;
     log?: (msg: string) => void;
   },
@@ -139,10 +160,30 @@ export function releaseResultWatchService(
     try {
       list = await deps.gitHosts.releases(cfg, (await deps.gitToken?.(p.companyId).catch(() => undefined)) ?? null);
     } catch (err) {
+      const t = now();
       const error = (err as Error).message.slice(0, 200);
       // The seen list is kept as it was, absent if nothing was ever read: a failed read never wakes and never forgets.
       if (before?.error !== error) log(`release result watch: ${p.name}: ${error}`);
-      await save(key, { seen: before?.seen, checkedAt: now().toISOString(), error });
+      const failedSince = before?.failedSince && Number.isFinite(Date.parse(before.failedSince)) ? before.failedSince : t.toISOString();
+      let alertedAt = before?.alertedAt;
+      if (!alertedAt && deps.alert && t.getTime() - Date.parse(failedSince) >= FAILED_ALERT_MS) {
+        try {
+          await deps.alert({
+            companyId: p.companyId,
+            kind: "release_result_watch_unreadable",
+            question: `Boss Man hasn't been able to read the GitHub releases list for ${cfg.owner}/${cfg.repo} for over a day (since ${formatDate("en-GB", new Date(failedSince), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" })} UTC). Last error: ${error}. Until it can, the watch that wakes the Release Manager when a release's install test finishes is not running, so the public install guide can go stale. Check that the repository is public or that the GitHub token in Settings → Secrets (GIT_TOKEN) can read it; this card closes by itself once the list is read again.`,
+            from: "ceo",
+            why: "the release-result watch has failed for a day; the CEO can find out what is wrong and ask the owner for a token if needed",
+            dedupeKey: releaseResultWatchAlertKey(key),
+            clearWhen: [{ kind: "releaseResultWatchOk", key }],
+            options: ["Got it"],
+          });
+          alertedAt = t.toISOString();
+        } catch (alertErr) {
+          log(`release result watch: ${p.name}: could not raise the unreadable-list alert: ${(alertErr as Error).message}`);
+        }
+      }
+      await save(key, { seen: before?.seen, checkedAt: t.toISOString(), error, failedSince, ...(alertedAt ? { alertedAt } : {}) });
       return 0;
     }
     // Only a version tag: the tag goes into a command the Release Manager is told to run.
@@ -199,6 +240,15 @@ export function releaseResultWatchService(
         } catch (err) {
           log(`release result watch: ${p.name}: ${(err as Error).message}`);
         }
+      }
+      // A repository no longer watched (project archived, repository address corrected, company no longer home) must not
+      // keep an old error around: its alert could never close and a later watch would inherit a stale failing spell.
+      const settingRows = await db.select({ key: settings.key, value: settings.value }).from(settings).where(like(settings.key, `${RELEASE_RESULT_WATCH_PREFIX}%`));
+      for (const row of settingRows) {
+        if (repos.has(row.key)) continue;
+        const state = row.value as ReleaseResultState | undefined;
+        if (!state || state.unwatchedAt) continue;
+        await save(row.key, { ...(state.seen ? { seen: state.seen } : {}), checkedAt: state.checkedAt, unwatchedAt: now().toISOString() });
       }
       return woken;
     },

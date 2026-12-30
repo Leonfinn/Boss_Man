@@ -60,12 +60,18 @@ async function startWithLogin(bin: string, args: string[], env: NodeJS.ProcessEn
   });
   return c;
 }
-/** Waits, polled with a deadline, until pid has a child that has exec'd `comm` (a fork not yet exec'd still has its parent's name). */
-async function waitForChildNamed(pid: number, comm: string) {
+/**
+ * Waits, polled with a deadline, until pid has a child that has exec'd `comm` and whose environment can be read and holds
+ * `login` (a child still exec'ing briefly shows its new name with an empty environment).
+ */
+async function waitForReadableChildNamed(pid: number, comm: string, login: string) {
   for (const deadline = Date.now() + 10_000; Date.now() < deadline; await new Promise((r) => setTimeout(r, 50))) {
-    if (realProc.table().some((r) => r.ppid === pid && realProc.comm(r.pid) === comm)) return;
+    const child = realProc.table().find((r) => r.ppid === pid && realProc.comm(r.pid) === comm);
+    if (!child) continue;
+    const env = realProc.environ(child.pid);
+    if (env.state === "readable" && env.names.includes(login)) return;
   }
-  throw new Error(`no child of ${pid} named ${comm} within 10 s`);
+  throw new Error(`no readable child of ${pid} named ${comm} holding ${login} within 10 s`);
 }
 
 describe("the start-up check reads the running program's /proc, not a file mode", () => {
@@ -95,6 +101,7 @@ describe("the start-up check reads the running program's /proc, not a file mode"
     // Round 1 (Freddy and Rod): the old check could see the shell's fork before it exec'd the readable program, take it for
     // the protected program and pass (3 in 400). The program is now found by its name, which a fork does not have yet.
     const c = await startWithLogin(privateNode, ["-e", SPAWN_CHILDREN, sleepReadable]);
+    await waitForReadableChildNamed(c.pid!, "sleep-readable", "ANTHROPIC_API_KEY");
     const r = await checkRunPrograms({ adapterPid: c.pid!, program: "Claude Code", programNames: ["sleep-readable"], secretNames: ["ANTHROPIC_API_KEY"], waitMs: 10_000 });
     expect(r).toMatchObject({ ok: false, reason: expect.stringMatching(/agent program's process .* sleep-readable\) let the runner read its environment, which holds ANTHROPIC_API_KEY$/) });
     expect(JSON.stringify(r)).not.toContain(LOGIN.ANTHROPIC_API_KEY);
@@ -131,7 +138,7 @@ describe("the start-up check reads the running program's /proc, not a file mode"
 
   it("a readable process that isn't the program (a local tool server, a slow git) holding the login: the run goes on, and it is named for the log", async () => {
     const c = await startWithLogin(privateNode, ["-e", SPAWN_CHILDREN, sleepReadable, sleepXo]);
-    await waitForChildNamed(c.pid!, "sleep-readable");
+    await waitForReadableChildNamed(c.pid!, "sleep-readable", "ANTHROPIC_API_KEY");
     const r = await checkRunPrograms({ adapterPid: c.pid!, program: "Claude Code", programNames: ["sleep-xo"], secretNames: ["ANTHROPIC_API_KEY"], waitMs: 10_000 });
     expect(r).toMatchObject({ ok: true, readableWithLogin: [expect.stringMatching(/^\d+ sleep-readable: ANTHROPIC_API_KEY$/)] });
   });
@@ -268,10 +275,11 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
     const m = new SessionManager({
       mcpUrl: "http://127.0.0.1:1/mcp",
       baseEnv: { PATH: process.env.PATH },
-      // The run's environment comes from here (the base keeps only known names): the login and the fake's settings. The fake
-      // starts FAKE_PROGRAM the way claude-agent-acp starts CLAUDE_CODE_EXECUTABLE, so both name the same file.
+      // The run's environment comes from here (the base keeps only known names): the subscription login (BOS-4627 keeps
+      // API keys out of Claude's start-up environment altogether, so CLAUDE_CODE_OAUTH_TOKEN is the login Claude holds) and
+      // the fake's settings. The fake starts FAKE_PROGRAM the way claude-agent-acp starts CLAUDE_CODE_EXECUTABLE.
       resolveEnv: async () => ({
-        ANTHROPIC_API_KEY: LOGIN.ANTHROPIC_API_KEY,
+        CLAUDE_CODE_OAUTH_TOKEN: LOGIN.ANTHROPIC_API_KEY,
         FAKE_PROMPTED: prompted,
         ...(opts.program ? { FAKE_PROGRAM: opts.program, CLAUDE_CODE_EXECUTABLE: opts.program } : {}),
         ...(opts.helper ? { FAKE_HELPER: opts.helper } : {}),
@@ -303,7 +311,7 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
     const r = await run({ program: sleepXo, helper: sleepReadable });
     expect(r.end).toMatchObject({ stopReason: "end_turn", error: null });
     expect(r.prompted).toBe(true);
-    expect(r.logs.join("\n")).toMatch(/sleep-readable: ANTHROPIC_API_KEY/);
+    expect(r.logs.join("\n")).toMatch(/sleep-readable: CLAUDE_CODE_OAUTH_TOKEN/);
   });
 
   it("a Stop pressed while the program check is still waiting ends the run, and the program never gets its prompt (Rod, round 2)", async () => {
@@ -315,7 +323,7 @@ describe("a run is checked before it gets any work (BOS-4449)", () => {
   it("a program started from a readable file stops the run before its prompt, with the plain message", async () => {
     const r = await run({ program: sleepReadable });
     expect(r.end?.error).toMatch(/^This run was stopped before it started work/);
-    expect(r.end?.error).toMatch(/holds ANTHROPIC_API_KEY/);
+    expect(r.end?.error).toMatch(/holds CLAUDE_CODE_OAUTH_TOKEN/);
     expect(r.prompted).toBe(false);
     expect(r.started).toBe(false);
   });
