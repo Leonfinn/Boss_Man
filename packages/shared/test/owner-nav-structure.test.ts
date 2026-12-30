@@ -35,6 +35,7 @@ const FIXED_SETTINGS_TABS = [
   "Reviews",
   "Team and CEO",
   "Watchdog",
+  "Work outside tickets",
   "Permissions",
   "Updates",
   "Limits and checks",
@@ -103,7 +104,7 @@ describe("OWNER_SECTIONS", () => {
   });
 
   it("has a heading for the Settings tabs that show one", () => {
-    for (const tab of ["Funding", "Secrets", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions", "Updates"]) {
+    for (const tab of ["Funding", "Secrets", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Work outside tickets", "Permissions", "Updates"]) {
       expect(screens, tab).toContain(tab);
     }
   });
