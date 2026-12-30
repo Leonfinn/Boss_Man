@@ -14,6 +14,7 @@ import { recordRestart, type HelloRestart, type LastRestart } from "./runner-res
 import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { agents, costEvents, decisions, engagements, fundingSources, notifications, projects, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { reconcileSandboxSafety, type SafetyNotify } from "./fence-default.js";
 import type { fundingService } from "./funding.js";
 import { endUsedUpOnCleanRun, giveBackProbe, recordUsedUp } from "./account-used-up.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
@@ -65,7 +66,7 @@ export const RUNNER_SETTLE_MS = 10 * 60_000;
  */
 export const RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS = 60_000;
 
-export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
+export function runnersService(db: Db, funding: ReturnType<typeof fundingService>, deps: { notify?: SafetyNotify } = {}) {
   let onPermission: PermissionHook | null = null;
   // BOS-3726: reads a ticket's branch head when a stepped-down run ends, so a commit is noticed at once (run-changes.ts).
   let branchHead: ((ticketId: string) => Promise<string | null>) | null = null;
@@ -678,9 +679,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return true;
     },
 
-    /** Keeps the runner's latest fence self-test (BOS-321). */
+    /** Keeps the runner's latest fence/guard self-test and reconciles owner safety choices under lock (BOS-321, BOS-5083). */
     async recordSandbox(runnerId: string, report: SandboxReport, at: Date) {
-      await db.update(runners).set({ sandbox: report, sandboxCheckedAt: at }).where(eq(runners.id, runnerId));
+      await reconcileSandboxSafety(db, runnerId, report, at, { notify: deps.notify });
     },
 
     /** Called after the server closes a run the runner doesn't have, so it can be resumed (BOS-583). */
