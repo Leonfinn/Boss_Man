@@ -16,11 +16,13 @@ export type FeatureStatus = (typeof FEATURE_STATUSES)[number];
  * Where a feature sits on the roadmap's Now / Next / Later columns. A person can pin it;
  * otherwise it follows its status: work in progress is Now, planned work is Next, and an
  * idea or one still being considered is Later. Released features sit in their own list.
+ * BOS-3632: a feature being built is always Now, whatever column someone pinned it in: a
+ * finished feature must never look like it is waiting under Next behind work still being built.
  */
 export function featureHorizon(f: { status: FeatureStatus; horizon: Horizon | null }): Horizon | "released" {
   if (f.status === "released") return "released";
-  if (f.horizon) return f.horizon;
   if (f.status === "in_progress") return "now";
+  if (f.horizon) return f.horizon;
   if (f.status === "planned") return "next";
   return "later";
 }

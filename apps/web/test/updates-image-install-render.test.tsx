@@ -129,7 +129,7 @@ describe("Settings → Updates on an image install (BOS-2821, BOS-4811)", () => 
 
   it("never says 'nothing to do now' when runners are updating or still on an older version (BOS-5186)", async () => {
     const v = view(false, null);
-    expect(updatesImageLine(v, { runnerDrainKind: "update", outdatedRunners: 1 })).toBe("You run 202611280514. Updating runners to the new version now.");
+    expect(updatesImageLine(v, { runnerDrainKind: "update", outdatedRunners: 1 })).toBe("You run 202611280514. Updating runners now.");
     expect(updatesImageLine(v, { runnerDrainKind: "settings", outdatedRunners: 0 })).toBe("You run 202611280514. Restarting runners with your new settings now.");
     expect(updatesImageLine(v, { runnerDrainKind: null, outdatedRunners: 1 })).toBe("You run 202611280514, but 1 runner is still on an older version.");
     expect(updatesImageLine(v, { runnerDrainKind: null, outdatedRunners: 2 })).toBe("You run 202611280514, but 2 runners are still on an older version.");

@@ -61,7 +61,7 @@ If none of these apply, it says "Nothing needs you. Everything here is moving by
 
 When a server update is waiting for a quiet machine, both tabs say so, for example: "Paused for a server update since 14:05; new checks start once it is done, by 14:35 at the latest. A server update is waiting for these 2 running checks to finish; no new merges start until it's done. Nothing needs stopping." You do not need to stop anything. The update starts by itself when the running checks finish.
 
-Each tab shows a count: **Merges** counts the approved work in the merge line, and **Quick checks** counts the quick and full checks. The count turns amber when something on that tab needs you or is held.
+Each tab shows a count: **Merges** counts the approved work in the merge queue, and **Quick checks** counts the quick and full checks. The count turns amber when something on that tab needs you or is held.
 
 The **Merges** tab shows:
 
@@ -91,7 +91,7 @@ A landing turn is a short head start for a change that keeps losing its place in
 
 While a passed change waits to land (to be added to main), other changes can reach main first. If they touch the same files, the change is built again on top of the newer main and checked again. A change rebuilt twice this way gets the project's **landing turn**: for up to an hour, other passed changes wait to land so it can go first. Their checks carry on meanwhile.
 
-A ticket waiting behind a turn says so in its history, for example: "Merge line: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is built again and checked again at once, and its history says so. You do not need to do anything.
+A ticket waiting behind a turn says so in its history, for example: "Merge queue: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is built again and checked again at once, and its history says so. You do not need to do anything.
 
 Two settings in the **Checks** box under **Settings → Server and runner → Limits and checks** control this. Both are on by default:
 
@@ -124,14 +124,13 @@ A merge whose run never restarted shows none of these.
 
 ### The merge banner
 
-When the merge line needs your attention, a banner shows at the top of the **Dashboard** and **Decisions**. Choose it to open the page it names. It goes away by itself when the problem does.
+When the merge queue needs your attention, a banner shows at the top of the **Dashboard** and **Decisions**. Choose it to open the page it names. It goes away by itself when the problem does.
 
 | Banner | What it means | What to do |
 |---|---|---|
 | **Merges are stuck:** and a cause | Something is wrong and someone has to act: for example a check looks hung, merge places are left empty, a check slot has stayed free for 10 minutes while a merge waits for it (a slot kept free for quick checks does not count), or main is failing and nobody is fixing it. A long line, or a long check that is still working, does not show it. The banner is red. | Do what its **Fix:** line says. |
 | **Merging, but slowly:** | Merges land, but the line is long, so the wait is long. The banner is calm, not red. It says how many are waiting, about when the last one should land, and when the last one landed, for example "17 for Boss Man to merge, the last one expected by about 22:40, last landed 19:03". | Nothing. The line clears by itself. |
 | **Paused for a server update** | New checks wait for an update (see above). | Nothing. |
-| **Start brake off** | The start brake is a limit that holds back new work while merges pile up. The merge line has grown for an hour and no limit is set, so new starts are not held. The banner says how many merges are waiting and suggests a limit, for example "Start brake off, 24 waiting; suggested limit 12". | Choose **Open Settings** and set **Hold new starts while this many merges are waiting** ([the in-progress limits](/guides/board-and-decisions#in-progress-limits)). |
 
 How the "Merging, but slowly" time is worked out: from how long a check and the GitHub run usually take, the same figure as the Merge queue page. It says "no estimate yet" until there are enough records. The time covers only the tickets Boss Man itself is checking or merging. Tickets still in review or with an agent or you are counted in the line but get no time, and the banner says so ("the other 7 are still in review or with an agent or you, so no time for those yet"). Boss Man keeps each time it gives and compares it with when those tickets really landed. If the last 10 were off by more than 15 minutes on average, the banner says "no reliable estimate yet" instead of a time.
 

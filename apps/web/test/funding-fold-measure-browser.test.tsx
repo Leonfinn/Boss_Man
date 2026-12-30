@@ -84,7 +84,7 @@ const claude: FundingStatus = {
 };
 
 const html = (s: FundingStatus, id: string) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="grid-cards"><div id="${id}">${renderToStaticMarkup(<SourceCard s={s} />)}</div></div></main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="grid-cards"><div id="${id}">${renderToStaticMarkup(<SourceCard s={s} />)}</div></div></main></body></html>`;
 
 /** With every fold closed, measure the card; then open all, measure again, and record the fold row heights. */
 const read = (id: string) => {

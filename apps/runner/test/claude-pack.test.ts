@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { EXECUTE_ONLY, adapterBin, claudeBin, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, packDirFor, packEnv, packPaths, parseClaudeVersion, readPack, sourceLockHash } from "../src/claude-pack.js";
+import { EXECUTE_ONLY, PackInstallError, adapterBin, claudeBin, classifyInstallError, cleanStalePacks, discardDir, installPack, isExecuteOnly, lockHash, makeExecuteOnly, markReady, npmCiError, packDirFor,packEnv, packFaultLine, packPaths, parseClaudeVersion, readPack, sourceLockHash, watchClaudePack } from "../src/claude-pack.js";
 import { defaultBin } from "../src/session-manager.js";
 
 const roots: string[] = [];
@@ -334,7 +334,7 @@ describe("source and version helpers", () => {
 
 describe("a runner with no pack reports Claude absent, not a missing module", () => {
   it("defaultBin for claude with no adapter says Claude isn't installed, in plain words", () => {
-    expect(() => defaultBin("claude")).toThrow(/^Claude Code isn't installed on this runner yet, so the run didn't start\. .*Press Reconnect runner in Settings → Server and runner → Runner to try the install again\./);
+    expect(() => defaultBin("claude")).toThrow(/^Claude Code, the program this agent runs on, isn't installed yet, so the run didn't start\. Open the Dashboard\. If a red bar there says your agents can't start, do what it says\. If there is no red bar, Boss Man may still be installing Claude Code: wait 15 minutes, then try again\. Details: no ready Claude pack yet\.$/);
     expect(() => defaultBin("claude")).not.toThrow(/npm|air-gapped/);
     // Given the pack's adapter path (as main.ts passes from a ready pack), it is used as is.
     expect(defaultBin("claude", "/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp")).toBe("/opt/bossman-claude/x/node_modules/.bin/claude-agent-acp");
@@ -385,5 +385,66 @@ describe("cleaning stale pack folders (BOS-972, Dougal/Freddy)", () => {
 
   it("never throws on a root it can't list (a gone volume): returns nothing", () => {
     expect(cleanStalePacks(path.join(root(), "does-not-exist"), "/x")).toEqual([]);
+  });
+});
+
+describe("BOS-5077: install failure kinds and watching for a pack that arrives later", () => {
+  it("classifies each install step's error into the short kind the launcher names", () => {
+    expect(classifyInstallError({ code: "ENOTFOUND", message: "getaddrinfo ENOTFOUND registry.npmjs.org" }, "npm")).toBe("network");
+    expect(classifyInstallError({ code: "ENOTCACHED", message: "request failed" }, "npm")).toBe("network");
+    expect(classifyInstallError({ code: "ENOMEM", message: "spawn ENOMEM" }, "npm")).toBe("memory");
+    expect(classifyInstallError({ signal: "SIGKILL", killed: false }, "npm")).toBe("memory");
+    expect(classifyInstallError({ killed: true, signal: "SIGTERM", message: "Command failed" }, "npm")).toBe("timeout");
+    expect(classifyInstallError(new PackInstallError("canary", "canary failed"), "canary")).toBe("canary");
+    expect(classifyInstallError({ message: "boom" }, "version")).toBe("version");
+    expect(classifyInstallError({ message: "the pack installed Claude Code 0.0.1, but 2.1.316 is pinned" })).toBe("version");
+    expect(classifyInstallError({ message: "something odd" }, "executeOnly")).toBe("error");
+    expect(packFaultLine("network", "npm error code ENOTFOUND   lots   of space")).toBe('PACK_FAULT {"kind":"network","detail":"npm error code ENOTFOUND lots of space"}');
+  });
+
+  it("names no internet when npm dies with 'Exit handler never called!' and only its log has the network code", () => {
+    // What a real offline `npm ci` of the pack printed and logged (npm 10.9.9, BOS-5077).
+    const crash = { code: 1, message: "Command failed: npm ci", stderr: "npm error Exit handler never called!\n" };
+    const detail = `${crash.message} ${crash.stderr}`;
+    const logs = mkdtempSync(path.join(tmpdir(), "bm-npm-logs-"));
+    expect(npmCiError(crash, logs, detail).kind).toBe("error");
+    writeFileSync(path.join(logs, "npm-debug-0.log"), "5 silly fetch manifest zod@4.6.7\n6 http fetch GET https://registry.npmjs.org/npm attempt 1 failed with EAI_AGAIN\n");
+    const failed = npmCiError(crash, logs, detail);
+    expect(failed.kind).toBe("network");
+    expect(failed.message).toContain("EAI_AGAIN");
+    // A failure that names its own cause is not re-read from the log.
+    expect(npmCiError({ message: "npm error code EINTEGRITY" }, logs, "npm error code EINTEGRITY").kind).toBe("error");
+    expect(npmCiError(crash, path.join(logs, "gone"), detail).kind).toBe("error");
+  });
+
+  it("calls onReady once when a pack that was missing becomes ready, and stops watching", () => {
+    let n = 0;
+    const calls: string[] = [];
+    let cleared = 0;
+    let tick: (() => void) | null = null;
+    const reads = (): { ready: false; reason: string } | { ready: true; dir: string; version: string } => {
+      n++;
+      return n < 2 ? { ready: false, reason: "no READY marker" } : { ready: true, dir: "/opt/bossman-claude/abc", version: "2.1.316" };
+    };
+    watchClaudePack(reads, (p) => calls.push(p.dir), {
+      everyMs: 1,
+      setTimer: (fn) => {
+        tick = fn;
+        return {};
+      },
+      clearTimer: () => {
+        cleared++;
+      },
+    });
+    expect(tick).not.toBeNull();
+    tick!();
+    expect(calls).toEqual([]);
+    tick!();
+    expect(calls).toEqual(["/opt/bossman-claude/abc"]);
+    expect(cleared).toBe(1);
+    // It stops after the first ready reading, even if called again.
+    tick!();
+    expect(calls).toEqual(["/opt/bossman-claude/abc"]);
+    expect(n).toBe(2);
   });
 });

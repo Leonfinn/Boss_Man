@@ -50,7 +50,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `decisions-filter-hidden-${name}.png`) : null);
 
 const noop = () => {};
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <>
     <FilterHiddenLine count={1} filterName={'"Company-wide"'} onShowAll={noop} />
     <FilterHiddenLine count={12} filterName={'"Boss Man Website" and "permission"'} onShowAll={noop} />

@@ -212,7 +212,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       // lasts; once it clears and no run follows, the rule raises on the next pass.
       if (t.systemState === "ready" && t.wipHeldAt) {
         const { hold } = await agentWipHold(db, t);
-        if (hold && (hold.scope === "agent" || hold.scope === "company" || hold.scope === "next_up" || hold.scope === "queue")) {
+        if (hold) {
           return { cause: `the ticket waits in Ready for its agent to have room (${hold.scope}: ${hold.reason})`, until: new Date(ctx.now.getTime() + 5 * 60_000) };
         }
       }
@@ -1424,7 +1424,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         lineRaised = line.raised;
       } catch (err) {
         // One failing reader must not stop the deadlines already due (the blocker kind's included); the sweep guard counts it.
-        console.warn(`stuck ledger: merge line reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+        console.warn(`stuck ledger: merge queue reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       // The update waits first: a wake held by an update hold joins that wait's fault (wake-held-long joinKey), which has to be open by then.
       const waitFaults = await overdueWaits(t);

@@ -17,7 +17,7 @@ import { CLAUDE_API_KEY_LOGINS, codexShellPolicy, CommandEnvError, leaveToolLogi
 import { ClaudeAuthTamperError, parseClaudeModelConfig, planClaudeAuth, prepareClaudeRelayLaunchEnv, startClaudeAuthRelay, type ClaudeAuthPlan, type ClaudeAuthSession, type ClaudeAuthSettings } from "./claude-auth.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
-import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
+import { CLAUDE_MD_EXCLUDES, opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -891,7 +891,7 @@ export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   if (agentKind === "claude") {
     if (claudeAdapter) return claudeAdapter;
     throw new Error(
-      "Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected. Press Reconnect runner in Settings → Server and runner → Runner to try the install again. It needs this host to reach the internet. Details: no ready Claude pack yet.",
+      "Claude Code, the program this agent runs on, isn't installed yet, so the run didn't start. Open the Dashboard. If a red bar there says your agents can't start, do what it says. If there is no red bar, Boss Man may still be installing Claude Code: wait 15 minutes, then try again. Details: no ready Claude pack yet.",
     );
   }
   const pkg = agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;
@@ -1714,8 +1714,7 @@ export class SessionManager {
         }
         const work =
           command.type === "workspace.verify"
-            ? // BOS-4885: fenced as well while a ChatGPT login is saved here, so an ordinary merge check doesn't cost the owner the sign-in.
-              ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, undefined, undefined, command.fence || (!!this.opts.chatgpt?.held() && ws.checkFence !== null), command.scanList)
+            ? ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, { commit: command.commit, scanList: command.scanList, timeoutMs: command.timeoutMs })
             : (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets): Promise<unknown> =>
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
@@ -2611,7 +2610,13 @@ export class SessionManager {
       if (cmd.agentKind === "opencode") {
         const refusal = opencodeAddOnRefusal(cmd.cwd);
         if (refusal) throw new Error(refusal);
-        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+        // BOS-4253: non-code roles and review wakes skip the repository's developer hand-in / instruction files.
+        if (cmd.projectInstructions !== false) env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+      }
+      // BOS-4253: tell the Codex untrusted hook whether to skip injecting AGENTS.md project notes for this run.
+      if (cmd.agentKind === "codex") {
+        if (cmd.projectInstructions === false) env.BOSSMAN_SKIP_PROJECT_NOTES = "1";
+        else delete env.BOSSMAN_SKIP_PROJECT_NOTES;
       }
       if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
         const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
@@ -2968,7 +2973,7 @@ export class SessionManager {
             const key = JSON.stringify(rl);
             if (key !== lastQuota) {
               lastQuota = key;
-              emit({ type: "run.quota", fundingSourceId: cmd.fundingSourceId, claudeMeta: { "_claude/rateLimit": rl } });
+              emit({ type: "run.quota", runId: cmd.runId, fundingSourceId: cmd.fundingSourceId, claudeMeta: { "_claude/rateLimit": rl } });
             }
           }
           return;
@@ -3304,12 +3309,21 @@ export class SessionManager {
         claudeAuth = auth;
       }
       const buildSessionMeta = (authSettings?: ClaudeAuthSettings) => {
-        if (authSettings && mcpDir) {
+        // BOS-4253: non-code roles and review wakes exclude CLAUDE.md files via run-level settings while keeping skills loading.
+        const excludeClaudeMd = cmd.projectInstructions === false;
+        const runSettings =
+          authSettings || excludeClaudeMd
+            ? {
+                ...(authSettings ?? {}),
+                ...(excludeClaudeMd ? { claudeMdExcludes: [...CLAUDE_MD_EXCLUDES] } : {}),
+              }
+            : undefined;
+        if (runSettings && mcpDir) {
           // BOS-4627: write run-level settings to a 0600 file inside the run's private 0700 mcpDir (inside runTmp when
           // fenced) and pass its path via extraArgs.settings, never inline in options.settings, so no per-run secret or
           // helper nonce ever appears on /proc/<claude_pid>/cmdline. Deleted alongside mcp.json in dropMcp() after open.
           const settingsFile = path.join(mcpDir, "settings.json");
-          writeFileSync(settingsFile, JSON.stringify(authSettings), { mode: 0o600 });
+          writeFileSync(settingsFile, JSON.stringify(runSettings), { mode: 0o600 });
           const existingExtra = (claudeOptions?.extraArgs as Record<string, string> | undefined) ?? {};
           return { _meta: { claudeCode: { options: { ...(claudeOptions ?? {}), extraArgs: { ...existingExtra, settings: settingsFile } } } } };
         }

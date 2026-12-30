@@ -150,7 +150,9 @@ export function featureRoutes(
     const [p] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, b.projectId));
     if (!p || p.companyId !== f.companyId) return reply.code(422).send({ error: "rejected", message: "Pick a project of the feature's company." });
     const t = await work.createTicket(b.projectId, { title: b.title ?? f.title, body, featureId: id, risk: b.risk, assigneeAgentId: b.assigneeAgentId, state: b.state, noCode: b.noCode });
-    if (f.status === "idea" || f.status === "considering") await feedback.updateFeature(id, { status: "planned" });
+    // BOS-3632: this automatic move to Planned is not a hand change, so it does not stamp a status hold.
+    const current = await feedback.feature(id);
+    if (current.status === "idea" || current.status === "considering") await feedback.updateFeature(id, { status: "planned" }, undefined, { byHand: false });
     return reply.code(201).send(t);
   });
 
