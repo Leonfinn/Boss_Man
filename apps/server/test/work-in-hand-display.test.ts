@@ -14,6 +14,7 @@ import {
   startHoldFull,
   startHoldShort,
   workInHandPauseLine,
+  workInHandSettingsLine,
   type RunnerCommand,
   type SandboxReport,
   type StartHold,
@@ -125,10 +126,10 @@ describe("Criterion 1: held ticket shows a live 'starts when' line naming what f
     const card1 = b1.columns.flatMap((col) => col.tickets).find((t) => t.id === held.id);
     expect(card1?.startHold?.code).toBe("hand_agent");
     expect(card1?.startHold?.inHand).toMatchObject({ full: "agent", count: 2, limit: 2, nextRef: `APP-${reviewT.number}` });
-    expect(startHoldShort(card1!.startHold!)).toBe(`Starts when APP-${reviewT.number} or another of Geoffrey's 2 in hand is merged, done or cancelled`);
+    expect(startHoldShort(card1!.startHold!)).toBe(`Can start when one of Geoffrey's 2 tickets in hand finishes (APP-${reviewT.number} looks closest)`);
     const d1 = await c.detail(held.id);
     expect(d1.startHold?.code).toBe("hand_agent");
-    expect(startHoldFull(d1.startHold!)).toBe(`Geoffrey has 2 tickets in hand (limit 2). Starts when APP-${reviewT.number} or another of them is merged, done or cancelled.`);
+    expect(startHoldFull(d1.startHold!)).toBe(`Geoffrey has 2 tickets in hand (limit 2). This can start by itself when one of them is merged, done or cancelled. APP-${reviewT.number} looks closest.`);
 
     // If a merge check is queued on the blocked ticket? No, test priority: an active merge check wins over review.
     await c.db.insert(checkJobs).values({
@@ -167,14 +168,18 @@ describe("Criterion 1: held ticket shows a live 'starts when' line naming what f
     const b = await c.board();
     const urgentCard = b.columns.flatMap((col) => col.tickets).find((t) => t.id === heldUrgent.id);
     expect(urgentCard?.startHold?.code).toBe("hand_agent");
-    expect(startHoldShort(urgentCard!.startHold!)).toBe(`Starts when the kept place (APP-${keptTicket.number}) is free`);
-    expect(startHoldFull(urgentCard!.startHold!)).toContain(`taken by APP-${keptTicket.number}`);
+    expect(startHoldShort(urgentCard!.startHold!)).toBe(`Can start when APP-${keptTicket.number} finishes`);
+    expect(startHoldFull(urgentCard!.startHold!)).toBe(
+      `Ann has 3 tickets in hand (limit 2, plus 1 extra for urgent work, used by APP-${keptTicket.number}). This can start by itself when APP-${keptTicket.number} is merged, done or cancelled, or when any 2 of the 3 are.`,
+    );
 
     // Bob has 0 in hand, but the company has 3 in hand against limit 4 with 1 kept (ordinary limit 3).
     const companyCard = b.columns.flatMap((col) => col.tickets).find((t) => t.id === heldCompany.id);
     expect(companyCard?.startHold?.code).toBe("hand_company");
-    expect(startHoldShort(companyCard!.startHold!)).toBe(`Starts when APP-${t1.number} or another ticket in hand is merged, done or cancelled`);
-    expect(startHoldFull(companyCard!.startHold!)).toContain("limit 4, with 1 place kept for urgent work");
+    expect(startHoldShort(companyCard!.startHold!)).toBe(`Can start when one of the 3 tickets in hand finishes (APP-${t1.number} looks closest)`);
+    expect(startHoldFull(companyCard!.startHold!)).toBe(
+      `App Co has 3 tickets in hand (limit 4, with 1 place kept for urgent work). This can start by itself when one of them is merged, done or cancelled. APP-${t1.number} looks closest.`,
+    );
   });
 });
 
@@ -299,36 +304,149 @@ describe("Board, Workflow report, Settings figures, and pause/starts-when wordin
     expect(lim.byCompany[c.company.id]).toEqual({ count: 2, mergedLast7Days: 14, mergedPerDay: 2 });
   });
 
-  it("words pause notices and starts-when lines accurately across usual, go-live, zero-merge, small-limit and single-item cases", () => {
-    const base: WorkInHandSummary = { count: 18, limit: 40, kept: 3, ordinaryLimit: 37, keptInUse: 0, mergedLast7Days: 38, mergedPerDay: 5.4, nextToLand: { id: "t1", ref: "BOS-4402", title: "Fix", state: "review" } };
+  it("matches every replacement wording case from Soo's check (pause notice, held tickets, Settings, and unrounded 7-day estimate)", () => {
+    const base: WorkInHandSummary = { count: 18, limit: 40, kept: 3, ordinaryLimit: 37, keptInUse: 0, mergedLast7Days: 38, mergedPerDay: 5.4, nextToLand: { id: "t1", ref: "EX-4402", title: "Fix", state: "review" } };
     expect(workInHandPauseLine(base)).toBeNull();
     expect(formatMergedPerDay(0)).toBe("0");
     expect(formatMergedPerDay(6)).toBe("6");
     expect(formatMergedPerDay(5.4)).toBe("5.4");
 
-    // Go-live day: 169 of 40 (3 kept -> ordinaryLimit 37 -> 133 to clear) at 44/day -> about 3 days.
+    // Section 2: Pause notice — all cases.
+    // Go-live day (169, limit 40, 3 kept, 308 merged in 7 days).
     expect(workInHandPauseLine({ ...base, count: 169, mergedLast7Days: 308, mergedPerDay: 44 })).toBe(
-      "Work in hand is 169 of 40: ordinary new starts are paused while work finishes (3 places are kept for urgent work). They resume under 37 — about 3 days at this week's rate of 44 merges a day.",
+      "New tickets are waiting: 169 are already in hand (started but not finished) and the limit is 40, with 3 places kept for urgent work. Work already started carries on. New tickets start again by themselves once fewer than 37 are in hand, in about 3 days at the pace of the last 7 days. You don't need to do anything.",
     );
-    // Zero merges in the last 7 days (50 -> under 37 means 36, so 14 to clear).
-    expect(workInHandPauseLine({ ...base, count: 50, mergedLast7Days: 0, mergedPerDay: 0 })).toBe(
-      "Work in hand is 50 of 40: ordinary new starts are paused while work finishes (3 places are kept for urgent work). They resume under 37 (14 to clear; no merges in the last 7 days to estimate how long).",
+    // About 1 day, 1 kept (40, limit 40, ordinaryLimit 39 -> 2 to clear; 14 in 7 days -> 1 day).
+    expect(workInHandPauseLine({ ...base, count: 40, limit: 40, kept: 1, ordinaryLimit: 39, mergedLast7Days: 14, mergedPerDay: 2 })).toBe(
+      "New tickets are waiting: 40 are already in hand (started but not finished) and the limit is 40, with 1 place kept for urgent work. Work already started carries on. New tickets start again by themselves once fewer than 39 are in hand, in about 1 day at the pace of the last 7 days. You don't need to do anything.",
     );
-    // Exactly at ordinary limit (toClear === 1).
+    // Less than a day (38, limit 40, 3 kept -> 2 to clear; 38 in 7 days -> ~0.37 days).
+    expect(workInHandPauseLine({ ...base, count: 38 })).toBe(
+      "New tickets are waiting: 38 are already in hand (started but not finished) and the limit is 40, with 3 places kept for urgent work. Work already started carries on. New tickets start again by themselves once fewer than 37 are in hand, in less than a day at the pace of the last 7 days. You don't need to do anything.",
+    );
+    // Estimate uses exact 7-day total, not rounded daily rate: 1 merge in 7 days (rounded 0.1/day) with 5 to clear = 35 days, not 50.
+    expect(workInHandPauseLine({ ...base, count: 41, mergedLast7Days: 1, mergedPerDay: 0.1 })).toContain("in about 35 days at the pace of the last 7 days.");
+    // One to finish (37, limit 40, 3 kept, next EX-4402) and without next ticket.
     expect(workInHandPauseLine({ ...base, count: 37 })).toBe(
-      "Work in hand is 37 of 40: ordinary new starts are paused while work finishes (3 places are kept for urgent work). They resume as soon as 1 ticket in hand is merged, done or cancelled. Next closest to landing: BOS-4402.",
+      "New tickets are waiting: 37 are already in hand (started but not finished) and the limit is 40, with 3 places kept for urgent work. Work already started carries on. New tickets start again by themselves once one of those 37 is merged, done or cancelled. EX-4402 looks closest. You don't need to do anything.",
     );
-    // Small machine: limit 1, 0 kept, 1 in hand, 1 merge/day.
-    expect(workInHandPauseLine({ ...base, count: 1, limit: 1, kept: 0, ordinaryLimit: 1, mergedLast7Days: 7, mergedPerDay: 1, nextToLand: null })).toBe(
-      "Work in hand is 1 of 1: new starts are paused while work finishes. They resume as soon as 1 ticket in hand is merged, done or cancelled.",
+    expect(workInHandPauseLine({ ...base, count: 37, nextToLand: null })).toBe(
+      "New tickets are waiting: 37 are already in hand (started but not finished) and the limit is 40, with 3 places kept for urgent work. Work already started carries on. New tickets start again by themselves once one of those 37 is merged, done or cancelled. You don't need to do anything.",
     );
-    // Agent limit 1, 1 of 1.
-    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 1, limit: 1, kept: 0, nextRef: "BOS-1" })).toBe("Starts when BOS-1 is merged, done or cancelled");
-    // Agent over limit: 6 of 4 -> 3 must finish.
-    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 6, limit: 4, kept: 3, nextRef: "BOS-1" })).toBe("Starts when 3 of Geoffrey's 6 in hand are merged, done or cancelled (next: BOS-1)");
-    // Company over limit: 169 of 40, ordinaryLimit 37.
-    expect(inHandStartsWhenFull({ full: "company", who: "Boss Man Co", count: 169, limit: 40, ordinaryLimit: 37, kept: 3, nextRef: "BOS-4402" })).toBe(
-      "Boss Man Co has 169 tickets in hand (limit 40, with 3 places kept for urgent work). Starts when work in hand drops under 37 (133 to clear; next: BOS-4402).",
+    // No merges in 7 days (50, limit 40, 3 kept): must not say "You don't need to do anything".
+    expect(workInHandPauseLine({ ...base, count: 50, mergedLast7Days: 0, mergedPerDay: 0 })).toBe(
+      "New tickets are waiting: 50 are already in hand (started but not finished) and the limit is 40, with 3 places kept for urgent work. Work already started carries on. New tickets start again by themselves once fewer than 37 are in hand. Nothing has merged in the last 7 days, so there is no estimate. Check the Review and Blocked columns for anything waiting on you.",
+    );
+    // One of everything (1, limit 1, none kept, next EX-1 and no next).
+    expect(workInHandPauseLine({ ...base, count: 1, limit: 1, kept: 0, ordinaryLimit: 1, mergedLast7Days: 1, mergedPerDay: 0.1, nextToLand: { id: "t1", ref: "EX-1", title: "One", state: "review" } })).toBe(
+      "New tickets are waiting: 1 is already in hand (started but not finished) and the limit is 1. Work already started carries on. New tickets start again by themselves once EX-1 is merged, done or cancelled. You don't need to do anything.",
+    );
+    expect(workInHandPauseLine({ ...base, count: 1, limit: 1, kept: 0, ordinaryLimit: 1, mergedLast7Days: 1, mergedPerDay: 0.1, nextToLand: null })).toBe(
+      "New tickets are waiting: 1 is already in hand (started but not finished) and the limit is 1. Work already started carries on. New tickets start again by themselves once it is merged, done or cancelled. You don't need to do anything.",
+    );
+    // Ordinary limit is 1 and 2 or more in hand: "once none are in hand", never "once fewer than 1".
+    expect(workInHandPauseLine({ ...base, count: 2, limit: 1, kept: 0, ordinaryLimit: 1, mergedLast7Days: 7, mergedPerDay: 1 })).toBe(
+      "New tickets are waiting: 2 are already in hand (started but not finished) and the limit is 1. Work already started carries on. New tickets start again by themselves once none are in hand, in about 2 days at the pace of the last 7 days. You don't need to do anything.",
+    );
+
+    // Section 3: Held ticket — all 11 table rows plus odd-case rules.
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 4, limit: 4, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Can start when one of Geoffrey's 4 tickets in hand finishes (EX-4402 looks closest)",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 4, limit: 4, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Geoffrey has 4 tickets in hand (limit 4). This can start by itself when one of them is merged, done or cancelled. EX-4402 looks closest.",
+    );
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 1, limit: 1, kept: 0, nextRef: "EX-1" })).toBe("Can start when EX-1 finishes");
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 1, limit: 1, kept: 0, nextRef: "EX-1" })).toBe(
+      "Geoffrey has 1 ticket in hand (limit 1). This can start by itself when EX-1 is merged, done or cancelled.",
+    );
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 1, limit: 1, kept: 0, nextRef: null })).toBe("Can start when the ticket in hand finishes");
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 1, limit: 1, kept: 0, nextRef: null })).toBe(
+      "Geoffrey has 1 ticket in hand (limit 1). This can start by itself when it is merged, done or cancelled.",
+    );
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 6, limit: 4, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Can start when 3 of Geoffrey's 6 tickets in hand finish",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 6, limit: 4, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Geoffrey has 6 tickets in hand (limit 4). This can start by itself when 3 of them are merged, done or cancelled. EX-4402 looks closest.",
+    );
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 3, limit: 1, kept: 0, nextRef: "EX-4402" })).toBe(
+      "Can start when all 3 of Geoffrey's tickets in hand finish",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 3, limit: 1, kept: 0, nextRef: "EX-4402" })).toBe(
+      "Geoffrey has 3 tickets in hand (limit 1). This can start by itself when all 3 are merged, done or cancelled. EX-4402 looks closest.",
+    );
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 5, limit: 4, kept: 3, keptTaken: true, agentKeptTaken: true, keptRef: "EX-99" })).toBe(
+      "Can start when EX-99 finishes",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 5, limit: 4, kept: 3, keptTaken: true, agentKeptTaken: true, keptRef: "EX-99" })).toBe(
+      "Geoffrey has 5 tickets in hand (limit 4, plus 1 extra for urgent work, used by EX-99). This can start by itself when EX-99 is merged, done or cancelled, or when any 2 of the 5 are.",
+    );
+    // Odd case: agent extra place used with 1 more to finish, or all to finish.
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 5, limit: 5, kept: 3, keptTaken: true, agentKeptTaken: true, keptRef: "EX-99" })).toBe(
+      "Geoffrey has 5 tickets in hand (limit 5, plus 1 extra for urgent work, used by EX-99). This can start by itself when EX-99 is merged, done or cancelled, or when any one of the 5 is.",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 2, limit: 1, kept: 3, keptTaken: true, agentKeptTaken: true, keptRef: "EX-99" })).toBe(
+      "Geoffrey has 2 tickets in hand (limit 1, plus 1 extra for urgent work, used by EX-99). This can start by itself when EX-99 is merged, done or cancelled.",
+    );
+    // Agent at limit, all 3 company urgent places used (and need > 1 variant).
+    expect(inHandStartsWhenShort({ full: "agent", who: "Geoffrey", count: 4, limit: 4, kept: 3, keptTaken: true, agentKeptTaken: false, keptRef: "EX-99" })).toBe(
+      "Can start when one of the 3 urgent tickets in hand finishes (EX-99 looks closest)",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 4, limit: 4, kept: 3, keptTaken: true, agentKeptTaken: false, keptRef: "EX-99" })).toBe(
+      "Geoffrey has 4 tickets in hand (limit 4), and the company's 3 places for urgent work are all in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or when one of Geoffrey's is.",
+    );
+    expect(inHandStartsWhenFull({ full: "agent", who: "Geoffrey", count: 5, limit: 4, kept: 3, keptTaken: true, agentKeptTaken: false, keptRef: "EX-99" })).toBe(
+      "Geoffrey has 5 tickets in hand (limit 4), and the company's 3 places for urgent work are all in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or when 2 of Geoffrey's are.",
+    );
+    // Company, one to finish, 37 of 40.
+    expect(inHandStartsWhenShort({ full: "company", who: "Example Co", count: 37, limit: 40, ordinaryLimit: 37, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Can start when one of the 37 tickets in hand finishes (EX-4402 looks closest)",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 37, limit: 40, ordinaryLimit: 37, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Example Co has 37 tickets in hand (limit 40, with 3 places kept for urgent work). This can start by itself when one of them is merged, done or cancelled. EX-4402 looks closest.",
+    );
+    // Company limit 1, 1 in hand.
+    expect(inHandStartsWhenShort({ full: "company", who: "Example Co", count: 1, limit: 1, ordinaryLimit: 1, kept: 0, nextRef: "EX-1" })).toBe("Can start when EX-1 finishes");
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 1, limit: 1, ordinaryLimit: 1, kept: 0, nextRef: "EX-1" })).toBe(
+      "Example Co has 1 ticket in hand (limit 1). This can start by itself when EX-1 is merged, done or cancelled.",
+    );
+    // Company over limit, 169 of 40, and ordinaryLimit 1 with 2 in hand.
+    expect(inHandStartsWhenShort({ full: "company", who: "Example Co", count: 169, limit: 40, ordinaryLimit: 37, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Can start when fewer than 37 tickets are in hand (now 169)",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 169, limit: 40, ordinaryLimit: 37, kept: 3, nextRef: "EX-4402" })).toBe(
+      "Example Co has 169 tickets in hand (limit 40, with 3 places kept for urgent work). This can start by itself once fewer than 37 are in hand.",
+    );
+    expect(inHandStartsWhenShort({ full: "company", who: "Example Co", count: 2, limit: 1, ordinaryLimit: 1, kept: 0, nextRef: "EX-1" })).toBe(
+      "Can start when no tickets are in hand (now 2)",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 2, limit: 1, ordinaryLimit: 1, kept: 0, nextRef: "EX-1" })).toBe(
+      "Example Co has 2 tickets in hand (limit 1). This can start by itself once none are in hand.",
+    );
+    // Company, all 3 urgent places used (40 of 40) and 1 urgent place used (4 of 4).
+    expect(inHandStartsWhenShort({ full: "company", who: "Example Co", count: 40, limit: 40, ordinaryLimit: 37, kept: 3, keptTaken: true, keptRef: "EX-99" })).toBe(
+      "Can start when one of the 3 urgent tickets in hand finishes (EX-99 looks closest)",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 40, limit: 40, ordinaryLimit: 37, kept: 3, keptTaken: true, keptRef: "EX-99" })).toBe(
+      "Example Co has 40 tickets in hand (limit 40), and all 3 places for urgent work are in use. This can start by itself when one of those 3 tickets is merged, done or cancelled (EX-99 looks closest), or once fewer than 37 are in hand.",
+    );
+    expect(inHandStartsWhenShort({ full: "company", who: "Example Co", count: 4, limit: 4, ordinaryLimit: 3, kept: 1, keptTaken: true, keptRef: "EX-99" })).toBe(
+      "Can start when EX-99 finishes",
+    );
+    expect(inHandStartsWhenFull({ full: "company", who: "Example Co", count: 4, limit: 4, ordinaryLimit: 3, kept: 1, keptTaken: true, keptRef: "EX-99" })).toBe(
+      "Example Co has 4 tickets in hand (limit 4), and the 1 place for urgent work is in use. This can start by itself when EX-99 is merged, done or cancelled, or once fewer than 3 are in hand.",
+    );
+
+    // Section 5: Settings -> Limits and checks.
+    expect(workInHandSettingsLine({ mergedLast7Days: 38, mergedPerDay: 5.4, count: 18 })).toBe(
+      "In the last 7 days 38 tickets merged, about 5.4 a day. 18 are in hand now.",
+    );
+    expect(workInHandSettingsLine({ mergedLast7Days: 1, mergedPerDay: 0.1, count: 1 })).toBe(
+      "In the last 7 days 1 ticket merged. 1 is in hand now.",
+    );
+    expect(workInHandSettingsLine({ mergedLast7Days: 0, mergedPerDay: 0, count: 0 })).toBe(
+      "No tickets merged in the last 7 days. None are in hand now.",
     );
   });
 });

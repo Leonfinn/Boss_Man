@@ -398,7 +398,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
             <section id="work-in-hand" className="card" data-testid="workflow-work-in-hand">
               <h2 tabIndex={-1}>Work in hand</h2>
               <p className="muted" style={{ fontSize: 14, margin: "4px 0 10px" }}>
-                Started tasks not yet merged, done or cancelled across the company, against your limit and this week's merge rate.
+                Tickets started but not yet merged, done or cancelled across the whole company, next to the limit and how many merge each day.
               </p>
               <WorkInHandBar summary={d.workInHand} />
               {d.workInHand.daily?.length ? (

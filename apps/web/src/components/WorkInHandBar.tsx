@@ -6,24 +6,25 @@ export function WorkInHandBar({ summary, companyId }: { summary: WorkInHandSumma
   const paused = workInHandPaused(summary);
   const pauseLine = workInHandPauseLine(summary);
   const rate = formatMergedPerDay(summary.mergedPerDay);
+  const maxPart = `At most ${summary.limit} ${summary.limit === 1 ? "ticket" : "tickets"} in hand.`;
   const limitTitle = summary.kept > 0
-    ? `Company limit is ${summary.limit}, with the last ${summary.kept} ${summary.kept === 1 ? "place" : "places"} kept for urgent work, live fixes, or tickets that started work waits on.`
-    : `Company limit is ${summary.limit}.`;
+    ? `${maxPart} ${summary.kept === 1 ? "The last place is" : `The last ${summary.kept} places are`} kept for urgent work, live fixes and tickets that started work is waiting on.`
+    : maxPart;
   const mergedTitle = summary.mergedLast7Days === 0
     ? "No tickets merged in the last 7 days."
     : `${summary.mergedLast7Days} ${summary.mergedLast7Days === 1 ? "ticket" : "tickets"} merged in the last 7 days.`;
   return (
     <div className="wih-wrap" data-testid="board-work-in-hand">
       <div className="wih-strip" role="group" aria-label="Work in hand">
-        <span className={`wih-pill${paused ? " paused" : ""}`} data-testid="wih-count" title="Started tasks not yet merged, done or cancelled across the whole company.">
+        <span className={`wih-pill${paused ? " paused" : ""}`} data-testid="wih-count" title="Tickets started but not yet merged, done or cancelled, across the whole company.">
           Work in hand <b>{summary.count}</b>
         </span>
         <span className="wih-pill" data-testid="wih-limit" title={limitTitle}>
           Limit <b>{summary.limit}</b>
-          {summary.kept > 0 ? <span className="wih-sub">({summary.kept} kept)</span> : null}
+          {summary.kept > 0 ? <>{" "}<span className="wih-sub">({summary.kept} kept for urgent work)</span></> : null}
         </span>
         <span className="wih-pill" data-testid="wih-merged-per-day" title={mergedTitle}>
-          Merged <span><b>{rate}</b>/day</span>
+          Merged <span><b>{rate}</b> a day</span>
         </span>
       </div>
       {pauseLine && (

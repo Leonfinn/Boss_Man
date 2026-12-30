@@ -168,8 +168,8 @@ describe.skipIf(skip)("Board work-in-hand figures, pause notice and Starts when 
           };
         });
         expect(g.count?.text).toContain("Work in hand 18");
-        expect(g.limit?.text).toContain("Limit 40");
-        expect(g.merged?.text).toContain("Merged 5.4/day");
+        expect(g.limit?.text).toContain("Limit 40 (3 kept for urgent work)");
+        expect(g.merged?.text).toContain("Merged 5.4 a day");
         expect(g.pause).toBeNull();
         const figs = [g.count!, g.limit!, g.merged!];
         for (const f of figs) {
@@ -181,7 +181,7 @@ describe.skipIf(skip)("Board work-in-hand figures, pause notice and Starts when 
         expect(overlaps(figs[0]!, figs[1]!)).toBe(false);
         expect(overlaps(figs[0]!, figs[2]!)).toBe(false);
         expect(overlaps(figs[1]!, figs[2]!)).toBe(false);
-        expect(g.holdText).toContain("Starts when APP-4402 or another of Geoffrey's 4 in hand is merged, done or cancelled");
+        expect(g.holdText).toContain("Can start when one of Geoffrey's 4 tickets in hand finishes (APP-4402 looks closest)");
         expect(g.holdInsideCard).toBe(true);
         expect(g.overflow).toBeLessThanOrEqual(1);
       } finally {
@@ -210,13 +210,14 @@ describe.skipIf(skip)("Board work-in-hand figures, pause notice and Starts when 
           };
         });
         expect(g.count?.text).toContain("Work in hand 169");
-        expect(g.limit?.text).toContain("Limit 40");
-        expect(g.merged?.text).toContain("Merged 44/day");
+        expect(g.limit?.text).toContain("Limit 40 (3 kept for urgent work)");
+        expect(g.merged?.text).toContain("Merged 44 a day");
         expect(g.pause?.cls).toContain("start-wait");
         expect(g.pause?.cls).not.toContain("start-block");
-        expect(g.pause?.text).toContain("Work in hand is 169 of 40");
-        expect(g.pause?.text).toContain("about 3 days");
-        expect(g.holdText).toContain("Starts when work in hand drops under 37 (now 169; next: APP-4402)");
+        expect(g.pause?.text).toContain("New tickets are waiting: 169 are already in hand (started but not finished) and the limit is 40, with 3 places kept for urgent work.");
+        expect(g.pause?.text).toContain("Work already started carries on.");
+        expect(g.pause?.text).toContain("in about 3 days at the pace of the last 7 days");
+        expect(g.holdText).toContain("Can start when fewer than 37 tickets are in hand (now 169)");
         const boxes = [g.count!, g.limit!, g.merged!, g.pause!];
         for (const b of boxes) {
           expect(b.width).toBeGreaterThan(20);
@@ -249,9 +250,9 @@ describe.skipIf(skip)("Board work-in-hand figures, pause notice and Starts when 
           };
         });
         expect(g.text).toContain("Work in hand 169");
-        expect(g.text).toContain("Limit 40");
-        expect(g.text).toContain("Merged 44/day");
-        expect(g.text).toContain("about 3 days");
+        expect(g.text).toContain("Limit 40 (3 kept for urgent work)");
+        expect(g.text).toContain("Merged 44 a day");
+        expect(g.text).toContain("in about 3 days at the pace of the last 7 days");
         expect(g.rows).toBe(7);
         expect(g.overflow).toBeLessThanOrEqual(1);
       } finally {

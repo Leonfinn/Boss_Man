@@ -65,54 +65,64 @@ export const workInHandPaused = (s: Pick<WorkInHandSummary, "count" | "ordinaryL
 export function workInHandPauseLine(s: WorkInHandSummary): string | null {
   if (!workInHandPaused(s)) return null;
   const toClear = Math.max(1, s.count - s.ordinaryLimit + 1);
-  const keptNote = s.kept === 0 ? "" : s.kept === 1 ? " (1 place is kept for urgent work)" : ` (${s.kept} places are kept for urgent work)`;
-  const lead = s.kept > 0
-    ? `Work in hand is ${s.count} of ${s.limit}: ordinary new starts are paused while work finishes${keptNote}.`
-    : `Work in hand is ${s.count} of ${s.limit}: new starts are paused while work finishes.`;
+  const keptNote = s.kept === 0 ? "" : s.kept === 1 ? ", with 1 place kept for urgent work" : `, with ${s.kept} places kept for urgent work`;
+  const countClause = s.count === 1 ? "1 is already in hand" : `${s.count} are already in hand`;
+  const lead = `New tickets are waiting: ${countClause} (started but not finished) and the limit is ${s.limit}${keptNote}. Work already started carries on.`;
   if (toClear === 1) {
-    const next = s.nextToLand ? ` Next closest to landing: ${s.nextToLand.ref}.` : "";
-    return `${lead} They resume as soon as 1 ticket in hand is merged, done or cancelled.${next}`;
+    if (s.count === 1) {
+      const target = s.nextToLand ? s.nextToLand.ref : "it";
+      return `${lead} New tickets start again by themselves once ${target} is merged, done or cancelled. You don't need to do anything.`;
+    }
+    const closest = s.nextToLand ? ` ${s.nextToLand.ref} looks closest.` : "";
+    return `${lead} New tickets start again by themselves once one of those ${s.count} is merged, done or cancelled.${closest} You don't need to do anything.`;
   }
-  if (s.mergedPerDay > 0) {
-    const rawDays = toClear / s.mergedPerDay;
-    const rate = formatMergedPerDay(s.mergedPerDay);
-    const rateUnit = s.mergedPerDay === 1 ? "merge" : "merges";
-    const eta = rawDays < 0.5 ? "less than a day" : Math.round(rawDays) === 1 ? "about 1 day" : `about ${Math.round(rawDays)} days`;
-    return `${lead} They resume under ${s.ordinaryLimit} — ${eta} at this week's rate of ${rate} ${rateUnit} a day.`;
+  const onceThreshold = s.ordinaryLimit <= 1 ? "once none are in hand" : `once fewer than ${s.ordinaryLimit} are in hand`;
+  if (s.mergedLast7Days > 0) {
+    // Work out the estimate from the 7-day total directly, never from the rounded daily rate.
+    const rawDays = toClear / (s.mergedLast7Days / 7);
+    const eta = rawDays < 0.5 ? "in less than a day" : Math.round(rawDays) === 1 ? "in about 1 day" : `in about ${Math.round(rawDays)} days`;
+    return `${lead} New tickets start again by themselves ${onceThreshold}, ${eta} at the pace of the last 7 days. You don't need to do anything.`;
   }
-  return `${lead} They resume under ${s.ordinaryLimit} (${toClear} to clear; no merges in the last 7 days to estimate how long).`;
+  return `${lead} New tickets start again by themselves ${onceThreshold}. Nothing has merged in the last 7 days, so there is no estimate. Check the Review and Blocked columns for anything waiting on you.`;
 }
 
-const possessive = (who: string | null | undefined) => (who ? `${who}'s` : "their");
+/** Plain-English 7-day merge pace and current work-in-hand summary for Settings -> Limits and checks. */
+export function workInHandSettingsLine(s: Pick<WorkInHandSummary, "count" | "mergedLast7Days" | "mergedPerDay">): string {
+  const merged = s.mergedLast7Days === 0
+    ? "No tickets merged in the last 7 days."
+    : s.mergedLast7Days === 1
+      ? "In the last 7 days 1 ticket merged."
+      : `In the last 7 days ${s.mergedLast7Days} tickets merged, about ${formatMergedPerDay(s.mergedPerDay)} a day.`;
+  const inHand = s.count === 0 ? "None are in hand now." : s.count === 1 ? "1 is in hand now." : `${s.count} are in hand now.`;
+  return `${merged} ${inHand}`;
+}
 
-/** Short live "Starts when…" line for a Board card held by the work-in-hand limit. */
+/** Short live "Can start when…" line for a Board card held by the work-in-hand limit. */
 export function inHandStartsWhenShort(d: InHandHoldDetail): string {
   if (d.keptTaken) {
     if ((d.full === "agent" && d.agentKeptTaken) || d.kept === 1) {
-      return d.keptRef ? `Starts when the kept place (${d.keptRef}) is free` : "Starts when the kept place is free";
+      return d.keptRef ? `Can start when ${d.keptRef} finishes` : "Can start when the urgent ticket in hand finishes";
     }
-    return d.keptRef
-      ? `Starts when one of the ${d.kept} kept places is free (next: ${d.keptRef})`
-      : `Starts when one of the ${d.kept} kept places is free`;
+    return `Can start when one of the ${d.kept} urgent tickets in hand finishes${d.keptRef ? ` (${d.keptRef} looks closest)` : ""}`;
   }
   if (d.full === "agent") {
+    const who = d.who?.trim() || "the assignee";
     const need = Math.max(1, d.count - d.limit + 1);
-    if (d.count === 1 && d.nextRef) return `Starts when ${d.nextRef} is merged, done or cancelled`;
+    if (d.count === 1) return d.nextRef ? `Can start when ${d.nextRef} finishes` : "Can start when the ticket in hand finishes";
     if (need === 1) {
-      return d.nextRef
-        ? `Starts when ${d.nextRef} or another of ${possessive(d.who)} ${d.count} in hand is merged, done or cancelled`
-        : `Starts when 1 of ${possessive(d.who)} ${d.count} in hand is merged, done or cancelled`;
+      return `Can start when one of ${who}'s ${d.count} tickets in hand finishes${d.nextRef ? ` (${d.nextRef} looks closest)` : ""}`;
     }
-    return `Starts when ${need} of ${possessive(d.who)} ${d.count} in hand are merged, done or cancelled${d.nextRef ? ` (next: ${d.nextRef})` : ""}`;
+    if (need >= d.count) return `Can start when all ${d.count} of ${who}'s tickets in hand finish`;
+    return `Can start when ${need} of ${who}'s ${d.count} tickets in hand finish`;
   }
   const ord = d.ordinaryLimit ?? Math.max(0, d.limit - d.kept);
   const need = Math.max(1, d.count - ord + 1);
+  if (d.count === 1) return d.nextRef ? `Can start when ${d.nextRef} finishes` : "Can start when the ticket in hand finishes";
   if (need === 1) {
-    return d.nextRef
-      ? `Starts when ${d.nextRef} or another ticket in hand is merged, done or cancelled`
-      : "Starts when 1 ticket in hand is merged, done or cancelled";
+    return `Can start when one of the ${d.count} tickets in hand finishes${d.nextRef ? ` (${d.nextRef} looks closest)` : ""}`;
   }
-  return `Starts when work in hand drops under ${ord} (now ${d.count}${d.nextRef ? `; next: ${d.nextRef}` : ""})`;
+  if (ord <= 1) return `Can start when no tickets are in hand (now ${d.count})`;
+  return `Can start when fewer than ${ord} tickets are in hand (now ${d.count})`;
 }
 
 /** Full live sentence for the Ticket page when held by the work-in-hand limit. */
@@ -123,42 +133,59 @@ export function inHandStartsWhenFull(d: InHandHoldDetail): string {
     const need = Math.max(1, d.count - d.limit + 1);
     if (d.keptTaken) {
       if (d.agentKeptTaken) {
-        const placeWhy = d.keptRef ? `, plus 1 kept place, taken by ${d.keptRef}` : ", plus 1 kept place, which is taken";
-        const free = d.keptRef ? `the kept place (${d.keptRef}) is free` : "the kept place is free";
-        const drop = d.count === 1 ? "that ticket is merged, done or cancelled" : need === 1 ? "1 of them is merged, done or cancelled" : `${need} of them are merged, done or cancelled`;
-        return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${placeWhy}). Starts when ${free}, or when ${drop}.`;
+        const placeWhy = d.keptRef ? `, plus 1 extra for urgent work, used by ${d.keptRef}` : ", plus 1 extra for urgent work, in use";
+        const target = d.keptRef ?? "the urgent ticket in hand";
+        const orDrop = need >= d.count
+          ? ""
+          : need === 1
+            ? `, or when any one of the ${d.count} is`
+            : `, or when any ${need} of the ${d.count} are`;
+        return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${placeWhy}). This can start by itself when ${target} is merged, done or cancelled${orDrop}.`;
       }
-      const allTaken = d.kept === 1 ? "the company's 1 kept place is taken" : `all ${d.kept} of the company's kept places are taken`;
-      const free = d.kept === 1
-        ? (d.keptRef ? `the kept place (${d.keptRef}) is free` : "the kept place is free")
-        : `one of the ${d.kept} kept places is free${d.keptRef ? ` (next: ${d.keptRef})` : ""}`;
-      const drop = d.count === 1 ? "that ticket is merged, done or cancelled" : need === 1 ? "1 of theirs is merged, done or cancelled" : `${need} of theirs are merged, done or cancelled`;
-      return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}), and ${allTaken}. Starts when ${free}, or when ${drop}.`;
+      const agentDrop = need === 1
+        ? (d.count === 1 ? `, or when ${whoRaw}'s ticket in hand is` : `, or when one of ${whoRaw}'s is`)
+        : need >= d.count
+          ? `, or when all ${d.count} of ${whoRaw}'s are`
+          : `, or when ${need} of ${whoRaw}'s are`;
+      if (d.kept === 1) {
+        const target = d.keptRef ?? "the urgent ticket in hand";
+        return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}), and the company's 1 place for urgent work is in use. This can start by itself when ${target} is merged, done or cancelled${agentDrop}.`;
+      }
+      const closest = d.keptRef ? ` (${d.keptRef} looks closest)` : "";
+      return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}), and the company's ${d.kept} places for urgent work are all in use. This can start by itself when one of those ${d.kept} tickets is merged, done or cancelled${closest}${agentDrop}.`;
     }
-    if (d.count === 1 && d.nextRef) {
-      return `${whoCap} has 1 ticket in hand (limit ${d.limit}). Starts when ${d.nextRef} is merged, done or cancelled.`;
+    if (d.count === 1) {
+      const target = d.nextRef ?? "it";
+      return `${whoCap} has 1 ticket in hand (limit ${d.limit}). This can start by itself when ${target} is merged, done or cancelled.`;
     }
+    const closest = d.nextRef ? ` ${d.nextRef} looks closest.` : "";
     if (need === 1) {
-      return d.nextRef
-        ? `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}). Starts when ${d.nextRef} or another of them is merged, done or cancelled.`
-        : `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}). Starts when 1 of them is merged, done or cancelled.`;
+      return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}). This can start by itself when one of them is merged, done or cancelled.${closest}`;
     }
-    return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}). Starts when ${need} of them are merged, done or cancelled${d.nextRef ? ` (next: ${d.nextRef})` : ""}.`;
+    if (need >= d.count) {
+      return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}). This can start by itself when all ${d.count} are merged, done or cancelled.${closest}`;
+    }
+    return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}). This can start by itself when ${need} of them are merged, done or cancelled.${closest}`;
   }
   const ord = d.ordinaryLimit ?? Math.max(0, d.limit - d.kept);
   const need = Math.max(1, d.count - ord + 1);
+  const onceThreshold = ord <= 1 ? "once none are in hand" : `once fewer than ${ord} are in hand`;
   if (d.keptTaken) {
-    const allTaken = d.kept === 1 ? "the 1 kept place is taken" : `all ${d.kept} kept places are taken`;
-    const free = d.kept === 1
-      ? (d.keptRef ? `the kept place (${d.keptRef}) is free` : "the kept place is free")
-      : `one of the ${d.kept} kept places is free${d.keptRef ? ` (next: ${d.keptRef})` : ""}`;
-    return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}), and ${allTaken}. Starts when ${free}, or when work in hand drops under ${ord}.`;
+    if (d.kept === 1) {
+      const target = d.keptRef ?? "the urgent ticket in hand";
+      return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}), and the 1 place for urgent work is in use. This can start by itself when ${target} is merged, done or cancelled, or ${onceThreshold}.`;
+    }
+    const closest = d.keptRef ? ` (${d.keptRef} looks closest)` : "";
+    return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}), and all ${d.kept} places for urgent work are in use. This can start by itself when one of those ${d.kept} tickets is merged, done or cancelled${closest}, or ${onceThreshold}.`;
   }
   const keptNote = d.kept === 0 ? "" : d.kept === 1 ? ", with 1 place kept for urgent work" : `, with ${d.kept} places kept for urgent work`;
-  if (need === 1) {
-    return d.nextRef
-      ? `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}). Starts when ${d.nextRef} or another ticket in hand is merged, done or cancelled.`
-      : `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}). Starts when 1 ticket in hand is merged, done or cancelled.`;
+  if (d.count === 1) {
+    const target = d.nextRef ?? "it";
+    return `${whoCap} has 1 ticket in hand (limit ${d.limit}${keptNote}). This can start by itself when ${target} is merged, done or cancelled.`;
   }
-  return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}). Starts when work in hand drops under ${ord} (${need} to clear${d.nextRef ? `; next: ${d.nextRef}` : ""}).`;
+  if (need === 1) {
+    const closest = d.nextRef ? ` ${d.nextRef} looks closest.` : "";
+    return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}). This can start by itself when one of them is merged, done or cancelled.${closest}`;
+  }
+  return `${whoCap} has ${plural(d.count, "ticket")} in hand (limit ${d.limit}${keptNote}). This can start by itself ${onceThreshold}.`;
 }

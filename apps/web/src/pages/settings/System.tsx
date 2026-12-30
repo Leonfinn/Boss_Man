@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import { CHECK_PEAK_GB, formatMergedPerDay, SCRATCH_TICKET_CEILING_BYTES, type Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, workInHandSettingsLine, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -1470,7 +1470,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
         <input id="hand-company" type="number" min={1} max={1000} value={v.handCompany} onChange={(e) => setEdit({ ...v, handCompany: e.target.value })} style={{ width: 100 }} />
         {company && h.byCompany?.[company.id] ? (
           <p className="muted" style={{ fontSize: 14 }} data-testid="wih-measured">
-            Measured over the last 7 days: <strong>{formatMergedPerDay(h.byCompany[company.id]!.mergedPerDay)}</strong> {h.byCompany[company.id]!.mergedPerDay === 1 ? "merge" : "merges"} a day ({h.byCompany[company.id]!.mergedLast7Days} total), with <strong>{h.byCompany[company.id]!.count}</strong> in hand now.
+            {workInHandSettingsLine(h.byCompany[company.id]!)}
           </p>
         ) : null}
         <p className="muted" style={{ fontSize: 14 }} data-testid="kept-places">
