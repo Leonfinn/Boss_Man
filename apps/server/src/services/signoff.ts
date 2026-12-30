@@ -4,7 +4,7 @@
 // reviews) is "missing": the sweep raises the card again, and no merge path lands it in the meantime.
 import { and, desc, eq, gt, gte, inArray, isNull, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
-import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
+import { RISK_TIERS, riskOf, ruleFor, stateWords, stateWordsInSentence, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, projects, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, APPROVE_WORK, SIGNOFF_SEND_BACK, signoffWords, supersedeSignoffs } from "./decisions.js";
@@ -293,7 +293,7 @@ export async function signoffClearedReason(db: Db, ticketId: string): Promise<st
   const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
   if (!t) return "the ticket is no longer on record";
   if (t.systemState === "done") return `the ticket "${t.title}" is finished`;
-  if (t.systemState !== "review") return `the ticket "${t.title}" is now ${t.systemState.replace("_", " ")}`;
+  if (t.systemState !== "review") return `the ticket "${t.title}" is now ${stateWordsInSentence(t.systemState)}`;
   const d = await derivedSignoff(db, t);
   if (d.state === "waiting") return null;
   if (d.state === "signed_off") return "the owner signed it off";
@@ -535,7 +535,7 @@ export async function sweepSignedOffStuck(db: Db, deps: { headOf: (ticketId: str
       throw err;
     }
     if (!done) continue;
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_stuck_moved", summary: `Moved ${t.systemState.replace("_", " ")} to review: the owner's sign-off covers the unchanged head, and the gate only merges from review.` });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_stuck_moved", summary: `Moved from ${stateWords(t.systemState).toLowerCase()} to review: the owner's sign-off covers the unchanged head, and the gate only merges from review.` });
     moved++;
   }
   return moved;

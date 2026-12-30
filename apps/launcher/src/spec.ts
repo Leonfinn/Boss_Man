@@ -608,12 +608,15 @@ export function withActual(budget: MemoryBudget, sizes: Record<string, RunnerSiz
   return { ...budget, actualRunnersBytes, over: budget.over || stale };
 }
 
+const HOST_ID = /^[0-9a-f]{32}$/;
+
 /** The Docker create request for a company's runner. Snapshot-tested: change it on purpose only. `size` (BOS-4032) is its share of the host; unset = its own plan. */
-export function containerSpec(cfg: LauncherConfig, slug: string, image?: string, host?: { dockerVersion: string; osType: string } | null, size?: RunnerSize) {
+export function containerSpec(cfg: LauncherConfig, slug: string, image?: string, host?: { dockerVersion: string; osType: string; hostId?: string | null } | null, size?: RunnerSize) {
   if (!SLUG.test(slug)) throw new Error("bad slug");
   const plan = size ?? planCompany(cfg, slug);
   if (cfg.network === "host" || cfg.network === "none" || cfg.network.startsWith("container:")) throw new Error("bad network");
   const dir = hostCompanyDir(cfg, slug);
+  const hostId = host?.hostId && HOST_ID.test(host.hostId) ? host.hostId : null;
   return {
     Image: image ?? runnerImageOf(cfg),
     User: "1000:1000",
@@ -633,8 +636,8 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       ...(cfg.packageImportMethod ? [`npm_config_package_import_method=${cfg.packageImportMethod}`] : []),
       // BOS-4032: the owner's per-agent ceiling; unset, the runner works it out from its own memory limit (run-mem-guard.ts).
       ...(cfg.agentMemoryBytes !== undefined ? [`BOSSMAN_AGENT_MEMORY=${cfg.agentMemoryBytes}`] : []),
-      // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
-      ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`] : []),
+      // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1, BOS-5083).
+      ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`, ...(hostId ? [`BOSSMAN_HOST_ID=${hostId}`] : [])] : []),
     ],
     Labels: { [LABEL]: "1", [COMPANY_LABEL]: slug, ...stackLabels(cfg.stack), ...installLabels(cfg) },
     HostConfig: {
