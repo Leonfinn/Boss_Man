@@ -206,14 +206,15 @@ export const KEPT_AGENT_EXTRA = 1;
  * or put back in Backlog or Ready. A ticket assigned to the owner is the owner's own work and is left out. `agentId` narrows it to
  * one agent; `exceptId` leaves the ticket being started out of its own count.
  */
+/** The shared base predicate for work in hand: started, not merged or done, and not owner-assigned. */
+const inHandBaseSql = () =>
+  and(isNotNull(tickets.firstStartedAt), isNull(tickets.mergedAt), ne(tickets.systemState, "done"), eq(tickets.assignedToOwner, false));
+
 const inHandWhere = (scope: { agentId?: string; companyId: string; exceptId?: string }) =>
   and(
     eq(tickets.companyId, scope.companyId),
     scope.agentId ? eq(tickets.assigneeAgentId, scope.agentId) : undefined,
-    isNotNull(tickets.firstStartedAt),
-    isNull(tickets.mergedAt),
-    ne(tickets.systemState, "done"),
-    eq(tickets.assignedToOwner, false),
+    inHandBaseSql(),
     scope.exceptId ? ne(tickets.id, scope.exceptId) : undefined,
   );
 
@@ -234,7 +235,7 @@ export async function fullInHandAgentIds(db: Db, agentIds: string[], agentLimit?
   const rows = await db
     .select({ agentId: tickets.assigneeAgentId, n: sql<number>`count(*)::int` })
     .from(tickets)
-    .where(and(inArray(tickets.assigneeAgentId, agentIds), isNotNull(tickets.firstStartedAt), isNull(tickets.mergedAt), ne(tickets.systemState, "done"), eq(tickets.assignedToOwner, false)))
+    .where(and(inArray(tickets.assigneeAgentId, agentIds), inHandBaseSql()))
     .groupBy(tickets.assigneeAgentId);
   for (const r of rows) if (r.agentId && r.n >= limit) out.add(r.agentId);
   return out;
@@ -331,7 +332,7 @@ export async function workInHandByCompany(
   const counts = await db
     .select({ companyId: tickets.companyId, n: sql<number>`count(*)::int` })
     .from(tickets)
-    .where(and(isNotNull(tickets.firstStartedAt), isNull(tickets.mergedAt), ne(tickets.systemState, "done"), eq(tickets.assignedToOwner, false)))
+    .where(inHandBaseSql())
     .groupBy(tickets.companyId);
   const merges = await db
     .select({ companyId: tickets.companyId, n: sql<number>`count(*)::int` })
@@ -619,18 +620,23 @@ export async function inHandHold(db: Db, t: typeof tickets.$inferSelect, reads =
   // Every kept start uses one of the company's kept places, whether it is the agent's limit or the company's that it passes.
   const companyKept = !!kept && (await reads.keptInUse(company)) < hand.kept;
   const agentKept = !!kept && !!own && (await reads.keptInUse(own)) < KEPT_AGENT_EXTRA;
+  const agentBlocks = agentFull && (!agentKept || !companyKept);
+  const companyBlocks = companyFull && !companyKept;
+  if (!agentBlocks && !companyBlocks) return { hold: null, keptPlace: true };
+  const bothBlock = agentBlocks && companyBlocks;
   const one = hand.kept === 1;
   const allTaken = `${one ? "the one kept place is" : `all ${hand.kept} kept places are`} taken`;
-  // A full company names itself when it is the company's kept places that are gone.
-  if (agentFull && (!agentKept || (!companyKept && !companyFull))) {
+  // Only-agent holds, or both-full holds where the agent's own kept place is taken (freeing that ticket frees both).
+  if (agentBlocks && (!companyBlocks || (!!kept && hand.kept > 0 && !agentKept))) {
     const companys = one ? "the company's one kept place is" : `all ${hand.kept} of the company's kept places are`;
     const why = !kept || !hand.kept ? "" : agentKept ? `, and ${companys} taken` : ", plus one kept place, which is taken";
     const limit = why && mine > hand.agent ? hand.agent + KEPT_AGENT_EXTRA : hand.agent;
     const place = !why ? null : agentKept && !one ? "a" : "the";
-    const name = await reads.name(own.agentId);
-    const refs = await reads.refs(own);
-    const next = await reads.nextToLand(own);
-    const keptNext = why ? await reads.nextToLand(agentKept ? { ...company, keptOnly: true } : { ...own, keptOnly: true }) : null;
+    const name = await reads.name(own!.agentId);
+    const refs = await reads.refs(own!);
+    const next = await reads.nextToLand(own!);
+    const keptNext = why ? await reads.nextToLand(agentKept ? { ...company, keptOnly: true } : { ...own!, keptOnly: true }) : null;
+    const alsoCompany = bothBlock ? { count: all, limit: hand.company, ordinaryLimit: hand.company - hand.kept, kept: hand.kept } : undefined;
     const inHand: InHandHoldDetail = {
       full: "agent",
       count: mine,
@@ -639,31 +645,35 @@ export async function inHandHold(db: Db, t: typeof tickets.$inferSelect, reads =
       ...(why ? { keptTaken: true, agentKeptTaken: !agentKept } : {}),
       ...(next ? { nextRef: next.ref } : {}),
       ...(keptNext ? { keptRef: keptNext.ref } : {}),
+      ...(alsoCompany ? { alsoCompany } : {}),
     };
-    return { hold: { scope: "in_hand", inHandFull: "agent", limit, inHand, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent}${why}): ${refs.join(", ")}; ${inHandStarts(mine, place, !!why && agentKept)}` }, keptPlace: false };
+    const coExtra = bothBlock ? `, and the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company})` : "";
+    return { hold: { scope: "in_hand", inHandFull: "agent", limit, inHand, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent}${why}): ${refs.join(", ")}${coExtra}; ${inHandStarts(mine, place, !!why && agentKept)}` }, keptPlace: false };
   }
-  if (companyFull && !companyKept) {
-    const limit = hand.company - hand.kept;
-    const why = !hand.kept ? "" : kept
-      ? `, and ${allTaken}`
-      : `, with the last ${one ? "place" : `${hand.kept} places`} kept for work the owner or the CEO marks urgent, for a failing check on the main branch, a failed update or a leaked secret, and for tickets that started work is waiting on`;
-    const place = kept && hand.kept ? (one ? "the" : "a") : null;
-    const next = await reads.nextToLand(company);
-    const keptTaken = !!(kept && hand.kept);
-    const keptNext = keptTaken ? await reads.nextToLand({ ...company, keptOnly: true }) : null;
-    const inHand: InHandHoldDetail = {
-      full: "company",
-      count: all,
-      limit: hand.company,
-      ordinaryLimit: limit,
-      kept: hand.kept,
-      ...(keptTaken ? { keptTaken: true } : {}),
-      ...(next ? { nextRef: next.ref } : {}),
-      ...(keptNext ? { keptRef: keptNext.ref } : {}),
-    };
-    return { hold: { scope: "in_hand", inHandFull: "company", limit, inHand, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company}${why}); ${inHandStarts(all, place)}` }, keptPlace: false };
-  }
-  return { hold: null, keptPlace: true };
+  const limit = hand.company - hand.kept;
+  const why = !hand.kept ? "" : kept
+    ? `, and ${allTaken}`
+    : `, with the last ${one ? "place" : `${hand.kept} places`} kept for work the owner or the CEO marks urgent, for a failing check on the main branch, a failed update or a leaked secret, and for tickets that started work is waiting on`;
+  const place = kept && hand.kept ? (one ? "the" : "a") : null;
+  const next = await reads.nextToLand(company);
+  const keptTaken = !!(kept && hand.kept);
+  const keptNext = keptTaken ? await reads.nextToLand({ ...company, keptOnly: true }) : null;
+  const agentNext = bothBlock && own ? await reads.nextToLand(own) : null;
+  const agentName = bothBlock && own ? await reads.name(own.agentId) : null;
+  const alsoAgent = bothBlock && own ? { count: mine, limit: hand.agent, ...(agentNext ? { nextRef: agentNext.ref } : {}) } : undefined;
+  const inHand: InHandHoldDetail = {
+    full: "company",
+    count: all,
+    limit: hand.company,
+    ordinaryLimit: limit,
+    kept: hand.kept,
+    ...(keptTaken ? { keptTaken: true } : {}),
+    ...(next ? { nextRef: next.ref } : {}),
+    ...(keptNext ? { keptRef: keptNext.ref } : {}),
+    ...(alsoAgent ? { alsoAgent } : {}),
+  };
+  const agentExtra = bothBlock && agentName ? `, and ${agentName} has ${plural(mine, "ticket", "tickets")} in hand (limit ${hand.agent})` : "";
+  return { hold: { scope: "in_hand", inHandFull: "company", limit, inHand, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${hand.company}${why})${agentExtra}; ${inHandStarts(all, place)}` }, keptPlace: false };
 }
 
 /** Why a ticket never started may not go to Review now (that would start it past the limit), or null. */

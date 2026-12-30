@@ -2378,13 +2378,15 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const idleIds = people.map((p) => p.id).sort();
       // BOS-4468: when the company's work-in-hand limit pauses all ordinary new starts (no unassigned ticket can start),
       // tell the CEO once with what is next to land instead of asking them to hand out work that cannot start.
-      const fingerprint = companyInHandFull && !startsOpen
+      const companyPaused = companyInHandFull && !startsOpen;
+      const fingerprint = companyPaused
         ? "company_in_hand_full"
         : idleAskFingerprint({ unassigned: unassignedIds, held: heldRows.map((r) => r.ticket.id), parked: parkedIds });
       const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${IDLE_ASK_KEY}${companyId}`));
       const lastAsk = last?.value as { fingerprint?: string; at?: string; open?: boolean; idle?: string[] } | undefined;
       const lastAt = Date.parse(lastAsk?.at ?? "");
-      const floorPassed = Number.isFinite(lastAt) && t.getTime() - lastAt >= limits.idleAskFloorMs;
+      // Skip the 2-hour re-ask floor while paused at the company's work-in-hand limit: the CEO is told once, and again only when starts reopen.
+      const floorPassed = !companyPaused && Number.isFinite(lastAt) && t.getTime() - lastAt >= limits.idleAskFloorMs;
       const workChanged = lastAsk?.fingerprint !== fingerprint;
       const idleChanged = JSON.stringify([...(lastAsk?.idle ?? [])].sort()) !== JSON.stringify(idleIds);
       const reopened = startsOpen && (!lastAsk?.open || idleChanged);

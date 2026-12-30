@@ -564,16 +564,28 @@ function fill(template: string, hold: HoldFields & { code?: StartHoldCode; varia
 
 export function startHoldShort(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, nowMs?: number): string {
   if ((hold.code === "hand_agent" || hold.code === "hand_company") && hold.inHand) {
-    const who = hold.inHand.full === "agent" ? holdWho(hold.agentName ?? hold.inHand.who) : (hold.companyName?.trim() || hold.inHand.who || null);
-    return inHandStartsWhenShort({ ...hold.inHand, who });
+    const agent = holdWho(hold.agentName ?? (hold.inHand.full === "agent" ? hold.inHand.who : hold.inHand.alsoAgent?.who));
+    const company = hold.companyName?.trim() || (hold.inHand.full === "company" ? hold.inHand.who : hold.inHand.alsoCompany?.who) || null;
+    return inHandStartsWhenShort({
+      ...hold.inHand,
+      who: hold.inHand.full === "agent" ? agent : company,
+      ...(hold.inHand.alsoAgent ? { alsoAgent: { ...hold.inHand.alsoAgent, who: agent } } : {}),
+      ...(hold.inHand.alsoCompany ? { alsoCompany: { ...hold.inHand.alsoCompany, who: company } } : {}),
+    });
   }
   return fill(resolved(hold).short, hold, undefined, nowMs);
 }
 
 export function startHoldFull(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, who?: string, nowMs?: number): string {
   if ((hold.code === "hand_agent" || hold.code === "hand_company") && hold.inHand) {
-    const whoName = hold.inHand.full === "agent" ? (who ?? holdWho(hold.agentName ?? hold.inHand.who)) : (hold.companyName?.trim() || hold.inHand.who || null);
-    return inHandStartsWhenFull({ ...hold.inHand, who: whoName });
+    const agent = who ?? holdWho(hold.agentName ?? (hold.inHand.full === "agent" ? hold.inHand.who : hold.inHand.alsoAgent?.who));
+    const company = hold.companyName?.trim() || (hold.inHand.full === "company" ? hold.inHand.who : hold.inHand.alsoCompany?.who) || null;
+    return inHandStartsWhenFull({
+      ...hold.inHand,
+      who: hold.inHand.full === "agent" ? agent : company,
+      ...(hold.inHand.alsoAgent ? { alsoAgent: { ...hold.inHand.alsoAgent, who: agent } } : {}),
+      ...(hold.inHand.alsoCompany ? { alsoCompany: { ...hold.inHand.alsoCompany, who: company } } : {}),
+    });
   }
   return fill(resolved(hold).full, hold, who, nowMs);
 }
