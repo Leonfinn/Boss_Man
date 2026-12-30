@@ -15,6 +15,9 @@ import { BANNER_FAULT_KINDS } from "./line-faults.js";
 /** Activity kind for a phone push held because an open owner card or known-cause hold already covers its subject. */
 export const PUSH_HELD_KIND = "push_held";
 
+/** Activity kind for an agent notify_owner push that bypassed push coverage via stillNeeded (BOS-4266). */
+export const PUSH_COVERAGE_BYPASSED_KIND = "push_coverage_bypassed";
+
 /** Company-level stuck-work fault kinds that represent an active shared gate fault (same set as sweeps.ts BOS-4286). */
 export const SHARED_GATE_FAULT_KINDS = [...BANNER_FAULT_KINDS, "merge-failures"] as const;
 
@@ -37,7 +40,7 @@ const TICKET_LINK_RE = /#\/tickets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
  * owner card or arrives while a GitHub CI pause or shared gate-fault card is active.
  */
 const SERVER_UNUSABLE_RE = [
-  /\b(?:server|boss\s*man|host|database|postgres(?:ql)?|db|runners?)\s+(?:(?:is|are|was|were|has\s+been|have\s+been|went|is\s+still|are\s+still)\s+)?(?:unusable|down|offline|unreachable|unresponsive|crashed|crashing|dead|locked\s+out|out\s+of\s+(?:disk(?:\s+space)?|space|memory)|won['’]?t\s+start|will\s+not\s+start|cannot\s+start|can['’]?t\s+start|failed\s+to\s+start|failing\s+to\s+start|refus(?:es|ed|ing)\s+to\s+start|connection\s+refused)\b/i,
+  /\b(?:server|boss\s*man|host|database|postgres(?:ql)?|db|runners?)\s+(?:(?:is|are|was|were|has\s+been|have\s+been|went|is\s+still|are\s+still)\s+)?(?:unusable|down|offline|unreachable|unresponsive|not\s+responding|stopped\s+responding|crashed|crashing|dead|locked\s+out|out\s+of\s+(?:disk(?:\s+space)?|space|memory)|won['’]?t\s+start|will\s+not\s+start|cannot\s+start|can['’]?t\s+start|failed\s+to\s+start|failing\s+to\s+start|refus(?:es|ed|ing)\s+to\s+start|connection\s+refused)\b/i,
   /\b(?:server[- ]unusable|boss\s*man\s+unusable|out\s+of\s+(?:disk(?:\s+space)?|space|memory)|oom(?:-?kill(?:ed)?)?|disk(?:\s+space)?(?:\s+(?:is|at|reached|hit))?\s+(?:full|(?:9\d|100)%(?:\s+full)?|(?:nearly|almost)\s+full|exhausted)|no\s+space\s+left\s+on\s+device|(?:cannot|can['’]?t|unable\s+to|failed\s+to)\s+(?:reach|connect\s+to)\s+(?:the\s+)?(?:server|boss\s*man|database|postgres(?:ql)?|db)|connection\s+refused\s+(?:to|from|by)\s+(?:the\s+)?(?:server|boss\s*man|database|postgres(?:ql)?|db)|deploy\s+not\s+healthy|backups?\s+(?:have\s+|has\s+)?(?:failed|failing))\b/i,
 ];
 
@@ -46,8 +49,27 @@ export function isServerUnusableText(text: string): boolean {
   return SERVER_UNUSABLE_RE.some((re) => re.test(text));
 }
 
+/** First non-empty line of a message (for judging the headline subject without being tripped by body mentions). */
+function headlineOf(text: string): string {
+  return text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+}
+
+/**
+ * True when the first non-empty line opens with "Security" (allowing leading markdown/formatting and an optional
+ * "Boss Man:" or "Urgent:" prefix, matching chat-push.ts's OPENS_URGENT). Linear-time on any input.
+ */
+export function opensWithSecurity(text: string): boolean {
+  const head = headlineOf(text).replace(/^[\s*_#>-]+/, "");
+  const afterBoss = head.replace(/^boss man:/i, "").replace(/^[\s*_]+/, "");
+  const afterUrgent = afterBoss.replace(/^urgent\b[\s:*_-]*/i, "");
+  return /^security(?![a-z0-9])/i.test(afterUrgent);
+}
+
 const SECRET_NOUN =
   "(?:secrets?|api\\s+keys?|deploy\\s+keys?|ssh\\s+keys?|signing\\s+keys?|private\\s+keys?|encryption\\s+keys?|access\\s+keys?|keys?|tokens?|passwords?|credentials?|passphrases?|git_(?:ci_)?token|[A-Z][A-Z0-9_]{2,}_(?:TOKEN|KEY|SECRET|PASSWORD|PASS|CREDENTIAL))";
+
+const PUBLIC_EXPOSURE_PLACE =
+  "(?:(?:a|the|our)\\s+)?(?:public(?:\\s+(?:repo(?:sitory)?|log(?:s)?|branch|gist|page|site|website|issue|pr|pull\\s+request|commit|bucket|url|channel|feed))?|github|gist|pastebin|pull\\s+request|pr|commit|(?:(?:build|server|error|ci|runner)\\s+)?log(?:s)?|repo(?:sitory)?)";
 
 /**
  * Security emergencies (leaked/exposed secrets, break-ins, unauthorised access) that must never be held, even when an
@@ -55,24 +77,20 @@ const SECRET_NOUN =
  */
 const SECURITY_EMERGENCY_RE = [
   new RegExp(
-    `\\b${SECRET_NOUN}\\b[^.!?\\n]{0,80}\\b(?:leaked|exposed|compromised|published|stolen|exfiltrated|pushed\\s+to\\s+(?:github|a\\s+public|public)|committed\\s+to\\s+(?:a\\s+public|public|the\\s+repo)|found\\s+in\\s+(?:a\\s+|the\\s+)?(?:pull\\s+request|pr|commit|public|repo|log))\\b`,
+    `\\b${SECRET_NOUN}\\b[^.!?\\n]{0,80}\\b(?:leaked|exposed|compromised|published|stolen|exfiltrated|(?:pushed|committed|posted|uploaded|checked\\s+in(?:to)?)\\s+(?:to|in|on)\\s+${PUBLIC_EXPOSURE_PLACE}|(?:found|visible|shown|printed|logged|written|left|appearing|sitting|present)\\s+(?:in|on|to)\\s+${PUBLIC_EXPOSURE_PLACE}|(?:is|are|was|were)\\s+(?:(?:now|still|currently)\\s+)?(?:in|on)\\s+${PUBLIC_EXPOSURE_PLACE})\\b`,
     "i",
   ),
   new RegExp(
     `\\b(?:leaked|exposed|compromised|published|stolen|exfiltrated)\\s+(?:a\\s+|an\\s+|the\\s+|live\\s+|prod(?:uction)?\\s+|our\\s+)?${SECRET_NOUN}\\b`,
     "i",
   ),
-  /\b(?:secret[- ]scanning\s+(?:alert|found)|break[- ]?in|intrusion|data\s+breach|security\s+(?:breach|incident|vulnerability|hole|emergency)|unauthori[sz]ed\s+(?:access|login|sign[- ]?in|request|user)|auth(?:entication)?\s+bypass|bypass(?:es|ed|ing)?\s+(?:auth(?:entication)?|login|password|permissions?)|(?:sign|log)\s+in\s+without\s+(?:a\s+)?password|someone\s+outside\s+(?:can|could|got|has|is)\s+(?:get(?:ting)?\s+in|sign\s+in|log\s+in|access|read|reach)|remote\s+code\s+execution|\brce\b|sql\s+injection|privilege\s+escalation|account\s+takeover)\b/i,
+  /\b(?:someone|somebody|anyone|anybody|an?\s+(?:attacker|intruder|outsider|stranger|third\s+party)|attackers?|intruders?|outsiders?)(?:\s+(?:outside|external|unknown|unauthori[sz]ed|unauthenticated|from\s+outside|on\s+the\s+internet))?\s+(?:(?:has|have|had|may\s+have|might\s+have|could\s+have)\s+)?(?:got(?:ten)?\s+in(?:to)?|broke\s+in(?:to)?|broken\s+in(?:to)?|gained\s+access|breached|(?:can|could|is\s+able\s+to|was\s+able\s+to)\s+(?:get\s+in(?:to)?|sign[- ]?in|log[- ]?in|access|read|reach|run\s+commands|execute)|(?:signed|logged)\s+in(?:to)?\s+(?:without|as\s+(?:root|admin|owner)))\b/i,
+  /\b(?:secret[- ]scanning\s+(?:alert|found)|break[- ]?in|intrusion|hacked|pwned|ransomware|malware|backdoor|rootkit|data\s+breach|security\s+(?:breach|incident|vulnerability|hole|emergency)|unauthori[sz]ed\s+(?:access|login|sign[- ]?in|request|user)|auth(?:entication)?\s+bypass|bypass(?:es|ed|ing)?\s+(?:auth(?:entication)?|login|password|permissions?)|(?:sign|log)\s+in\s+without\s+(?:a\s+)?password|remote\s+code\s+execution|\brce\b|sql\s+injection|privilege\s+escalation|account\s+takeover)\b/i,
 ];
 
-/** True when a push's text reports a security emergency (leaked secret or break-in), which is never held. */
+/** True when a push's text reports a security emergency (opens with "Security", leaked secret, or break-in), which is never held. */
 export function isSecurityEmergencyText(text: string): boolean {
-  return SECURITY_EMERGENCY_RE.some((re) => re.test(text));
-}
-
-/** First non-empty line of a message (for judging the headline subject without being tripped by body mentions). */
-function headlineOf(text: string): string {
-  return text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+  return opensWithSecurity(text) || SECURITY_EMERGENCY_RE.some((re) => re.test(text));
 }
 
 /**
@@ -257,7 +275,8 @@ export async function checkPushCoverage(
   db: Db,
   input: { companyId: string; text: string; subject?: string | null; ticketId?: string | null; link?: string | null; now?: Date },
 ): Promise<PushCoverageMatch | null> {
-  if (isServerUnusableText(input.text) || isSecurityEmergencyText(input.text)) return null;
+  const fullText = input.subject?.trim() && !input.text.startsWith(input.subject.trim()) ? `${input.subject.trim()}\n${input.text}` : input.text;
+  if (isServerUnusableText(fullText) || isSecurityEmergencyText(fullText)) return null;
 
   const now = input.now ?? new Date();
   const ticketIds = await extractPushTicketIds(db, input.companyId, input);
@@ -335,5 +354,44 @@ export async function recordHeldPush(
     });
   } catch {
     // Logging a held push must never break notification saving or chat sweeps.
+  }
+}
+
+/**
+ * Logs when an agent uses notify_owner's stillNeeded to bypass push coverage checks (BOS-4266). Never throws.
+ */
+export async function recordPushCoverageBypass(
+  db: Db,
+  input: {
+    companyId: string;
+    title: string;
+    stillNeeded: string;
+    agentId: string;
+    ticketId?: string | null;
+    notificationId?: string | null;
+    now?: Date;
+  },
+): Promise<void> {
+  try {
+    const cleanTitle = input.title.replace(/\s+/g, " ").trim().slice(0, 120);
+    const cleanReason = input.stillNeeded.replace(/\s+/g, " ").trim().slice(0, 240);
+    await record(db, {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      ticketId: input.ticketId ?? null,
+      kind: PUSH_COVERAGE_BYPASSED_KIND,
+      summary: `Sent ntfy push with stillNeeded (${cleanReason}): "${cleanTitle}"`,
+      detail: {
+        source: "notify_owner",
+        stillNeeded: cleanReason,
+        title: cleanTitle,
+        ticketId: input.ticketId ?? null,
+        agentId: input.agentId,
+        ...(input.notificationId ? { notificationId: input.notificationId } : {}),
+      },
+      at: input.now ?? new Date(),
+    });
+  } catch {
+    // Logging a bypass must never break notification delivery.
   }
 }

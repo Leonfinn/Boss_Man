@@ -1137,7 +1137,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "notify_owner",
     {
       description:
-        "Tell the owner something they should know without needing to answer: note (the feed only), flag (a browser notification) or page (also their phone; for something urgent). For a question, use raise_decision instead. Pass the ticket it's about, if any, and link to what you made (a wiki page, say) so the owner sees the work itself. Each agent has an hourly cap, past which notifications become notes, and quiet hours lower the level.",
+        "Tell the owner something they should know without needing to answer: note (the feed only), flag (a browser notification) or page (also their phone; for something urgent). For a question, use raise_decision instead. Pass the ticket it's about, if any, and link to what you made (a wiki page, say) so the owner sees the work itself. Each agent has an hourly cap, past which notifications become notes, and quiet hours lower the level. Phone pushes about a ticket with an open owner card or an active CI/merge pause are held; pass stillNeeded saying why to send a page anyway (for example a leak or an outage). In owner chat, open the first line with \"Security\" so a security emergency is never held.",
       inputSchema: {
         level: z.enum(["note", "flag", "page"]),
         title: z.string().min(1).max(200),
@@ -1176,12 +1176,13 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         const answered = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons, companyId: scope.companyId }, [input.title, input.body]);
         if (answered?.kind === "settled") return fail(`Not sent. Boss Man already knows the answer to what this asks: ${answered.line}. Use that rather than asking the owner. If you believe the record is out of date, send it again with stillNeeded saying why.`);
       }
+      const stillNeeded = input.stillNeeded?.trim() || null;
       const link = input.link ?? (input.ticketId ? `#/tickets/${input.ticketId}` : `#/runs/${scope.runId}`);
-      const n = await notes.notify({ companyId: scope.companyId, agentId: scope.agentId, level: input.level, title: input.title, body: input.body ?? null, link, ticketId: input.ticketId ?? null });
+      const n = await notes.notify({ companyId: scope.companyId, agentId: scope.agentId, level: input.level, title: input.title, body: input.body ?? null, link, ticketId: input.ticketId ?? null, ...(stillNeeded ? { stillNeeded } : {}) });
       if (!n) return fail("Couldn't record that notification.");
       const links = await missingPageNote(db, scope.companyId, `${input.title}\n${input.body ?? ""}`);
       const sent = n.pushHeldReason
-        ? `Saved in the feed as a ${n.level}; phone push held (${n.pushHeldReason}).`
+        ? `Saved in the feed as a ${n.level}; phone push held (${n.pushHeldReason}). If this is something the open card does not cover, such as a leak or an outage, send it again with stillNeeded saying why.`
         : n.level === input.level
           ? `Sent as a ${n.level}.`
           : `Sent as a ${n.level} instead of a ${input.level} (${n.demotedBy}).`;

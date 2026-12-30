@@ -8,7 +8,7 @@ import { inQuietHours, type QuietHours } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, ownerChatMessages } from "../db/schema.js";
 import type { NotifyInput, NotifySettings } from "./notifications.js";
-import { checkPushCoverage, recordHeldPush } from "./push-coverage.js";
+import { checkPushCoverage, opensWithSecurity, recordHeldPush } from "./push-coverage.js";
 
 /** Several unprompted messages this close together become one push (the ticket's ~2 minutes). */
 export const CHAT_BATCH_MS = 2 * 60_000;
@@ -22,6 +22,8 @@ export const CHAT_PUSH_MAX_TRIES = 28;
 const DEFAULT_CHAT_QUIET = { start: "00:00", end: "08:00" };
 /** A message that opens with "Urgent" goes through quiet hours. A mention further in ("nothing urgent") does not. */
 const OPENS_URGENT = /^[\s*_#>-]*(?:boss man:)?[\s*_]*urgent\b/i;
+/** A message that opens with "Urgent" or "Security" breaks through quiet hours and batching; "Security" also skips coverage holds (BOS-4266). */
+const isPriorityChat = (text: string) => OPENS_URGENT.test(firstLine(text)) || opensWithSecurity(text);
 
 type ChatMessage = {
   id: string;
@@ -117,7 +119,7 @@ export function chatPushService(
       let suppressed = 0;
       for (const [key, group] of groups) {
         const first = group[0]!;
-        const urgent = group.findLast((r) => OPENS_URGENT.test(firstLine(r.text)));
+        const urgent = group.findLast((r) => isPriorityChat(r.text));
         if (holding && !urgent) {
           held += group.length;
           continue;
@@ -142,10 +144,13 @@ export function chatPushService(
             const uncovered: ChatMessage[] = [];
             const coveredIds: string[] = [];
             for (const msg of group) {
-              const match = await checkPushCoverage(db, { companyId: msg.companyId, subject: firstLine(msg.text), text: msg.text, now: t }).catch((err) => {
-                deps.log?.(`chat push coverage check failed: ${(err as Error).message}`);
-                return null;
-              });
+              // BOS-4266: owner chat has no reply channel, so a message whose first line opens with "Security" is never held.
+              const match = opensWithSecurity(msg.text)
+                ? null
+                : await checkPushCoverage(db, { companyId: msg.companyId, subject: firstLine(msg.text), text: msg.text, now: t }).catch((err) => {
+                    deps.log?.(`chat push coverage check failed: ${(err as Error).message}`);
+                    return null;
+                  });
               if (match) {
                 coveredIds.push(msg.id);
                 suppressed++;
@@ -171,13 +176,13 @@ export function chatPushService(
             }
             activeGroup = uncovered;
             // Re-check quiet hours and batch window if the only urgent message in the batch was held.
-            const remainingUrgent = activeGroup.findLast((r) => OPENS_URGENT.test(firstLine(r.text)));
+            const remainingUrgent = activeGroup.findLast((r) => isPriorityChat(r.text));
             if ((holding && !remainingUrgent) || (!remainingUrgent && t.getTime() < activeGroup[0]!.createdAt.getTime() + CHAT_BATCH_MS)) {
               held += activeGroup.length;
               continue;
             }
           }
-          const activeUrgent = activeGroup.findLast((r) => OPENS_URGENT.test(firstLine(r.text)));
+          const activeUrgent = activeGroup.findLast((r) => isPriorityChat(r.text));
           const name = await nameOf(first.companyId, first.agentId);
           const title = activeGroup.length === 1 ? `New message from ${name}` : `${activeGroup.length} new messages from ${name}`;
           // The urgent line is quoted when there is one, so a push in quiet hours shows why it came.

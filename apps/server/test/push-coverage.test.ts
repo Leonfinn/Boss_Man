@@ -14,7 +14,14 @@ import { activity, decisions, notifications, ownerChatMessages, ticketDependenci
 import { issueRunToken } from "../src/mcp.js";
 import { buildBrief } from "../src/services/brief.js";
 import { clearCiPause, pauseCiToken } from "../src/services/ci-token-pause.js";
-import { isMergeOrCiSubject, isSecurityEmergencyText, isServerUnusableText, PUSH_HELD_KIND } from "../src/services/push-coverage.js";
+import {
+  isMergeOrCiSubject,
+  isSecurityEmergencyText,
+  isServerUnusableText,
+  opensWithSecurity,
+  PUSH_COVERAGE_BYPASSED_KIND,
+  PUSH_HELD_KIND,
+} from "../src/services/push-coverage.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -128,6 +135,8 @@ describe("push subject classifiers (BOS-4266)", () => {
     expect(isServerUnusableText("Daily backup failed overnight")).toBe(true);
     expect(isServerUnusableText("Backups have failed twice tonight\nThe last merge was at 01:00")).toBe(true);
     expect(isServerUnusableText("Database connection refused on port 5432")).toBe(true);
+    expect(isServerUnusableText("Boss Man is not responding")).toBe(true);
+    expect(isServerUnusableText("The server stopped responding")).toBe(true);
 
     expect(isServerUnusableText("Merges are stuck because GitHub CI is paused")).toBe(false);
     expect(isServerUnusableText("BOS-42 is blocked waiting on your card")).toBe(false);
@@ -143,10 +152,31 @@ describe("push subject classifiers (BOS-4266)", () => {
     expect(isSecurityEmergencyText("A secret was found in a pull request and pushed to GitHub. Revoke it now; the run failed")).toBe(true);
     expect(isSecurityEmergencyText("GitHub's secret scanning found a token in the public repo")).toBe(true);
     expect(isSecurityEmergencyText("Unauthorised access detected on the admin panel")).toBe(true);
+    // Plain-wording break-in and exposed-secret lines (round 2 security review + Rod optional note).
+    expect(isSecurityEmergencyText("Someone got into the server")).toBe(true);
+    expect(isSecurityEmergencyText("Someone outside got in")).toBe(true);
+    expect(isSecurityEmergencyText("We have been hacked")).toBe(true);
+    expect(isSecurityEmergencyText("Anyone can sign in to Boss Man")).toBe(true);
+    expect(isSecurityEmergencyText("Your GitHub token is visible in a public log")).toBe(true);
+    expect(isSecurityEmergencyText("The Stripe key is in the public repo: rotate it now")).toBe(true);
+    expect(isSecurityEmergencyText("Merges are stopped: someone got into the runner")).toBe(true);
+    expect(isSecurityEmergencyText("Merges are paused: a live key is in the public repo")).toBe(true);
+    expect(isSecurityEmergencyText("Security: check an unusual login right now")).toBe(true);
+
+    expect(opensWithSecurity("Security: unusual login on BOS-42")).toBe(true);
+    expect(opensWithSecurity("**Security:** check BOS-42")).toBe(true);
+    expect(opensWithSecurity("Boss Man: Security — rotate the key")).toBe(true);
+    expect(opensWithSecurity("BOS-42: security review is waiting on your card")).toBe(false);
+    expect(opensWithSecurity("Merges are stuck (no security issue)")).toBe(false);
 
     expect(isSecurityEmergencyText("GitHub CI is paused: the second account's token was refused")).toBe(false);
     expect(isSecurityEmergencyText("Merges are stuck — GitHub CI is failing")).toBe(false);
     expect(isSecurityEmergencyText("BOS-42 is still waiting on your approval")).toBe(false);
+    expect(isSecurityEmergencyText("Someone else is reviewing BOS-42")).toBe(false);
+    // Large repetitive non-matching strings stay linear-time and return false.
+    expect(isSecurityEmergencyText(`${"key ".repeat(25_000)}done`)).toBe(false);
+    expect(isSecurityEmergencyText(`${"someone ".repeat(15_000)}waiting`)).toBe(false);
+    expect(opensWithSecurity(`${" ".repeat(100_000)}nothing`)).toBe(false);
   });
 
   it("recognises merges stuck/failing/CI-pause headlines and ignores good news or unrelated topics", () => {
@@ -207,6 +237,9 @@ describe("ntfy push coverage (BOS-4266)", () => {
       },
     });
     expect(textOf(pageRes)).toContain(`phone push held (covered by card ${card!.id})`);
+    expect(textOf(pageRes)).toContain(
+      "If this is something the open card does not cover, such as a leak or an outage, send it again with stillNeeded saying why.",
+    );
     expect(c.pushed).toHaveLength(0);
     // Feed notification row is still saved, without a phone push.
     const feedRows = await c.db.select().from(notifications).where(eq(notifications.link, `#/tickets/${t.id}`));
@@ -610,13 +643,23 @@ describe("ntfy push coverage (BOS-4266)", () => {
     }
     expect(c.pushed).toHaveLength(countBeforePages + infraPages.length);
 
-    // 3. Security emergencies (leaked secrets / break-ins) are NEVER held on notify_owner, even with an open card on the ticket AND CI pause on.
+    // 3. Security emergencies (leaked secrets / break-ins, including plain wordings) are NEVER held on notify_owner,
+    // even with an unrelated open card on the ticket AND CI pause on.
     const securityMessages = [
       { title: `Live API key exposed in the public repo: revoke it now (${ref})`, ticketId: t.id },
       { title: `Security: someone outside can sign in without a password (${ref})`, ticketId: t.id },
       { title: "GIT_CI_TOKEN leaked in a public log: revoke it now" },
       { title: "A pull request leaked the deploy key; it is not revoked yet" },
       { title: "A secret was found in a pull request and pushed to GitHub. Revoke it now; the run failed" },
+      { title: "Someone got into the server", ticketId: t.id },
+      { title: "Someone outside got in", ticketId: t.id },
+      { title: "We have been hacked", ticketId: t.id },
+      { title: "Anyone can sign in to Boss Man", ticketId: t.id },
+      { title: "Your GitHub token is visible in a public log", ticketId: t.id },
+      { title: "The Stripe key is in the public repo: rotate it now", ticketId: t.id },
+      { title: "Merges are stopped: someone got into the runner" },
+      { title: "Merges are paused: a live key is in the public repo" },
+      { title: "Boss Man is not responding", ticketId: t.id },
     ];
     const countBeforeSec = c.pushed.length;
     for (const sm of securityMessages) {
@@ -628,7 +671,7 @@ describe("ntfy push coverage (BOS-4266)", () => {
     }
     expect(c.pushed).toHaveLength(countBeforeSec + securityMessages.length);
 
-    // 4. Security emergencies and infra emergencies are ALSO never held on the automatic owner-chat push path.
+    // 4. Security emergencies and infra emergencies (including all 7 plain-wording lines) are ALSO never held on the automatic owner-chat push path.
     let chatAt = plusMinutes(c.baseClock, 10);
     for (const text of [
       `Live API key exposed in the public repo: revoke it now (${ref})`,
@@ -636,6 +679,15 @@ describe("ntfy push coverage (BOS-4266)", () => {
       "GIT_CI_TOKEN leaked in a public log: revoke it now",
       "A pull request leaked the deploy key; it is not revoked yet",
       `The server has been down since 03:00 (${ref})`,
+      `Someone got into the server (${ref})`,
+      `Someone outside got in (${ref})`,
+      `We have been hacked (${ref})`,
+      `Anyone can sign in to Boss Man (${ref})`,
+      `Your GitHub token is visible in a public log (${ref})`,
+      `The Stripe key is in the public repo: rotate it now (${ref})`,
+      "Merges are stopped: someone got into the runner",
+      "Merges are paused: a live key is in the public repo",
+      `Boss Man is not responding (${ref})`,
     ]) {
       const before = c.pushed.length;
       await c.message({ text, createdAt: chatAt });
@@ -733,5 +785,130 @@ describe("ntfy push coverage (BOS-4266)", () => {
     expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, held: 0, suppressed: 0 });
     expect(c.pushed).toHaveLength(1);
     expect(c.pushed[0]!.body.message).toBe("Nightly summary: 2 tickets closed.");
+  });
+
+  it("lets notify_owner bypass coverage with stillNeeded (logging the reason) and never holds owner chat messages opening with Security", async () => {
+    const c = await setup({ listen: true });
+    const t = await c.createTicket("Button colour tweak");
+    const ref = `BOS-${t.number}`;
+
+    const [openCard] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        tier: "owner",
+        status: "open",
+        question: `Approve the button colour for ${ref}?`,
+        options: ["Yes", "No"],
+        recommendedOption: "Yes",
+        context: { type: "question", ticketId: t.id },
+      })
+      .returning();
+    await pauseCiToken(c.db, c.company.id, { status: 403, said: "Your account is suspended." }, c.getClock());
+
+    const workerClient = await c.mcp(c.worker.id);
+
+    // 1. An ordinary page naming the ticket is held and tells the agent how to send an uncovered emergency with stillNeeded.
+    const firstTry = await workerClient.callTool({
+      name: "notify_owner",
+      arguments: {
+        level: "page",
+        title: `Unusual billing spike noticed on ${ref}`,
+        body: "Charge rate jumped 10x in five minutes.",
+        ticketId: t.id,
+      },
+    });
+    expect(textOf(firstTry)).toContain(`phone push held (covered by card ${openCard!.id})`);
+    expect(textOf(firstTry)).toContain(
+      "If this is something the open card does not cover, such as a leak or an outage, send it again with stillNeeded saying why.",
+    );
+    expect(c.pushed).toHaveLength(0);
+
+    // 2. Resending the exact same page with stillNeeded skips the coverage check, delivers the push, and logs the reason.
+    const secondTry = await workerClient.callTool({
+      name: "notify_owner",
+      arguments: {
+        level: "page",
+        title: `Unusual billing spike noticed on ${ref}`,
+        body: "Charge rate jumped 10x in five minutes.",
+        ticketId: t.id,
+        stillNeeded: "Billing runaway is unrelated to the open button colour card",
+      },
+    });
+    expect(textOf(secondTry)).toBe("Sent as a page.");
+    expect(c.pushed).toHaveLength(1);
+    expect(c.pushed[0]!.body.title).toBe(`Unusual billing spike noticed on ${ref}`);
+
+    // 3. Resending a merge-headline page during CI pause with stillNeeded also goes through.
+    const heldMerge = await workerClient.callTool({
+      name: "notify_owner",
+      arguments: { level: "page", title: "Merges are stuck", body: "Still paused." },
+    });
+    expect(textOf(heldMerge)).toContain("GitHub CI pause");
+    expect(c.pushed).toHaveLength(1);
+
+    const bypassMerge = await workerClient.callTool({
+      name: "notify_owner",
+      arguments: {
+        level: "page",
+        title: "Merges are stuck",
+        body: "Different cause: production repository permissions were altered.",
+        stillNeeded: "Repo permissions changed outside the CI pause",
+      },
+    });
+    expect(textOf(bypassMerge)).toBe("Sent as a page.");
+    expect(c.pushed).toHaveLength(2);
+
+    // Both stillNeeded bypasses are logged with the agent's reason and visible in the CEO's brief (not worker briefs).
+    const bypassRows = await c.db.select().from(activity).where(eq(activity.kind, PUSH_COVERAGE_BYPASSED_KIND));
+    expect(bypassRows).toHaveLength(2);
+    expect(bypassRows.map((r) => (r.detail as { stillNeeded: string }).stillNeeded).sort()).toEqual([
+      "Billing runaway is unrelated to the open button colour card",
+      "Repo permissions changed outside the CI pause",
+    ]);
+    for (const r of bypassRows) expect(r.agentId).toBe(c.worker.id);
+
+    const ceoBrief = await buildBrief(c.db, {
+      companyId: c.company.id,
+      agentId: c.ceo.id,
+      role: "ceo",
+      since: plusMinutes(c.baseClock, -5),
+      now: plusMinutes(c.baseClock, 5),
+    });
+    expect(ceoBrief).toContain("Penfold");
+    expect(ceoBrief).toContain("Sent ntfy push with stillNeeded");
+
+    const workerBrief = await buildBrief(c.db, {
+      companyId: c.company.id,
+      agentId: c.worker.id,
+      role: "worker",
+      since: plusMinutes(c.baseClock, -5),
+      now: plusMinutes(c.baseClock, 5),
+    });
+    expect(workerBrief).not.toContain("Sent ntfy push with stillNeeded");
+
+    // 4. Owner chat: a message whose first line opens with "Security" is never held (even with novel wording, open card,
+    // active CI pause, and quiet hours), while a message mentioning "security" mid-sentence is still held.
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: { start: "00:00", end: "08:00", timeZone: "UTC" } });
+    c.setClock(utcTodayAt(3, 0));
+    await c.message({ text: `Security: check unusual webhook traffic on ${ref}`, createdAt: utcTodayAt(3, 0) });
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, suppressed: 0 });
+    expect(c.pushed).toHaveLength(3);
+    expect(c.pushed[2]!.body.message).toBe(`Security: check unusual webhook traffic on ${ref}`);
+
+    await c.message({ text: `**Security:** merges stopped for an unknown reason`, createdAt: utcTodayAt(3, 1) });
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, suppressed: 0 });
+    expect(c.pushed).toHaveLength(4);
+    expect(c.pushed[3]!.body.message).toBe("**Security:** merges stopped for an unknown reason");
+
+    // Mid-sentence "security" on a covered ticket is still held (outside quiet hours).
+    c.setClock(utcTodayAt(12, 0));
+    await c.message({ text: `${ref}: security docs are still waiting on your card.`, createdAt: utcTodayAt(12, 0) });
+    c.setClock(utcTodayAt(12, 3));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, suppressed: 1 });
+    expect(c.pushed).toHaveLength(4);
+
+    await workerClient.close();
   });
 });
