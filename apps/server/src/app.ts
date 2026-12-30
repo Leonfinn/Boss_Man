@@ -450,8 +450,14 @@ export async function buildApp(opts: AppOptions) {
   // BOS-5077: the launcher's Claude Code fault note (reason and retry state), cached for a few seconds for the scheduler and the start check.
   const packFaultFor = claudePackFaultReader((companyId) => launch.status(companyId), { now: opts.now, ttlMs: 3_000 });
   // BOS-1582: the guard opens the company's Penpot from its PENPOT_URL grant, so a change to that grant re-sends the list.
-  secretsSvc.onGrantChange(({ companyId, envName }) => {
-    if (envName === PENPOT_ENV.url) void launch.syncAllow(companyId);
+  // BOS-4729: a provider-key grant change (or secret value replacement/deletion) can change the account a source reads,
+  // so clear its old readings and cached model list when the resolved key actually changes.
+  secretsSvc.onGrantChange(async (change) => {
+    if (change.envName === PENPOT_ENV.url) void launch.syncAllow(change.companyId);
+    for (const id of await funding.providerGrantChanged(change)) models.forget(id);
+  });
+  secretsSvc.onSecretChange(async (change) => {
+    for (const id of await funding.secretChanged(change.secretId, { removed: change.removed, grants: change.grants, sourceIds: change.sourceIds })) models.forget(id);
   });
   // BOS-2335: the second-account card closes when GIT_CI_TOKEN is granted, not at the next merge.
   watchCiTokenGrant(secretsSvc, db);
@@ -1031,7 +1037,9 @@ export async function buildApp(opts: AppOptions) {
     purge: (id) => launch.purge(id),
     cancelRun: (runId, companyId) => runsSvc.cancel(runId, companyId),
     cancelCheck: (jobId, reason) => checks.cancel(jobId, reason),
-    grantsRemoved: (companyId, grants, usedSourceIds, setSourceIds) => funding.companyGrantsRemoved({ companyId, grants, usedSourceIds, setSourceIds }),
+    grantsRemoved: async (companyId, grants, usedSourceIds, setSourceIds) => {
+      for (const id of await funding.companyGrantsRemoved({ companyId, grants, usedSourceIds, setSourceIds })) models.forget(id);
+    },
     log: (m) => app.log.warn(m),
     notify: async (n) => {
       await notes.notify({ companyId: n.companyId, agentId: null, level: "flag", title: n.title, body: n.body, link: n.link });
@@ -1313,7 +1321,7 @@ export async function buildApp(opts: AppOptions) {
   // so the CEO and the owner are never asked about a run that has already moved on. Awaited before
   // the event is acknowledged, so nothing reads an alert the run has left behind.
   runners.onEventSync(async (runner, event) => {
-    if (!("runId" in event) || event.type === "run.started") return;
+    if (!("runId" in event) || !event.runId || event.type === "run.started") return;
     // BOS-3731: a run counts as told to wrap up only once the runner says the message reached it.
     if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "message_delivered") {
       await maintenance.messageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "recording a delivered wrap-up failed"));
@@ -3224,11 +3232,12 @@ export async function buildApp(opts: AppOptions) {
       return reply.code(201).send(await funding.recordCost({ ...rest, costMicros: usdToMicros(costUsd) }));
     });
 
-    const QuotaInput = z.object({ fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() });
+    const QuotaInput = z.object({ fundingSourceId: Uuid, runId: Uuid.optional(), claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() });
 
     owner.post("/api/quota-samples", async (req, reply) => {
       const b = QuotaInput.parse(req.body);
-      const rows = await funding.recordQuotaFromAdapter(b.fundingSourceId, b);
+      const [run] = b.runId ? await db.select({ startedAt: runsTable.startedAt }).from(runsTable).where(eq(runsTable.id, b.runId)) : [];
+      const rows = await funding.recordQuotaFromAdapter(b.fundingSourceId, b, db, run?.startedAt);
       return reply.code(201).send(rows);
     });
 

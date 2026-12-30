@@ -1933,6 +1933,13 @@
       "when": 1798563893402,
       "tag": "0294_steady_skreet",
       "breakpoints": true
+    },
+    {
+      "idx": 295,
+      "version": "7",
+      "when": 1798563893403,
+      "tag": "0295_goofy_robin_chapel",
+      "breakpoints": true
     }
   ]
 }
