@@ -90,7 +90,7 @@ const devices = [
 const variants: Array<{ label: string; watch: UpdaterWatchStatus; composeLogCaps?: ComposeLogCaps; extra?: Partial<Active>; openForm?: boolean }> = [
   { label: "healthy + ntfy_local (Route saved) + heartbeat not set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_local", alertDeliveryProved: false, heartbeatConfigured: false } },
   { label: "healthy + ntfy_url (Connected) + heartbeat set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_url", alertDeliveryProved: true, heartbeatConfigured: true } },
-  { label: "degraded + webhook (Route saved) + config warnings + uncapped compose log caps", watch: { ...baseWatch, state: "degraded", alertChannel: "webhook", alertDeliveryProved: false, heartbeatConfigured: false, configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; outside heartbeat pings were disabled."] }, composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:00:00Z" } },
+  { label: "degraded + webhook (Route saved) + config warnings + uncapped compose log caps", watch: { ...baseWatch, state: "degraded", alertChannel: "webhook", alertDeliveryProved: false, heartbeatConfigured: false, configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; this value is ignored."] }, composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:00:00Z" } },
   { label: "down + none + heartbeat not set", watch: { ...baseWatch, state: "down", alertChannel: "none", heartbeatConfigured: false } },
   { label: "paused/disabled + none + heartbeat set", watch: { ...baseWatch, enabled: false, state: "paused", alertChannel: "none", heartbeatConfigured: true } },
   {
@@ -115,6 +115,7 @@ const variants: Array<{ label: string; watch: UpdaterWatchStatus; composeLogCaps
         webhookUrl: "https://hooks.example.com/services/example/alert",
       },
     },
+    composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30, checkedAt: "2026-12-30T00:00:00Z" },
     openForm: true,
   },
   {
@@ -166,20 +167,28 @@ describe.skipIf(!browser)("updater watch block in Settings (BOS-4040, BOS-4180, 
           expect(metrics.visible, variant.label).toBe(true);
           expect(metrics.overflow, variant.label).toBeLessThanOrEqual(1);
           expect(metrics.text).toContain(variant.watch.heartbeatConfigured ? "Outside heartbeat: Set" : "Outside heartbeat: Not set");
-          expect(metrics.text).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+          if (!variant.watch.enabled || variant.watch.state === "paused") {
+            expect(metrics.text).toContain("The server watch is off, so Boss Man sends no heartbeat pings and no outage alerts.");
+          } else if (variant.watch.heartbeatConfigured) {
+            expect(metrics.text).toContain("If Docker stops or this machine goes down, Boss Man's pings stop, and your outside monitoring service should alert you.");
+          } else {
+            expect(metrics.text).toContain('open "Outside heartbeat and alert addresses" below');
+          }
           if (variant.watch.alertChannel !== "none") {
             expect(metrics.text).toContain(variant.watch.alertDeliveryProved ? "Phone alerts: Connected" : "Phone alerts: Route saved");
-          }
-          if (!variant.watch.heartbeatConfigured) {
-            expect(metrics.text).toContain("Add your monitoring service's ping address below");
           }
           if (variant.extra?.trueNasApp) {
             expect(metrics.text).not.toContain("images.env");
             expect(metrics.text).not.toContain("start command");
           }
           if (variant.composeLogCaps?.uncapped.length) {
-            expect(metrics.noticeText).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
-            expect(metrics.noticeText).toContain("Boss Man is offline while that happens");
+            if (variant.extra?.trueNasApp) {
+              expect(metrics.noticeText).toContain("docker-compose.truenas.yml");
+              expect(metrics.noticeText).toContain("These steps are not yet confirmed on a real TrueNAS machine.");
+            } else {
+              expect(metrics.noticeText).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
+              expect(metrics.noticeText).toContain("Boss Man is offline while that happens");
+            }
           }
         }
       } finally {

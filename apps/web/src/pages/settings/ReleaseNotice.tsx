@@ -76,7 +76,7 @@ export type UpdaterProgress = {
 };
 
 export function watchStateWords(w: UpdaterWatchStatus, trueNasApp = false): string {
-  if (!w.enabled || w.state === "paused") return trueNasApp ? "Off (turned off in the app's settings)" : "Off (WATCH_ENABLED in images.env)";
+  if (!w.enabled || w.state === "paused") return trueNasApp ? "Off (UPDATER_WATCH_ENABLED in the app's YAML)" : "Off (WATCH_ENABLED in images.env)";
   if (w.state === "healthy") return "Active (server answering)";
   if (w.state === "down") return "Server down";
   return "Standing aside or retrying";
@@ -85,10 +85,10 @@ export function watchStateWords(w: UpdaterWatchStatus, trueNasApp = false): stri
 function sourceDetail(src: { active: WatchSettingSource; envSet: boolean; envHost?: string }, trueNasApp: boolean): string | null {
   if (src.active === "settings") {
     if (src.envSet && !trueNasApp) return "saved here, overrides images.env";
-    return trueNasApp ? "saved here" : "saved here";
+    return "saved here";
   }
   if (src.active === "env") {
-    if (trueNasApp) return src.envHost ? `from app settings: ${src.envHost}` : "from app settings";
+    if (trueNasApp) return src.envHost ? `from the app's YAML: ${src.envHost}` : "from the app's YAML";
     return src.envHost ? `from images.env: ${src.envHost}` : "from images.env";
   }
   return null;
@@ -103,15 +103,15 @@ export function watchAlertWords(
   const prefix = alertDeliveryProved ? "Connected" : "Route saved";
   if (sources?.ntfyAlert.active && sources.ntfyAlert.active !== "none") {
     const detail = sourceDetail(sources.ntfyAlert, trueNasApp);
-    return detail ? `${prefix} (ntfy — ${detail})` : `${prefix} (ntfy)`;
+    return detail ? `${prefix} (ntfy, ${detail})` : `${prefix} (ntfy)`;
   }
   if (channel === "ntfy_local") return `${prefix} (bundled ntfy)`;
   if (channel === "ntfy_url") return `${prefix} (ntfy)`;
   if (channel === "webhook") {
     const detail = sources?.webhook ? sourceDetail(sources.webhook, trueNasApp) : null;
-    return detail ? `${prefix} (webhook — ${detail})` : `${prefix} (webhook)`;
+    return detail ? `${prefix} (webhook, ${detail})` : `${prefix} (webhook)`;
   }
-  return "Not set up (set up ntfy in Settings → Notifications, or add an outside alert address below)";
+  return 'Not set up (set up ntfy in Settings → Notifications, or open "Outside heartbeat and alert addresses" below)';
 }
 
 export function watchHeartbeatWords(watch: UpdaterWatchStatus, trueNasApp = false): string {
@@ -122,22 +122,33 @@ export function watchHeartbeatWords(watch: UpdaterWatchStatus, trueNasApp = fals
     if (src.envSet && !trueNasApp) return "Set (saved here, overrides images.env)";
     return trueNasApp ? "Set" : "Set (saved here)";
   }
-  if (trueNasApp) return src.envHost ? `Set (from app settings: ${src.envHost})` : "Set (from app settings)";
+  if (trueNasApp) return src.envHost ? `Set (from the app's YAML: ${src.envHost})` : "Set (from the app's YAML)";
   return src.envHost ? `Set (from images.env: ${src.envHost})` : "Set (from images.env)";
 }
 
-function inForceLine(
+function inUseNowLine(
   src: { active: WatchSettingSource; envSet: boolean; envHost?: string } | undefined,
   trueNasApp: boolean,
-  fallbackNote?: string,
+  fallbackWhenNone?: string,
 ): string {
-  if (!src || src.active === "none") return fallbackNote ?? "In force: not set.";
+  if (!src) return "In use now: not known until the updater is updated, which is the last step of an update.";
+  if (src.active === "none") return fallbackWhenNone ?? "In use now: none.";
   if (src.active === "settings") {
-    if (src.envSet && !trueNasApp) return "In force: saved here (overrides images.env).";
-    return "In force: saved here.";
+    if (src.envSet) {
+      return trueNasApp
+        ? "In use now: the address saved here, instead of the one in the app's YAML."
+        : "In use now: the address saved here, instead of the one in images.env.";
+    }
+    return "In use now: the address saved here.";
   }
-  if (trueNasApp) return src.envHost ? `In force: from app settings (${src.envHost}). Saving an address here overrides it.` : "In force: from app settings. Saving an address here overrides it.";
-  return src.envHost ? `In force: from images.env (${src.envHost}). Saving an address here overrides it.` : "In force: from images.env. Saving an address here overrides it.";
+  if (trueNasApp) {
+    return src.envHost
+      ? `In use now: the address in the app's YAML (${src.envHost}). An address saved here replaces it.`
+      : "In use now: the address in the app's YAML. An address saved here replaces it.";
+  }
+  return src.envHost
+    ? `In use now: the address in images.env (${src.envHost}). An address saved here replaces it.`
+    : "In use now: the address in images.env. An address saved here replaces it.";
 }
 
 export type ReleaseWatchView =
@@ -287,7 +298,7 @@ function WatchConfigForm({
     const tk = ntfyToken.trim();
     const wh = webhookUrl.trim();
     if (!nu && (nt || tk)) {
-      setNote({ ok: false, text: "Enter an ntfy alert address to save a topic or token." });
+      setNote({ ok: false, text: "Enter an ntfy alert address too, or clear the topic and token." });
       return;
     }
     const ntfyAlert = nu
@@ -303,14 +314,15 @@ function WatchConfigForm({
         ntfyAlert,
         webhookUrl: wh || null,
       },
-      "Saved. The updater is now using these addresses.",
+      "Saved. The updater is using your changes.",
     );
   };
 
+  const removedNote = 'Removed. The "In use now" line above the box shows what Boss Man uses instead, if anything.';
   const ntfyFallback =
     watch.alertChannel === "ntfy_local" || watch.alertChannel === "ntfy_url"
-      ? "In force: using Settings → Notifications. Saving an address here overrides it for outage alerts."
-      : "In force: not set.";
+      ? "In use now: your ntfy setup in Settings → Notifications. An address saved here replaces it for outage alerts only."
+      : "In use now: none.";
   const hasSavedToken = saved.ntfyAlert?.hasToken === true;
 
   return (
@@ -334,7 +346,7 @@ function WatchConfigForm({
         <div className="field">
           <label htmlFor="watch-heartbeat-url">Outside heartbeat address</label>
           <small className="muted" data-testid="watch-heartbeat-in-force">
-            {inForceLine(watch.sources?.heartbeat, trueNasApp)}
+            {inUseNowLine(watch.sources?.heartbeat, trueNasApp)}
           </small>
           <input
             id="watch-heartbeat-url"
@@ -347,13 +359,16 @@ function WatchConfigForm({
               setHeartbeatUrl(e.target.value);
             }}
           />
+          <small className="muted">
+            Make a check on a monitoring service that runs on another machine, such as Healthchecks.io, set it to expect a ping every minute, and paste its ping address here. Boss Man pings it about once a minute while it is healthy. When the pings stop, the service alerts you.
+          </small>
           {saved.heartbeatUrl && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
               <button
                 type="button"
                 className="btn"
                 disabled={saving}
-                onClick={() => void submitPatch({ heartbeatUrl: null }, "Outside heartbeat removed.")}
+                onClick={() => void submitPatch({ heartbeatUrl: null }, removedNote)}
               >
                 Remove heartbeat
               </button>
@@ -365,7 +380,7 @@ function WatchConfigForm({
           <div className="field">
             <label htmlFor="watch-ntfy-url">Outside ntfy alert address</label>
             <small className="muted" data-testid="watch-ntfy-in-force">
-              {inForceLine(watch.sources?.ntfyAlert, trueNasApp, ntfyFallback)}
+              {inUseNowLine(watch.sources?.ntfyAlert, trueNasApp, ntfyFallback)}
             </small>
             <input
               id="watch-ntfy-url"
@@ -378,6 +393,9 @@ function WatchConfigForm({
                 setNtfyUrl(e.target.value);
               }}
             />
+            <small className="muted">
+              Only needed if outage alerts should go somewhere other than your ntfy setup in Settings → Notifications.
+            </small>
           </div>
           <div className="field">
             <label htmlFor="watch-ntfy-topic">ntfy alert topic (optional)</label>
@@ -436,7 +454,7 @@ function WatchConfigForm({
                 type="button"
                 className="btn"
                 disabled={saving}
-                onClick={() => void submitPatch({ ntfyAlert: null }, "Outside ntfy alert removed.")}
+                onClick={() => void submitPatch({ ntfyAlert: null }, removedNote)}
               >
                 Remove ntfy alert
               </button>
@@ -448,7 +466,7 @@ function WatchConfigForm({
           <div className="field">
             <label htmlFor="watch-webhook-url">Outside webhook address</label>
             <small className="muted" data-testid="watch-webhook-in-force">
-              {inForceLine(watch.sources?.webhook, trueNasApp)}
+              {inUseNowLine(watch.sources?.webhook, trueNasApp)}
             </small>
             <input
               id="watch-webhook-url"
@@ -461,6 +479,9 @@ function WatchConfigForm({
                 setWebhookUrl(e.target.value);
               }}
             />
+            <small className="muted">
+              For a service that accepts JSON messages. Outage alerts go here as well as to ntfy.
+            </small>
           </div>
           {saved.webhookUrl && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -468,7 +489,7 @@ function WatchConfigForm({
                 type="button"
                 className="btn"
                 disabled={saving}
-                onClick={() => void submitPatch({ webhookUrl: null }, "Outside webhook removed.")}
+                onClick={() => void submitPatch({ webhookUrl: null }, removedNote)}
               >
                 Remove webhook
               </button>
@@ -608,11 +629,13 @@ export function ReleaseNoticeBody({
             <strong>Outside heartbeat:</strong> {watchHeartbeatWords(watch, trueNasApp)}
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            {watch.heartbeatConfigured
-              ? "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat — your outside heartbeat is set."
-              : trueNasApp
-                ? "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Add your monitoring service's ping address below."
-                : "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Add your monitoring service's ping address below, or set HEARTBEAT_URL in images.env."}
+            {!watch.enabled || watch.state === "paused"
+              ? "The server watch is off, so Boss Man sends no heartbeat pings and no outage alerts."
+              : watch.heartbeatConfigured
+                ? "If Docker stops or this machine goes down, Boss Man's pings stop, and your outside monitoring service should alert you."
+                : trueNasApp
+                  ? 'If Docker stops or this machine goes down, Boss Man can\'t tell you, because its updater stops too. To be told, add an outside heartbeat: open "Outside heartbeat and alert addresses" below.'
+                  : 'If Docker stops or this machine goes down, Boss Man can\'t tell you, because its updater stops too. To be told, add an outside heartbeat: open "Outside heartbeat and alert addresses" below, or set HEARTBEAT_URL in images.env.'}
           </p>
           <WatchConfigForm
             saved={savedWatchConfig}
@@ -636,7 +659,7 @@ export function ReleaseNoticeBody({
               <p style={{ margin: "0 0 4px" }}>
                 <strong>Watch setting warning:</strong>{" "}
                 {trueNasApp
-                  ? "Boss Man started normally, but one or more optional watch settings in the app's settings were ignored or reset to their defaults:"
+                  ? "Boss Man started normally, but one or more optional watch settings in the app's YAML were ignored or reset to their defaults:"
                   : (
                     <>
                       Boss Man started normally, but one or more optional watch settings in <code>images.env</code> were ignored or reset to their defaults:
@@ -668,11 +691,11 @@ export function ReleaseNoticeBody({
         >
           {trueNasApp ? (
             <p style={{ margin: 0 }}>
-              <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> These containers have no log limit, so Docker keeps their logs until the disk fills. Each container should keep at most {logCapCeilingMb} MB of logs; compare your TrueNAS app YAML with the newest <code>docker-compose.truenas.yml</code> on the{" "}
+              <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> Docker keeps these logs until the disk fills, because the YAML your TrueNAS app was made from sets no limit. To limit each log to {logCapCeilingMb} MB, open <code>docker-compose.truenas.yml</code> from the newest release on the{" "}
               <a href="https://github.com/Leonfinn/Boss_Man/releases" target="_blank" rel="noreferrer">
                 release page
               </a>
-              . This notice clears by itself about 5 minutes after the limit is in place.
+              . In TrueNAS, open the boss-man app, press Edit, and copy the <code>logging:</code> lines of each service named above from the new file into the same service in yours. Then press Save. TrueNAS stops and starts Boss Man, so pick a quiet moment, and not during an update. Your data and keys stay. These steps are not yet confirmed on a real TrueNAS machine. This notice clears by itself about 5 minutes later.
             </p>
           ) : (
             <>

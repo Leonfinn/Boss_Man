@@ -76,9 +76,11 @@ describe("swap settings", () => {
     expect(joined).toContain("WATCH_ENABLED");
     expect(joined).toContain("WATCH_DOWN_TICKS");
     expect(joined).toContain("HEARTBEAT_URL");
+    expect(joined).toContain("this value is ignored.");
     expect(joined).toContain("WEBHOOK_URL");
     expect(joined).toContain("NTFY_ALERT_TOPIC");
     expect(joined).toContain("NTFY_ALERT_TOKEN");
+    expect(joined).toContain("all the NTFY_ALERT settings are ignored.");
     expect(joined).toContain("UPDATER_EGRESS_NETWORK");
     expect(joined).not.toContain("canary123");
     expect(joined).not.toContain("canary456");

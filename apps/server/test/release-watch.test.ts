@@ -691,17 +691,24 @@ describe("install through the updater", () => {
     const credUrl = Object.assign(new URL("https://hc.example.com/1"), { username: "u", password: "p" }).toString();
     await expect(t.svc.setWatchConfig({ heartbeatUrl: credUrl })).rejects.toThrow(/must not contain a username or password/);
     await expect(t.svc.setWatchConfig({ ntfyAlert: { url: "https://ntfy.example.com", topic: "bad topic!" } })).rejects.toThrow(/1 to 64 letters/);
+    await expect(t.svc.setWatchConfig({ ntfyAlert: { url: "https://ntfy.example.com", token: "bad\ntoken" } })).rejects.toThrow(
+      "The ntfy alert token must be one line of up to 500 characters.",
+    );
 
-    // Older updater (404) saves in DB and returns a plain note
+    // Older updater (404) saves in DB and returns Soo-approved plain note
     t.setWatchConfigStatus(404);
     const oldUp = await t.svc.setWatchConfig({ heartbeatUrl: "https://hc-ping.example.com/later" });
     expect(oldUp.synced).toBe(false);
-    expect(oldUp.syncNote).toContain("older release");
+    expect(oldUp.syncNote).toBe(
+      "Your change is saved, but the updater is still on an older release and can't use it yet. Boss Man passes it on by itself once the updater is updated, which is the last step of an update.",
+    );
 
     // TrueNAS log-cap notice never mentions images.env or the docker compose --env-file images.env command
     expect(await t.svc.syncLogCapNotice({ uncapped: ["db"], ceilingMb: 30, checkedAt: "2026-11-26T10:00:00Z" })).toBe(true);
     expect(t.sentNotes.at(-1)!.body).not.toContain("images.env");
-    expect(t.sentNotes.at(-1)!.body).toContain("docker-compose.truenas.yml");
+    expect(t.sentNotes.at(-1)!.body).toBe(
+      "No log limit is set for: db. Docker keeps these logs until the disk fills. Settings → Server and runner → Updates shows the steps to add a limit on TrueNAS. The notice there clears by itself about 5 minutes after the limit is in place.",
+    );
   });
 
   it("BOS-4609: PUT /api/release-watch/watch-config requires owner auth, encrypts token in secrets table, sets no-store, and never returns or stores plaintext token", async () => {

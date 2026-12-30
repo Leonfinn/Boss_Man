@@ -148,7 +148,7 @@ describe("ReleaseNotice", () => {
       downSince: null,
       pausedUntil: null,
       lastIncident: null,
-      configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; outside heartbeat pings were disabled."],
+      configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; this value is ignored."],
     };
     const composeLogCaps = {
       uncapped: ["db", "backup", "proxy"],
@@ -168,8 +168,19 @@ describe("ReleaseNotice", () => {
     expect(box.textContent).toContain("Phone alerts: Route saved (bundled ntfy)");
     expect(box.textContent).not.toContain("Phone alerts: Connected");
     expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
-    expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
-    expect(box.textContent).toContain("Add your monitoring service's ping address below, or set HEARTBEAT_URL in images.env.");
+    expect(box.textContent).toContain(
+      'If Docker stops or this machine goes down, Boss Man can\'t tell you, because its updater stops too. To be told, add an outside heartbeat: open "Outside heartbeat and alert addresses" below, or set HEARTBEAT_URL in images.env.',
+    );
+    // Older updater without sources reports "not known until the updater is updated" for all three fields
+    expect(screen.getByTestId("watch-heartbeat-in-force").textContent).toBe(
+      "In use now: not known until the updater is updated, which is the last step of an update.",
+    );
+    expect(screen.getByTestId("watch-ntfy-in-force").textContent).toBe(
+      "In use now: not known until the updater is updated, which is the last step of an update.",
+    );
+    expect(screen.getByTestId("watch-webhook-in-force").textContent).toBe(
+      "In use now: not known until the updater is updated, which is the last step of an update.",
+    );
     const warnings = screen.getByTestId("updater-watch-warnings");
     expect(warnings.textContent).toContain("HEARTBEAT_URL");
     const logCap = screen.getByTestId("compose-log-cap-notice");
@@ -205,7 +216,7 @@ describe("ReleaseNotice", () => {
     expect((await screen.findByTestId("updater-watch-heartbeat")).textContent).toContain("Outside heartbeat: Set");
     expect(screen.getByTestId("updater-watch").textContent).toContain("Phone alerts: Connected (bundled ntfy)");
     expect(screen.getByTestId("updater-watch").textContent).not.toContain("This changes to Connected");
-    expect(screen.getByTestId("updater-watch").textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    expect(screen.getByTestId("updater-watch").textContent).toContain("If Docker stops or this machine goes down, Boss Man's pings stop, and your outside monitoring service should alert you.");
     expect(screen.queryByTestId("updater-watch-warnings")).toBeNull();
     expect(screen.queryByTestId("compose-log-cap-notice")).toBeNull();
   });
@@ -300,6 +311,8 @@ describe("ReleaseNotice", () => {
     expect(root.textContent).not.toContain("start command");
     expect(root.textContent).not.toContain("docker-compose.images.yml");
     expect(screen.getByTestId("compose-log-cap-notice").textContent).toContain("docker-compose.truenas.yml");
+    expect(screen.getByTestId("compose-log-cap-notice").textContent).toContain("These steps are not yet confirmed on a real TrueNAS machine.");
+    expect(screen.getByTestId("updater-watch-warnings").textContent).toContain("in the app's YAML were ignored or reset to their defaults:");
 
     // Fill in heartbeat, ntfy alert with token, and webhook, then save
     fireEvent.change(screen.getByLabelText("Outside heartbeat address"), { target: { value: "https://hc-ping.example.com/truenas-1" } });
@@ -318,6 +331,7 @@ describe("ReleaseNotice", () => {
 
     // Heartbeat shows as Set; webhook shows alongside ntfy; token input is cleared and token never appears in DOM
     await waitFor(() => expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Set"));
+    expect(screen.getByTestId("watch-config-note").textContent).toBe("Saved. The updater is using your changes.");
     expect(screen.getByTestId("updater-watch-webhook").textContent).toContain("Outside webhook: Set");
     expect((screen.getByLabelText("ntfy alert token (optional)") as HTMLInputElement).value).toBe("");
     expect(root.textContent).not.toContain(savedToken);
@@ -328,6 +342,9 @@ describe("ReleaseNotice", () => {
     await waitFor(() => expect(puts).toHaveLength(2));
     expect(puts[1]).toEqual({ heartbeatUrl: null });
     await waitFor(() => expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set"));
+    expect(screen.getByTestId("watch-config-note").textContent).toBe(
+      'Removed. The "In use now" line above the box shows what Boss Man uses instead, if anything.',
+    );
   });
 
   it("BOS-4609: plain Docker install shows which value is in force (images.env vs saved override)", async () => {
@@ -374,10 +391,67 @@ describe("ReleaseNotice", () => {
     render(<ReleaseNotice />);
     const box = await screen.findByTestId("updater-watch");
     expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Set (saved here, overrides images.env)");
-    expect(box.textContent).toContain("Route saved (ntfy — from images.env: ntfy-env.example.com)");
+    expect(box.textContent).toContain("Route saved (ntfy, from images.env: ntfy-env.example.com)");
     expect(screen.getByTestId("updater-watch-webhook").textContent).toContain("Set (from images.env: hooks-env.example.com)");
-    expect(screen.getByTestId("watch-heartbeat-in-force").textContent).toContain("saved here (overrides images.env)");
-    expect(screen.getByTestId("watch-ntfy-in-force").textContent).toContain("from images.env (ntfy-env.example.com)");
-    expect(screen.getByTestId("watch-webhook-in-force").textContent).toContain("from images.env (hooks-env.example.com)");
+    expect(screen.getByTestId("watch-heartbeat-in-force").textContent).toBe(
+      "In use now: the address saved here, instead of the one in images.env.",
+    );
+    expect(screen.getByTestId("watch-ntfy-in-force").textContent).toBe(
+      "In use now: the address in images.env (ntfy-env.example.com). An address saved here replaces it.",
+    );
+    expect(screen.getByTestId("watch-webhook-in-force").textContent).toBe(
+      "In use now: the address in images.env (hooks-env.example.com). An address saved here replaces it.",
+    );
+  });
+
+  it("BOS-4609: TrueNAS YAML sources and switched-off server watch show accurate wording", async () => {
+    stubFetchByUrl({
+      "/api/release-watch": {
+        ...base,
+        available: null,
+        trueNasApp: true,
+        watchConfig: { heartbeatUrl: "https://hc-ui.example.com/override", ntfyAlert: null, webhookUrl: null },
+        install: {
+          linked: true,
+          updater: {
+            stage: "idle",
+            version: null,
+            error: null,
+            report: null,
+            watch: {
+              version: 1,
+              enabled: false,
+              checkedAt: "2026-12-30T00:00:00Z",
+              state: "paused",
+              consecutiveFails: 0,
+              alertChannel: "ntfy_url",
+              alertDeliveryProved: true,
+              heartbeatConfigured: true,
+              sources: {
+                heartbeat: { active: "settings", envSet: true, envHost: "hc-yaml.example.com" },
+                ntfyAlert: { active: "env", envSet: true, envHost: "ntfy-yaml.example.com" },
+                webhook: { active: "env", envSet: true, envHost: "hooks-yaml.example.com" },
+              },
+              downSince: null,
+              pausedUntil: null,
+              lastIncident: null,
+            },
+          },
+        },
+      },
+    });
+
+    render(<ReleaseNotice />);
+    const box = await screen.findByTestId("updater-watch");
+    expect(box.textContent).toContain("Server watch: Off (UPDATER_WATCH_ENABLED in the app's YAML)");
+    expect(box.textContent).toContain("The server watch is off, so Boss Man sends no heartbeat pings and no outage alerts.");
+    expect(box.textContent).toContain("Connected (ntfy, from the app's YAML: ntfy-yaml.example.com)");
+    expect(screen.getByTestId("updater-watch-webhook").textContent).toContain("Set (from the app's YAML: hooks-yaml.example.com)");
+    expect(screen.getByTestId("watch-heartbeat-in-force").textContent).toBe(
+      "In use now: the address saved here, instead of the one in the app's YAML.",
+    );
+    expect(screen.getByTestId("watch-ntfy-in-force").textContent).toBe(
+      "In use now: the address in the app's YAML (ntfy-yaml.example.com). An address saved here replaces it.",
+    );
   });
 });

@@ -534,7 +534,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   function validateWatchToken(raw: string): string {
     const trimmed = raw.trim();
     if (trimmed.length > 500 || /[\r\n\x00-\x1f]/.test(trimmed)) {
-      throw new InstallError("The ntfy alert token contains invalid characters or is too long.", 400);
+      throw new InstallError("The ntfy alert token must be one line of up to 500 characters.", 400);
     }
     return trimmed;
   }
@@ -673,7 +673,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
       if (!deps.watchTokenSecret) throw new InstallError("Secret storage is not available for the ntfy alert token.", 500);
       const revealed = await deps.watchTokenSecret.reveal(nextNtfy.tokenSecretId).catch(() => null);
       if (typeof revealed !== "string" || revealed.trim().length === 0) {
-        throw new InstallError("Could not read the saved ntfy alert token. Enter a new token or remove the saved one, then save again.", 409);
+        throw new InstallError("Nothing was saved, because Boss Man could not read the ntfy alert token it has stored. Type the token again, or tick Remove saved token, then press Save addresses.", 409);
       }
       newPlainToken = revealed;
     }
@@ -700,11 +700,11 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     let syncNote: string | null = null;
     if (!synced.ok) {
       if (!linked) {
-        syncNote = "Saved here. This server is not linked to the updater yet, so these addresses will apply once it is.";
+        syncNote = "Your change is saved. This server is not linked to the updater yet; Boss Man passes the change on once it is.";
       } else if (synced.status === 404 || synced.status === 405) {
-        syncNote = "Saved here. Your updater is from an older release and will apply these addresses automatically after you install a newer release.";
+        syncNote = "Your change is saved, but the updater is still on an older release and can't use it yet. Boss Man passes it on by itself once the updater is updated, which is the last step of an update.";
       } else {
-        syncNote = "Saved here, but the updater did not answer just now. Boss Man will apply these addresses automatically within 5 minutes.";
+        syncNote = "Your change is saved, but the updater has not taken it yet. Boss Man tries again every 5 minutes.";
       }
     }
     return { view: await status(), synced: synced.ok, syncNote };
@@ -731,7 +731,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     const signature = [...new Set([...told, ...caps.uncapped])].sort().join(",");
     const serviceList = caps.uncapped.join(", ");
     const body = trueNasApp
-      ? `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. Each container should keep at most ${caps.ceilingMb} MB of logs; compare your TrueNAS app YAML with the newest docker-compose.truenas.yml on https://github.com/${repo}/releases. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`
+      ? `No log limit is set for: ${serviceList}. Docker keeps these logs until the disk fills. Settings → Server and runner → Updates shows the steps to add a limit on TrueNAS. The notice there clears by itself about 5 minutes after the limit is in place.`
       : `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. To give each one a ${caps.ceilingMb} MB limit, download the newer docker-compose.images.yml from https://github.com/${repo}/releases into your install folder and run once: ${COMPOSE_LOG_CAP_COMMAND}. It restarts the database, so Boss Man is offline while that happens, usually under a minute: pick a quiet moment. Your database volume and backups are untouched. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`;
     await deps.notify({
       companyId: null,
