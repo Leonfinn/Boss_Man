@@ -8,7 +8,7 @@ import { findCredential, formatDate, ticketRef, untrusted, UNTRUSTED_NOTE, usdTo
 import type { Db } from "../db/client.js";
 import { closeCardBySystem } from "./card-validity.js";
 import { agents, companies, costEvents, decisions, engagementMessages, engagements, projects, runs, ticketDependencies, tickets } from "../db/schema.js";
-import { engagementCards, STEP_ACCEPT_CHANGES, STEP_APPROVE, STEP_GOT_IT, STEP_REJECT, STEP_SIGN_OFF, STEP_WITHDRAW, theyWrote, type EngagementStepContext } from "./engagement-cards.js";
+import { engagementCards, STEP_ACCEPT_CHANGES, STEP_APPROVE, STEP_GOT_IT, STEP_REJECT, STEP_SIGN_OFF, STEP_WITHDRAW, theyWrote, titled, type EngagementStepContext } from "./engagement-cards.js";
 
 export class EngagementError extends Error {
   constructor(
@@ -143,14 +143,21 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
     if ((told as { outcome?: string } | null | undefined)?.outcome !== "stepped_down") await cards.close(companyId, e, `something newer happened on “${e.title}” and the CEO was told, so this card is out of date`);
   }
 
-  /** Terms as the owner of the company that asked for the work reads them (it pays); an agent gets the same as JSON. */
+  /** Terms as an owner reads them; an agent gets the same as JSON. The cost cap is not here: a card cuts this text, and never the cap. */
   function termLines(t: Terms): string {
     return [
       ...(t.scope ? [`Work: ${t.scope}`] : []),
       ...(t.deliverables ? [`Deliverables: ${t.deliverables}`] : []),
       ...(t.acceptanceCriteria?.length ? ["Done when:", ...t.acceptanceCriteria.map((c) => `- ${c}`)] : []),
-      ...(t.budgetCapUsd != null ? [`The most you pay: $${t.budgetCapUsd.toFixed(2)}`] : []),
     ].join("\n");
+  }
+
+  const dollars = (usd: number) => `$${usd.toFixed(2)}`;
+
+  /** What accepting a counter-offer does to the cost cap, for the owner who pays. */
+  function capLine(oldUsd: number | null, newUsd: number | undefined): string {
+    if (newUsd != null && newUsd !== oldUsd) return `The most you pay: ${oldUsd == null ? "no limit" : dollars(oldUsd)} now, ${dollars(newUsd)} if you accept.`;
+    return oldUsd == null ? "You set no cost cap, and they don't ask for one." : `The most you pay stays at ${dollars(oldUsd)}.`;
   }
 
   /** Another company's words, marked as untrusted for the agent reading them (R51). */
@@ -170,7 +177,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
   async function startWork(e: Engagement, causedByRunId?: string | null, actorCompanyId?: string) {
     const accepted = await setStatus(e, "accepted", { quietUntil: null });
     // The requester was promised a wake when the other side responds (BOS-3048); the side that just acted already knows.
-    if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId, { said: `${await companyName(e.providerCompanyId)} accepted “${e.title}”. Work is starting.`, act: false });
+    if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId, { said: `${await companyName(e.providerCompanyId)} accepted ${titled(e.title)}. Work is starting.`, act: false });
     await wakeCeo(
       e.providerCompanyId,
       accepted,
@@ -287,7 +294,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         actor.runId,
         {
           said: [
-            `${fromName} asks your company for this work: “${input.title}”.`,
+            `${fromName} asks your company for this work: ${titled(input.title)}.`,
             `They wrote:\n${theyWrote(termLines({ scope: input.scope, deliverables: input.deliverables, acceptanceCriteria: input.acceptanceCriteria }), 1200)}`,
             input.budgetCapUsd != null ? `They pay up to $${input.budgetCapUsd.toFixed(2)}.` : "They set no cost cap.",
           ].join("\n\n"),
@@ -325,17 +332,27 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           await closeApprovalCards(e);
           await post(e, actor.companyId, "rejected", a.message ?? "Declined.");
           await wakeCeo(other, e, `${await companyName(actor.companyId)} declined.\n${await from(actor.companyId, a.message ?? "No reason given.")}\nFind another way, or drop the dependency on it.`, actor.runId, {
-            said: `${await companyName(actor.companyId)} declined “${e.title}”.\n\n${a.message ? `They wrote:\n${theyWrote(a.message)}` : "They gave no reason."}`,
+            said: `${await companyName(actor.companyId)} declined ${titled(e.title)}.\n\n${a.message ? `They wrote:\n${theyWrote(a.message)}` : "They gave no reason."}`,
             act: true,
           });
           return { engagement: e, note: "Declined." };
         case "counter": {
           guard(a.message, a.scope, a.deliverables, ...(a.acceptanceCriteria ?? []));
-          const terms: Terms = { scope: a.scope, deliverables: a.deliverables, acceptanceCriteria: a.acceptanceCriteria, budgetCapUsd: a.budgetCapUsd };
+          // An empty list proposes nothing: accepting it must not wipe the criteria the card says stay.
+          const terms: Terms = { scope: a.scope, deliverables: a.deliverables, acceptanceCriteria: a.acceptanceCriteria?.length ? a.acceptanceCriteria : undefined, budgetCapUsd: a.budgetCapUsd };
+          const capNow = e.budgetCapMicros != null ? e.budgetCapMicros / 1e6 : null;
+          const changes = termLines(terms);
           e = await setStatus(e, "countered", { counterTerms: terms, quietUntil: null });
-          await post(e, actor.companyId, "countered", a.message);
+          // The thread is where the owner reads the proposed terms in full; the card may cut them.
+          const inFull = [...(changes ? [changes] : []), ...(a.budgetCapUsd != null ? [`Cost cap: ${dollars(a.budgetCapUsd)} (${capNow == null ? "none" : dollars(capNow)} before)`] : [])];
+          await post(e, actor.companyId, "countered", [a.message, ...(inFull.length ? [`Proposed terms:\n${inFull.join("\n")}`] : [])].join("\n\n"));
           await wakeCeo(other, e, `${await companyName(actor.companyId)} proposes changes.\n${await from(actor.companyId, `${a.message}\nProposed terms: ${JSON.stringify(terms)}`)}\nUse the engagement tool to accept_counter, or withdraw.`, actor.runId, {
-            said: [`${await companyName(actor.companyId)} wants to change the terms of “${e.title}”.`, `They wrote:\n${theyWrote(a.message)}`, ...(termLines(terms) ? [`What they want to change (the rest stays as you asked):\n${theyWrote(termLines(terms), 1200)}`] : [])].join("\n\n"),
+            said: [
+              `${await companyName(actor.companyId)} wants to change the terms of ${titled(e.title)}.`,
+              capLine(capNow, a.budgetCapUsd),
+              `They wrote:\n${theyWrote(a.message)}`,
+              ...(changes ? [`What they want to change (the rest stays as you asked):\n${theyWrote(changes, 1200)}`] : []),
+            ].join("\n\n"),
             act: true,
           });
           return { engagement: e, note: "Counter-proposal sent." };
@@ -359,7 +376,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           await closeApprovalCards(e);
           await post(e, actor.companyId, "withdrawn", a.message ?? "Withdrawn.");
           await wakeCeo(other, e, "the requester withdrew it. Stop any work on it.", actor.runId, {
-            said: `${await companyName(actor.companyId)} withdrew “${e.title}”.${a.message ? `\n\nThey wrote:\n${theyWrote(a.message)}` : ""}\n\nIf your company had already started on it, that work carries on until someone stops it.`,
+            said: `${await companyName(actor.companyId)} withdrew ${titled(e.title)}.${a.message ? `\n\nThey wrote:\n${theyWrote(a.message)}` : ""}\n\nIf your company had already started on it, that work carries on until someone stops it.`,
             act: true,
           });
           return { engagement: e, note: "Withdrawn." };
@@ -367,7 +384,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           guard(a.message);
           await post(e, actor.companyId, "message", a.message);
           await wakeCeo(other, e, `new message from ${await companyName(actor.companyId)}:\n${await from(actor.companyId, a.message)}`, actor.runId, {
-            said: `${await companyName(actor.companyId)} sent a message about “${e.title}”:\n${theyWrote(a.message, 1200)}`,
+            said: `${await companyName(actor.companyId)} sent a message about ${titled(e.title)}:\n${theyWrote(a.message, 1200)}`,
             act: true,
             aside: true,
           });
@@ -383,9 +400,10 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
             actor.runId,
             {
               said: [
-                `${await companyName(actor.companyId)} delivered “${e.title}”.`,
+                `${await companyName(actor.companyId)} delivered ${titled(e.title)}.`,
                 `They wrote:\n${theyWrote([a.summary, ...(a.refs ?? []).map((r) => `- ${r}`)].join("\n"), 1200)}`,
-                `You asked for:\n${(e.acceptanceCriteria as string[]).map((c) => `- ${c}`).join("\n")}`,
+                // One line each: a criterion can be theirs, from a counter-offer that was accepted.
+                `You asked for:\n${(e.acceptanceCriteria as string[]).map((c) => `- ${c.replace(/\s+/g, " ").trim()}`).join("\n")}`,
               ].join("\n\n"),
               act: true,
             },
@@ -406,7 +424,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           e = await setStatus(e, "in_progress", { quietUntil: null });
           await post(e, actor.companyId, "revision_requested", a.message);
           await wakeCeo(other, e, `${await companyName(actor.companyId)} asks for a revision:\n${await from(actor.companyId, a.message)}`, actor.runId, {
-            said: `${await companyName(actor.companyId)} asks for changes to “${e.title}” before signing it off.\n\nThey wrote:\n${theyWrote(a.message, 1200)}`,
+            said: `${await companyName(actor.companyId)} asks for changes to ${titled(e.title)} before signing it off.\n\nThey wrote:\n${theyWrote(a.message, 1200)}`,
             act: true,
           });
           return { engagement: e, note: "Revision requested." };
@@ -419,7 +437,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           e = await setStatus(e, e.status, { quietUntil: until });
           await post(e, actor.companyId, "quiet_until", [a.message ?? "Agreed to pick this up later.", `Both sides treat it as quiet until ${until.toISOString().slice(0, 10)}.`].join("\n"));
           await wakeCeo(other, e, `${await companyName(actor.companyId)} set this quiet until ${until.toISOString().slice(0, 10)}, so nothing here needs attention before then.${a.message ? `\n${await from(actor.companyId, a.message)}` : ""}`, actor.runId, {
-            said: `${await companyName(actor.companyId)} set “${e.title}” aside until ${formatDate("en-GB", until, { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })}. Boss Man won't remind you about it before then.${a.message ? `\n\nThey wrote:\n${theyWrote(a.message)}` : ""}`,
+            said: `${await companyName(actor.companyId)} set ${titled(e.title)} aside until ${formatDate("en-GB", until, { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })}. Boss Man won't remind you about it before then.${a.message ? `\n\nThey wrote:\n${theyWrote(a.message)}` : ""}`,
             act: false,
             aside: true,
           });

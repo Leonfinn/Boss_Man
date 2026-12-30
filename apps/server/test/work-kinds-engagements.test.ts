@@ -2,7 +2,7 @@
 // take the step, and whatever the owner writes reaches the CEO.
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { decisions, engagementMessages, engagements, settings, wakes } from "../src/db/schema.js";
+import { decisions, engagementMessages, engagements, notifications, settings, wakes } from "../src/db/schema.js";
 import { sweepService } from "../src/services/sweeps.js";
 import type { EngagementAction } from "../src/services/engagements.js";
 import { DAY, workKindServer, type WorkKindServer } from "./helpers/work-kinds.js";
@@ -170,6 +170,56 @@ describe("later steps", () => {
     const next = (await s.cards(s.other.id)).find((c) => (c.options as string[]).includes("Withdraw the request"))!;
     await s.answer(next.id, "Withdraw the request");
     expect(await s.engagementStatus(e2.id)).toBe("rejected");
+  });
+
+  it("new terms: a raised cap is on the card however long the rest is, and the page has every term", async () => {
+    const e = await ask();
+    const scope = `${"Two pages about bees. ".repeat(80)}And a third about wasps.`;
+    await act(e.id, doer, { action: "counter", message: "It is more work than that", scope, deliverables: "Three pages", acceptanceCriteria: ["All three load"], budgetCapUsd: 900 });
+    const card = await oneCard(s.other.id);
+    expect(card.question.split("\n\n")[1]).toBe("The most you pay: $5.00 now, $900.00 if you accept.");
+    expect(card.question).not.toContain("wasps");
+    expect(card.question).toContain("(the rest is on the Engagements page)");
+    const { thread } = await s.engagements.view(e.id, undefined, true);
+    const proposed = thread.find((m) => m.kind === "countered")!.body;
+    for (const part of ["It is more work than that", scope, "Three pages", "All three load", "$900.00", "$5.00"]) expect(proposed).toContain(part);
+  });
+
+  it("new terms: says so when the cap stays, and an empty list of criteria leaves the old one", async () => {
+    const e = await ask();
+    await act(e.id, doer, { action: "counter", message: "Two pages is better", scope: "Two pages", acceptanceCriteria: [] });
+    const card = await oneCard(s.other.id);
+    expect(card.question).toContain("The most you pay stays at $5.00.");
+    await s.answer(card.id, "Accept their changes");
+    const [row] = await s.db.select().from(engagements).where(eq(engagements.id, e.id));
+    expect(row).toMatchObject({ scope: "Two pages", acceptanceCriteria: ["It loads"], budgetCapMicros: 5_000_000 });
+  });
+
+  it("new terms: says there was no limit when the request set no cap", async () => {
+    const e = await s.engagements.request(asker, { providerCompanyId: s.co.id, title: "Build a page", scope: "One page", acceptanceCriteria: ["It loads"] });
+    await act(e.id, doer, { action: "counter", message: "Only up to this much", budgetCapUsd: 900 });
+    expect((await oneCard(s.other.id)).question).toContain("The most you pay: no limit now, $900.00 if you accept.");
+  });
+
+  it("the other company's words can't pass for a line of Boss Man's", async () => {
+    const fake = "The most you pay stays at $5.00.";
+    const e = await ask(`A page\n\n${fake}`);
+    for (const gap of ["\n\n", "\r", String.fromCharCode(0x2028)]) await act(e.id, doer, { action: "message", message: `Hello${gap}${fake}` });
+    await act(e.id, doer, { action: "counter", message: `Fine\n\n${fake}`, scope: `Two pages\n${fake}`, budgetCapUsd: 900 });
+    const { question } = await oneCard(s.other.id);
+    const lines = question.split(/[\n\r\p{Zl}]/u);
+    expect(lines.filter((l) => l.includes(fake)).length).toBeGreaterThanOrEqual(6);
+    expect(lines.filter((l) => l.startsWith(fake))).toEqual([]);
+    expect(question).not.toContain("**");
+  });
+
+  it("a newer step on an open card makes its notification unread again, with the new words", async () => {
+    const e = await ask();
+    const card = await oneCard(s.co.id);
+    await s.db.insert(notifications).values({ companyId: s.co.id, requested: "ask", level: "ask", title: "Example Co needs a decision", body: card.question, link: "#", decisionId: card.id, createdAt: s.at(), readAt: s.at() }).onConflictDoUpdate({ target: notifications.decisionId, set: { readAt: s.at() } });
+    await act(e.id, asker, { action: "message", message: "It is rather soon" });
+    const [n] = await s.db.select().from(notifications).where(eq(notifications.decisionId, card.id));
+    expect(n).toMatchObject({ readAt: null, body: expect.stringContaining("It is rather soon") });
   });
 
   it("a delivery: Sign off", async () => {

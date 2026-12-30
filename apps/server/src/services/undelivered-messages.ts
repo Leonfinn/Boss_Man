@@ -21,6 +21,9 @@ export type UndeliveredDropKind = "nudge_cap" | "chain_guard" | "passed_on";
 /** Distinct texts kept per sender/recipient/ticket unread stretch; anything beyond is counted and reported. */
 export const MAX_UNDELIVERED_DISTINCT = 10;
 
+/** The most of one message kept here. */
+export const MAX_UNDELIVERED_CHARS = 2000;
+
 export type UndeliveredEntry = {
   text: string;
   dropKind: UndeliveredDropKind;
@@ -89,7 +92,7 @@ const snippet = (s: string, max = 180) => {
  * normalised texts fold into one entry with a repeat count; distinct texts are kept in a bounded
  * list (MAX_UNDELIVERED_DISTINCT), with any beyond it counted as left out. Returns false when the
  * message was not kept because the bound was reached, so the sender can be told. A `passed_on` message
- * that finds the list full is not counted as left out: its caller wakes the agent with it instead.
+ * that finds the list full, or is too long to keep whole, is not counted as left out: its caller wakes the agent with it.
  */
 export async function recordUndeliveredMessage(
   db: Db,
@@ -109,10 +112,13 @@ export async function recordUndeliveredMessage(
     at: Date;
   },
 ): Promise<boolean> {
-  const text = input.text.trim().slice(0, 2000);
+  const passedOn = input.dropKind === "passed_on";
+  const whole = input.text.trim();
+  // A passed-on message has no other copy, so one too long to keep whole is not kept at all: the caller wakes the agent.
+  if (passedOn && whole.length > MAX_UNDELIVERED_CHARS) return false;
+  const text = whole.slice(0, MAX_UNDELIVERED_CHARS);
   const normText = normalizeText(text);
   const fromCompanyName = input.fromCompanyName ?? null;
-  const passedOn = input.dropKind === "passed_on";
   const what = passedOn
     ? `message for ${input.toName}, kept for their next run`
     : input.dropKind === "nudge_cap"

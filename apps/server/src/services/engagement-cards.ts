@@ -6,8 +6,9 @@
 // this company takes itself closes it. "Let the CEO handle it", or the owner's own words, wakes the CEO with the
 // very note it would have been woken with.
 import { and, eq, sql } from "drizzle-orm";
+import { linkWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { decisions, type engagements } from "../db/schema.js";
+import { decisions, notifications, type engagements } from "../db/schema.js";
 import { closeCardBySystem } from "./card-validity.js";
 
 type Engagement = typeof engagements.$inferSelect;
@@ -52,13 +53,29 @@ export type EngagementStepContext = {
   ownerOnlyWhy: string;
 };
 
-export const NO_AGENT_CHECKED = "**No agent checked this first.** Requests from other companies are set to “Straight to me”.";
+// A card shows plain text, so no Markdown here.
+export const NO_AGENT_CHECKED = "No agent checked this first. Requests from other companies are set to “Straight to me”.";
 
-/** The other company's words, cut so the card stays readable; the whole text is in the engagement's thread. */
+const REST = "(the rest is on the Engagements page)";
+/** The most characters of earlier steps and messages a card repeats. */
+const STILL_MAX = 6000;
+
+/**
+ * The other company's words, every line marked with "> " so none can pass for a line of Boss Man's. Cut so the card stays
+ * readable: the whole text must be on the engagement's page (its terms or its thread), and anything the owner agrees to
+ * by pressing a button, above all money, needs a line of its own outside this.
+ */
 export function theyWrote(text: string, max = 600): string {
   const t = text.trim();
-  return t.length > max ? `${t.slice(0, max).trimEnd()}… (the rest is on the Engagements page)` : t;
+  const quoted = (t.length > max ? `${t.slice(0, max).trimEnd()}…` : t)
+    .split(/\r\n|[\n\r\v\f\x85\p{Zl}\p{Zp}]/u)
+    .map((line) => `> ${line}`.trimEnd())
+    .join("\n");
+  return t.length > max ? `${quoted}\n${REST}` : quoted;
 }
+
+/** An engagement's title in quotation marks, on one line: the other company may have written it. */
+export const titled = (title: string) => `“${title.replace(/\s+/g, " ").trim()}”`;
 
 /** What the owner can press, from where the engagement stands now, and the line that says what pressing it does. */
 function choices(status: Engagement["status"], side: Side, act: boolean): { options: string[]; recommended: string; ask: string } {
@@ -89,7 +106,11 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
         .set(card)
         .where(and(eq(decisions.id, open.id), eq(decisions.status, "open")))
         .returning({ id: decisions.id });
-      if (changed) return true;
+      if (changed) {
+        // The card's one notification says what the card says now, and is unread again. It isn't pushed a second time.
+        await db.update(notifications).set({ body: linkWords(question), readAt: null, remindedAt: deps.now() }).where(eq(notifications.decisionId, changed.id));
+        return true;
+      }
     }
     const [row] = await db
       .insert(decisions)
@@ -112,10 +133,11 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
       const [open] = await openWith(companyId, key);
       const before = ((open?.context as EngagementStepContext | undefined)?.steps ?? []).filter((x) => step.aside || x.aside);
       // The step first, then messages from the newest back, so what a very long card cuts is the oldest message.
-      const still = [...before.filter((x) => !x.aside), ...before.filter((x) => x.aside).reverse()].map((x) => x.said);
+      const still = [...before.filter((x) => !x.aside), ...before.filter((x) => x.aside).reverse()].map((x) => x.said).join("\n\n");
+      const shown = still.length > STILL_MAX ? `${still.slice(0, STILL_MAX).trimEnd()}…\n${REST}` : still;
       // With an earlier step or message on the card, "nothing is needed" would not be true of it.
       const c = choices(e.status, side, step.act || before.length > 0);
-      const question = [step.said, ...(still.length ? [`**Still on this card:**\n\n${theyWrote(still.join("\n\n"), 6000)}`] : []), c.ask, NO_AGENT_CHECKED].join("\n\n");
+      const question = [step.said, ...(still ? [`Still on this card:\n\n${shown}`] : []), c.ask, NO_AGENT_CHECKED].join("\n\n");
       const steps = [...before, { said: step.said, ceoNote: step.ceoNote, aside: !!step.aside }];
       return put(companyId, key, question, { engagementId: e.id, ceoNote: steps.map((x) => x.ceoNote).join("\n\n"), steps }, c);
     },

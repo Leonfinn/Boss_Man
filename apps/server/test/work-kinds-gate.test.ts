@@ -6,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WORK_KIND_SWITCHES } from "@boss-man/shared";
 import { activity, agents, companies, milestones, nudges, objectives, retros, settings, tickets, wakes } from "../src/db/schema.js";
-import { MAX_UNDELIVERED_DISTINCT, undeliveredPromptLines } from "../src/services/undelivered-messages.js";
+import { MAX_UNDELIVERED_CHARS, MAX_UNDELIVERED_DISTINCT, undeliveredPromptLines } from "../src/services/undelivered-messages.js";
 import { dayIn } from "../src/services/notification-week.js";
 import { DAY, HOUR, workKindServer, type WorkKindServer } from "./helpers/work-kinds.js";
 
@@ -193,6 +193,18 @@ describe("messages that name no ticket", () => {
     expect(await s.notify(s.co.alex.id, { reason: "message", note: "One too many", causedByRunId: runId })).toMatchObject({ outcome: "queued" });
     const [w] = await s.wakesFor(s.co.alex.id);
     expect(w!.note).toContain("One too many");
+  });
+
+  it("wakes the agent with the whole of a message too long to keep, whether or not others wait", async () => {
+    await s.choose(s.co.id, "colleagues", "next_run");
+    const long = `${"x".repeat(MAX_UNDELIVERED_CHARS)} and the part that matters`;
+    for (const [to, first] of [[s.co.alex.id, null], [s.co.ceo.id, long.slice(0, MAX_UNDELIVERED_CHARS)]] as const) {
+      // The second agent already has a kept message that is the same as far as the cut.
+      if (first) expect(await nudge(s.co.sam.id, to, first)).toMatchObject({ ok: true, wakeId: null });
+      expect(await nudge(s.co.sam.id, to, long)).toMatchObject({ ok: true, wakeId: expect.any(String) });
+      expect((await s.wakesFor(to)).map((w) => w.note).join("\n")).toContain(long);
+      expect(await promptOf(to)).not.toContain("the part that matters");
+    }
   });
 });
 
