@@ -7,7 +7,7 @@ import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql }
 import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, stateWords, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, type RunnerCommand } from "@boss-man/shared";
@@ -121,6 +121,7 @@ import { record } from "./services/activity.js";
 import { branchOverlapView } from "./services/branch-overlaps.js";
 import { chooseFence, chooseGuard, computeFenceModePatch, featureStates, SafetyChoiceError, updateCompanyWithFenceMode } from "./services/fence-default.js";
 import { workService, WorkError } from "./services/work.js";
+import { ticketLaneFacts } from "./services/ticket-lane.js";
 import { workingHoursNotes } from "./services/working-hours-note.js";
 import { refreshBriefs } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
@@ -3349,6 +3350,9 @@ export async function buildApp(opts: AppOptions) {
       const signoffNow = (await signoffState(db, row.t)).state;
       // signoffWaiting keeps its BOS-471 meaning: a card is open for the button to settle.
       const signoff = !!(await openSignoffCard(db, row.t.id));
+      // BOS-3711: the ticket page reads its stage from the same server lane rule as the Board and Dashboard, so a review
+      // with no reviewer, held work, or signed-off merging reads the same word on the page as in its lane and on the Dashboard.
+      const lane = (await ticketLaneFacts(db, [row.t])).get(row.t.id);
       const liveNote = row.t.systemState !== "done" && row.t.goLiveWait ? goLiveNote(row.t.goLiveWait as GoLiveWait, await openUpdateCards(db, row.t.companyId)) : null;
       const workingHoursNote = needsAgent || row.t.systemState === "backlog" ? ((await workingHoursNotes(db, [{ id: row.t.id, assigneeAgentId: row.t.assigneeAgentId }], opts.now?.() ?? new Date())).get(row.t.id) ?? null) : null;
       // BOS-4626: the same criteria-aware watch end (and default flag) the Board uses, so the ticket page can't show another date.
@@ -3358,7 +3362,7 @@ export async function buildApp(opts: AppOptions) {
       const startBlock = needsStart ? await setup.startBlock(row.t.companyId) : null;
       const startHold = startBlock ? ((await ticketStartHolds(db, row.t.companyId, [{ ...row.t, projectName: row.project }], startBlock, startHoldDeps())).get(row.t.id) ?? null) : null;
       // BOS-3953: the CEO's plan is shown read against the live cards and tickets it names ("Out of date: card … closed …").
-      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };
+      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };
     });
 
     // Images attached to a ticket (screenshots), oldest first; the bytes are served one at a time.
@@ -3677,7 +3681,7 @@ export async function buildApp(opts: AppOptions) {
       if (blockedUntil && new Date(blockedUntil).getTime() > Date.now() + BLOCKED_UNTIL_MAX_MS) throw new WorkError(422, `The blocked-until time can be at most ${BLOCKED_UNTIL_MAX_DAYS} days ahead.`);
       const refused = await ownerMoveRefusal(db, id, { state });
       if (refused) throw new WorkError(422, refused);
-      const label = ({ backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" } as Record<string, string>)[state] ?? state;
+      const label = stateWords(state);
       // One move, one history line, and a review round only on a real move into review (DR-010, DR-047): moveTicket does all three.
       const moved = await work.updateTicket(id, { state, moveReason: `Owner moved it to ${label}`, reviewRound: "new", ...(state === "blocked" ? { blockedUntil: blockedUntil ? new Date(blockedUntil) : null, blockedUntilReason: blockedUntil ? blockedUntilReason || null : null } : {}) });
       await afterOwnerMove(id, state, label, moved);
@@ -3707,7 +3711,7 @@ export async function buildApp(opts: AppOptions) {
           if (a.type === "move") {
             const refused = await ownerMoveRefusal(db, id, { state: a.state });
             if (refused) throw new WorkError(422, refused);
-            const label = ({ backlog: "Backlog", ready: "Ready", blocked: "Blocked" } as Record<string, string>)[a.state]!;
+            const label = stateWords(a.state);
             const moved = await work.updateTicket(id, { state: a.state, moveReason: `Owner moved it to ${label}`, reviewRound: "new", ...(a.state === "blocked" ? { blockedUntil: null, blockedUntilReason: null } : {}) });
             await afterOwnerMove(id, a.state, label, moved);
           } else if (a.type === "assign") {

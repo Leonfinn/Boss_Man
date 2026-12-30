@@ -57,10 +57,10 @@ describe("Engagement Work section", () => {
     expect(container.textContent).toContain("1 of 2 done");
     const rows = [...container.querySelectorAll("tbody tr")].map((r) => r.textContent);
     expect(rows[0]).toContain("HOM-1");
-    expect(rows[0]).toContain("done");
+    expect(rows[0]).toContain("Done");
     expect(rows[0]).toContain("Ann");
     expect(rows[0]).toContain("$1.75");
-    expect(rows[1]).toContain("in progress");
+    expect(rows[1]).toContain("In progress");
     expect(rows[1]).toContain("Unassigned");
     expect(container.querySelector('a[href="#/tickets/t1"]')).not.toBeNull();
   });

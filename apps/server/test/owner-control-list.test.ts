@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_COLUMNS, OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, type OwnerScreen } from "@boss-man/shared";
+import { DEFAULT_COLUMNS, OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, SYSTEM_STATES, stateWords, type OwnerScreen } from "@boss-man/shared";
 import { checkAsk } from "../src/services/decisions.js";
 import { buttonLabels, fieldLabels, shown } from "../src/services/guard-scan.js";
 import { lintOwnerSteps } from "../src/services/steps.js";
@@ -296,7 +296,8 @@ const NOT_FROM_BUTTONS: Partial<Record<OwnerScreen, string[]>> = {
   Settings: ["Server and runner"],
   // The Board's filters panel (BOS-1194): Working now is the panel's switch, labelled by a heading span, so its
   // text is not a <button>'s. The test checks the switch is still in FilterPanel.tsx instead.
-  Board: ["Working now"],
+  // BOS-3711: the bulk bar's Move-to labels come from the shared stateWords(), so no <button> holds a literal for them.
+  Board: ["Working now", "Backlog", "Ready", "Blocked"],
   // The Unread and Read filter chips are drawn by one helper (chip) that adds the count, so their text is a variable (BOS-1277).
   Notifications: ["Unread", "Read"],
   // The Updates card's buttons come from updateStatus() in settings/updates.tsx as `label:` values and are drawn by
@@ -428,7 +429,9 @@ describe("OWNER_CONTROLS matches the web app", () => {
   const listedSections = Object.values(OWNER_SECTIONS).flat() as string[];
 
   it("lists no section heading the app no longer shows", () => {
-    const stale = listedSections.filter((h) => !pageText.includes(`"${h}"`) && !pageText.includes(`>${h}<`) && !pageText.includes(`>${h}\n`));
+    // BOS-3711: a Board stage heading (e.g. "Backlog") is drawn through the shared stateWords(), not a literal in pages.
+    const sharedStageWords = new Set([...SYSTEM_STATES].map((s) => stateWords(s)));
+    const stale = listedSections.filter((h) => !sharedStageWords.has(h) && !pageText.includes(`"${h}"`) && !pageText.includes(`>${h}<`) && !pageText.includes(`>${h}\n`));
     expect(stale, `remove from OWNER_SECTIONS in packages/shared/src/owner-controls.ts (or fix its spelling): ${stale.join(" | ")}`).toEqual([]);
   });
 
@@ -521,12 +524,17 @@ describe("OWNER_CONTROLS matches the web app", () => {
         const literal = inner.replace(/\{[^}]*\}/g, "").replace(/<[^>]*>/g, "").trim();
         return [...quoted, ...(literal ? [literal] : [])];
       });
-    const defaults = [...(/const DEFAULT_LABEL: Record<string, string> = \{([^}]*)\}/.exec(boardSrc)?.[1] ?? "").matchAll(/:\s*"([^"]+)"/g)].map((m) => m[1]!);
-    expect(defaults.map((d) => d.toLowerCase()).sort(), "Board's DEFAULT_LABEL and the server's DEFAULT_COLUMNS agree").toEqual(DEFAULT_COLUMNS.map((c) => c.name.toLowerCase()).sort());
+    // BOS-3711: an untouched default column's word comes from the one shared stateWords(), so the default review
+    // column reads "In review" (not its stored default name "Review") and every default column has a shared word.
+    const defaults = [...SYSTEM_STATES].map((s) => stateWords(s));
+    expect(boardSrc, "Board's default column words come from the shared stateWords()").toContain("stateWords(");
+    expect(boardSrc, "BulkBar's Move-to labels come from the shared stateWords()").toMatch(/\{\(\["backlog", "ready", "blocked"\] as const\)\.map[\s\S]{0,400}stateWords\(s\)/);
+    expect([...new Set(DEFAULT_COLUMNS.map((c) => c.systemState))].sort(), "every default column state has a shared word").toEqual([...SYSTEM_STATES].sort());
     const labelSrc = /const label = \([^)]*\) => ([^;]+);/.exec(boardSrc)?.[1] ?? "";
-    // The displayed names (capitalised), not the system state compared in label()'s condition ("review").
+    expect(labelSrc, "label() shows the shared state word for an untouched default column").toContain("STATE_WORD");
+    // The displayed names (capitalised) found in the source headings; "In review" now comes from stateWords, not a
+    // literal label table in Board.tsx.
     const labelNames = [...labelSrc.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).filter((s) => /^[A-Z]/.test(s));
-    expect(labelNames, "label() shows In review for the default review column").toContain("In review");
     const shown = [...new Set([...defaults, ...labelNames, ...laneHeadSrcs.flatMap(h2Texts)])];
     for (const h of ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Done", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Your review"])
       expect(shown, `the scan should find the Board's "${h}" heading`).toContain(h);
