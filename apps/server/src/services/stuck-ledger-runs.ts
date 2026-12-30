@@ -20,7 +20,7 @@ import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import { faultHasKind, matchingFaultKey } from "./fault-match.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, PLAN_APPROVED_NOTE } from "./wake-reasons.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON, PLAN_APPROVED_NOTE } from "./wake-reasons.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
@@ -37,8 +37,8 @@ const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const CHAT_WAKE = "owner_chat";
 /** The words scheduler.ts APPROVED_PLAN_LINE puts in the first run's prompt; the test pins the two together. */
 export { PLAN_APPROVED_NOTE } from "./wake-reasons.js";
-/** Wake holds that are by design (the owner's quiet hours, an agent's working hours): not a stall. */
-const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || /quiet hours/i.test(reason);
+/** Wake holds that are by design (the owner's quiet hours, an agent's working hours, a new install with no plan): not a stall. */
+const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || reason === NO_PLAN_REASON || /quiet hours/i.test(reason);
 
 async function ticketOf(db: Db, id: string | null | undefined) {
   if (!id || !UUID.test(id)) return null;
@@ -313,7 +313,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       if (!w) return "that wake is gone";
       if (w.status !== "queued" && w.status !== "deferred") return `the wake ${w.status === "launched" ? "started" : w.status}`;
       if (!w.statusReason) return "the hold was lifted";
-      if (BY_DESIGN_HOLD(w.statusReason)) return "the hold is by design (quiet or working hours)";
+      if (BY_DESIGN_HOLD(w.statusReason)) return w.statusReason === NO_PLAN_REASON ? `the hold is by design (${NO_PLAN_REASON})` : "the hold is by design (quiet or working hours)";
       // BOS-4001: the agent started a run on the wake's ticket after the wake was held. The scheduler may have served the ticket
       // through another wake (or a newer copy of this one) and left this row queued behind the agent's next run; the work the wake
       // asked for has begun, so a stale "held" row is not a stall. A run that began before the wake was held is the one that

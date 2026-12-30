@@ -53,7 +53,9 @@ import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
-import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON } from "./wake-reasons.js";
+import { RUN_CREDENTIALS, workingAccount } from "./agent-account.js";
+import { usableFundingSources } from "./company-funding.js";
 import { holdAtStart, mergeHeldDrop, WAITING_TO_MERGE_DROP } from "./merge-held-wakes.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
@@ -3114,6 +3116,22 @@ export function schedulerService(
       );
       // The runner's agy and ChatGPT sign-in states (BOS-3379, BOS-4886) come with it, so wakes read no runner row of their own.
       const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState, agyStop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId, sandbox: runners.sandbox }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      // BOS-5187: a new install's company (the setup wizard's company) holds wakes for an agent with no working account,
+      // so no run starts and fails before an AI plan is connected. The wake stays queued and starts by itself next pass.
+      const wizardCompanyId = passCompanyIds.length ? (((await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "setup")))[0]?.value as { companyId?: string | null } | null)?.companyId ?? null) : null;
+      const noAccountAgents = new Set<string>();
+      if (wizardCompanyId && passCompanyIds.includes(wizardCompanyId)) {
+        const [usable, grants] = await Promise.all([
+          usableFundingSources(db, wizardCompanyId),
+          db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, wizardCompanyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
+        ]);
+        const runner = passRunners.get(wizardCompanyId);
+        const accountDeps = { usable, grants, runner: runner ? { state: runner.agy, stop: runner.agyStop, chatgpt: runner.chatgpt, chatgptSourceId: runner.chatgptSourceId } : null };
+        for (const a of passAgents.values()) {
+          if (a.companyId !== wizardCompanyId) continue;
+          if (!(await workingAccount(db, wizardCompanyId, a, grants, accountDeps)).ok) noAccountAgents.add(a.id);
+        }
+      }
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -3430,6 +3448,12 @@ export function schedulerService(
         const fenceWhy = fenceHeld.get(w.companyId);
         if (fenceWhy && !boardToolsOnly(w)) {
           await wait(fenceWhy);
+          continue;
+        }
+        // BOS-5187: hold every wake (alerts, chats and work) for an agent on a new install with no working account,
+        // until an AI plan is connected; it then starts by itself. No run is started and none fails before that.
+        if (noAccountAgents.has(w.agentId)) {
+          await wait(NO_PLAN_REASON);
           continue;
         }
         // A wake that outlived its ticket is a replay of an old note or nudge, and starting it wakes its
