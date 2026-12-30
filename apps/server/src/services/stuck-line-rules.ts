@@ -632,12 +632,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   "shared-gate-fault": eventRule({
     actByMin: 60,
     fixer: "infra",
-    closesWhen: "a merge push succeeds again",
+    closesWhen: "a merge goes through again",
     settlesLater: true, // the next 5-minute probe or merge push has to succeed after the fix
     key: (row, ref) => str(ref.key) ?? `shared-gate-fault:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "gateFaultCleared", companyId: row.companyId, projectId: str(ref.projectId) ?? row.subject, key: str(ref.key) ?? `shared-gate-fault:${row.subject}`, push: str(ref.push) ?? null }),
     owner: async () => true,
-    fallback: "The merge queue is paused because a gate fault stopped pushes to the git host.",
+    fallback: "The merge queue is paused because a fault no branch caused stopped merges.",
   }),
 
   // Item 7: the project's main failed its own check. Never raised from a branch's failure.

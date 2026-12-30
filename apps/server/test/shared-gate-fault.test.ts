@@ -447,10 +447,10 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
       // The answered card no longer shows in Decisions, so the Merge queue has to say why it is stopped.
       const paused = await ctx.queue();
       expect(paused.line).toMatchObject({ state: "stuck", title: "The merge queue is still paused." });
-      expect(paused.line.reason).toContain('paused the merge queue for "Site"');
+      expect(paused.line.reason).toContain('in "Site". Boss Man paused the merge queue under this one card');
       expect(paused.line.reason).toContain("every 5 minutes");
-      expect(paused.line.fix).toContain("The card was answered");
-      for (const row of paused.waiting) expect(row.next).toContain("the merge queue is paused by a fault this ticket didn't cause");
+      expect(paused.line.fix).toBe('You marked this card "Got it". The merge queue stays paused until the fault is fixed.');
+      for (const row of paused.waiting) expect(row.next).toContain("merges work again (the merge queue is paused by a fault this ticket did not cause)");
       expect(paused.waiting).toHaveLength(2);
 
       ctx.host.refuseError = null;

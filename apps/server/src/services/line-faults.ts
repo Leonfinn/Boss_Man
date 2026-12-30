@@ -33,7 +33,7 @@ export type LineFault = {
 
 /** "Kit has it and started a run on it at 14:32 UTC" / "... has not started a run on it yet" / "The owner has it" / "Nobody has picked it up yet". */
 export function faultFixText(f: Pick<LineFault, "holder" | "answered">): string {
-  if (f.answered) return "The card was answered. Boss Man tries again every 5 minutes and starts merging by itself once a try goes through.";
+  if (f.answered) return 'You marked this card "Got it". The merge queue stays paused until the fault is fixed.';
   if (!f.holder) return "Nobody has picked it up yet.";
   return holdsLine(f.holder.acts, f.holder.ranAt);
 }

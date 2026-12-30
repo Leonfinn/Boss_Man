@@ -41,7 +41,7 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   if (await openHold(db, ticketId)) throw new ReviewHeldError();
   // BOS-4262 / BOS-4202: a standing project-wide gate fault pauses every ticket in the project, even one without a hold row yet.
   if (await standingProjectGateFault(db, t.companyId, t.projectId)) {
-    throw new ReviewHeldError("The merge queue is paused because of a shared gate fault not caused by this branch. The ticket stays approved and merges by itself once pushes succeed again.");
+    throw new ReviewHeldError("The merge queue is paused because of a fault this branch did not cause. This ticket stays approved and merges by itself once merges work again.");
   }
   // BOS-4336: the run id lets another CEO run's retry_merge or cancel_merge list this action as someone else's (merge-control-log.ts).
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again.", detail: { runId: input.causedByRunId ?? null } });
@@ -447,7 +447,7 @@ async function clearUnmadeGateFaults(ctx: ReviewCtx, ticketId: string, row: { co
   const repo = await ticketWithRepo(ticketId);
   const publishes = outcome === "merged" && repo.gitHost === "github" && gatesMerges(repo.githubCi);
   await clearProjectGateFaults(db, row.companyId, row.projectId, {
-    reason: "A merge went through, so what stopped the merge queue no longer does.",
+    reason: "A merge went through, so the fault that paused the merge queue has cleared.",
     now: now?.() ?? new Date(),
     by: ticketId,
     only: (f) => f.push === null || (f.push === "ci" && !publishes) || (outcome === "pull_request" ? f.push === "main" : f.push === "pr"),
@@ -504,7 +504,7 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
       for (const id of p.ticketIds) if (landings.get(id)?.state === "running" && !(await landingStale(id))) probing = true;
       if (probing) continue;
       for (const id of p.ticketIds) {
-        const ok = await this.startLanding(id, "Boss Man (probing whether git pushes work again)", null, { gateFaultProbe: p.cardId }).then(
+        const ok = await this.startLanding(id, "Boss Man (checking whether merges work again)", null, { gateFaultProbe: p.cardId }).then(
           () => true,
           (err) => {
             console.debug(`gate-fault probe ${p.cardId} skipped ${id}: ${err instanceof Error ? err.message : String(err)}`);

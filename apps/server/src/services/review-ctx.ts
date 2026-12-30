@@ -885,13 +885,13 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   async function holdOnGateFaultCard(ticketId: string, cardId: string): Promise<ReviewHeldError> {
     const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
     if (t) {
-      const { added } = await ensureFaultHold(db, t.id, cardId, "The merge queue is paused for a shared gate fault (not caused by this branch); it merges by itself once pushes succeed again.");
+      const { added } = await ensureFaultHold(db, t.id, cardId, "The merge queue is paused by a fault this branch did not cause; this ticket merges by itself once merges work again.");
       if (added) {
         await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: cardId, note: "shared gate fault" });
-        await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: "Approved and held: the merge queue is paused under a shared gate-fault card that is not caused by this branch. Reviews stand and the merge resumes automatically once pushes succeed again. Nothing to do." });
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: "Approved and held: the merge queue is paused under a shared fault card for a problem this branch did not cause. Reviews stand and merging resumes by itself once merges work again. Nothing to do." });
       }
     }
-    return new ReviewHeldError(`The merge queue is paused because of a shared gate fault not caused by this branch. The ticket stays approved in "Passed, held" and merges by itself once pushes succeed again; leave it in review.`);
+    return new ReviewHeldError(`The merge queue is paused because of a fault this branch did not cause. This ticket stays approved in "Passed, held" and merges by itself once merges work again; leave it in review.`);
   }
 
   /** BOS-4262: a second refusal shows the first one was the host too: that ticket waits under the card and its merge card goes. */
@@ -929,8 +929,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       if (judged.own) return null;
       const words =
         match.category === "push_refused"
-          ? `The git host refused a merge push in "${projectName}" (${match.summary}). Because this refusal is not caused by any single branch, Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once a push goes through. Marking it "Got it" does not restart the queue.`
-          : `A runner machine fault stopped a merge in "${projectName}" (${match.summary}). Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once a merge goes through. Marking it "Got it" does not restart the queue.`;
+          ? `The git host refused a merge push in "${projectName}". Boss Man paused the merge queue under this one card and held approved tickets in "Passed, held" with their reviews intact. Check your git host access token, permissions, or account status. Boss Man tries again every 5 minutes and resumes merging by itself once a push goes through; marking this card "Got it" does not restart the queue. Error: ${match.summary}`
+          : `A runner machine fault stopped a merge in "${projectName}". Boss Man paused the merge queue under this one card and held approved tickets in "Passed, held" with their reviews intact. Check the runner's disk space and memory. Boss Man tries again every 5 minutes and resumes merging by itself once a merge goes through; marking this card "Got it" does not restart the queue. Error: ${match.summary}`;
       // No ticketId: the card is the project's, so the first ticket closing must not take it down.
       const card = await deps.fault("shared-gate-fault", {
         companyId: t.companyId,
