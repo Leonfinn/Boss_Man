@@ -52,8 +52,8 @@ export function companyDeleteService(
     cancelRun: (runId: string, companyId: string) => Promise<unknown>;
     /** Stops one queued or running check job. */
     cancelCheck: (jobId: string, reason: string) => Promise<unknown>;
-    /** Tells funding which secret grants the delete cascaded away and which sources the company used, so a no-key source forgets the old account's readings only when its key really changes. */
-    grantsRemoved?: (companyId: string, grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }>, usedSourceIds: string[]) => Promise<unknown> | void;
+    /** Tells funding which secret grants the delete cascaded away and which sources the company used or had agents set to pay from, so a no-key source forgets the old account's readings only when its key really changes. */
+    grantsRemoved?: (companyId: string, grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }>, usedSourceIds: string[], setSourceIds: string[]) => Promise<unknown> | void;
     log: (msg: string) => void;
     /** Tells the owner once when a delete stays stuck past DELETE_STUCK_NOTIFY_MS. */
     notify?: (n: { companyId: string; title: string; body: string; link: string }) => Promise<unknown>;
@@ -184,8 +184,9 @@ export function companyDeleteService(
       const projectIds = db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
       let removedGrants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }> = [];
       // Recorded before the cascade removes its runs and clears its cost rows' company, so funding knows which shared
-      // sources this company really used (BOS-3869 review).
+      // sources this company really used (BOS-3869 review), and which its agents were set to pay from (BOS-4715).
       let usedSourceIds: string[] = [];
+      let setSourceIds: string[] = [];
       await withTx(() =>
         db.transaction(async (tx) => {
           // Lock every company row and repeat every check here, so two deletes at once can never remove the last company.
@@ -199,6 +200,8 @@ export function companyDeleteService(
           const usedByCost = await tx.selectDistinct({ id: costEvents.fundingSourceId }).from(costEvents).where(eq(costEvents.companyId, companyId));
           const usedByRun = await tx.selectDistinct({ id: runs.fundingSourceId }).from(runs).where(eq(runs.companyId, companyId));
           usedSourceIds = [...new Set([...usedByCost, ...usedByRun].map((r) => r.id).filter((id): id is string => id !== null))];
+          const setOn = await tx.selectDistinct({ id: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+          setSourceIds = setOn.map((r) => r.id).filter((id): id is string => id !== null);
           await tx
             .delete(budgetPolicies)
             .where(
@@ -220,7 +223,7 @@ export function companyDeleteService(
         }),
       );
       if (removedGrants.length && deps.grantsRemoved) {
-        await Promise.resolve(deps.grantsRemoved(companyId, removedGrants, usedSourceIds)).catch((err: unknown) => deps.log(`deleting company ${companyId} could not clear funding readings for its removed grants: ${String((err as Error)?.message ?? err)}`));
+        await Promise.resolve(deps.grantsRemoved(companyId, removedGrants, usedSourceIds, setSourceIds)).catch((err: unknown) => deps.log(`deleting company ${companyId} could not clear funding readings for its removed grants: ${String((err as Error)?.message ?? err)}`));
       }
       deps.log(`company ${companyId} ("${m.name}") deleted by the owner; ${purged.slug ? `runner ${purged.slug} removed, ${purged.freedBytes} bytes freed${purged.folderRemoved ? "" : ", folder left for an older launcher"}` : purged.launcher ? "no launcher runner" : "no launcher; hand-registered runner and folder left on the host"}`);
       return { name: m.name, freedBytes: purged.freedBytes, folderLeft: !purged.folderRemoved, leftOnHost: !purged.launcher };

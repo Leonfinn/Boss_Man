@@ -418,10 +418,15 @@ describe("merge queue screen (BOS-587)", () => {
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Running too long" })).json() as { id: string };
     await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
     await approve(c, t.id);
-    // The merge is running (not waiting), and it started past the 60-minute limit.
+    // The merge is running (not waiting), and its check has written nothing since it started 90 minutes ago.
+    const startedAt = new Date(Date.now() - 90 * 60_000);
     const service = mergeQueueService(c.db, {
-      runningMerges: () => [{ ticketId: t.id, startedAt: new Date(Date.now() - 90 * 60_000).toISOString(), startedBy: "the reviewer" }],
+      runningMerges: () => [{ ticketId: t.id, startedAt: startedAt.toISOString(), startedBy: "the reviewer" }],
+      runningChecks: async () => [{ ticketId: t.id, kind: "merge", startedAt }],
+      queueStatus: async () => ({ mode: "server", slots: 1, running: 1, waiting: 0 }),
       limit: async () => 1,
+      // Up all along: a server that has just started counts no silence from before it did.
+      listeningSince: startedAt,
     });
     const data = await service.get(c.company.id);
     expect(data.running.find((r: { ticketId: string }) => r.ticketId === t.id)).toMatchObject({ overLimit: true });
@@ -804,6 +809,8 @@ describe("merge queue screen in server mode (BOS-597)", () => {
           queueDetail: detail(0),
         }).get(c.company.id).then((v) => v.line);
       expect(await lineWith(20)).toMatchObject({ state: "held_behind_fix", fixes: [{ ticketId: fix, stateText: "waiting for GitHub CI, 20 min" }] });
+      // BOS-4671: an hour is still inside the limit a GitHub CI wait should end within.
+      expect(await lineWith(65)).toMatchObject({ state: "held_behind_fix" });
       expect(await lineWith(75)).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/waiting for GitHub CI for 75 minutes with no result/) });
     });
 

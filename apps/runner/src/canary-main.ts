@@ -20,12 +20,15 @@ const skipped: CanaryKind[] = claudePresent ? [] : ["claude"];
 // One at a time, so a failure is the kind's own and not two sessions crowding each other.
 const sessions: Partial<Record<CanaryKind, Awaited<ReturnType<typeof runCanary>>>> = {};
 for (const kind of kinds) sessions[kind] = await runCanary({ agentKind: kind, fence: sandbox.level });
+// BOS-4886: exercise Codex's ChatGPT-plan custom-provider path whenever this host can fence, so future Codex / codex-acp
+// updates cannot promote a runner image that breaks ChatGPT-plan runs.
+const codexChatgptPlan = sandbox.level !== "unavailable" ? await runCanary({ agentKind: "codex", codexLogin: "chatgpt-plan", fence: sandbox.level }) : undefined;
 // BOS-4449: on a hardened image each program must also stay unreadable with the fence set to Off (a host that can fence
 // already ran fenced above; one that can't ran unfenced, which is this case).
 const fenceOff: Partial<Record<CanaryKind, Awaited<ReturnType<typeof runCanary>>>> = {};
 if (programLaunchFromEnv() && sandbox.level !== "unavailable") for (const kind of kinds) fenceOff[kind] = await runCanary({ agentKind: kind, fence: "unavailable" });
 const addons = await canaryAddons(addonList());
-const ok = managedPolicies.ok && Object.values(sessions).every((r) => r.ok) && Object.values(fenceOff).every((r) => r.ok) && addons.ok;
+const ok = managedPolicies.ok && Object.values(sessions).every((r) => r.ok) && (codexChatgptPlan?.ok ?? true) && Object.values(fenceOff).every((r) => r.ok) && addons.ok;
 const note = claudePresent ? undefined : "no Claude executable (DR-050: the pack installs it)";
-console.log(JSON.stringify({ ok, sandbox, managedPolicies, sessions, ...(Object.keys(fenceOff).length ? { fenceOff } : {}), skipped, ...(note ? { claudeSkippedBecause: note } : {}), addons }));
+console.log(JSON.stringify({ ok, sandbox, managedPolicies, sessions, ...(codexChatgptPlan ? { codexChatgptPlan } : {}), ...(Object.keys(fenceOff).length ? { fenceOff } : {}), skipped, ...(note ? { claudeSkippedBecause: note } : {}), addons }));
 process.exit(ok ? 0 : 1);

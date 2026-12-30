@@ -101,8 +101,8 @@ describe("mergeLineHealth", () => {
     const line = mergeLineHealth(input({ waiting, recent: [merged(100, 1)] }), { now: NOW });
     expect(line).toMatchObject({ state: "stuck", cause: "no_landing", others: 2 });
     expect((line as { reason: string }).reason).toContain("3 wait for another ticket's landing turn");
-    // Landing within 45 minutes is not stuck.
-    expect(mergeLineHealth(input({ waiting, recent: [merged(10, 1)] }), { now: NOW }).state).not.toBe("stuck");
+    // A slot busy in the last 10 minutes is not stuck.
+    expect(mergeLineHealth(input({ waiting, recent: [merged(5, 1)] }), { now: NOW }).state).not.toBe("stuck");
   });
 
   it("nothing landed for 45+ minutes while work waits: stuck, with the step that fixes it", () => {
@@ -126,9 +126,9 @@ describe("mergeLineHealth", () => {
     const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 46 });
     const view = input({ waiting, recent: [merged(50, 1)] });
     const ended = NOW.getTime() - 5 * 60_000;
-    expect(mergeLineHealth(view, { now: NOW, lastCheckEndedAt: ended }).state).toBe("healthy");
+    expect(mergeLineHealth(view, { now: NOW, busyAt: ended }).state).toBe("healthy");
     const later = new Date(ended + 11 * 60_000);
-    expect(mergeLineHealth(view, { now: later, lastCheckEndedAt: ended })).toMatchObject({ state: "stuck", cause: "no_landing" });
+    expect(mergeLineHealth(view, { now: later, busyAt: ended })).toMatchObject({ state: "stuck", cause: "no_landing" });
   });
 
   it("a check running past the hour is stuck even while others land", () => {

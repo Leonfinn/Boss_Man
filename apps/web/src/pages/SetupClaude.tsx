@@ -2,7 +2,7 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, OTHER_PROVIDER_INTRO, OTHER_PROVIDER_STEPS, OTHER_PROVIDER_VALUES, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -19,6 +19,26 @@ type Made = { secretId?: string; granted?: boolean; sourceId?: string; replaced?
 export type SourceBySecret = Record<string, string>;
 
 const guideUrl = (slug: string) => `https://github.com/Leonfinn/Boss_Man/blob/main/apps/site/src/guides/${slug}.md`;
+
+/** BOS-5087: the wizard runs the setup-token test itself and records the result, so the step ticks only on a pass. */
+export async function checkClaudeToken(companyId: string): Promise<TokenCheckView> {
+  const r = await api<{ ok: boolean; message?: string; status?: TokenCheckStatus; reason?: TokenCheckView["reason"]; detail?: string }>(`/api/companies/${companyId}/check-claude`, { method: "POST" });
+  if (r.status) return { status: r.status, message: r.message ?? "", ...(r.reason ? { reason: r.reason } : {}), ...(r.detail ? { detail: r.detail } : {}) };
+  // An older server sends only ok/message: a pass stands, and anything else is not tested yet, never a refused token.
+  if (r.ok) return { status: "passed", message: r.message ?? "Claude answered, so your token works." };
+  return { status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", ...(r.message ? { detail: r.message } : {}) };
+}
+
+/** The Claude test reason in the wizard, where the workspace step comes next and the step can be skipped. */
+export function claudeReasonText(result: TokenCheckView, runnerConnected = false): string {
+  if (result.reason === "runner_offline")
+    return runnerConnected
+      ? "Your agents' workspace is connected now, so you can test it."
+      : "The test runs in your agents' workspace, which isn't connected yet. That is the next step. Once it is connected, come back and test it again.";
+  return result.message;
+}
+
+type ChecklistCheck = { id: string; done?: boolean; test?: TokenCheckView; tests?: Record<string, TokenCheckView> };
 
 /**
  * An option the connect step has already done: its key is granted to the company, so it pays for agents and
@@ -62,17 +82,18 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
     const source = known[made.secretId] ?? (Array.isArray(all) ? all.find((s) => s.secretId === made.secretId)?.id : undefined);
     made.sourceId = source ?? (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider, secretId: made.secretId } })).id;
   }
-  const stored = "Saved. It is stored encrypted and is not shown again.";
+  const sourceName = `${company.name} ${providerLabel(o.provider)}`;
+  const keyStored = "The key is stored encrypted and won't be shown again.";
   const ceo = company.agents.find((a) => a.role === "ceo");
-  if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
-  const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
-  if (kept) return `${stored} ${kept}`;
+  if (!ceo) return `Saved. ${keyStored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
+  const kept = await keepCeoAccount(ceo, made.sourceId, sourceName);
+  if (kept) return `${kept} ${keyStored}`;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
   // as that program reads this account's login.
   if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
-  return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
+  return `Saved. Your CEO will run on ${sourceName}. The key is stored encrypted and won't be shown again, so there is nothing more to do here.`;
 }
 
 /**
@@ -81,7 +102,7 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
  * alone; the owner moves it on the "What pays for the CEO" step, or the Agents page, which asks first. Null when
  * the CEO has no account (or its account is gone), so the new one can be set.
  */
-export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, newId: string, fallbackName: string): Promise<string | null> {
+export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, newId: string, fallbackName: string, google = false): Promise<string | null> {
   if (!ceo.fundingSourceId || ceo.fundingSourceId === newId) return null;
   const all = await api<Array<{ id: string; name: string; kind: string }>>("/api/funding-sources");
   const list = Array.isArray(all) ? all : [];
@@ -89,8 +110,9 @@ export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, ne
   if (!old) return null;
   const fresh = list.find((s) => s.id === newId);
   const newName = fresh?.name ?? fallbackName;
+  if (google) return `${newName} is added, but you still need to sign in. Go to Settings → Funding and press Sign in to Google. Your CEO still runs on ${old.name}.`;
   const payg = fresh && fresh.kind !== "subscription" ? ` ${newName} is pay as you go, so you are charged for each use.` : "";
-  return `${newName} is connected, but the CEO is still paid from ${old.name}; nothing was changed there.${payg} To pay for the CEO with ${newName} instead, choose it on the "What pays for the CEO" step.`;
+  return `${newName} is saved, but your CEO still runs on ${old.name}. To use ${newName} instead, choose it on the "What pays for the CEO" step.${payg}`;
 }
 
 /**
@@ -124,12 +146,17 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
     made.sourceId = found ?? (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider } })).id;
   }
   const ceo = company.agents.find((a) => a.role === "ceo");
-  const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
+  const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`, o.provider === "google") : null;
   if (kept) return kept;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
   // as that program reads this account's login.
   if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
+  }
+  if (o.provider === "google") {
+    return ceo
+      ? `${o.name} is chosen for the CEO, but you still need to sign in. The CEO can't start until you do. Go to Settings → Funding and press Sign in to Google.`
+      : `${o.name} is added. Create your company's CEO, then choose this plan for them.`;
   }
   return ceo
     ? `${o.name} now pays for the CEO. Sign in to it under Settings → Funding, as the steps above say.`
@@ -141,15 +168,19 @@ function KeySteps({ o }: { o: ConnectOption }) {
   const s = o.steps;
   if (!s) return null;
   return (
-    <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-      <li>In your browser, open <a href={s.url} target="_blank" rel="noreferrer">{providerLabel(o.provider)}</a>.</li>
-      <li>{s.site}.</li>
-      <li>Set a spending limit there if the site offers one, so the bill can't run away.</li>
-      <li>Copy the whole key; the site shows it once. Paste it below.</li>
-      <li className="muted">
-        Site steps {s.checked}, checked against {s.note}
-      </li>
-    </ol>
+    <>
+      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+        <li>
+          Open <a href={s.url} target="_blank" rel="noreferrer">{s.site}</a> and sign in.
+        </li>
+        {s.actions.map((a) => (
+          <li key={a}>{a}</li>
+        ))}
+        {s.spendingLimit && <li>If the site lets you set a spending limit, set one now. Agents can use this key without asking you each time.</li>}
+        <li>Copy the whole key; the site shows it once. Paste it below.</li>
+      </ol>
+      <p className="muted" style={{ margin: 0, fontSize: 13 }}>{s.checkedLine}</p>
+    </>
   );
 }
 
@@ -206,15 +237,54 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
   const made = useRef<Made>({});
   const hasOther = !!company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   if (!s) return null;
+  const google = o.provider === "google";
+  const buttonLabel = hasOther ? `Set up ${o.name}` : `Pay for the CEO with ${o.name}`;
   return (
     <>
-      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
-        <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
-        <li>{s.site}.</li>
-        <li className="muted">
-          Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}
-        </li>
-      </ol>
+      {google ? (
+        <>
+          <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+            <li>Press <strong>{act.busy ? "Setting up…" : buttonLabel}</strong> below.</li>
+            <li>Go to Settings → Funding, find Google on the list and press Sign in to Google.</li>
+            <li>Open the link it gives you on any device and sign in with your personal Google Account.</li>
+            <li>Copy the code Google shows, paste it back on that page and save.</li>
+          </ol>
+          <p className="muted" style={{ margin: 0, fontSize: 13 }}>{s.note}</p>
+        </>
+      ) : (
+        <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+          {!s.noInstall && (
+            <li>Install {s.tool} on the computer the runner runs on: <a href={s.installUrl} target="_blank" rel="noreferrer">{s.tool}'s download page</a>.</li>
+          )}
+          {s.noInstall ? (
+            <>
+              <li>
+                Press <strong>{buttonLabel}</strong> below to add your {o.name} to Boss Man{hasOther ? "" : " and have it pay for the CEO"}.
+              </li>
+              <li>
+                Open <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>, open your {o.name} account, {s.site}.
+              </li>
+            </>
+          ) : (
+            <li>{s.site}.</li>
+          )}
+          <li className="muted">
+            {s.checked ? (
+              <>Site steps {s.checked}, checked against <a href={s.url} target="_blank" rel="noreferrer">{s.tool}'s page</a>. {s.note}</>
+            ) : (
+              <>
+                {s.note}
+                {s.needsFence && (
+                  <>
+                    {" "}To stop agents reading your sign-in, Boss Man needs its built-in sandbox (the agent fence) turned on in{" "}
+                    <a href={`#/settings/${company.id}/permissions`}>Settings → Permissions</a>.
+                  </>
+                )}
+              </>
+            )}
+          </li>
+        </ol>
+      )}
       <button
         type="button"
         className="btn primary"
@@ -232,8 +302,12 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
       </button>
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
         {hasOther
-          ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
-          : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}
+          ? google
+            ? "This adds your Google AI plan. You sign in next. Your CEO keeps running on the account it has now."
+            : `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
+          : google
+            ? `This chooses your ${o.name} for the CEO. You sign in next.`
+            : `This sets your ${o.name} to pay for the CEO. The CEO can start once you have signed in (step 2).`}
       </p>
       {act.view}
     </>
@@ -263,12 +337,29 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
       );
     }
     // No value Boss Man can save for this one: say where it is set instead of a box that would fail.
-    const what: Record<string, string> = {
-      other: "These need more than one value, so they are set under Settings → Secrets (Add → Other), not pasted here: Amazon Bedrock needs an access key, a secret key and a region; Microsoft Foundry needs an endpoint and a key; an LLM gateway needs its base address, a key and a model. Once they are saved, add a funding source for it under Settings → Funding. The \"What pays for the CEO\" step then sets which funding source pays for the CEO.",
-    };
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <p style={{ margin: 0 }}>{what[o.id]}</p>
+        <p style={{ margin: 0 }}>{OTHER_PROVIDER_INTRO}</p>
+        <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
+          {OTHER_PROVIDER_STEPS.map((step) => (
+            <li key={step}>{step}</li>
+          ))}
+        </ol>
+        <ul style={{ margin: 0, paddingLeft: 20 }}>
+          {OTHER_PROVIDER_VALUES.map((g) => (
+            <li key={g.provider}>
+              <strong>{g.provider}:</strong>{" "}
+              {g.values.map((v, i) => (
+                <span key={v.name}>
+                  {i > 0 ? "; " : ""}
+                  <code>{v.name}</code>
+                  {v.value === "1" ? " set to 1" : `, ${v.value}`}
+                </span>
+              ))}
+              {"note" in g ? g.note : "."}
+            </li>
+          ))}
+        </ul>
         <p style={{ margin: 0 }}>
           <a href={`#/settings/${company.id}/secrets`}>Open Settings → Secrets</a> · <a href={guideUrl(o.guide)} target="_blank" rel="noreferrer">How this works</a>
         </p>
@@ -286,7 +377,8 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
       made.current = {};
       setValue("");
       onSaved(secretId, o.id);
-      return msg;
+      // BOS-5087: the Claude plan's test result shows in the step's own message above, one message in one place.
+      return o.secret.envName === "CLAUDE_CODE_OAUTH_TOKEN" ? undefined : msg;
     });
   };
   return (
@@ -361,7 +453,7 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
               <span className="connect-meta">
                 {available ? (
                   <>
-                    {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                    {o.cost} · {o.needs === "browser" ? "You only need a browser" : "You run one command on your computer"}
                   </>
                 ) : (
                   <>
@@ -386,37 +478,133 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
  * The connect step: every way to pay for an agent as equal rows, in one order, with no favourite (BOS-2815).
  * A row opens its own short steps; saving one sets what pays for the CEO, so step 7 is done.
  */
-export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void }) {
+export function ClaudeStep({ company, onChanged, onSaved, checklist }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void; checklist?: ChecklistCheck[] }) {
   const grants = usePoll((signal) => api<Grant[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-connect-grants-${company.id}`);
   const sources = usePoll((signal) => api<Array<{ id: string; name?: string; secretId?: string | null }>>("/api/funding-sources", { signal }), 30_000, "setup-sources");
   // The stored keys, so the CEO's account is named only while the key it runs on is still there (BOS-3587).
   const secrets = usePoll((signal) => api<Array<{ id: string }>>("/api/secrets", { signal }), 30_000, `setup-secrets-${company.id}`);
   const [open, setOpen] = useState<string | null>(null);
+  const [localTest, setLocalTest] = useState<TokenCheckView | "testing" | null>(null);
+  // BOS-5087: show the saved banner at once, before the grants poll comes back.
+  const [localSaved, setLocalSaved] = useState<ConnectOption | null>(null);
+  // BOS-5087 review: don't carry one company's local test result or saved banner over to another.
+  useEffect(() => {
+    setLocalTest(null);
+    setLocalSaved(null);
+  }, [company.id]);
   // Only once both loads have answered: an error answer is not a list, and must not crash the step.
   if (grants.data === null) return <Loader label="Loading what your agents can connect to" size={16} />;
-  if (!Array.isArray(grants.data)) return <LoadError what="what your agents can connect to" message="Boss Man sent something unexpected. Reload the page, or continue with a later step." onRetry={grants.reload} />;
+  if (!Array.isArray(grants.data)) return <LoadError what="your accounts" message="Boss Man couldn't load your accounts. Nothing has been changed. Reload the page to try again." onRetry={grants.reload} />;
   const sourceList = Array.isArray(sources.data) ? sources.data : [];
   const granted = new Set(grants.data.map((g) => g.envName));
-  const saved = CONNECT_OPTIONS.find((o) => o.secret && granted.has(o.secret.envName));
+  const saved = CONNECT_OPTIONS.find((o) => o.secret && granted.has(o.secret.envName)) ?? localSaved;
   // By secret (funding source) and by variable (the secret it is), so a value is saved onto one already there.
   const known: SourceBySecret = {};
   for (const g of grants.data) if (g.secretId) known[`env:${g.envName}`] = g.secretId;
   for (const s of sourceList) if (s.secretId) known[s.secretId] = s.id;
-  const name = (o: ConnectOption) => o.name;
   // The account the Agents page shows for the CEO (its funding source), named only while that source still exists and
   // still has its key. A plan signed in to in its own tool has no key, so it is named with no secretId (BOS-3587).
   const secretIds = new Set((Array.isArray(secrets.data) ? secrets.data : []).map((s) => s.id));
   const ceoSourceId = company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   const ceoAccountInUse = theCeoAccountInUse(ceoSourceId, sourceList, secretIds);
+  const credentialItem = checklist?.find((i) => i.id === "credential");
+  const runnerConnected = checklist?.find((i) => i.id === "runner")?.done === true;
+  const savedGrant = saved?.secret ? grants.data.find((g) => g.envName === saved.secret!.envName) : undefined;
+  const savedSourceId = savedGrant?.secretId ? known[savedGrant.secretId] : undefined;
+  const testing = localTest === "testing";
+  const shown = testing ? null : localTest ?? credentialItem?.test ?? null;
+  const runTest = async () => {
+    setLocalTest("testing");
+    try {
+      setLocalTest(await checkClaudeToken(company.id));
+    } catch (err) {
+      setLocalTest({ status: "not_tested", reason: "other", message: "The test stopped before Claude answered. Wait a minute, then test it again.", detail: (err as Error).message });
+    }
+    onChanged();
+  };
+  const ceoLine = ceoAccountInUse ? (
+    ceoSourceId === savedSourceId ? (
+      <>Your CEO runs on {ceoAccountInUse}. To change this, choose another account on the "What pays for the CEO" step.</>
+    ) : (
+      <>Your CEO still runs on {ceoAccountInUse}. To change this, choose another account on the "What pays for the CEO" step.</>
+    )
+  ) : (
+    <>Your CEO isn't using it yet, so the CEO can't start. Choose it on the "What pays for the CEO" step.</>
+  );
+  const carryOn = credentialItem?.done === false ? " You can press Skip this step and come back to this later." : "";
+  const isClaudePlan = saved?.id === "claude-plan";
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {saved && (
-        <p role="status">
-          <span className="tag green">Connected</span> Your agents can run on {name(saved)}.{" "}
-          {ceoAccountInUse ? `The CEO is paid from ${ceoAccountInUse}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.
-        </p>
-      )}
-      <ConnectList options={CONNECT_OPTIONS} open={open} company={company} known={known} onPick={(id) => setOpen(open === id ? null : id)} onSaved={(a, b) => { onSaved(a, b); onChanged(); }} />
+      {saved &&
+        (isClaudePlan ? (
+          <>
+            {testing ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag grey">Testing</span> Your token is saved. Boss Man is now asking Claude to answer with it. This can take up to 2 minutes and uses a tiny part of your plan's allowance.
+              </p>
+            ) : shown?.status === "passed" ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag green">Connected</span> Claude answered, so your token works. {ceoLine}
+              </p>
+            ) : shown?.status === "refused" ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag red">Not working</span> Claude didn't accept this token. It may have expired, or part of it may be missing. Follow the steps under "Claude Pro or Max plan" below to make a new one, then paste the whole token and save it.
+              </p>
+            ) : shown ? (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <p role="status" style={{ margin: 0 }}>
+                  <span className="tag amber">Not tested yet</span> Your token is saved, but it hasn't been tested yet. {claudeReasonText(shown, runnerConnected)}
+                  {shown.reason === "other" && shown.detail ? <span style={{ display: "block" }}>Technical detail: {shown.detail}</span> : null}
+                  {carryOn}
+                </p>
+                <button type="button" className="btn" disabled={testing} onClick={() => void runTest()}>
+                  {runnerConnected && shown.reason === "runner_offline" ? "Test the token" : "Test again"}
+                </button>
+              </div>
+            ) : credentialItem?.done === true ? (
+              <p role="status" style={{ margin: 0 }}>
+                <span className="tag green">Connected</span> Your Claude token is saved. {ceoLine}
+              </p>
+            ) : (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <p role="status" style={{ margin: 0 }}>
+                  <span className="tag amber">Not tested yet</span> Your token is saved, but it hasn't been tested yet.{carryOn}
+                </p>
+                <button type="button" className="btn" disabled={testing} onClick={() => void runTest()}>
+                  Test the token
+                </button>
+              </div>
+            )}
+          </>
+        ) : (
+          <p role="status">
+            {ceoAccountInUse ? (
+              <>
+                <span className="tag green">Connected</span> Your CEO runs on {ceoAccountInUse}. To change this, choose another account on the "What pays for the CEO" step.
+              </>
+            ) : (
+              <>
+                <span className="tag">Saved</span> An account is saved, but it isn't chosen for your CEO yet. Choose it on the "What pays for the CEO" step.
+              </>
+            )}
+          </p>
+        ))}
+      <ConnectList
+        options={CONNECT_OPTIONS}
+        open={open}
+        company={company}
+        known={known}
+        onPick={(id) => setOpen(open === id ? null : id)}
+        onSaved={(a, b) => {
+          setLocalSaved(CONNECT_OPTIONS.find((o) => o.id === b) ?? null);
+          onSaved(a, b);
+          onChanged();
+          grants.reload();
+          sources.reload();
+          secrets.reload();
+          if (b === "claude-plan") void runTest();
+        }}
+      />
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         <a href={guideUrl("connect-a-claude-account")} target="_blank" rel="noreferrer">Plan or API key: which is right for me?</a>
       </p>
@@ -426,7 +614,7 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
 
 /** Step 7, until the connect step has set it up: what pays for the CEO, the funding-source form above it. */
 export function fundingHint(): string {
-  return "Go back to the connect step; it sets this up for you.";
+  return "No account is connected yet, so your CEO has nothing to run on. Connect one and this step is done for you.";
 }
 
 /** What GET /runner says of the launcher (services/launcher.ts status()); null or absent when there is no launcher. */

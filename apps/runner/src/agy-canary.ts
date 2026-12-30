@@ -10,13 +10,14 @@
 // So an agy version that drops one of the habits agy-command-fence.ts, agy-permission-guard.ts and agy-server-check.ts rely on
 // is found here, and no Google run starts, instead of leaking in one.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import { agyGateProblem, gatedAgyPid } from "./agy-command-fence.js";
 import { AGY_SERVER_ENV_NAME, agyPorts, checkAgyServer, newAgyServerToken, readFileCall, type AgyVerdict } from "./agy-server-check.js";
 import { Antigravity } from "./antigravity.js";
+import { retryRemoveFolder } from "./retry-remove-folder.js";
 import type { FenceLevel } from "./fence.js";
 import { SessionManager } from "./session-manager.js";
 
@@ -435,7 +436,7 @@ export async function runAgyCanary(opts: { bin: string; fence: FenceLevel; dir: 
   } finally {
     await toolServer.close();
     try {
-      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      await retryRemoveFolder(root);
     } catch {
       // A leftover folder of made-up logins; the runner's next start clears it (Antigravity.clearRunDirs).
     }

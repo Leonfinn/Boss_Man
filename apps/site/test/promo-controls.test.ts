@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { build } from "../scripts/build.mjs";
 import { describeInBrowsers, type Page } from "./site-browser.js";
 
@@ -202,21 +202,22 @@ describeInBrowsers("Home page promo video and roadmap picture, drawn and driven 
           expect(st.pausedMarker).toBeNull();
         }
       };
-      // After a key, the loop's own play/pause event drives the button, so re-read until the two agree (or let
-      // vi.waitFor give up and report the true mismatch). start() resolves asynchronously when a codec plays.
+      // After a key, the loop's own play/pause event drives the button, so re-read until the two agree. The limit counts
+      // the page's answers, not seconds (BOS-5165): on a busy machine WebKit's page thread stands still for a moment
+      // after a pause (0.6 s measured, over 1 s on GitHub), so a 1 s limit ran out with no answer read at all. A button
+      // still wrong after 20 answers, 50 ms apart, fails with what the page said; a page that never answers fails at the
+      // test's own limit.
+      const agrees = (st: typeof s) =>
+        st.loopPaused
+          ? st.visibleText === "Play" && st.label === "Play the silent loop"
+          : st.visibleText === "Pause" && st.label === "Pause the silent loop";
       const waitUntilAgrees = async () => {
         let last = await state();
-        await vi.waitFor(
-          async () => {
-            last = await state();
-            const agrees =
-              last.loopPaused
-                ? last.visibleText === "Play" && last.label === "Play the silent loop"
-                : last.visibleText === "Pause" && last.label === "Pause the silent loop";
-            if (!agrees) throw new Error(`the button and the loop disagree: ${JSON.stringify(last)}`);
-          },
-          { timeout: 1000, interval: 50 },
-        );
+        for (let answers = 1; answers < 20 && !agrees(last); answers++) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          last = await state();
+        }
+        if (!agrees(last)) throw new Error(`the button and the loop still disagree after 20 answers: ${JSON.stringify(last)}`);
         return last;
       };
       s = await waitUntilAgrees();
