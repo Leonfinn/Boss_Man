@@ -3,6 +3,7 @@ import { databaseUrl } from "./database-url.js";
 import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
+import { createRoleMemory } from "./role-memory.js";
 import { movedAwayReason } from "./services/moved-away.js";
 import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
@@ -46,10 +47,11 @@ const master = (() => {
 const { db, close } = env.DATABASE_URL ? await openPostgres(env.DATABASE_URL, { migrate: env.BOSSMAN_MIGRATE_ON_START !== "0" }) : await openPglite(env.BOSSMAN_PGLITE_DIR ?? "./data/pglite");
 
 // Who is in charge (leader.ts). BOSSMAN_LEADER_LOCK=0 turns the lock off; PGlite has none. Both mean "always the leader".
+const roleMemory = createRoleMemory(env, (m) => console.warn(m));
 const leader = createLeader({
   url: env.DATABASE_URL,
   enabled: env.BOSSMAN_LEADER_LOCK !== "0",
-  role: env.BOSSMAN_ROLE === "standby" ? "standby" : "auto",
+  role: roleMemory.startRole(),
   // Heartbeats in a row with no reply before stepping down (BOS-432). 1 = the old step-down-at-once behaviour.
   maxMisses: Number(env.BOSSMAN_LEADER_MISSES) >= 1 ? Number(env.BOSSMAN_LEADER_MISSES) : 2,
   // BOS-4041: a copy the move guide marked "moved away" never contests the lock.
@@ -60,7 +62,7 @@ const leader = createLeader({
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const setupCode = await resolveInitialSetupCode({ db, master, env });
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   setupCode,
@@ -123,6 +125,8 @@ const bg = createBackground(
     { name: "watch and monitor", everyMs: Number(env.BOSSMAN_SLOW_MS ?? 30_000), run: () => scheduler.slow() },
     // New decisions reach the owner's notifications (R44).
     { name: "notification sync", everyMs: Number(env.BOSSMAN_NOTIFY_MS ?? 5000), run: () => notes.syncDecisions() },
+    // BOS-3866: unprompted owner-chat messages reach the phone, batched after ~2 minutes and held in quiet hours.
+    { name: "chat pushes", everyMs: Number(env.BOSSMAN_CHAT_PUSH_MS ?? 10_000), run: () => chatPush.sweep() },
     // After a server takes charge: restart approved, unmerged merges (DR-026). Gives up after 30 minutes; the 66-minute merge sweep is the net after that. // leader-only
     { name: "resume merges", everyMs: Number(env.BOSSMAN_RESUME_MERGES_MS ?? 10_000), run: async () => {
       if (!resumeMergesSince) return;
@@ -288,8 +292,12 @@ leader.onPromote(async () => {
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
-process.on("SIGUSR1", () => void leader.demote());
+process.on("SIGUSR1", () => {
+  roleMemory.save("standby");
+  void leader.demote();
+});
 process.on("SIGUSR2", () => {
+  roleMemory.save("leader");
   signalled = true;
   void leader.promote().finally(() => (signalled = false));
 });

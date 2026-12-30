@@ -50,7 +50,7 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 
 - "This host fences agents fully": every protection is on.
 - "This host fences agents partly", with what is not covered.
-- "This host can't fence agents": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
+- "The agent fence isn't working on this machine": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
 The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
 
@@ -88,10 +88,14 @@ The runner tests both locks each time it starts. If either one can't be proven o
 
 A card on **Decisions** asks what to do:
 
-- **Keep agents stopped** (recommended): fix the machine first, then restart the runner.
-- **Run agents without the fence**, or **Run agents without the network guard**: agents work, without that lock.
+- **Keep agents stopped** (recommended): no task starts. For the fence, choose this if you will update this machine's system or move Boss Man to another machine, then restart the runner so it checks the fence again. For the network guard, Boss Man keeps checking it by itself.
+- **Run agents without the fence**, or **Run agents without the network guard**: tasks can start, without that lock.
 
-Your choice is kept for this machine. A new machine or kernel asks again.
+After you choose, **Settings → Server and runner → Runner** still shows what you chose and has a button to change it: **Run agents without the fence** or **Run agents without the network guard** to start tasks, or **Stop agents** to stop new ones. Tasks already running carry on until they finish.
+
+If both locks are missing, tasks start only if you choose to run without both.
+
+If this machine's system or Docker is updated, Boss Man may stop agents and ask again.
 
 ## Which machines give the full fence
 

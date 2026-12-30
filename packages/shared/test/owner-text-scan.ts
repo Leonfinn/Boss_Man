@@ -7,10 +7,17 @@ import { fileURLToPath } from "node:url";
 // Moved out of owner-figures-wording.test.ts unchanged, plus Markdown sources (the site guides and docs/) for BOS-3243.
 
 /** One place a phrase is allowed to appear, because it does not carry the banned meaning. */
-export type Allowed = { file: string; text: string; why: string };
+export type Allowed = {
+  /** The repo path it is allowed in; omit to allow the exact quoted literal in any code file. */
+  file?: string;
+  text: string;
+  why: string;
+  /** Match only the whole quoted literal (`literal` and `region === text`), not any run that contains it. */
+  exact?: boolean;
+};
 
 /** One phrase occurrence: its 1-based line, the enclosing quoted/JSX text run, and the raw line for the report. */
-export type Hit = { file: string; line: number; region: string; text: string };
+export type Hit = { file: string; line: number; region: string; text: string; literal: boolean };
 
 /** Blank out comments so a phrase in a comment is not a hit: block comments outright, `//` and JSX `{/* … *\/}` to the line end. */
 function codeOf(line: string): string {
@@ -37,7 +44,7 @@ const unescaped = (s: string, i: number) => {
  * The text run a phrase sits in. If it is inside a quoted literal, that literal's text (`"…"`, `'…'`, or a backtick
  * template scanned across the whole line). Otherwise the JSX text between the tags around it.
  */
-function regionOf(code: string, at: number): string {
+function regionOf(code: string, at: number): { region: string; literal: boolean } {
   // The innermost literal around the phrase: its opener is the nearest unescaped quote of one kind to the left whose
   // matching close is to the right of the phrase.
   let best: { start: number; end: number } | null = null;
@@ -49,12 +56,12 @@ function regionOf(code: string, at: number): string {
       if (!best || i > best.start) best = { start: i, end };
     }
   }
-  if (best) return code.slice(best.start + 1, best.end);
+  if (best) return { region: code.slice(best.start + 1, best.end), literal: true };
   // JSX text: from the nearest tag/element boundary before to the nearest after.
   const before = Math.max(code.lastIndexOf(">", at), code.lastIndexOf("{", at), -1);
   const afterMatches = [code.indexOf("<", at), code.indexOf("{", at)].filter((i) => i !== -1);
   const after = afterMatches.length ? Math.min(...afterMatches) : code.length;
-  return code.slice(before + 1, after).trim();
+  return { region: code.slice(before + 1, after).trim(), literal: false };
 }
 
 const isMarkdown = (file: string) => /\.mdx?$/.test(file);
@@ -79,18 +86,21 @@ export function scanSource(file: string, source: string, phrases: RegExp[]): Hit
       for (const m of code.matchAll(new RegExp(phrase.source, "gi"))) {
         const at = m.index ?? 0;
         if (!wordBoundary(code, at, m[0].length)) continue;
-        const region = md ? code.trim() : regionOf(code, at);
+        const { region, literal } = md ? { region: code.trim(), literal: false } : regionOf(code, at);
         const key = `${i + 1}\u0000${region}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        hits.push({ file, line: i + 1, region, text: raw.trim() });
+        hits.push({ file, line: i + 1, region, text: raw.trim(), literal });
       }
     }
   });
   return hits;
 }
 
-const isAllowed = (hit: Hit, allowed: Allowed[]) => allowed.find((a) => a.file === hit.file && hit.region.includes(a.text));
+const matchesAllowed = (hit: Hit, a: Allowed) =>
+  (a.file === undefined || a.file === hit.file) && (a.exact ? hit.literal && hit.region === a.text : hit.region.includes(a.text));
+
+const isAllowed = (hit: Hit, allowed: Allowed[]) => allowed.find((a) => matchesAllowed(hit, a));
 
 /** The hits that are not allowed. Kept pure so a fixture can exercise it. */
 export function unaccountedHits(files: Array<{ file: string; source: string }>, phrases: RegExp[], allowed: Allowed[]): Hit[] {
@@ -100,7 +110,7 @@ export function unaccountedHits(files: Array<{ file: string; source: string }>, 
 /** The allowed entries that no longer match any hit, so a list can't rot. */
 export function staleAllowed(files: Array<{ file: string; source: string }>, phrases: RegExp[], allowed: Allowed[]): Allowed[] {
   const hits = files.flatMap((f) => scanSource(f.file, f.source, phrases));
-  return allowed.filter((a) => !hits.some((h) => h.file === a.file && h.region.includes(a.text)));
+  return allowed.filter((a) => !hits.some((h) => matchesAllowed(h, a)));
 }
 
 export const REPO = fileURLToPath(new URL("../../../", import.meta.url));

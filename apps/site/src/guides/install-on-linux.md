@@ -7,8 +7,6 @@ order: 2
 lead: This page takes you from a 64-bit Linux machine to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
 ---
 
-{{> install/known-fault}}
-
 {{install-test}} A person has also installed it this way on plain x86 Linux (27 November 2026). On arm64 only the automatic test has run it so far: a person's install there is not yet confirmed. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
 ## Install from ready-made images
@@ -74,6 +72,8 @@ Skip this step only if you will open Boss Man in a browser on this same machine.
 {{> install/find-the-address}}
 
 {{> install/after-the-install}}
+
+{{> install/forgot-password}}
 
 ### If something goes wrong
 

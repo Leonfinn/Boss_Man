@@ -28,6 +28,8 @@ export type AddonFact = {
 export type AddonFacts = Record<Addon, AddonFact>;
 /** Each add-on's name as the owner reads it. */
 export const ADDON_LABELS: Record<Addon, string> = { tailscale: "Tailscale", ntfy: "ntfy", penpot: "Penpot" };
+/** Each add-on state in plain words (not ticket stage words; BOS-3711 guard). */
+export const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up", taken_down: "taken down", stopped: "stopped", needs_login: "needs login", running: "running", unknown: "unknown" };
 
 /**
  * A request through the edge counts as Tailscale running for this long. Past it the overlay may have

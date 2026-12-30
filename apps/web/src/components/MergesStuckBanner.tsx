@@ -182,7 +182,7 @@ export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId, pa
           <span className="merges-banner-sym" aria-hidden="true">…</span>
           <span className="merges-banner-text">
             <strong>{brakeOffText(calm.brakeOff)}</strong>
-            <span>The merge line has grown for an hour and new starts are not held. Set "Hold new starts while this many merges are waiting" in Settings.</span>
+            <span>The merge queue has grown for an hour and new starts are not held. Set "Hold new starts while this many merges are waiting" in Settings.</span>
           </span>
           <span className="merges-banner-go">Open Settings</span>
         </a>
@@ -211,10 +211,14 @@ export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId, pa
           <span className="merges-banner-sym" aria-hidden="true">!</span>
           <span className="merges-banner-text">
             <strong>Merges are stuck: {showStuck.title}</strong>
-            <span>
-              {sentence(showStuck.reason)}
-              {behind}
-            </span>
+            {showStuck.reason ? (
+              <span>
+                {sentence(showStuck.reason)}
+                {behind}
+              </span>
+            ) : behind ? (
+              <span>{behind.trim()}</span>
+            ) : null}
             <span>Fix: {sentence(showStuck.fix)}</span>
           </span>
           <span className="merges-banner-go">Open Merge queue</span>

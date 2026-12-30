@@ -354,7 +354,7 @@ describe("BOS-4383: links made before the origin column (upgrade, restart and bl
     expect(await links(b.id)).toEqual([]);
     expect((await row(b.id)).systemState).toBe("ready");
     const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
-    expect(notes.some((n) => n.text.includes("left the merge line without merging"))).toBe(true);
+    expect(notes.some((n) => n.text.includes("left the merge queue without merging"))).toBe(true);
   });
 
   it("a server restart partway through an old-format hold keeps it held while the clash stands, then releases it on merge", async () => {

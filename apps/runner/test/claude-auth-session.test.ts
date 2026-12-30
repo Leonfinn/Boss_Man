@@ -3,7 +3,7 @@
 // separate `args`), with fence Off and fence On, hostile `.claude/settings.json`, tamper abort on SessionStart race, and
 // subscription-only (`CLAUDE_CODE_OAUTH_TOKEN`) runs unchanged.
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { standingFilesReviewed } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const fenceLevel = levelFor(probeLandlock().abi).level;
@@ -258,7 +259,7 @@ function tmpDir(prefix: string): string {
 
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 async function startModelServer() {

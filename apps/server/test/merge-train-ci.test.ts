@@ -1052,7 +1052,7 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     await c.db.update(projects).set({ mainState: "red" }).where(eq(projects.id, c.projectId));
     await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, f));
     // Read after C's seat check below, so the old code fails on the seat itself, not only on the missing note.
-    const said = await c.waitFor(async () => (await c.summaries(f)).some((s) => /already first in the merge train, so nothing new joins/.test(s)), 3_000);
+    const said = await c.waitFor(async () => (await c.summaries(f)).some((s) => /already first in the merge queue, so nothing new joins/.test(s)), 3_000);
     // B is sent back: its seat frees, and C still isn't seated (polled for a while, so a late seat would show).
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
     expect(await c.outcome(b)).not.toBe("merged");
@@ -1129,7 +1129,7 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
       return s.queued.some((q) => q.ticketId === f && q.fixesMain) && !s.held.some((h) => h.ticketId === f);
     };
     expect(await c.waitFor(servedNow, 5_000)).toBe(true);
-    expect(await c.waitFor(async () => (await c.summaries(f)).some((s) => /already first in the merge train, so nothing new joins/.test(s)))).toBe(true);
+    expect(await c.waitFor(async () => (await c.summaries(f)).some((s) => /already first in the merge queue, so nothing new joins/.test(s)))).toBe(true);
     release = true;
     expect(await c.outcome(f)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F"]);

@@ -1,11 +1,12 @@
 // BOS-4641: every removal of a checkout runs in BOS-3475's fence, held to the folder it means to remove. All folders here
 // are made up. The fenced removal is wrapped so a test can see each call and ask it for more than its own folder.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 
 /** What each fenced removal was held to, and what the tests make it do besides. */
 const seen = vi.hoisted(() => ({ calls: [] as { home: string; targets: string[] }[], alsoTry: [] as string[], fail: (_home: string) => false as boolean }));
@@ -38,9 +39,9 @@ beforeEach(() => {
   seen.alsoTry = [];
   seen.fail = () => false;
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const d of dirs.splice(0)) await retryRemoveFolder(d);
 });
 
 /** A made-up checkout: nested folders, a read-only file and a link to a folder outside it. */

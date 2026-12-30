@@ -170,6 +170,22 @@ const SYSTEM_WAIT_STATES = new Set(["waiting_for_check_capacity", "waiting_for_s
 const upFirst = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 const refOf = (r: { ref: string | null; title: string }) => r.ref ?? `"${r.title}"`;
 
+/** Split a fault's words at the first sentence end outside a quoted ticket title; the whole words stay the headline when there is only one sentence. */
+function faultHeadline(words: string): { title: string; reason: string } {
+  let inQuote = false;
+  let end = -1;
+  for (let i = 0; i < words.length; i++) {
+    const ch = words[i]!;
+    if (ch === '"') inQuote = !inQuote;
+    else if (!inQuote && /[.!?]/.test(ch) && (i + 1 === words.length || /\s/.test(words[i + 1]!))) {
+      end = i + 1;
+      break;
+    }
+  }
+  if (end < 0) return { title: upFirst(words), reason: "" };
+  return { title: upFirst(words.slice(0, end).trim()), reason: words.slice(end).trim() };
+}
+
 /** Work held behind fixes: stuck when one of them has stalled, else calm, expected waiting. */
 function heldVerdict(hb: HeldBehindFix): StuckLine | HeldLine {
   const stalled = hb.fixes.find((f) => f.stalled);
@@ -215,7 +231,8 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   const open = (opts.faults ?? []).filter((f) => !(working && !f.ciWait && (f.kind === "queue-growing" || f.kind === "no-landing")));
   if (open.length) {
     const f = open[0]!;
-    return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: open.length - 1, ownerLevel: f.ownerLevel };
+    const { title, reason } = faultHeadline(f.words.trim());
+    return { state: "stuck", cause: "fault", title, reason, fix: faultFixText(f), others: open.length - 1, ownerLevel: f.ownerLevel };
   }
 
   // A stuck waiting row that is not simply waiting its turn for a slot or seat: no runner, a host fault, a carried-work wait.
@@ -262,8 +279,8 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
     return {
       state: "stuck",
       cause: "empty_seat",
-      title: `A place in the merge line has been empty for ${waitedText(Math.round((nowMs - opts.emptySeatSince) / 60_000))}`,
-      reason: `${figureText("mergeQueue.forBossMan", mergeable.length)} while a place sits unused`,
+      title: `A merge slot has been empty for ${waitedText(Math.round((nowMs - opts.emptySeatSince) / 60_000))}`,
+      reason: `${figureText("mergeQueue.forBossMan", mergeable.length)} while a merge slot sits unused (a merge slot is one of the merges Boss Man can run at once)`,
       fix: "The CEO sends back or moves the ticket that is in the way, so the place fills.",
       others: mergeable.length - 1,
     };
@@ -373,11 +390,10 @@ export function slowText(s: SlowLine, clock: (iso: string) => string): string {
  */
 export function stuckWords(s: StuckLine): { title: string; body: string } {
   const end = (t: string) => (/[.!?]$/.test(t) ? t : `${t}.`);
-  return {
-    title: s.title,
-    // R43: the banner's own words for this figure (mergeQueue.behindIt).
-    body: `${end(s.reason)} Fix: ${end(s.fix)}${s.others > 0 ? ` ${figureText("mergeQueue.behindIt", s.others)}.` : ""}`,
-  };
+  // R43: the banner's own words for this figure (mergeQueue.behindIt). A fault whose words are only its headline has no
+  // body reason, so the body starts with the fix and never a stray full stop (BOS-4118).
+  const parts = [s.reason.trim() ? end(s.reason.trim()) : "", `Fix: ${end(s.fix.trim())}`, s.others > 0 ? `${figureText("mergeQueue.behindIt", s.others)}.` : ""];
+  return { title: s.title, body: parts.filter(Boolean).join(" ") };
 }
 
 /** The held line as one plain sentence; `clock` turns the start into HH:MM (the server uses UTC). Amber, never "stuck". */

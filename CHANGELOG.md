@@ -69,7 +69,7 @@ Release step: adding to this file is part of every release (Release Manager, on 
    an older stage word in the docs, or has no new "What's new" entry, and it stops with a one-line reason.
    The weekly run is Tuesday 10:23 UTC: record the check before then, or that week's release is refused.
    Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
-   what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
+   what merges while your line waits in the merge queue: the release takes the commit you checked (or a later docs-only
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
    that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
    as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
@@ -125,11 +125,15 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
+<!-- Docs checked up to d13294d1c5e4fdc6fbd8b79f2f44522e532f23ba -->
 
 ## 29 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Sign-in: **Forgot your password?** is new. It shows a command that sets a new owner password from the machine Boss Man runs on. Your companies and work stay as they are, and every browser that was signed in is signed out. Not yet confirmed on a real machine.
+
+**In image 0.1.0-beta.8**
 
 - Setup wizard, **Claude Pro or Max plan**: the steps for getting a setup token are clearer. You can use any computer with a web browser. It doesn't have to be the one running Boss Man. If the browser shows you a code after you sign in, the steps now say to paste it into the terminal window, not into Boss Man. They also say what the setup token itself looks like, so you copy the right one.
 - Setup wizard: **First task** is now ticked only once you have added a task yourself. Before, a task that Boss Man or an agent had opened could tick it. The "Setup" count in the menu now changes as soon as you finish a step, instead of up to a minute later.
@@ -141,7 +145,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 28 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Ready-made images install: Claude Code now installs as it should, so your first task can start. In versions 0.1.0-beta.3 to beta.7 it might not install. The first task then failed, and **Settings → Server and runner → Runner** said "Claude Code isn't installed on this runner". If the page still says so once the update has finished, press **Reconnect runner**. Installs built from source were not affected.
 - Memory messages: the setup wizard's "The runner is connected" step now says in plain words how much memory there is, whether that may be too little and what could go wrong, and that you can carry on. It no longer says "Has 0 GB now". Settings → Server and runner → Limits and checks and the card about runner memory are clearer too. Where Docker can't limit memory, such as on 64-bit Raspberry Pi OS, they now say so instead of naming a limit that isn't there.
@@ -171,7 +175,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 27 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Setup wizard: when you choose an account that isn't Claude, the wizard now also gives the CEO a program and a model that work with that account. Before, the CEO stayed on Claude Code and the first task couldn't start. **Google AI plan** is now in the list. **ChatGPT plan** and **Ollama Cloud plan** are marked "Not available yet", because agents can't use those sign-ins yet; an API key from the same provider works.
 - "Can't start yet" banner: when only some of your agents have no account to run on, the banner now names them. If the CEO isn't one of them, it links to **Agents**, where you change their account.
@@ -202,7 +206,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 26 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Settings → Secrets: a new key now goes only to the agents you choose. Pick **Every agent in this company** or **Only the agents I tick** when you add it. The Penpot form asks the same. An agent you hire later doesn't get a key that is limited to ticked agents until you tick it. In the setup wizard, your AI account still goes to every agent, and the wizard says so. No agent is handed the git token: Boss Man keeps it and uses it to save their work.
 - Agents → Hire: an agent on Claude Code, Codex or Antigravity that is left on the default model is now paid from a plan you have connected. Lists of accounts show only those the company can use. If there is nothing to pay from, **No account to run on yet** comes with a button that fixes it: **Choose one** or **Connect one**.
@@ -228,7 +232,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 25 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Runs: the **Runs** page and each run's own page now show the most memory a run used, for example "1.2 GB agent, 3.4 GB child" on the **Runs** page. The second figure is for the programs the agent started. The two peaks can come at different moments, so do not add them up. The CSV download has both figures. A run with no memory reading shows nothing. This takes effect after you update the runners.
 - Runs: when an agent is stopped because the runner ran out of memory, the run now says so, with how much memory it had used. Boss Man starts the task again by itself, at most twice an hour. After that, or if the run was putting an update live, a card is raised. The CEO is also told which runs were working at that moment. This takes effect after you update the runners.
@@ -237,7 +241,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 24 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.8**
 
 - Settings → Funding: on a subscription's card, **By company** now shows how much of each weekly limit each of your companies has used, in percent. When the companies' use doesn't add up to the plan's own reading, a last line shows the rest, such as use from outside Boss Man. The split between companies is an estimate, worked out from what each company's work would cost at list price. It holds work only if you set shares between companies. The last 7 days' tokens are still shown below it.
 - Finished work that touches the same files as approved work: Boss Man now tries the merge first, and holds a task's reviews only when the two changes really clash. The tag on the board names the other task and the file, for example "Held · clashes with FERN-12 in app.ts". Before, sharing a file was enough to be held. Tasks already held are tested again, and the ones that don't clash are released by themselves. This takes effect after you update the runners.
@@ -271,8 +275,6 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Runner disk: Boss Man now warns about large files that agents keep. When one task's kept files pass 5 GiB, its agent is told on its next run. When a runner's kept files pass 30 GiB together, you get a **Got it** card that names the two biggest, at most once a day. Nothing is deleted because of its size.
 - Permission cards: you now get a card when an agent types a `sed` script that runs another program, or one Boss Man cannot read as safe. A script that `sed` reads from a file is not checked this way.
 - Roadmap: when a milestone is at risk or late, its plan now says when a card it names has closed, for example "Out of date: card … closed 3 Dec." The CEO can no longer save a plan that names a closed card.
-
-**In image 0.1.0-beta.7**
 
 - Agents that use OpenCode: on a very large history, giving the freed space back to the disk could run past its time limit and fail. It now works in smaller steps. This takes effect after you update the runners.
 - Agents that use OpenCode: when all your OpenCode agents share one history (**Agent fence** is off), the warning about a history over its size limit now says that the clean-up can briefly hold new runs for all of them. Before, it said only one agent's runs would wait.
@@ -438,7 +440,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Updates: the Install messages in Settings → Server and runner → Updates say what happened and what to do. The raw detail goes to the log. Update status lines say "the new version", "the old version" and "the trial".
 - The first-run screen no longer shows a bare code such as "already_set_up". It says "This Boss Man already has an owner account. Sign in instead."
 - Every wiki page shows which ticket created it, and which tickets changed it later.
-- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge line is long.
+- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge queue is long.
 - Agents can look up a colleague's model setup and which account paid for that colleague's last runs, so they ask you less. No costs or prompts are shown.
 - Screen readers and keyboards: in the setup guide, each "Fix this" button says what it fixes, and the tick and circle marks are read as "Ready" and "Still needed". On the Board, the hidden sideways scroll bar is no longer an unnamed Tab stop. Nothing looks different.
 - Website: a clearer focus ring on light pages. The guide list scrolls inside its own box, so you can reach its last links. On a phone, the menu is in reading order and closes when you Tab out of it.
@@ -491,7 +493,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Agents page: you can now pick an Ollama model for an agent, including models your own Ollama has downloaded, and changing an agent to one is no longer refused. An Ollama Cloud model is saved as paid from your Ollama account, not OpenRouter.
 - When a funding account is used up, Boss Man holds its agents' work until the account resets, instead of failing it. You get one alert that names the account and the reset time. The work starts again by itself after the reset. To keep work going sooner, move agents to an account with room on the Agents page.
 - Skills page: **Remove** takes a skill out of the library once no agent has it, after asking you first. A skill an agent still has can't be removed, and the message says who has it. A skill whose description is folded over several lines now shows the whole description.
-- Plainer words: the Merge queue says "a place in the merge line" and "background work", and the stuck-merges banner and the Purpose switch say "merge line" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
+- Plainer words: the Merge queue says "a place in the merge queue" and "background work", and the stuck-merges banner and the Purpose switch say "merge queue" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
 - Fewer false alarms: a merge whose check has passed and is only waiting to land no longer raises a "no merge check started" alarm.
 - Website: the home page shows a short silent promo loop near the top, and **Watch the full video** plays the full silent video. New pages: "Boss Man vs Paperclip" and "Run a team of Claude Code agents". The "Checks and check workers" guide now covers what checks do, how to set them up and the machine power they need.
 - Website: the Linux and Proxmox install guides now start with one pasted command. It downloads the newest release's files, makes the keys, starts Boss Man and prints the link to open. It needs a release that includes the install script; with an older release it stops at once, and the guide's "Do it by hand" steps still work.
@@ -759,7 +761,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Boss Man won't ask you something its own record already answers, and your earlier answers about a setting now sit next to that setting.
 - An override on a card check now names the steps and rules it covers, and a step you have already done is checked against what is really live.
 - The Merge queue page is clearer: the badge and tab counts always agree, the "Merges" tab holds only merges, and "Quick checks" replaces "Queued checks".
-- The merge line and its banner now name who holds the landing turn and when it ends, show a "paused" state with its reason, and warn when the line has grown for an hour.
+- The merge queue and its banner now name who holds the landing turn and when it ends, show a "paused" state with its reason, and warn when the queue has grown for an hour.
 - Fewer false alarms: the watchdog no longer flags work that is really waiting on a check, GitHub run or merge.
 - After a ticket merges, its assignee can still update the state note, and a queued wake moves a parked Backlog task to In progress.
 - Setup and in-app hints now match the current Settings paths and setup wizard.
@@ -781,7 +783,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 **In image 0.1.0-beta.1**
 
-- A new "Priority 1" switch on tasks and features. It shows on the board, moves the work up the merge line, and tells you once when the work is ready to go live.
+- A new "Priority 1" switch on tasks and features. It shows on the board, moves the work up the merge queue, and tells you once when the work is ready to go live.
 - The limits screens now show the value you saved and the value in force, with the reason and when the lower value lifts. For example: "Saved 16, in force 3" while an update runs.
 - You can choose which kinds of check each check machine takes, and how many of its slots it keeps for merges. A check that is waiting says why.
 - The runner update banner names what it is really waiting for and offers "Stop the checks and update now". Runner add-ons are now tick boxes.
@@ -813,14 +815,14 @@ Remember to put an empty line after any line you add outside this comment, so th
 - You can set up outgoing email in Settings, with a "Send test email" button. Off until you set it up.
 - Fewer interruptions. Agents take routine questions to the CEO agent first, and when an account reaches its usage limit you get one card, not one per agent.
 - Each task shows its build result from your git host, and the Funding bars go back to 0% after a usage reset.
-- A merge train option lands approved changes in order, each checked on top of the ones ahead of it. Off by default.
+- An option to merge approved changes in order, each checked on top of the ones ahead of it. Off by default.
 - "Build and update runners" works again. It had been failing at the last step.
 
 ## 13 November 2026
 
 **In image 0.1.0-beta.1**
 
-- You can reorder the merge line: "Move to front" on the Merge queue page picks which change goes next, and urgent tasks go ahead of ordinary ones.
+- You can reorder the merge queue: "Move to front" on the Merge queue page picks which change goes next, and urgent tasks go ahead of ordinary ones.
 - The Merge queue page shows what is really running. It no longer shows more busy slots than there are, or lists waiting merges as running.
 - "Ask agents to wrap up" now reaches Claude and Codex agents in the middle of a long step, after you update the runners.
 - Changes can be scanned for keys, passwords and your own private details before they merge. Fill in Settings → "Private details to block" and update the runners to turn it on.

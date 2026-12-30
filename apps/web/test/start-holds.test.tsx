@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resumeFailWords, startHoldFull, startHoldShort, startPromise, type StartHold } from "@boss-man/shared";
+import { nextTryWords, resumeFailWords, startHoldAction, startHoldBar, startHoldButton, startHoldFull, startHoldHref, startHoldShort, startHoldTone, startPromise, type StartHold } from "@boss-man/shared";
 import type { BoardTicket, Company } from "../src/api";
 import { StartBlockBar, type StartBlock } from "../src/components/StartBlock";
 import { StartHoldAction } from "../src/components/StartHoldAction";
@@ -40,15 +40,215 @@ describe("Soo's wording fixes for the shared holds", () => {
 
   it("words the queue wait by which limits are over", () => {
     expect(startHoldShort({ ...base, code: "queue" })).toBe("Waiting: queue is long");
-    expect(startHoldFull({ ...base, code: "queue" })).toBe("Finished work is still waiting to be checked or merged. This starts when that queue is shorter.");
+    expect(startHoldFull({ ...base, code: "queue" })).toBe("Finished work is still waiting to be checked. This starts when that queue is shorter.");
     expect(startHoldShort({ ...base, code: "queue", variant: "ownerQueue" })).toBe("Waiting: items need you");
     expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueue" })).toBe("You set new tasks to wait while this many items need your answer. This starts when fewer are waiting.");
     expect(startHoldShort({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("Waiting: items need you");
-    expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("New tasks wait because items need your answer and finished work is still waiting to be checked or merged. This starts when both queues are shorter.");
+    expect(startHoldFull({ ...base, code: "queue", variant: "ownerQueueBoth" })).toBe("New tasks wait because items need your answer and finished work is still waiting to be checked. This starts when both queues are shorter.");
+  });
+});
+
+describe("Claude Code isn't installed (BOS-5077, Soo's section H)", () => {
+  const base = { agentName: "CEO", companyName: "App Co" };
+  const at = Date.parse("2026-12-29T10:00:00Z"); // test-clock-ok: fixed "now" argument passed into the wording helper, never compared with the clock
+  const next = new Date(at + 5 * 60_000).toISOString();
+  const claude = (extra: Partial<StartHold> = {}): StartHold => ({ code: "claude_code", ...base, ...extra });
+
+  it("words another try due, trying now, and gave up, with the specific reason, timing and count", () => {
+    const wait = claude({ kind: "network", attempt: 1, nextTryAt: next });
+    expect(startHoldShort(wait)).toBe("Waiting for Claude Code");
+    expect(startHoldFull(wait, undefined, at)).toBe(
+      "The CEO can't start this yet: Claude Code, the program the CEO runs on, isn't installed. The download failed. Check that this machine can reach the internet. Boss Man tries again in 5 minutes. This starts by itself once it is installed.",
+    );
+    expect(startHoldFull(claude({ nextTryAt: new Date(at + 60_000).toISOString() }), undefined, at)).toContain("Boss Man tries again in 1 minute.");
+    expect(startHoldFull(claude({ nextTryAt: new Date(at + 20_000).toISOString() }), undefined, at)).toContain("Boss Man tries again in less than a minute.");
+    // The cause is left out when it isn't known.
+    expect(startHoldFull(claude({ nextTryAt: next }), undefined, at)).not.toContain(". .");
+    expect(startHoldFull(claude({ nextTryAt: next }), undefined, at)).toContain("isn't installed. Boss Man tries again in 5 minutes.");
+    expect(startHoldButton(wait)).toBe("Try again now");
+    expect(startHoldTone(wait)).toBe("wait");
+    expect(startHoldBar(wait, "c1")).toBeNull();
+
+    const installing = claude({ variant: "installing", kind: "error", attempt: 2, nextTryAt: next });
+    expect(startHoldShort(installing)).toBe("Installing Claude Code");
+    expect(startHoldFull(installing, undefined, at)).toBe(
+      "Boss Man is installing Claude Code, the program the CEO runs on. This can take up to 15 minutes. This starts by itself afterwards.",
+    );
+    expect(startHoldButton(installing)).toBeNull();
+
+    const gaveUp = claude({ variant: "gaveUp", kind: "memory", attempt: 5, nextTryAt: next });
+    expect(startHoldShort(gaveUp)).toBe("Not started: Claude Code missing");
+    expect(startHoldFull(gaveUp, undefined, at)).toBe(
+      "The CEO can't start this yet: Claude Code, the program the CEO runs on, isn't installed. The install ran out of memory. Boss Man tried 5 times and has stopped. Press Try again. This starts by itself once it is installed.",
+    );
+    expect(startHoldButton(gaveUp)).toBe("Try again");
+    expect(startHoldTone(gaveUp)).toBe("act");
+    expect(startHoldBar(gaveUp, "c1")?.heading).toBe("Your agents can't start yet.");
+    expect(startHoldBar(gaveUp, "c1")?.text).toBe(" Claude Code, the program they run on, isn't installed.");
+    expect(startHoldBar({ ...gaveUp, otherPrograms: true }, "c1")?.heading).toBe("Some of your agents can't start yet.");
+    expect(startHoldBar({ ...gaveUp, otherPrograms: true }, "c1")?.text).toBe(" Claude Code, the program they run on, isn't installed. Agents on other programs carry on.");
+    expect(startHoldBar(gaveUp, "c1")?.button).toBe("Try again");
+
+    // Attempt 1 leaves the count out; the missing-image installer hint follows "Press Try again."
+    const installer = claude({ variant: "gaveUp", kind: "installer", attempt: 1 });
+    const text = startHoldFull(installer, undefined, at);
+    expect(text).toContain("The installer couldn't start. Press Try again. If that fails too, look for a Boss Man update in Settings → Server and runner → Updates. This starts by itself once it is installed.");
+    expect(text).not.toContain("Boss Man tried");
+
+    // A running install wins over an old gave-up record (Soo's fix 1).
+    const retrying = claude({ variant: "gaveUp", installing: true, kind: "error", attempt: 2, nextTryAt: next });
+    expect(startHoldShort(retrying)).toBe("Installing Claude Code");
+    expect(startHoldFull(retrying, undefined, at)).toContain("Boss Man is installing Claude Code");
+    expect(startHoldButton(retrying)).toBeNull();
+    // No next try is recorded: no promise of another try, reason left out when unknown (Soo's fix 2).
+    expect(nextTryWords(undefined)).toBeNull();
+    const waiting = claude({ variant: "waiting" });
+    expect(startHoldShort(waiting)).toBe("Waiting for Claude Code");
+    expect(startHoldFull(waiting, undefined, at)).toBe(
+      "The CEO can't start this yet: Claude Code, the program the CEO runs on, isn't ready. This starts by itself once it is ready. If nothing changes in a few minutes, press Try again.",
+    );
+    expect(startHoldFull(claude({ variant: "waiting", kind: "network" }), undefined, at)).toBe(
+      "The CEO can't start this yet: Claude Code, the program the CEO runs on, isn't ready. The download failed. Check that this machine can reach the internet. This starts by itself once it is ready. If nothing changes in a few minutes, press Try again.",
+    );
+    expect(startHoldButton(waiting)).toBe("Try again");
+    expect(startHoldTone(waiting)).toBe("wait");
+    expect(startHoldBar(waiting, "c1")).toBeNull();
+    // A null variant with no next try (an older server) also gets the waiting words, never "in less than a minute".
+    expect(startHoldFull(claude({}), undefined, at)).toContain("isn't ready. This starts by itself once it is ready.");
+    expect(startHoldFull(claude({}), undefined, at)).not.toContain("less than a minute");
+
+    // Plain Docker Compose (launcher off): no retry button, and the words give the exact command.
+    const manual = claude({ variant: "manual" });
+    expect(startHoldShort(manual)).toBe("Not started: Claude Code missing");
+    expect(startHoldFull(manual, undefined, at)).toBe(
+      "The CEO can't start this yet: Claude Code, the program the CEO runs on, isn't installed, and Boss Man can't install it by itself on this setup. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. When it says \"is ready\", this starts by itself. If it says \"install did not finish\", check that the machine can reach the internet, then run it again.",
+    );
+    expect(startHoldButton(manual)).toBeNull();
+    expect(startHoldTone(manual)).toBe("act");
+    expect(startHoldAction(manual)).toBeUndefined();
+    expect(startHoldBar(manual, "c1")?.text).toContain("`docker compose up --no-deps claude-pack`");
+    expect(startHoldBar(manual, "c1")?.button).toBeUndefined();
+    const manualOld = claude({ variant: "manualRestart" });
+    expect(startHoldFull(manualOld, undefined, at)).toContain("When it says \"is ready\", restart the runner's container. This then starts by itself.");
+    expect(startHoldBar(manualOld, "c1")?.text).toContain("Then restart the runner's container.");
+
+    // An older runner image: after install, the runner must be restarted to use the pack.
+    const restart = claude({ variant: "restartRunner" });
+    expect(startHoldShort(restart)).toBe("Not started: runner needs a restart");
+    expect(startHoldFull(restart, undefined, at)).toBe(
+      "The CEO can't start this yet: Claude Code, the program the CEO runs on, is installed, but the runner, where agents work, has to restart before it can use it. Press Restart on the runner page. This then starts by itself.",
+    );
+    expect(startHoldButton(restart)).toBe("Open the runner page");
+    expect(startHoldHref(restart, "c1")).toBe("#/settings/c1/runner");
+    expect(startHoldAction(restart)).toBeUndefined();
+    expect(startHoldTone(restart)).toBe("act");
+    expect(startHoldBar(restart, "c1")).toMatchObject({
+      heading: "Your agents can't start yet.",
+      text: " Claude Code is installed, but the runner has to restart before they can use it. Press Restart on the runner page.",
+      button: "Open the runner page",
+    });
+    expect(startHoldBar({ ...restart, otherPrograms: true }, "c1")?.text).toContain("Agents on other programs carry on.");
+  });
+
+  it("has the exact section H words for the wizard tick and the Board's new-task form", () => {
+    const p = { assigneeId: "ceo1", assigneeName: "CEO", companyName: "App Co", companyId: "c1" };
+    const wait = claude({ agentId: "ceo1", nextTryAt: next });
+    const gaveUp = claude({ agentId: "ceo1", variant: "gaveUp", kind: "network" });
+    const waitBlock = { items: [], holds: [wait] };
+    const gaveUpBlock = { items: [], holds: [gaveUp] };
+    expect(startPromise({ ...p, block: waitBlock, mode: "wizard" })).toMatchObject({ text: "Give it to the CEO. They start once Claude Code is installed. Boss Man is still trying." });
+    expect(startPromise({ ...p, block: waitBlock, mode: "wizard" })?.hold).toBeUndefined();
+    expect(startPromise({ ...p, block: waitBlock, mode: "board" })?.text).toBe("The CEO starts once Claude Code is installed. Boss Man is still trying.");
+    const goneWizard = startPromise({ ...p, block: gaveUpBlock, mode: "wizard" });
+    expect(goneWizard?.text).toBe("Give it to the CEO. They can't start until Claude Code is installed. The download failed. Check that this machine can reach the internet.");
+    expect(goneWizard?.hold?.code).toBe("claude_code");
+    expect(startHoldButton(goneWizard!.hold!)).toBe("Try again");
+    expect(startPromise({ ...p, block: gaveUpBlock, mode: "board" })?.text).toBe("The CEO can't start until Claude Code is installed. The download failed. Check that this machine can reach the internet.");
+    // No next try recorded (Soo's fix 2): no promise of a retry, but a Try again button.
+    const waitingBlock = { items: [], holds: [claude({ agentId: "ceo1", variant: "waiting", kind: "network" })] };
+    const waitingWizard = startPromise({ ...p, block: waitingBlock, mode: "wizard" });
+    expect(waitingWizard?.text).toBe("Give it to the CEO. They start once Claude Code is ready. If nothing changes in a few minutes, press Try again.");
+    expect(startHoldButton(waitingWizard!.hold!)).toBe("Try again");
+    expect(startPromise({ ...p, block: waitingBlock, mode: "board" })?.text).toBe("The CEO starts once Claude Code is ready. If nothing changes in a few minutes, press Try again.");
+    // A running install says Boss Man is still trying, never gave up.
+    const installingBlock = { items: [], holds: [claude({ agentId: "ceo1", variant: "gaveUp", installing: true })] };
+    expect(startPromise({ ...p, block: installingBlock, mode: "wizard" })?.text).toBe("Give it to the CEO. They start once Claude Code is installed. Boss Man is still trying.");
+    // Plain Docker Compose: say what to do, with no button.
+    const manualBlock = { items: [], holds: [claude({ agentId: "ceo1", variant: "manual" })] };
+    const manualWizard = startPromise({ ...p, block: manualBlock, mode: "wizard" });
+    expect(manualWizard?.text).toBe("Give it to the CEO. They can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. The task then starts by itself.");
+    expect(manualWizard?.hold).toBeUndefined();
+    expect(startPromise({ ...p, block: manualBlock, mode: "board" })?.text).toBe("The CEO can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. The task then starts by itself.");
+    const manualRestartBlock = { items: [], holds: [claude({ agentId: "ceo1", variant: "manualRestart" })] };
+    expect(startPromise({ ...p, block: manualRestartBlock, mode: "board" })?.text).toBe("The CEO can't start until Claude Code is installed. On the machine the runner is on, run `docker compose up --no-deps claude-pack` in the folder that holds docker-compose.yml. Then restart the runner's container, and the task starts by itself.");
+    // Older runner image: restart the runner, with a link to the runner page.
+    const restartBlock = { items: [], holds: [claude({ agentId: "ceo1", variant: "restartRunner" })] };
+    const restartWizard = startPromise({ ...p, block: restartBlock, mode: "wizard" });
+    expect(restartWizard?.text).toBe("Give it to the CEO. They can't start until the runner restarts, because it can't use Claude Code before then. Press Restart on the runner page. The task then starts by itself.");
+    expect(restartWizard?.link).toEqual({ href: "#/settings/c1/runner", label: "Open the runner page" });
+    expect(startPromise({ ...p, block: restartBlock, mode: "board" })?.text).toBe("The CEO can't start until the runner restarts, because it can't use Claude Code before then. Press Restart on the runner page. The task then starts by itself.");
+  });
+
+  it("Try again calls the retry route and shows Soo's after-button words", async () => {
+    stubFetchByUrl({
+      "/api/companies/c1/runner/pack/retry": { ok: false, reason: "the installer ran out of memory", kind: "memory", attempt: 2, nextTryAt: new Date(Date.now() + 5 * 60_000).toISOString() },
+    });
+    render(<StartHoldAction hold={claude({ agentName: "CEO", variant: "gaveUp", kind: "memory", attempt: 1 })} companyId="c1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByRole("button", { name: "Trying…" }).hasAttribute("disabled")).toBe(true);
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("That didn't work. The install ran out of memory. Boss Man tries again in ");
+    cleanup();
+    vi.unstubAllGlobals();
+    stubFetchByUrl({ "/api/companies/c1/runner/pack/retry": { ok: false, reason: "the installer couldn't start", kind: "installer", gaveUp: true } });
+    const onDone = vi.fn();
+    render(<StartHoldAction hold={claude({ variant: "gaveUp", kind: "installer", attempt: 1 })} companyId="c1" onDone={onDone} />);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect((await screen.findByRole("status")).textContent).toBe("That didn't work. The installer couldn't start.");
+    expect(onDone).toHaveBeenCalled();
+    // An older runner image installs the pack but needs a restart before it uses it.
+    cleanup();
+    vi.unstubAllGlobals();
+    stubFetchByUrl({ "/api/companies/c1/runner/pack/retry": { ok: true, restartNeeded: true } });
+    const restartDone = vi.fn();
+    render(<StartHoldAction hold={claude({ variant: "gaveUp", kind: "memory", attempt: 1 })} companyId="c1" onDone={restartDone} />);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect((await screen.findByRole("status")).textContent).toBe("Claude Code is installed. Now press Restart on the runner page. Waiting tasks then start by themselves.");
+    expect(restartDone).toHaveBeenCalled();
+  });
+
+  it("uses only 'That didn't work.' beside the task page button, and plain words when the request itself fails (Soo's fixes 3 and 4)", async () => {
+    stubFetchByUrl({
+      "/api/companies/c1/runner/pack/retry": { ok: false, reason: "the installer ran out of memory", kind: "memory", attempt: 2, nextTryAt: new Date(Date.now() + 5 * 60_000).toISOString() },
+    });
+    render(<StartHoldAction hold={claude({ variant: "gaveUp", kind: "memory", attempt: 1 })} companyId="c1" briefNote />);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect((await screen.findByRole("status")).textContent).toBe("That didn't work.");
+    cleanup();
+    vi.unstubAllGlobals();
+    stubFetchByUrl({
+      "/api/companies/c1/runner/pack/retry": () => new Response(JSON.stringify({ error: "The launcher's key isn't there yet" }), { status: 503, headers: { "content-type": "application/json" } }),
+    });
+    render(<StartHoldAction hold={claude({ variant: "gaveUp", kind: "memory", attempt: 1 })} companyId="c1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Boss Man couldn't start the install. Wait a minute, then try again.");
   });
 });
 
 describe("the task page keeps the server's start answer after another run (BOS-5074 review)", () => {
+  it("shows only 'That didn't work.' beside the retry button after a failed try (Soo's fix 4)", async () => {
+    stubFetchByUrl({
+      "/api/tickets/t1/messages": { items: [], hasMore: false, live: null },
+      "/api/tickets/t1/runs": [],
+      "/api/companies/c1/start-block": { items: [], noFunding: [], holds: [], companyId: "c1", companyName: "App Co", someCanStart: true },
+      "/api/companies/c1/runner/pack/retry": { ok: false, reason: "the installer ran out of memory", kind: "memory", attempt: 2, nextTryAt: new Date(Date.now() + 5 * 60_000).toISOString() },
+    });
+    render(<TicketActivity ticketId="t1" assignee="CEO" assigneeId="ceo1" companyId="c1" startHold={{ code: "claude_code", agentName: "CEO", companyName: "App Co", variant: "gaveUp", kind: "memory", attempt: 1 }} />);
+    await screen.findByTestId("not-started");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect((await screen.findByText("That didn't work.")).textContent).toBe("That didn't work.");
+  });
+
   it("shows the fence reason even when a colleague's run is already on the task", async () => {
     stubFetchByUrl({
       "/api/tickets/t1/messages": { items: [], hasMore: false, live: null },
@@ -63,6 +263,16 @@ describe("the task page keeps the server's start answer after another run (BOS-5
 
 describe("the red bar reads the shared holds (BOS-5074)", () => {
   const block = (holds: StartHold[], extra: Partial<StartBlock> = {}): StartBlock => ({ items: [], noFunding: [], holds, companyId: "c1", companyName: "App Co", ...extra });
+
+  it("shows the plain compose command as code in the red bar, with no retry button", () => {
+    render(<StartBlockBar block={block([{ code: "claude_code", agentName: "CEO", companyName: "App Co", variant: "manual" }])} />);
+    const bar = screen.getByTestId("start-block-bar");
+    expect(bar.textContent).toContain("Your agents can't start yet.");
+    expect(bar.textContent).toContain("On the machine the runner is on, run ");
+    expect(bar.querySelector("code")?.textContent).toBe("docker compose up --no-deps claude-pack");
+    expect(bar.textContent).not.toContain("`");
+    expect(screen.queryByRole("button", { name: /Try again/i })).toBeNull();
+  });
 
   it("says why a fence hold stops agents, with a Choose button to the card (or the runner page when no card exists yet)", () => {
     const { rerender } = render(<StartBlockBar block={block([fence({ cardId: "d1" })])} />);
@@ -286,6 +496,20 @@ describe("the wizard tick uses the shared holds (Soo's section C)", () => {
     mock([]);
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
     expect(await screen.findByText("Give it to the CEO now. They start within a minute or so, if they are free.")).toBeTruthy();
+  });
+
+  it("says Claude Code is missing in the wizard tick, never 'starts straight away', with Try again after giving up", async () => {
+    mock([{ code: "claude_code", agentId: "ceo1", agentName: "CEO", companyName: "App Co", variant: "gaveUp", kind: "network" }]);
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("Give it to the CEO. They can't start until Claude Code is installed. The download failed. Check that this machine can reach the internet.")).toBeTruthy();
+    expect(screen.queryByText(/starts straight away/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    cleanup();
+    vi.unstubAllGlobals();
+    mock([{ code: "claude_code", agentId: "ceo1", agentName: "CEO", companyName: "App Co", kind: "error", nextTryAt: new Date(Date.now() + 5 * 60_000).toISOString() }]);
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText("Give it to the CEO. They start once Claude Code is installed. Boss Man is still trying.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Try again now" })).toBeNull();
   });
 
   it("has the exact table C words for each case, on the wizard and the Board's new-task form", () => {

@@ -7,7 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { startPromise, type RunnerCommand, type SandboxReport, type StartHold } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite, type Db } from "../src/db/client.js";
-import { activity, companies, decisions, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, companies, decisions, runs, tickets, wakes } from "../src/db/schema.js";
 import { FENCE_HELD, FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED, fenceDefaultSweep, GUARD_HELD, GUARD_KEEP_STOPPED, guardHoldSweep } from "../src/services/fence-default.js";
 import { HOLD_RELEASED_REASON } from "../src/services/maintenance.js";
 import { untilWords } from "../src/services/start-holds.js";
@@ -122,6 +122,19 @@ describe("the shared start check (BOS-5074)", () => {
     expect((await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature: "fence", run: true })).statusCode).toBe(200);
     expect((await c.block()).holds.some((h) => h.code === "fence")).toBe(false);
     expect((await c.board(first.id))?.code).toBe("starting");
+  });
+
+  it("BOS-5076: before the runner's first report there is no safety choice, and 'run without' is refused", async () => {
+    const c = (ctx = await setup());
+    const safety = async () => ((await c.req("GET", `/api/companies/${c.company.id}/runner`)).json() as { safety: unknown }).safety;
+    expect(await safety()).toBeNull();
+    for (const feature of ["fence", "guard"]) {
+      expect((await c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature, run: true })).statusCode).toBe(409);
+    }
+    const [row] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    expect(row).toMatchObject({ fenceMode: "watch", fenceModeChosenAt: null, guardOffChosenAt: null });
+    await c.send(report({ level: "unavailable", guard: "absent" }));
+    expect(await safety()).toMatchObject({ fence: { proven: false }, guard: { proven: false } });
   });
 
   it("names the network guard when it is absent and no choice is made", async () => {
@@ -358,6 +371,101 @@ describe("the shared start check (BOS-5074)", () => {
     expect((await c.block()).holds.find((h) => h.code === "guard")).toMatchObject({ variant: "stopped" });
   });
 
+  for (const [feature, sweep, type, broken] of [
+    ["fence", fenceDefaultSweep, "fence_unavailable", { level: "unavailable" }],
+    ["guard", guardHoldSweep, "guard_unavailable", { guard: "absent" }],
+  ] as const) {
+    const choose = (c: Awaited<ReturnType<typeof setup>>, run: boolean) => c.req("POST", `/api/companies/${c.company.id}/safety-choice`, { feature, run });
+    const open = async (c: Awaited<ReturnType<typeof setup>>) => (await c.cards(type)).filter((d) => d.status === "open");
+    const hold = async (c: Awaited<ReturnType<typeof setup>>) => (await c.block()).holds.find((h) => h.code === feature);
+
+    it(`BOS-5076: stopping agents again after running without the ${feature} shows the choice, not a new question`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      expect((await choose(c, true)).statusCode).toBe(200);
+      expect(await hold(c)).toBeUndefined();
+      expect((await choose(c, false)).statusCode).toBe(200);
+      await sweep(c.db, new Date());
+      expect(await open(c)).toEqual([]);
+      expect(await hold(c)).toMatchObject({ variant: "stopped" });
+    });
+
+    it(`BOS-5076: a ${feature} card left open with the old one-paragraph text gets the new words`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      const [card] = await open(c);
+      await c.db.update(decisions).set({ question: "Boss Man Co's agent work is held: an old card in one paragraph." }).where(eq(decisions.id, card!.id));
+      await sweep(c.db, new Date());
+      expect(await open(c)).toEqual([expect.objectContaining({ id: card!.id, question: card!.question })]);
+    });
+
+    it(`BOS-5076: a Settings choice to keep agents stopped answers the open ${feature} card`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      expect(await open(c)).toHaveLength(1);
+      expect((await choose(c, false)).statusCode).toBe(200);
+      await sweep(c.db, new Date());
+      expect(await open(c)).toEqual([]);
+      expect(await hold(c)).toMatchObject({ variant: "stopped" });
+    });
+
+    it(`BOS-5076: a ${feature} card still open after the owner chose to keep agents stopped is closed, and the choice stays`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      const [card] = await open(c);
+      // What the upgrade leaves for an earlier Settings choice: the choice saved, its card never closed.
+      await c.db.update(companies).set(feature === "fence" ? { fenceKeptStoppedAt: new Date() } : { guardKeptStoppedAt: new Date() }).where(eq(companies.id, c.company.id));
+      await sweep(c.db, new Date());
+      await sweep(c.db, new Date());
+      expect((await c.cards(type)).map((d) => [d.id, d.status, d.dedupeKey])).toEqual([[card!.id, "withdrawn", null]]);
+      expect(await hold(c)).toMatchObject({ variant: "stopped" });
+    });
+
+    it(`BOS-5076: a kept-stopped ${feature} choice survives a host update and ends once the ${feature} works`, async () => {
+      const c = (ctx = await setup());
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      await choose(c, false);
+      await c.send(report({ ...broken, platform: { ...PLATFORM, kernel: "6.8.0-new" } }));
+      await sweep(c.db, new Date());
+      expect(await open(c)).toEqual([]);
+      expect(await hold(c)).toMatchObject({ variant: "stopped" });
+      await c.send(report());
+      await sweep(c.db, new Date());
+      expect(await hold(c)).toBeUndefined();
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      expect(await open(c)).toHaveLength(1);
+      expect((await hold(c))?.variant ?? null).toBeNull();
+    });
+
+    it(`BOS-5076: the ${feature} is never turned off unless the owner answers that it should be`, async () => {
+      const c = (ctx = await setup());
+      const unchanged = async () => {
+        const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+        expect(co!.fenceMode).not.toBe("off");
+        expect(co!.guardOffChosenAt).toBeNull();
+        expect(await hold(c)).toBeDefined();
+      };
+      await c.send(report(broken));
+      await sweep(c.db, new Date());
+      await sweep(c.db, new Date());
+      await unchanged();
+      const [card] = await open(c);
+      expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Keep agents stopped" })).statusCode).toBe(200);
+      await c.send(report({ ...broken, platform: { ...PLATFORM, kernel: "6.8.0-new" } }));
+      await sweep(c.db, new Date());
+      await unchanged();
+      await choose(c, false);
+      await sweep(c.db, new Date());
+      await unchanged();
+    });
+  }
+
   it("keeps the start reason after a colleague's run, an owner chat run or a refused start", async () => {
     const c = (ctx = await setup());
     await c.send(report());
@@ -374,7 +482,7 @@ describe("the shared start check (BOS-5074)", () => {
     expect((await c.board(t.id))?.code).toBe("starting");
     expect((await c.detail(t.id)).startHold?.code).toBe("starting");
     // Only a real move into progress (wasStarted) stops explaining it.
-    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "state", summary: "ready -> in_progress: started", at: new Date("2026-12-28T20:30:00Z") });
+    await c.db.update(tickets).set({ firstStartedAt: new Date("2026-12-28T20:30:00Z") }).where(eq(tickets.id, t.id));
     expect(await c.board(t.id)).toBeNull();
   });
 
@@ -388,22 +496,22 @@ describe("the shared start check (BOS-5074)", () => {
     const openOwnerCard = async () => {
       await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Which way?", options: ["Yes", "No"], recommendedOption: "Yes" });
     };
-    const approved = async () => {
-      const r = await c.ticket("Approved change");
+    const queuedCheck = async () => {
+      const r = await c.ticket("Change being checked");
       await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, r.id));
       await c.db.delete(wakes).where(eq(wakes.ticketId, r.id));
-      await c.db.insert(reviewRequests).values({ ticketId: r.id, kind: "code", round: 1, status: "approved" });
+      await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: r.id, kind: "pre_review", scope: "quick", state: "queued", commit: "a".repeat(40), tree: "a".repeat(40) });
     };
     // Only items needing the owner are over their limit.
     await c.db.update(companies).set({ holdStartsOwnerWaiting: 1 }).where(eq(companies.id, c.company.id));
     await openOwnerCard();
     expect(await c.board(t.id)).toMatchObject({ code: "queue", variant: "ownerQueue" });
     expect((await c.detail(t.id)).startHold).toMatchObject({ code: "queue", variant: "ownerQueue" });
-    // Both the owner's items and the merge queue are over their limits.
-    await c.db.update(companies).set({ holdStartsMergesWaiting: 1 }).where(eq(companies.id, c.company.id));
-    await approved();
+    // Both the owner's items and the check queue are over their limits.
+    await c.db.update(companies).set({ holdStartsQuickChecksQueued: 1 }).where(eq(companies.id, c.company.id));
+    await queuedCheck();
     expect(await c.board(t.id)).toMatchObject({ code: "queue", variant: "ownerQueueBoth" });
-    // Only the merge queue is over: plain queue words, no owner button.
+    // Only the check queue is over: plain queue words, no owner button.
     await c.db.update(companies).set({ holdStartsOwnerWaiting: null }).where(eq(companies.id, c.company.id));
     const plain = await c.board(t.id);
     expect(plain).toMatchObject({ code: "queue" });
@@ -413,8 +521,8 @@ describe("the shared start check (BOS-5074)", () => {
   it("does not grow the database reads of a Board start check with the number of unstarted tasks", async () => {
     const c = (ctx = await setup());
     await c.send(report());
-    // Turn the three start-hold limits on too, so the queue counts path is part of what is measured.
-    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { holdStartsMergesWaiting: 100, holdStartsQuickChecksQueued: 100, holdStartsOwnerWaiting: 100 })).statusCode).toBe(200);
+    // Turn both queue start limits on too, so the queue counts path is part of what is measured.
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}`, { holdStartsQuickChecksQueued: 100, holdStartsOwnerWaiting: 100 })).statusCode).toBe(200);
     const add = async (n: number) => {
       for (let i = 0; i < n; i++) await c.ticket(`Start check task ${n}-${i}`);
     };

@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest";
 import type { UpdaterError } from "../src/config.js";
 import { ALLOWED_CALLS, assertSafeCreate, assertSafeServerCreate, demux, dockerClient, socketTransport, type ServerKind } from "../src/docker.js";
 import { packInstallerSpec } from "../src/pack.js";
-import { colourSpec, migrateSpec, updaterSpec, UPDATER_TMPFS, type SwapReady } from "../src/spec.js";
+import { colourSpec, migrateSpec, updaterComposeLabels, updaterSpec, UPDATER_TMPFS, type SwapReady } from "../src/spec.js";
 import { swapConfig, tmpDir } from "./fake-daemon.js";
 import { fakeTransport, framed, sha, testConfig } from "./helpers.js";
 
@@ -38,12 +38,11 @@ test("the allow-list is exactly these calls (941a)", () => {
     "POST tag a pulled release image `:current` so the prune keeps it (BOS-2925)",
     "GET list this install's containers by label (colours, standby)",
     "POST stop a container of this install (the old colour becomes the standby)",
-    "POST demote (USR1) or promote (USR2) a server colour, as the host deployer does",
     "POST name the new updater after the hand-over",
     "POST set the old updater's restart policy to no at the hand-over",
     "POST attach a colour to a network with its aliases (flip: new colour first)",
     "POST detach a colour from a network (flip)",
-    "POST create the fixed pg_dump command in the database container",
+    "POST create a fixed command: pg_dump in the database container, or demote/promote inside a server colour",
     "POST run that command",
     "GET read that command's exit code",
     "GET read one container's memory usage once (BOS-4655)",
@@ -59,7 +58,9 @@ describe("calls outside the list never reach the socket", () => {
     for (const [m, p] of [
       ["POST", "/containers/abc/kill"],
       ["POST", "/containers/abc/kill?signal=SIGKILL"],
-      ["POST", "/containers/abc/kill?signal=SIGUSR1;x"],
+      // BOS-4814: Docker counts any kill call as a manual stop and no longer restarts the container.
+      ["POST", "/containers/abc/kill?signal=SIGUSR1"],
+      ["POST", "/containers/abc/kill?signal=SIGUSR2"],
       ["POST", "/build"],
       ["GET", "/containers/json"],
       ["GET", "/containers/json?all=1"],
@@ -164,7 +165,7 @@ test("a pull whose stream reports an error fails even though HTTP said 200", asy
 describe("what a server colour, the migrate one-shot or the next updater may ask for (941b)", () => {
   const sw = swapConfig() as SwapReady;
   const image = `ghcr.io/leonfinn/boss-man-server@${sha("7")}`;
-  const allow = (kind: ServerKind) => ({ labelKey: "boss-man.install", labelValue: "test", networks: [sw.network, sw.swap.frontNetwork, sw.swap.launcherNetwork, sw.swap.selfNetwork], volumes: [...sw.swap.serverMounts, ...sw.swap.selfMounts].map((m) => m.source), kind, socketBind: "/var/run/docker.sock:/var/run/docker.sock" });
+  const allow = (kind: ServerKind) => ({ labelKey: "boss-man.install", labelValue: "test", networks: [sw.network, sw.swap.frontNetwork, sw.swap.launcherNetwork, sw.swap.selfNetwork], volumes: [...sw.swap.serverMounts, ...sw.swap.selfMounts].map((m) => m.source), kind, socketBind: "/var/run/docker.sock:/var/run/docker.sock", composeProject: sw.swap.composeProject });
   const colour = () => colourSpec(sw, { colour: "green", image, version: "0.2.0", digest: sha("7"), role: "standby" });
 
   test("the three specs pass their own kind's check", () => {
@@ -200,6 +201,21 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
     expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: [...u.HostConfig.Binds, "/etc:/e"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
     expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, CapAdd: ["SETUID", "SETGID", "NET_ADMIN"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
     expect(() => assertSafeServerCreate({ ...u, User: "1000:1000" }, allow("updater"))).toThrowError(/refused an unsafe step/);
+  });
+
+  test("BOS-4820: only the next updater may carry Compose labels, and only its own project's, all of them", () => {
+    const own = updaterComposeLabels("test");
+    const updater = updaterSpec(sw, image, "0.2.0", sha("7"));
+    expect(updater.Labels).toMatchObject(own);
+    const withLabels = (s: { Labels: Record<string, string> }, labels: Record<string, string>) => ({ ...s, Labels: { ...s.Labels, ...labels } });
+    const partial = { ...updater, Labels: { "boss-man.install": "test", "com.docker.compose.project": "test" } };
+    expect(() => assertSafeServerCreate(withLabels(colour(), own), allow("colour"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate(withLabels(migrateSpec(sw, image, "0.2.0"), own), allow("migrate"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate(withLabels(updater, updaterComposeLabels("other")), allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate(withLabels(updater, { "com.docker.compose.service": "db" }), allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate(withLabels(updater, { "com.docker.compose.depends_on": "db" }), allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate(partial, allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate(updater, { ...allow("updater"), composeProject: null })).toThrowError(/refused an unsafe step/);
   });
 
   test("BOS-4805: the next updater keeps its read-only disk and has one temporary folder of 16 MB", () => {
