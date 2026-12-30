@@ -12,7 +12,7 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import { claudePackFaultSentence, type StartHold } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, fundingSources, runnerConnections, runners, settings } from "../db/schema.js";
-import { DEPLOY_HEALTHY_MS } from "./runner-watch.js";
+import { DEPLOY_HEALTHY_MS, handRunKey } from "./runner-watch.js";
 
 /** One cause from the shared start answer that stops the CEO and needs the owner. */
 export type CeoStartCause = {
@@ -75,7 +75,7 @@ export function ceoStartCauseService(
     const status = await deps.launcherStatus(companyId).catch(() => null);
     if (!status || status.error) return null;
     // A runner the launcher saw connected by hand is not its container: Settings shows no Start/Reconnect button for it.
-    const [hand] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, `runner-hand:${companyId}`));
+    const [hand] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, handRunKey(companyId)));
     if (hand) return null;
     // Only a runner that has been off longer than a routine restart or update takes gets the owner card.
     const since = await runnerOfflineSince(companyId);
