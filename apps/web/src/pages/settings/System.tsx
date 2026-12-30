@@ -181,7 +181,7 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
         The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
       </p>
       <div style={{ overflowX: "auto" }} data-testid="update-impact">
-        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
+        <table className="update-impact" style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
           <thead>
             <tr className="muted" style={{ textAlign: "left" }}>
               <th style={{ ...impactHead, whiteSpace: "nowrap" }}>Day</th>
