@@ -51,17 +51,48 @@ export type GuardReport = z.infer<typeof GuardReport>;
  * Landlock (errno says why: ENOSYS not built or blocked, EOPNOTSUPP switched off at boot).
  * probe: a fenced write outside its folder was refused and one inside worked (null if not tried).
  */
-/** What the runner is running on (DR-049 point 1): an owner's choice to run without a safety feature is kept with this, and a different host or kernel asks again. */
+/** Stable 32-hex SHA-256 of Docker's persistent daemon ID (domain-separated in the launcher). */
+export const HOST_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+/** What the runner is running on (DR-049 point 1, BOS-5083): an owner's choice to run without a safety feature is pinned to this host, so routine updates on the same machine keep it while a different host asks again. */
 export const PlatformReport = z.object({
   kernel: z.string().max(100),
   dockerVersion: z.string().max(60),
   osType: z.string().max(40),
+  hostId: z.string().regex(HOST_ID_PATTERN).optional(),
 });
 export type PlatformReport = z.infer<typeof PlatformReport>;
 
 /** One comparable string for a platform; null while the runner hasn't reported one. */
 export function platformFingerprint(p: PlatformReport | null | undefined): string | null {
   return p ? `${p.kernel}|docker ${p.dockerVersion}|${p.osType}` : null;
+}
+
+/** Stable machine key (hashed Docker daemon ID + OS type), or null when hostId is absent/invalid or osType is empty. */
+export function hostKey(p: PlatformReport | null | undefined): string | null {
+  if (!p?.hostId || !HOST_ID_PATTERN.test(p.hostId)) return null;
+  const os = p.osType.trim();
+  return os ? `${p.hostId}|${os}` : null;
+}
+
+/**
+ * Whether a saved owner safety choice applies to the runner's current machine (BOS-5083).
+ * Empty pins never match. When both sides carry a valid hostKey, that comparison is final
+ * (never fall through to platformFingerprint). When hostKey is missing on either side, fall
+ * back fail-closed to exact platformFingerprint equality.
+ */
+export function sameMachine(
+  savedHostKey: string | null | undefined,
+  savedFingerprint: string | null | undefined,
+  currentPlatform: PlatformReport | null | undefined,
+): boolean {
+  const savedId = savedHostKey?.trim() || null;
+  const savedFp = savedFingerprint?.trim() || null;
+  const curId = hostKey(currentPlatform);
+  const curFp = platformFingerprint(currentPlatform);
+  if ((!savedId && !savedFp) || (!curId && !curFp)) return false;
+  if (savedId && curId) return savedId === curId;
+  return Boolean(savedFp && curFp && savedFp === curFp);
 }
 
 export const SandboxReport =z.object({
