@@ -897,7 +897,7 @@ export async function buildApp(opts: AppOptions) {
     },
     // BOS-1954: the swap waited past its expected finish. Each affected company's CEO is woken once with only that
     // company's own work, through the reply lane (the only wake a drain lets through while work is going); the owner is not asked.
-    wakeCeo: async (companyId, note) => {
+    wakeCeo: async (companyId, note, owner) => {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (ceo) {
         await scheduler.notify(ceo.id, {
@@ -905,7 +905,14 @@ export async function buildApp(opts: AppOptions) {
           ticketId: null,
           priority: 4,
           note,
-          ownerCard: async () => !!(await raiseStraightCard(db, { companyId, question: `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.` })),
+          ownerCard: async () => {
+            const targetCo = owner?.dedupeKey ? ((await serverCompany(db)) ?? companyId) : companyId;
+            return !!(await raiseStraightCard(db, {
+              companyId: targetCo,
+              ...(owner?.dedupeKey ? { dedupeKey: owner.dedupeKey } : {}),
+              question: owner?.question ?? `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+            }));
+          },
         });
       }
     },
@@ -2051,9 +2058,9 @@ export async function buildApp(opts: AppOptions) {
     runnerCardOpen: () => selfDeploy.runnerCardOpen(),
     drainOn: async () => !!(await getHold(db)),
     notify: (n) => notes.notify(n),
-    tellCeo: (note) => selfDeploy.tellCeo(note),
+    tellCeo: (note, ownerCard) => selfDeploy.tellCeo(note, undefined, ownerCard),
     // BOS-2058: through the CEO's reply lane, which an update's hold never holds and no wait counts (wake-classes.ts PASSES_UPDATE_HOLD).
-    wakeCeo: async (note) => {
+    wakeCeo: async (note, owner) => {
       const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
       if (ceo) {
         await scheduler.notify(ceo.id, {
@@ -2061,7 +2068,12 @@ export async function buildApp(opts: AppOptions) {
           ticketId: null,
           priority: 4,
           note,
-          ownerCard: async () => !!(await raiseStraightCard(db, { companyId: ceo.companyId, question: `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.` })),
+          ownerCard: async () =>
+            !!(await raiseStraightCard(db, {
+              companyId: ceo.companyId,
+              ...(owner?.dedupeKey ? { dedupeKey: owner.dedupeKey } : {}),
+              question: owner?.question ?? `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+            })),
         });
       }
     },
@@ -2237,10 +2249,10 @@ export async function buildApp(opts: AppOptions) {
     isLeader: () => leader.isLeader(),
     log: (m) => app.log.warn(m),
     readNtfyRoute,
-    wakeCeo: async (note, reason) => {
+    wakeCeo: async (note, reason, ownerCard) => {
       const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
       if (!ceo) return;
-      await scheduler.notify(ceo.id, { reason, note });
+      await scheduler.notify(ceo.id, { reason, note, ...(ownerCard ? { ownerCard } : {}) });
     },
     onContainers: async () => {
       await hostFacts.sync();

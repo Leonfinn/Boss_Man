@@ -4965,9 +4965,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // watching: no (a Watching ticket waits on what it watches, not on a card; only a ticket parked by hand until a date is named)
         if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
+      const straightManagerCards = await isStraightToOwner(db, d.companyId, "manager_cards");
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
       // An engagement step (BOS-3538) sends them to the CEO itself, with what the other company wrote.
-      if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && ctx.type !== "engagement_step" && answer !== TODO_FAILED) {
+      // BOS-5039: when "Cards and your answers" is "Straight to me", the CEO no longer follows up owner answers.
+      if (wake && !straightManagerCards && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && ctx.type !== "engagement_step" && answer !== TODO_FAILED) {
         try {
           const ownerNote = extra.note?.trim() || null;
           if (ownerNote || ownWords || answer === TODO_PARTLY) {
@@ -4987,7 +4989,6 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
       }
-      const straightManagerCards = await isStraightToOwner(db, d.companyId, "manager_cards");
       if (holdAction && holdSource && wake && !straightManagerCards) {
         await notifyStaleHoldWording(db, {
           companyId: d.companyId,

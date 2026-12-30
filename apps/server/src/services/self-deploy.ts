@@ -2135,24 +2135,35 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const subject = s.target === "server" || s.target === "runner" ? holdSubject(s.target) : null;
     const broke = !!subject && (s.result === "failed" || s.result === "partial" || s.result === "rolled_back");
     const heldWhat = s.target === "server" ? "update" : "runner update";
-    // BOS-5039: when "Update and host alerts" is "Straight to me", a failed update raises one owner card linked to the
-    // single push, with every fact Boss Man gathered, and starts no CEO diagnosis or hold.
+    // BOS-5039: when "Update and host alerts" is "Straight to me", a failed or unchanged server update raises one owner
+    // card linked to the single push/notification, and starts no CEO diagnosis or hold.
     const alertCompanyId = await cardCompany();
     const straightUpdate = alertCompanyId ? await isStraightToOwner(db, alertCompanyId, "update_alerts") : false;
-    let failedCardId: string | null = null;
-    if (broke && straightUpdate && alertCompanyId) {
-      const msg = s.message.trim();
-      failedCardId = await raiseStraightCard(db, {
-        companyId: alertCompanyId,
-        dedupeKey: `failed-update:${s.target}:${s.id || s.ended}`,
-        question: `${title}. ${msg ? `${msg.replace(/[.!?]?$/, ".")} ` : ""}No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
-      });
+    const deployUnchanged = s.target === "server" && !!d && ctx?.type === "self_deploy" && !approvedLive && (s.result !== "deployed" || (!!s.from_commit && s.to_commit === s.from_commit));
+    const fallbackResult: Record<string, string> = { rejected: "the update was rejected", nothing_new: "there was nothing new to deploy", failed: "the update failed", partial: "the update only partly finished", rolled_back: "the update was switched back" };
+    const unchangedDetail = (s.message.trim() || fallbackResult[s.result] || s.result).replace(/[.!?]+$/, "");
+    let linkedCardId: string | null = null;
+    if (straightUpdate && alertCompanyId) {
+      if (broke) {
+        const msg = s.message.trim();
+        linkedCardId = await raiseStraightCard(db, {
+          companyId: alertCompanyId,
+          dedupeKey: `failed-update:${s.target}:${s.id || s.ended}`,
+          question: `${title}. ${msg ? `${msg.replace(/[.!?]?$/, ".")} ` : ""}No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+        });
+      } else if (deployUnchanged && d && ctx?.type === "self_deploy") {
+        linkedCardId = await raiseStraightCard(db, {
+          companyId: alertCompanyId,
+          dedupeKey: `deploy-unchanged:${d.id}:${s.ended}`,
+          question: `You approved the server update to ${short(ctx.commit)}, but the live server did not change. The host reported: ${unchangedDetail}. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+        });
+      }
     }
     const minutes = broke && !straightUpdate ? await holdMinutes(db) : 0;
     const instead = `A new card follows once we know a retry is safe, or in ${minutes} minutes at the latest.`;
     // The owner's feed line about the failure says what happens next, so the hold is never a silent gap.
     const heldLine = broke && !straightUpdate ? `\n\nThe next ${heldWhat} card is held while we find out why. ${instead} If a card asks you for the update's log, answer that one.` : "";
-    await deps.notify({ companyId: failedCardId ? alertCompanyId : null, level: runnerRefused ? "note" : LEVEL[s.result], title, body: (changes.length ? `${s.message}\n\n${changedHead}\n${changes.map((c) => `- ${c}`).join("\n")}` : s.message) + heldLine, link: "#/settings", ...(failedCardId ? { decisionId: failedCardId } : {}) });
+    await deps.notify({ companyId: linkedCardId ? alertCompanyId : null, level: runnerRefused ? "note" : LEVEL[s.result], title, body: (changes.length ? `${s.message}\n\n${changedHead}\n${changes.map((c) => `- ${c}`).join("\n")}` : s.message) + heldLine, link: "#/settings", ...(linkedCardId ? { decisionId: linkedCardId } : {}) });
     // BOS-1805: the owner's "Deploy" that left the live commit where it was (refused, failed, switched back, nothing new)
     // is told to the CEO as well, with the host's own reason, so somebody acts on it. The owner has the line above.
     let holdNote = "";
@@ -2176,20 +2187,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     } else if (subject && s.result === "deployed") await endHold(db, subject);
     // BOS-2609: the CEO's wake about a broken update passes every update and wrap-up hold (FAILED_UPDATE_REASON).
     const ceoReason = broke ? FAILED_UPDATE_REASON : DEPLOY_UNCHANGED_REASON;
-    if (s.target === "server" && d && ctx?.type === "self_deploy" && !approvedLive && (s.result !== "deployed" || (!!s.from_commit && s.to_commit === s.from_commit))) {
+    if (deployUnchanged && d && ctx?.type === "self_deploy") {
       if (!(broke && straightUpdate)) {
         await tellCeo(
           `The owner approved the server update on card ${d.id.slice(0, 8)} (to ${short(ctx.commit)}), but the live server did not change: the host reported "${s.result}": ${s.message} Find out why, tell the owner on the ticket that needed it, and say when to approve it again.${holdNote}`,
           ceoReason,
           async () => {
+            if (linkedCardId) return true;
             const co = alertCompanyId ?? (await cardCompany());
             if (!co) return false;
-            const fallbackResult: Record<string, string> = { rejected: "the update was rejected", nothing_new: "there was nothing new to deploy", failed: "the update failed", partial: "the update only partly finished", rolled_back: "the update was switched back" };
-            const detail = (s.message.trim() || fallbackResult[s.result] || s.result).replace(/[.!?]+$/, "");
             return !!(await raiseStraightCard(db, {
               companyId: co,
               dedupeKey: `deploy-unchanged:${d.id}:${s.ended}`,
-              question: `You approved the server update to ${short(ctx.commit)}, but the live server did not change. The host reported: ${detail}. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+              question: `You approved the server update to ${short(ctx.commit)}, but the live server did not change. The host reported: ${unchangedDetail}. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
             }));
           },
         ).catch((err: Error) => deps.log?.(`self-deploy: telling the CEO failed: ${err.message}`));
@@ -2735,23 +2745,27 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (seen?.restoredAt === r.restoredAt) return;
     const co = await cardCompany();
     const straight = co ? await isStraightToOwner(db, co, "update_alerts") : false;
+    const restoreQuestion = `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the previous copy was put back at ${r.restoredAt}. Server updates keep working. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`;
+    const cardId = straight && co ? await raiseStraightCard(db, { companyId: co, dedupeKey: `deployer-restored:${r.restoredAt}`, question: restoreQuestion }) : null;
     await deps.notify({
-      companyId: null,
+      companyId: cardId ? co : null,
       // A flag, not a page: the old copy is back and updates keep working, so there is nothing for the owner to do. The fix is the team's work: the CEO is woken below.
       level: "flag",
       title: "The deployer's new script failed, the old one is back",
       body: `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the wrapper put the previous copy back at ${r.restoredAt}. Server updates keep working. ${straight ? "No agent checked this first because “Update and host alerts” is set to “Straight to me”." : "The team is told and will fix the failed version before it goes out again."}`,
       link: "#/settings",
+      ...(cardId ? { decisionId: cardId } : {}),
     });
     await tellCeo(
       `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the run wrapper put the previous copy back at ${r.restoredAt}. Open a fix ticket: that version's scripts/host-deployer.sh must be fixed before it goes out again. Check the host's deployer log for the error.`,
       FAILED_UPDATE_REASON,
       async () => {
+        if (cardId) return true;
         if (!co) return false;
         return !!(await raiseStraightCard(db, {
           companyId: co,
           dedupeKey: `deployer-restored:${r.restoredAt}`,
-          question: `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the previous copy was put back at ${r.restoredAt}. Server updates keep working. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+          question: restoreQuestion,
         }));
       },
     ).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the deployer restore failed: ${err.message}`));
@@ -2789,24 +2803,29 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       title = alertFailed ? "Boss Man outage recorded (outside alert failed)" : "Boss Man outage recorded on host";
       bodyBase = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered on any configured channel." : ""}${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""}`;
     }
+    const incidentQuestion = `${title}. ${bodyBase} No agent checked this first because “Update and host alerts” is set to “Straight to me”.`;
+    const cardId = straight && co ? await raiseStraightCard(db, { companyId: co, dedupeKey: `watch-incident:${inc.id}`, question: incidentQuestion }) : null;
     await deps.notify({
-      companyId: null,
+      companyId: cardId ? co : null,
       // Quiet flag only (no phone push): the host watchman already handles out-of-band phone alerts while down.
       level: "flag",
+      noPush: true,
       title,
       body: straight ? bodyBase : `${bodyBase} A report has been sent to the CEO.`,
       link: "#/settings",
+      ...(cardId ? { decisionId: cardId } : {}),
     });
     const pagedText = inc.paged ? "yes" : alertFailed ? "no (alert delivery failed)" : "no";
     await tellCeo(
       `The host watchman recorded a Boss Man incident (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${pagedText}.${inc.evidenceFile ? ` Pre-recovery host evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
       HOST_WARNING_REASON,
       async () => {
+        if (cardId) return true;
         if (!co) return false;
         return !!(await raiseStraightCard(db, {
           companyId: co,
           dedupeKey: `watch-incident:${inc.id}`,
-          question: `${title}. ${bodyBase} No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+          question: incidentQuestion,
         }));
       },
     ).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the watch incident failed: ${err.message}`));
@@ -3156,6 +3175,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (held) {
         deps.log?.(`self-deploy: server update for ${short(a.tip)} held; the last update failed and ${held.releasedAt ? "that version is not to be retried" : "is not diagnosed yet"}`);
         return woken;
+      }
+      // BOS-5039: under "Straight to me", a failed server update skips the CEO diagnosis hold, so do not immediately
+      // re-raise a Deploy card for the exact same failed commit (manual Deploy latest in Settings or a newer commit still offers one).
+      const lastServer = await getSetting<LastServer>(LAST_SERVER);
+      const sameFailedTip =
+        (s?.target === "server" && ["failed", "partial", "rolled_back"].includes(s.result) && s.to_commit.toLowerCase() === a.tip.toLowerCase()) ||
+        (!!lastServer && ["failed", "partial", "rolled_back"].includes(lastServer.result) && lastServer.to.toLowerCase() === a.tip.toLowerCase());
+      if (sameFailedTip) {
+        const co = await cardCompany();
+        if (co && (await isStraightToOwner(db, co, "update_alerts"))) {
+          deps.log?.(`self-deploy: not re-raising server card for ${short(a.tip)}: that update already failed under "Straight to me"`);
+          return woken;
+        }
       }
       // BOS-2901: a hand update whose first commits need no hands: the phone Deploy card for those, then the hand card for the
       // rest. Only when the host named a phoneTip that is one of the listed commits, ahead of what runs and not the tip itself;

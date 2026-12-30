@@ -52,7 +52,21 @@ export async function isStraightToOwner(db: Db, companyId: string, kind: "manage
 }
 
 const FOURTEEN_DAYS_MS = 14 * 86_400_000;
-const ANSWERED_BY_CEO_SQL = sql`(${decisions.status} = 'answered' and ${decisions.context}->'settled'->>'name' is not null)`;
+const ANSWERED_BY_CEO_SQL = sql`(
+  ${decisions.status} = 'answered'
+  and (
+    ${decisions.context}->'advice'->>'state' = 'handled'
+    or (
+      coalesce(${decisions.context}->'settled'->>'by', '') <> 'judge'
+      and ${decisions.context}->'settled'->>'agentId' is not null
+      and exists (
+        select 1 from ${agents}
+        where ${agents.id}::text = ${decisions.context}->'settled'->>'agentId'
+          and ${agents.role} = 'ceo'
+      )
+    )
+  )
+)`;
 const UPDATE_ALERT_CARD_SQL = sql`(${decisions.context}->'ladder'->>'kind' = 'host_warning' or ${decisions.context}->'fault'->>'kind' = 'update-wait-overdue')`;
 const SECURITY_ALERT_CARD_SQL = sql`(${decisions.context}->'ladder'->>'kind' = 'github_watch')`;
 

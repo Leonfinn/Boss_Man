@@ -13,8 +13,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agents, decisions, githubWatches, notifications, projects, settings, tickets, wakes } from "../src/db/schema.js";
 import { ALERT_KINDS } from "../src/services/alert-kinds.js";
 import { raiseMergeStuck } from "../src/services/decisions.js";
+import { deployWaitService } from "../src/services/deploy-wait.js";
 import { HOST_FACTS_KEY } from "../src/services/host-facts.js";
 import { wakeCeoIfLiveUnplaced } from "../src/services/missed-merges.js";
+import { releaseWatchService } from "../src/services/release-watch.js";
+import { raiseCheckStuck } from "../src/services/review-common.js";
 import { wakeCeoIfRunnerNeedUnknown } from "../src/services/runner-update-need.js";
 import { DAY, workKindServer, type WorkKindServer } from "./helpers/work-kinds.js";
 
@@ -90,6 +93,24 @@ describe("AC 1: Straight to me starts new cards with the owner and starts no CEO
     const [mRow] = await s.db.select().from(decisions).where(eq(decisions.id, mergeCards[0]!.id));
     expect(mRow!.tier).toBe("owner");
     expect(await ceoWakes()).toHaveLength(0);
+
+    // Sibling raiseCheckStuck also starts with the owner directly, 0 CEO wakes
+    const checkCard = await raiseCheckStuck(s.db, { id: t.id, title: t.title, companyId: s.co.id }, "pnpm test", "timed out", "output");
+    expect(checkCard?.ceoFirst).toBe(false);
+    const [cRow] = await s.db.select().from(decisions).where(eq(decisions.id, checkCard!.id));
+    expect(cRow!.tier).toBe("owner");
+    expect(await ceoWakes()).toHaveLength(0);
+
+    // Owner answering a Boss Man-raised card with a note does not create a CEO hand-back card or wake the CEO
+    const [sysCard] = await s.db
+      .insert(decisions)
+      .values({ companyId: s.co.id, kind: "question", question: "Boss Man alert", options: ["Got it"], recommendedOption: "Got it", tier: "owner", context: { type: "question" } })
+      .returning();
+    const handBackAns = await s.answer(sysCard!.id, "Got it", { note: "I will check this later" });
+    expect(handBackAns.statusCode, handBackAns.body).toBe(200);
+    expect(await ceoWakes()).toHaveLength(0);
+    const ceoCards = await s.db.select().from(decisions).where(and(eq(decisions.companyId, s.co.id), eq(decisions.tier, "ceo"), eq(decisions.status, "open")));
+    expect(ceoCards).toHaveLength(0);
   });
 
   it("Update and host alerts: host warning, live commit not placed, deploy left server unchanged and runner need unknown start with the owner, 0 CEO wakes", async () => {
@@ -132,8 +153,47 @@ describe("AC 1: Straight to me starts new cards with the owner and starts no CEO
       JSON.stringify({ id: approvedCard!.id, target: "server", result: "rejected", from_commit: COMMIT_A, to_commit: COMMIT_A, started: s.at().toISOString(), ended: s.at().toISOString(), message: "Working tree was dirty" }),
     );
     await s.selfDeploy.sync();
-    expect((await openOwnerCards()).some((c) => c.question.includes("live server did not change"))).toBe(true);
+    await s.notes.syncDecisions();
+    const unchangedCards = (await openOwnerCards()).filter((c) => c.question.includes("live server did not change"));
+    expect(unchangedCards).toHaveLength(1);
     expect(await ceoWakes()).toHaveLength(0);
+    // Single notification & single push for deploy-unchanged (linked via decisionId)
+    const unchangedNotices = await s.db.select().from(notifications).where(eq(notifications.decisionId, unchangedCards[0]!.id));
+    expect(unchangedNotices).toHaveLength(1);
+    expect(pushes.filter((p) => p.body.includes("Working tree was dirty") || p.body.includes("live server did not change"))).toHaveLength(1);
+
+    // Sibling updater watch incident (release-watch.ts) raises 1 owner card, 0 CEO wakes, 0 phone pushes (quiet flag)
+    const pushesBeforeUpdater = pushes.length;
+    const rw = releaseWatchService(s.db, {
+      env: { BOSSMAN_IMAGE_INSTALL: "1", BOSSMAN_RELEASE_REPO: "example/repo", BOSSMAN_VERSION: "0.2.0", BOSSMAN_UPDATER_URL: "http://127.0.0.1:9999", BOSSMAN_UPDATER_KEY_FILE: "/dev/null" },
+      now: () => s.at(),
+      notify: (n) => s.notes.notify(n),
+      hasNtfy: async () => true,
+      readKey: () => "test-key",
+      wakeCeo: async (note, reason, ownerCard) => {
+        await s.notify(s.co.ceo.id, { reason, note, ...(ownerCard ? { ownerCard } : {}) });
+      },
+    });
+    const incReported = await rw.syncWatchIncident({
+      version: 1,
+      enabled: true,
+      checkedAt: s.at().toISOString(),
+      state: "healthy",
+      consecutiveFails: 0,
+      alertChannel: "ntfy_local",
+      heartbeatConfigured: false,
+      downSince: null,
+      pausedUntil: null,
+      lastIncident: { id: "upd-inc-1", startedAt: s.at().toISOString(), recoveredAt: s.at().toISOString(), cause: "http_502", action: "restart", outcome: "recovered", paged: true, alertUndelivered: false, evidenceFile: null },
+    });
+    expect(incReported).toBe(true);
+    await s.notes.syncDecisions();
+    const updaterCards = (await openOwnerCards()).filter((c) => c.dedupeKey === "updater-watch-incident:upd-inc-1");
+    expect(updaterCards).toHaveLength(1);
+    expect(await ceoWakes()).toHaveLength(0);
+    expect(pushes.length).toBe(pushesBeforeUpdater);
+    const [updaterNotice] = await s.db.select().from(notifications).where(eq(notifications.decisionId, updaterCards[0]!.id));
+    expect(updaterNotice?.body).not.toContain("A report has been sent to the CEO");
 
     // Runner update: can't tell
     const runnerUnknown = await wakeCeoIfRunnerNeedUnknown(
@@ -218,6 +278,13 @@ describe("AC 3: Failed update, host warning, security alert and last step of a f
         // No diagnosis ticket opened at straight
         const diagTickets = await s.db.select().from(tickets).where(eq(tickets.companyId, s.co.id));
         expect(diagTickets).toHaveLength(0);
+        // With available.json still pointing to the failed commit, sync does not churn/re-raise a Deploy card
+        await writeFile(
+          path.join(deployerDir, "outbox", "available.json"),
+          JSON.stringify({ deployed: COMMIT_A, tip: COMMIT_B, commits: [{ sha: COMMIT_B, subject: "feat: something" }], checkedAt: s.at().toISOString() }),
+        );
+        await s.selfDeploy.sync();
+        expect(await openOwnerCards()).toHaveLength(1);
       } else {
         // At ceo_first: 1 page push immediately, diagnosis ticket + CEO wake started
         expect(pushes).toHaveLength(1);
@@ -244,7 +311,15 @@ describe("AC 3: Failed update, host warning, security alert and last step of a f
       await s.notes.syncDecisions();
 
       if (mode === "straight") {
-        expect(await openOwnerCards()).toHaveLength(1);
+        const cards = await openOwnerCards();
+        expect(cards).toHaveLength(1);
+        // Owner-addressed wording (no CEO-directed instructions)
+        expect(cards[0]!.question).not.toContain("The owner has not been asked");
+        expect(cards[0]!.question).not.toContain("open a ticket");
+        expect(cards[0]!.question).toContain("Straight to me");
+        // Panel handling reports owner_told when open and owner_answered once answered
+        const hOpen = await s.hostWarnings.handling();
+        expect(hOpen["addon.ntfy"]?.state).toBe("owner_told");
         expect(pushes).toHaveLength(1);
         expect(await ceoWakes()).toHaveLength(0);
         // 35 minutes later: neither rewake nor escalate creates a CEO wake or second owner card
@@ -255,6 +330,9 @@ describe("AC 3: Failed update, host warning, security alert and last step of a f
         expect(await openOwnerCards()).toHaveLength(1);
         expect(pushes).toHaveLength(1);
         expect(await ceoWakes()).toHaveLength(0);
+        await s.answer(cards[0]!.id, "Got it");
+        const hAnswered = await s.hostWarnings.handling();
+        expect(hAnswered["addon.ntfy"]?.state).toBe("owner_answered");
       } else {
         // At ceo_first: CEO gets the card first; after 35 minutes unanswered, 1 owner follow-up card and 1 push
         expect(await openOwnerCards()).toHaveLength(0);
@@ -314,6 +392,66 @@ describe("AC 3: Failed update, host warning, security alert and last step of a f
       expect(pushes).toHaveLength(1);
     });
   }
+
+  it("self-deploy restore, watch incident, and deploy-wait unsent each raise 1 owner card and at most 1 push at straight", async () => {
+    await s.choose(s.co.id, "update_alerts", "straight");
+    // 1. syncSelfUpdateRestore: 1 card, 1 notification, 1 push, 0 CEO wakes
+    await writeFile(
+      path.join(deployerDir, "outbox", "self-update.json"),
+      JSON.stringify({ result: "restored", failedCommit: COMMIT_B, reason: "syntax error", restoredAt: s.at().toISOString() }),
+    );
+    await s.selfDeploy.sync();
+    await s.notes.syncDecisions();
+    const restoreCards = (await openOwnerCards()).filter((c) => c.dedupeKey?.startsWith("deployer-restored:"));
+    expect(restoreCards).toHaveLength(1);
+    expect(await s.db.select().from(notifications).where(eq(notifications.decisionId, restoreCards[0]!.id))).toHaveLength(1);
+    expect(pushes).toHaveLength(1);
+    expect(await ceoWakes()).toHaveLength(0);
+
+    // 2. syncWatchIncident: 1 card, 1 notification, 0 extra pushes (quiet flag noPush: true), 0 CEO wakes
+    await writeFile(
+      path.join(deployerDir, "outbox", "watch.json"),
+      JSON.stringify({ version: 1, checkedAt: s.at().toISOString(), state: "healthy", consecutiveFails: 0, alertChannel: "ntfy_local", heartbeatConfigured: false, lastIncident: { id: "host-inc-1", startedAt: s.at().toISOString(), recoveredAt: s.at().toISOString(), cause: "oom", action: "restart", outcome: "recovered", paged: true } }),
+    );
+    await s.selfDeploy.sync();
+    await s.notes.syncDecisions();
+    const watchCards = (await openOwnerCards()).filter((c) => c.dedupeKey === "watch-incident:host-inc-1");
+    expect(watchCards).toHaveLength(1);
+    expect(await s.db.select().from(notifications).where(eq(notifications.decisionId, watchCards[0]!.id))).toHaveLength(1);
+    expect(pushes).toHaveLength(1);
+    expect(await ceoWakes()).toHaveLength(0);
+
+    // 3. deploy-wait unsent end: 1 card, 1 notification, 1 push (not 2), 0 CEO wakes
+    const [approveCard] = await s.db
+      .insert(decisions)
+      .values({ companyId: s.co.id, kind: "approval", question: "Deploy?", options: ["Deploy"], recommendedOption: "Deploy", status: "answered", answer: "Deploy", tier: "owner", context: { type: "self_deploy", target: "server", commit: COMMIT_B } })
+      .returning();
+    const dw = deployWaitService(s.db, {
+      headroom: async () => ({ version: 1, availableMb: 500, needMb: 2000, writtenAt: s.at().toISOString() }),
+      checksRunning: async () => 0,
+      openRuns: async () => 0,
+      send: async () => undefined,
+      takeBack: async () => true,
+      requestWaiting: async () => false,
+      status: async () => null,
+      available: async () => ({ deployed: COMMIT_A, tip: COMMIT_B, commits: [], paths: [], infraPaths: [], runnerChanged: false, changedServices: [], pendingServices: [], checkedAt: s.at().toISOString() }),
+      trialUntil: async () => null,
+      runnerCardOpen: async () => false,
+      drainOn: async () => false,
+      notify: (n) => s.notes.notify(n),
+      tellCeo: (note, ownerCard) => s.selfDeploy.tellCeo(note, undefined, ownerCard),
+      now: () => s.at(),
+    });
+    await dw.begin({ decisionId: approveCard!.id, commit: COMMIT_B, fromCommit: COMMIT_A, origin: "approve" });
+    s.pass(200 * 60_000);
+    await dw.step();
+    await s.notes.syncDecisions();
+    const unsentCards = (await openOwnerCards()).filter((c) => c.dedupeKey === `deploy-unsent:${approveCard!.id}`);
+    expect(unsentCards).toHaveLength(1);
+    expect(await s.db.select().from(notifications).where(eq(notifications.decisionId, unsentCards[0]!.id))).toHaveLength(1);
+    expect(pushes).toHaveLength(2); // 1 from restore + 1 from deploy-wait unsent
+    expect(await ceoWakes()).toHaveLength(0);
+  });
 });
 
 describe("AC 4: CEO-ceiling alerts reach the owner when set to Straight to me; none park with nobody", () => {
@@ -373,18 +511,22 @@ describe("AC 5: Defaults change nothing, and warning text carries the 14-day cou
     expect(a2?.rung).toBe(a1?.rung);
   });
 
-  it("carries the 14-day count of CEO-handled cards in the warning text", async () => {
+  it("carries the 14-day count of CEO-handled cards in the warning text (excluding judge and non-CEO settlements, including advice.handled)", async () => {
     const now = s.at();
     const within14d = new Date(now.getTime() - 5 * DAY);
     const olderThan14d = new Date(now.getTime() - 20 * DAY);
-    // 2 general CEO-handled cards + 1 host_warning CEO-handled card within 14 days = 3 total for manager_cards, 1 for update_alerts
+    // 1 CEO settled + 1 CEO advice.handled + 1 host_warning CEO settled within 14 days = 3 total for manager_cards, 1 for update_alerts
     await s.db.insert(decisions).values([
-      { companyId: s.co.id, kind: "question", question: "Q1", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: within14d, tier: "ceo", context: { type: "question", settled: { name: "CEO" } } },
-      { companyId: s.co.id, kind: "question", question: "Q2", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: within14d, tier: "ceo", context: { type: "question", settled: { name: "CEO" } } },
-      { companyId: s.co.id, kind: "question", question: "HW1", options: ["Got it"], recommendedOption: "Got it", status: "answered", answer: "Got it", answeredAt: within14d, tier: "ceo", context: { type: "question", settled: { name: "CEO" }, ladder: { kind: "host_warning", rung: "ceo", since: within14d.toISOString(), ticketId: null, about: [], hops: [] } } },
+      { companyId: s.co.id, kind: "question", question: "Q1", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: within14d, tier: "ceo", context: { type: "question", settled: { agentId: s.co.ceo.id, name: "CEO" } } },
+      { companyId: s.co.id, kind: "question", question: "Q2", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: within14d, tier: "ceo", context: { type: "question", advice: { state: "handled", by: "CEO" } } },
+      { companyId: s.co.id, kind: "question", question: "HW1", options: ["Got it"], recommendedOption: "Got it", status: "answered", answer: "Got it", answeredAt: within14d, tier: "ceo", context: { type: "question", settled: { agentId: s.co.ceo.id, name: "CEO" }, ladder: { kind: "host_warning", rung: "ceo", since: within14d.toISOString(), ticketId: null, about: [], hops: [] } } },
       // Older than 14 days: must not be counted
-      { companyId: s.co.id, kind: "question", question: "Old", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: olderThan14d, tier: "ceo", context: { type: "question", settled: { name: "CEO" } } },
-      // Answered by owner (no settled.name): must not be counted
+      { companyId: s.co.id, kind: "question", question: "Old", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: olderThan14d, tier: "ceo", context: { type: "question", settled: { agentId: s.co.ceo.id, name: "CEO" } } },
+      // Permission judge settlement: must not be counted
+      { companyId: s.co.id, kind: "question", question: "Judge", options: ["Allow once"], recommendedOption: "Allow once", status: "answered", answer: "Allow once", answeredAt: within14d, tier: "ceo", context: { type: "permission", settled: { agentId: null, name: "the permission judge", by: "judge" } } },
+      // Non-CEO agent (e.g. Scrum Master) settlement: must not be counted
+      { companyId: s.co.id, kind: "question", question: "SM", options: ["Got it"], recommendedOption: "Got it", status: "answered", answer: "Got it", answeredAt: within14d, tier: "ceo", context: { type: "question", settled: { agentId: s.co.sam.id, name: "Sam" } } },
+      // Answered by owner (no settled / advice.handled): must not be counted
       { companyId: s.co.id, kind: "question", question: "Owner", options: ["Yes"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: within14d, tier: "owner", context: { type: "question" } },
     ]);
 

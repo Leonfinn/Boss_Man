@@ -9,6 +9,7 @@ import { settings } from "../db/schema.js";
 import { releaseClearedKey } from "./card-keys.js";
 import { HOST_FACTS_KEY, HOST_REPORT_FRESH_MS, type HostFactsRecord } from "./host-facts.js";
 import { ownerFollowUp } from "./owner-follow-up.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 const STREAK_KEY = "host_warning_streaks";
 /** Reports in a row that show the same warning before the CEO is told. */
@@ -85,13 +86,13 @@ export const HOST_WARNING_REWAKE_MS = 5 * 60_000;
 
 /** `ticket` is the open ticket that names this warning's key in its title or body (the card asks the CEO to put it there). */
 export type WarningHandling = {
-  /** watching: no card yet. ceo_told: the CEO's card is open and unanswered. ceo_answered: the CEO answered the card. */
-  state: "watching" | "ceo_told" | "ceo_answered";
+  /** watching: no card yet. ceo_told / ceo_answered: CEO card. owner_told / owner_answered: sent straight to the owner. */
+  state: "watching" | "ceo_told" | "ceo_answered" | "owner_told" | "owner_answered";
   reports: number;
   since: string;
-  /** When the CEO's card was raised (ISO), with the states that have a card. */
+  /** When the card was raised (ISO), with the states that have a card. */
   alertedAt?: string;
-  /** The CEO's note on the card, with ceo_answered. */
+  /** The answer note on the card, with ceo_answered / owner_answered. */
   answer?: string;
   ticket?: WarningTicket;
 };
@@ -148,10 +149,14 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
           continue;
         }
         const value = rec.facts[k]!.value.trim();
+        const straight = await isStraightToOwner(db, companyId, "update_alerts");
+        const question = straight
+          ? `Settings → This host has shown "${k}" = "${value}" in ${next[k]!.reports} host reports in a row (since ${next[k]!.since}). Check Settings → This host for details. This card closes by itself when the host stops reporting it. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`
+          : `Settings → This host has shown "${k}" = "${value}" in ${next[k]!.reports} host reports in a row (since ${next[k]!.since}). The owner has not been asked to do anything. Find out what is behind it (host facts, the runner and server status, the open tickets), say on Settings → This host whether it matters, and open a ticket if it needs work (put the exact key "${k}" in the ticket's title or body: the panel links the ticket by it). This card closes by itself when the host stops reporting it.`;
         const card = await deps.raise({
           companyId,
           kind: "host_warning",
-          question: `Settings → This host has shown "${k}" = "${value}" in ${next[k]!.reports} host reports in a row (since ${next[k]!.since}). The owner has not been asked to do anything. Find out what is behind it (host facts, the runner and server status, the open tickets), say on Settings → This host whether it matters, and open a ticket if it needs work (put the exact key "${k}" in the ticket's title or body: the panel links the ticket by it). This card closes by itself when the host stops reporting it.`,
+          question,
           from: "ceo",
           why: "a host warning has lasted across reports and nobody is handling it yet",
           dedupeKey: hostWarningAlertKey(k),
@@ -162,7 +167,7 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
           const id = (card as { id?: unknown }).id;
           if (typeof id === "string") (next[k]!.cardId = id), (tagged = true);
           raised.push(k);
-          deps.log?.(`host warning: told the CEO about ${k}`);
+          deps.log?.(`host warning: told the ${straight ? "owner" : "CEO"} about ${k}`);
         }
       }
       if (tagged) await save();
@@ -227,9 +232,10 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
         const own = w.cardId && deps.cardById ? await deps.cardById(w.cardId).catch(() => null) : null;
         const card = own ?? (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
         const alertedAt = card?.createdAt ? { alertedAt: card.createdAt.toISOString() } : {};
+        const ownerCard = (card as Card | null)?.tier === "owner";
         if (!card) out[k] = { state: "watching", reports: w.reports, since: w.since };
-        else if (card.status === "open") out[k] = { state: "ceo_told", reports: w.reports, since: w.since, ...alertedAt };
-        else out[k] = { state: "ceo_answered", reports: w.reports, since: w.since, ...alertedAt, ...(card.answer ? { answer: card.answer } : {}) };
+        else if (card.status === "open") out[k] = { state: ownerCard ? "owner_told" : "ceo_told", reports: w.reports, since: w.since, ...alertedAt };
+        else out[k] = { state: ownerCard ? "owner_answered" : "ceo_answered", reports: w.reports, since: w.since, ...alertedAt, ...(card.answer ? { answer: card.answer } : {}) };
         if (ticket) out[k]!.ticket = ticket;
       }
       return out;
