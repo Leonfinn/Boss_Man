@@ -684,7 +684,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
         else {
           // An update overwrites the library copy: keep its old bytes for the log below (BOS-181).
           const [old] = p.replacesSkillId ? await db.select().from(skills).where(and(eq(skills.id, p.replacesSkillId), eq(skills.companyId, companyId))) : [];
-          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId, emptyOk: true });
+          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId, emptyOk: true, skipAttention: true });
           skill = saved;
           if (old) {
             const entry = skillChangeEntry(old.id, skillSide(old), skillSide(saved), (from, to, was) => `${by} approved an update to the skill ${saved.name}${was} from ${from} to ${to}`, " Through the add-a-skill review; full text in detail.");
@@ -716,13 +716,15 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       for (const agentId of p.proposedAgentIds) {
         const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
         try {
-          await skillsSvc.give(companyId, skill.name, agentId, p.proposedByAgentId);
+          await skillsSvc.give(companyId, skill.name, agentId, p.proposedByAgentId, { skipAttention: true });
           given.push(a?.name ?? agentId);
         } catch (e) {
           if (!(e instanceof SkillError)) throw e;
           failed.push(`${a?.name ?? agentId} (${e.message})`);
         }
       }
+      // One refresh after the save and every give, so installing a skill never opens a false "Nobody has it" ticket.
+      await skillsSvc.refreshAttention(companyId);
       // Log the giving before the status: a proposal that reaches installed always has its skill.given entry.
       await record(db, { companyId, ticketId: p.reviewTicketId, kind: "skill.given", summary: `${skill.name} given to ${given.join(", ") || "nobody"}${failed.length ? `; not given to ${failed.join(", ")}` : ""}.`, at });
       p = await patch(p.id, { status: "installed", decidedBy: by, decidedAt: at, installedSkillId: skill.id, ...(advise ? { overridden: true, overriddenBy: by, overriddenAt: at } : {}), updatedAt: at });

@@ -1498,7 +1498,7 @@ export async function buildApp(opts: AppOptions) {
   const starterJobs = starterJobsService(db, { work, wiki });
   // BOS-3614: one CEO ticket per company when library skills need attention, updated from library changes.
   const skillsAttention = skillAttentionService(db, {
-    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
     updateTicket: (ticketId, patch) => work.updateTicket(ticketId, patch),
     now: opts.now,
     log: (message) => app.log.warn(message),

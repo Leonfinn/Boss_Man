@@ -212,6 +212,33 @@ export function skillNeeds(files: SkillFile[]): { outsideFiles: string[]; accoun
   return { outsideFiles: [...outside].sort(), accounts: [...accounts].sort() };
 }
 
+/** One printable line: control characters and line breaks become spaces, whitespace collapsed, capped. */
+export function oneLineText(value: string, max = 300): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** A recorded source link that is safe to show: https only, no user info, query or fragment, on one line. */
+export function safeSourceUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(oneLineText(raw, 2000));
+    if (u.protocol !== "https:") return null;
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return oneLineText(u.toString(), 500) || null;
+  } catch {
+    return null;
+  }
+}
+
+/** A recorded commit reference that is safe to show on one line. */
+export function safeSourceRef(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  return oneLineText(raw, 120) || null;
+}
+
 /** One plain line for the owner about what a skill leans on, or null. Each list names four, then counts the rest. */
 export function needsLine(name: string, files: SkillFile[]): string | null {
   const n = skillNeeds(files);
@@ -792,6 +819,24 @@ export function skillsService(
   }
 
   return {
+    /** Tells the needs-attention tracker that the library changed (BOS-3614); for callers that batched their writes. */
+    async refreshAttention(companyId: string) {
+      await libraryChanged(companyId);
+    },
+    /** BOS-3614: the background check that reaches the CEO with the owner away: every company with linked skills. */
+    async upstreamAll(): Promise<{ companies: number; failed: number }> {
+      const rows = await db.selectDistinct({ companyId: skills.companyId }).from(skills).where(eq(skills.source, "link"));
+      let failed = 0;
+      for (const r of rows) {
+        try {
+          await this.upstream(r.companyId);
+        } catch (e) {
+          failed++;
+          deps.log?.(`skills upstream check failed for company ${r.companyId}: ${(e as Error).message}`);
+        }
+      }
+      return { companies: rows.length, failed };
+    },
     /** For each skill added from a GitHub link: has its source moved on? Cached 6 hours per source; one bad source never fails the rest. */
     async upstream(companyId: string): Promise<Record<string, UpstreamResult>> {
       const rows = await db.select({ id: skills.id, sourceUrl: skills.sourceUrl, sourceRef: skills.sourceRef }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.source, "link")));
@@ -971,7 +1016,7 @@ export function skillsService(
      * first, so no agent loses a skill by a click on the library row. The check and the delete are one statement, so an
      * agent given the skill a moment earlier is not missed. A retired agent no longer works and does not hold it back.
      */
-    async remove(companyId: string, id: string) {
+    async remove(companyId: string, id: string, opts: { skipAttention?: boolean } = {}) {
       const [s] = await db.select({ name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
       if (s.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so it has to stay in the library. To stop an agent using it, take it from that agent instead.");
@@ -986,7 +1031,7 @@ export function skillsService(
         const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");
         throw new SkillError(409, `${s.name} can't be removed yet: ${names} still ${held.length === 1 ? "has" : "have"} it. Open the skill, untick ${held.length === 1 ? "that agent" : "those agents"} under "Who has it", save, then remove it.`);
       }
-      await libraryChanged(companyId);
+      if (!opts.skipAttention) await libraryChanged(companyId);
       return { name: s.name, source: s.source, pack: s.pack };
     },
 
@@ -1019,27 +1064,29 @@ export function skillsService(
      * BOS-3819: removes the skills of an approved removal card, one by one, the same way the Skills page's Remove button
      * does (so a skill an agent was given since the card was raised is left, with the reason, never taken from them).
      */
-    async removeApproved(companyId: string, ids: string[]): Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }> {
+    async removeApproved(companyId: string, ids: string[], opts: { skipAttention?: boolean } = {}): Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }> {
       const removed: { id: string; name: string; source: string; pack: string | null }[] = [];
       const left: { name: string; why: string }[] = [];
       for (const id of ids) {
         const [row] = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
         try {
-          removed.push({ id, ...(await this.remove(companyId, id)) });
+          removed.push({ id, ...(await this.remove(companyId, id, { skipAttention: true })) });
         } catch (err) {
           if (!(err instanceof SkillError)) throw err;
           left.push({ name: row?.name ?? id, why: err.status === 404 ? "it was already gone" : err.message });
         }
       }
+      if (removed.length && !opts.skipAttention) await libraryChanged(companyId);
       return { removed, left };
     },
 
     /** Sets exactly which agents of the company have a skill. */
     /** Sets exactly which agents have every skill in a pack. */
-    async setPackHolders(companyId: string, pack: string, agentIds: string[], by: string | null = null) {
+    async setPackHolders(companyId: string, pack: string, agentIds: string[], by: string | null = null, opts: { skipAttention?: boolean } = {}) {
       const rows = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, pack)));
       if (!rows.length) throw new SkillError(404, "No such pack.");
-      for (const r of rows) await this.setHolders(companyId, r.id, agentIds, by);
+      for (const r of rows) await this.setHolders(companyId, r.id, agentIds, by, { skipAttention: true });
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
     async removePack(companyId: string, pack: string) {
@@ -1048,7 +1095,7 @@ export function skillsService(
       await libraryChanged(companyId);
     },
 
-    async setHolders(companyId: string, skillId: string, agentIds: string[], by: string | null = null) {
+    async setHolders(companyId: string, skillId: string, agentIds: string[], by: string | null = null, opts: { skipAttention?: boolean } = {}) {
       const [s] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.id, skillId), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
       const team = agentIds.length ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [];
@@ -1058,14 +1105,15 @@ export function skillsService(
         await tx.delete(agentSkills).where(eq(agentSkills.skillId, skillId));
         if (team.length) await tx.insert(agentSkills).values(team.map((a) => ({ agentId: a.id, skillId, assignedByAgentId: by })));
       });
-      await libraryChanged(companyId);
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
-    async give(companyId: string, skillName_: string, agentId: string, by: string | null) {
+    async give(companyId: string, skillName_: string, agentId: string, by: string | null, opts: { skipAttention?: boolean } = {}) {
       // A pack's name gives every skill in it.
       const inPack = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, skillName_)));
       if (inPack.length) {
-        for (const p of inPack) await this.give(companyId, p.name, agentId, by);
+        for (const p of inPack) await this.give(companyId, p.name, agentId, by, { skipAttention: true });
+        if (!opts.skipAttention) await libraryChanged(companyId);
         return;
       }
       // A built-in is in every company, so giving one never needs a proposal: seed it here if it isn't yet.
@@ -1075,19 +1123,20 @@ export function skillsService(
       if (!s || !a) throw new SkillError(404, !s ? `No skill called ${skillName_}.` : "No such agent in this company.");
       await fits([agentId], s.id);
       await db.insert(agentSkills).values({ agentId, skillId: s.id, assignedByAgentId: by }).onConflictDoNothing();
-      await libraryChanged(companyId);
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
-    async take(companyId: string, skillName_: string, agentId: string) {
+    async take(companyId: string, skillName_: string, agentId: string, opts: { skipAttention?: boolean } = {}) {
       const inPack = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, skillName_)));
       if (inPack.length) {
-        for (const p of inPack) await this.take(companyId, p.name, agentId);
+        for (const p of inPack) await this.take(companyId, p.name, agentId, { skipAttention: true });
+        if (!opts.skipAttention) await libraryChanged(companyId);
         return;
       }
       const [s] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, skillName_)));
       if (!s) throw new SkillError(404, `No skill called ${skillName_}.`);
       await db.delete(agentSkills).where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, s.id)));
-      await libraryChanged(companyId);
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
   };
