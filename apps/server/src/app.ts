@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, stateWords, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, CLAUDE_PACK_WATCH_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { OWNER_PASSWORD_RESET_KEY } from "./reset-password-lib.js";
@@ -31,6 +31,7 @@ import { gitHostService } from "./services/git-hosts.js";
 import { classifyGitPushError, githubCallsService, type GithubCallsService } from "./services/github-calls.js";
 import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./services/github-rate-limit.js";
 import { setupService } from "./services/setup.js";
+import { claudePackFaultReader, claudePackMissing } from "./services/claude-pack-state.js";
 import { ticketStartHolds } from "./services/start-holds.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "./services/run-time-limit.js";
 import { starterJobsService } from "./services/starter-jobs.js";
@@ -306,6 +307,8 @@ export type AppOptions = {
   launcherPurgePollMs?: number;
   /** BOS-3869: how long a purge may run before it is recorded as failed and retried later (tests shorten it). */
   launcherPurgeDeadlineMs?: number;
+  /** BOS-5077: how long one launcher request may wait before it is treated as timed out (tests shorten it; default 90 s). */
+  launcherCallTimeoutMs?: number;
   /** DNS lookup for the network-guard page's "resolves to a private address" check (BOS-791); tests pass a made-up one. */
   lookup?: HostLookup;
   /** The folder shared with the host deployer (docs/09-self-deploy.md); self-deploy is off without it. */
@@ -443,7 +446,9 @@ export async function buildApp(opts: AppOptions) {
     },
   });
   const models = modelsService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, now: opts.now });
-  const launch = launcherService(db, { runners, options: opts.launcher, fetch: opts.fetch, lookup: opts.lookup, purgePollMs: opts.launcherPurgePollMs, purgeDeadlineMs: opts.launcherPurgeDeadlineMs, penpotUrl: (companyId) => secretsSvc.grantedValue(companyId, PENPOT_ENV.url) });
+  const launch = launcherService(db, { runners, options: opts.launcher, fetch: opts.fetch, lookup: opts.lookup, purgePollMs: opts.launcherPurgePollMs, purgeDeadlineMs: opts.launcherPurgeDeadlineMs, callTimeoutMs: opts.launcherCallTimeoutMs, penpotUrl: (companyId) => secretsSvc.grantedValue(companyId, PENPOT_ENV.url) });
+  // BOS-5077: the launcher's Claude Code fault note (reason and retry state), cached for a few seconds for the scheduler and the start check.
+  const packFaultFor = claudePackFaultReader((companyId) => launch.status(companyId), { now: opts.now, ttlMs: 3_000 });
   // BOS-1582: the guard opens the company's Penpot from its PENPOT_URL grant, so a change to that grant re-sends the list.
   secretsSvc.onGrantChange(({ companyId, envName }) => {
     if (envName === PENPOT_ENV.url) void launch.syncAllow(companyId);
@@ -741,6 +746,7 @@ export async function buildApp(opts: AppOptions) {
   };
   const scheduler = schedulerService(db, {
     runners,
+    packFault: packFaultFor,
     chapters,
     chat,
     funding,
@@ -1754,7 +1760,7 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => githubWrites.close());
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
-  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts), requireRunnerProof: opts.requireRunnerProof, now: opts.now });
+  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts), requireRunnerProof: opts.requireRunnerProof, now: opts.now, packFault: packFaultFor, launcherOn: () => launch.enabled, runnerSupportsPackWatch: (id) => runners.can(id, CLAUDE_PACK_WATCH_FEATURE) });
   const ceoStartCauses = ceoStartCauseService(db, {
     ceoRunBlock: (companyId) => scheduler.ceoRunBlock(companyId),
     startBlock: (companyId) => setup.startBlock(companyId),
@@ -2828,7 +2834,10 @@ export async function buildApp(opts: AppOptions) {
       const [co] = await db.select().from(companies).where(eq(companies.id, id));
       const safety = co && r.sandbox ? { ...featureStates(co, r.sandbox), chatgpt: hasChatgptLogin(r.chatgptSignin) } : null;
       const connection = await connectionSummary(db, r.id);
-      return { registered: true, runnerId: r.id, connected: runners.isConnected(r.id), connection, lastSeenAt: r.lastSeenAt, imageVersion: r.imageVersion, diskUsedBytes: r.diskUsedBytes, diskCheckedAt: r.diskCheckedAt, addons: r.addons, sandbox: r.sandbox, sandboxCheckedAt: r.sandboxCheckedAt, safety, launcher, report, memoryLine: memory };
+      // BOS-5077 (review): a runner image older than the pack watcher keeps saying Claude Code is missing after a successful
+      // install until it restarts; Settings must keep saying to press Restart below rather than dropping the line.
+      const packRestartNeeded = launch.enabled && claudePackMissing(r.harnessVersions) && launcher?.container?.packInstalled === true && !launcher.container.packFault && !launcher.container.packInstalling && !runners.can(r.id, CLAUDE_PACK_WATCH_FEATURE);
+      return { registered: true, runnerId: r.id, connected: runners.isConnected(r.id), connection, lastSeenAt: r.lastSeenAt, imageVersion: r.imageVersion, diskUsedBytes: r.diskUsedBytes, diskCheckedAt: r.diskCheckedAt, addons: r.addons, sandbox: r.sandbox, sandboxCheckedAt: r.sandboxCheckedAt, safety, launcher, report, memoryLine: memory, ...(packRestartNeeded ? { packRestartNeeded: true } : {}) };
     });
 
     // Settings → Server and runner: the two buttons on a safety-feature card (DR-049 point 1, BOS-5083). "run" is "Run agents without ...";
@@ -2854,6 +2863,21 @@ export async function buildApp(opts: AppOptions) {
       throw err;
     };
     owner.post("/api/companies/:id/runner/launch", async (req, reply) => launch.start(IdParam.parse(req.params).id).catch(launchErrors(reply)));
+    // BOS-5077: "Try again" for a failed Claude Code install; runs the installer beside the runner, never recreates it.
+    owner.post("/api/companies/:id/runner/pack/retry", async (req, reply) => {
+      const id = IdParam.parse(req.params).id;
+      let r: Awaited<ReturnType<typeof launch.retryPack>>;
+      try {
+        r = await launch.retryPack(id);
+      } catch (err) {
+        return launchErrors(reply)(err);
+      }
+      if (!r.ok || r.installing) return r;
+      // BOS-5077 (review): an older runner image doesn't re-read the pack while running, so say a restart is needed.
+      const [row] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
+      if (row && !runners.can(row.id, CLAUDE_PACK_WATCH_FEATURE)) return { ...r, restartNeeded: true as const };
+      return r;
+    });
     owner.post("/api/companies/:id/runner/restart", async (req, reply) => launch.restart(IdParam.parse(req.params).id).catch(launchErrors(reply)));
     owner.delete("/api/companies/:id/runner/launch", async (req, reply) => launch.stop(IdParam.parse(req.params).id).catch(launchErrors(reply)));
 
