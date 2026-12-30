@@ -173,7 +173,8 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       )}
       {grants.data?.length ? (
         <div className="table-wrap" style={{ containerType: "inline-size" }}>
-          <table>
+          {/* stack-table: on a phone each row stacks as label/value lines instead of squeezing the cells (styles.css, BOS-3137/BOS-5171). */}
+          <table className="table stack-table credentials-table">
             <thead>
               <tr>
                 <th scope="col">Variable</th>
@@ -190,14 +191,14 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
               {grants.data.map((g) => (
                 <Fragment key={g.id}>
                   <tr>
-                    <td className="mono">{g.envName}</td>
-                    <td>{g.secretName}</td>
-                    <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No end date"}</td>
-                    <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
-                    <td>
+                    <td data-label="Variable" className="mono">{g.envName}</td>
+                    <td data-label="Secret">{g.secretName}</td>
+                    <td data-label="Ends in" className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No end date"}</td>
+                    <td data-label="Used for">{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
+                    <td data-label="Agents">
                       <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
                     </td>
-                    <td>
+                    <td data-label="Actions">
                       <button type="button" className="btn small" disabled={act.busy} onClick={() => checkSaved(g)} style={{ whiteSpace: "nowrap" }} title={g.envName === CLAUDE_TOKEN_ENV ? "Runs one tiny prompt on the company's runner, using a little of the subscription allowance" : undefined}>
                         {g.envName === CLAUDE_TOKEN_ENV ? "Check with Claude" : "Check"}
                       </button>{" "}
@@ -207,7 +208,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
                     </td>
                   </tr>
                   {/* Who can really use this key (BOS-4438): a full-width line under its row, never wider than the visible part of the table (100cqw, less the cell's padding), so a phone reads it without scrolling sideways. */}
-                  <tr style={{ borderTop: 0 }}>
+                  <tr className="credentials-access-row" style={{ borderTop: 0 }}>
                     <td colSpan={6} style={{ paddingTop: 0 }}>
                       <p className="muted" style={{ fontSize: 13, margin: 0, maxWidth: "min(110ch, calc(100cqw - 32px))" }} data-testid={`grant-access-line-${g.envName}`}>
                         {KEY_ACCESS_LINES[g.access]}

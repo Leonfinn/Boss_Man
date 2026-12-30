@@ -39,6 +39,7 @@ const lessonCard = (): Decision => ({
 const answerBodies = () => {
   const bodies: Array<Record<string, unknown>> = [];
   stubFetchByUrl({
+    "/api/companies/c1/company-lessons": { lessons: [] },
     "/api/decisions/tally": { open: 1, waiting: 0 },
     "/api/decisions/d1/answer": (_: string, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)));

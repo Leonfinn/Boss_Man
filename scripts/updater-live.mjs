@@ -12,7 +12,8 @@ const { createServer } = await import(`${dist}server.js`);
 const { colourNetworks, colourSpec, updaterSpec } = await import(`${dist}spec.js`);
 const { readKey } = await import(`${dist}startup.js`);
 const { stateStore } = await import(`${dist}state.js`);
-const { runSwap } = await import(`${dist}swap.js`);
+const { colourRefOf, flipAlias, runSwap, waitReady } = await import(`${dist}swap.js`);
+const { frontAlias } = await import(`${dist}spec.js`);
 
 const need = (k) => {
   const v = process.env[k];
@@ -83,6 +84,36 @@ if (op === "swap") {
   const finalState = state.get();
   console.log(JSON.stringify({ stage: finalState.stage, state: finalState, arch: cfg.arch }));
   process.exit(finalState.stage === "done" ? 0 : 1);
+}
+
+// BOS-4808: move leadership and the server-live alias between two already-created colours (optionally keeping
+// the old colour running as standby so updater-live.sh can assert zero answers from it during a rollback watch).
+if (op === "handover") {
+  const to = need("TO_COLOUR");
+  const from = need("FROM_COLOUR");
+  const stopOld = process.env.STOP_OLD === "1";
+  const deps = { cfg, docker, state };
+  const toName = await colourRefOf(deps, to);
+  const fromName = await colourRefOf(deps, from);
+  await docker.start(toName).catch(() => undefined);
+  if (!(await waitReady(deps, frontAlias(to), "standby", null, sw.readySeconds))) {
+    // It may already be leading if a previous run left it up.
+    if (!(await waitReady(deps, frontAlias(to), "leader", null, 5))) {
+      throw new Error(`${toName} did not become ready`);
+    }
+  }
+  await docker.signal(fromName, "SIGUSR1");
+  if (!(await waitReady(deps, frontAlias(from), "standby", null, sw.handoverSeconds))) {
+    throw new Error(`${fromName} did not step down to standby`);
+  }
+  await docker.signal(toName, "SIGUSR2");
+  if (!(await waitReady(deps, frontAlias(to), "leader", null, sw.handoverSeconds))) {
+    throw new Error(`${toName} did not become leader`);
+  }
+  await flipAlias(deps, to, from);
+  if (stopOld) await docker.stop(fromName, sw.stopGraceSeconds);
+  console.log(JSON.stringify({ ok: true, to, from, stopOld, arch: cfg.arch }));
+  process.exit(0);
 }
 
 if (op === "selfupdate") {

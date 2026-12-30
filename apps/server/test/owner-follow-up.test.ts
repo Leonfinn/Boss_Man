@@ -34,7 +34,7 @@ const KEY = "check.container_status.notRunning";
 const insertCard = (now: () => Date) => async (i: Record<string, unknown>) => {
   const [row] = await db
     .insert(decisions)
-    .values({ companyId, kind: "question", question: String(i.question), options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: String(i.dedupeKey), context: { clearWhen: i.clearWhen }, createdAt: now() })
+    .values({ companyId, kind: "question", tier: i.from === "ceo" ? "ceo" : "owner", question: String(i.question), options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: String(i.dedupeKey), context: { clearWhen: i.clearWhen }, createdAt: now() })
     .returning();
   return row;
 };

@@ -800,10 +800,14 @@ case "$(reset_password_verdict "$reset_has_tool" "${INSTALL_BEFORE_RESET_PASSWOR
   skip) echo "skip: BOS-4985 password-reset check (live container has no dist/reset-password.js and this release predates the reset tool)" ;;
   *) bad "BOS-4985: live server container (${reset_live_cid:-none}) is missing dist/reset-password.js" ;;
 esac
+reset_blue_ok=0 reset_green_ok=0
 if [ "$run_reset_check" = 1 ]; then
+  fails_before="$fails"
   echo "--- forgotten owner password reset on live install (BOS-4985, blue before swap)"
   base_url="http://127.0.0.1:${base_port}"
   extract_cookie() { awk 'tolower($0) ~ /^set-cookie:[[:space:]]*bm_session=/{sub(/^[^=]+=/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "$1"; }
+  # Only the reset command's own lines go into the public notice, never docker or shell output.
+  reset_messages() { grep -E '^(Password |Ended |Open Boss Man|Check that Boss Man|No owner account)' <<<"$1" | tr '\n' ' '; }
   setup_code="$(grep -oE 'One-time setup code: [A-Z0-9-]+' "$T/inst1.log" | tail -n 1 | awk '{print $4}')"
   reset_pw1="initial-ci-password-123"
   reset_pw2="reset-on-blue-password-456"
@@ -838,11 +842,13 @@ if [ "$run_reset_check" = 1 ]; then
   else
     bad "BOS-4985: guide reset command on blue failed (rc=$reset_blue_rc): $reset_blue_out"
   fi
-  [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s1_tok" "$base_url/api/me")" = 401 ] \
-    && [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s2_tok" "$base_url/api/me")" = 401 ] \
+  me1_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s1_tok" "$base_url/api/me")"
+  me2_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s2_tok" "$base_url/api/me")"
+  [ "$me1_rc" = 401 ] && [ "$me2_rc" = 401 ] \
     && ok "BOS-4985: both old sessions immediately return 401 after reset on blue" \
     || bad "BOS-4985: an old session stayed valid after reset on blue"
-  [ "$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")" = 401 ] \
+  old1_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw1\"}" "$base_url/api/login")"
+  [ "$old1_rc" = 401 ] \
     && ok "BOS-4985: old password refused (401) after reset on blue" \
     || bad "BOS-4985: old password still accepted after reset on blue"
   login3_rc="$(curl -sS -D "$T/reset-s3.hdr" -o "$T/reset-s3.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")"
@@ -854,6 +860,7 @@ if [ "$run_reset_check" = 1 ]; then
   else
     bad "BOS-4985: company or ticket missing after reset on blue"
   fi
+  [ "$fails" = "$fails_before" ] && reset_blue_ok=1
   call DELETE /runners/reset-keep-co >"$T/reset-co-del.log" 2>&1 || true
 fi
 
@@ -874,6 +881,7 @@ if [ "$run_updater_live" = 1 ]; then
 
   # BOS-4985 post-update check: green (standby) is now in charge and blue is stopped. Run the exact same guide command again.
   if [ "$run_reset_check" = 1 ]; then
+    fails_before="$fails"
     echo "--- forgotten owner password reset after in-app update swap (BOS-4985, green in charge)"
     live_cid="$(docker ps -q --filter "label=com.bossman.install=$P" --filter label=com.bossman.colour | awk 'NR==1')"
     live_name=""
@@ -890,10 +898,12 @@ if [ "$run_updater_live" = 1 ]; then
     else
       bad "BOS-4985: guide reset command on green failed (rc=$reset_green_rc): $reset_green_out"
     fi
-    [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s3_tok" "$base_url/api/me")" = 401 ] \
+    me3_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H "cookie: bm_session=$s3_tok" "$base_url/api/me")"
+    [ "$me3_rc" = 401 ] \
       && ok "BOS-4985: previous session returns 401 after reset on green" \
       || bad "BOS-4985: previous session stayed valid after reset on green"
-    [ "$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")" = 401 ] \
+    old2_rc="$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw2\"}" "$base_url/api/login")"
+    [ "$old2_rc" = 401 ] \
       && ok "BOS-4985: previous password refused (401) after reset on green" \
       || bad "BOS-4985: previous password still accepted after reset on green"
     login4_rc="$(curl -sS -D "$T/reset-s4.hdr" -o "$T/reset-s4.body" -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"ci-owner\",\"password\":\"$reset_pw3\"}" "$base_url/api/login")"
@@ -905,8 +915,25 @@ if [ "$run_updater_live" = 1 ]; then
     else
       bad "BOS-4985: company or ticket missing after post-update reset on green"
     fi
+    [ "$fails" = "$fails_before" ] && reset_green_ok=1
   else
     echo "skip: BOS-4985 post-update password-reset check (release predates the reset tool or dist/reset-password.js missing)"
+  fi
+fi
+
+# BOS-5047: annotations are readable on the run's public summary page; the raw job log needs a GitHub sign-in.
+# Only a full pass, before and after the swap, is published.
+if [ "$reset_blue_ok" = 1 ] && [ "$reset_green_ok" = 1 ]; then
+  reset_note="blue: command exit $reset_blue_rc: $(reset_messages "$reset_blue_out")| old sessions $me1_rc and $me2_rc, old password $old1_rc, new password $login3_rc, company and ticket still there"
+  reset_note="${reset_note}%0Agreen: command exit $reset_green_rc: $(reset_messages "$reset_green_out")| old session $me3_rc, old password $old2_rc, new password $login4_rc, company and ticket still there"
+  reset_leak=0
+  for secret in "$reset_pw1" "$reset_pw2" "$reset_pw3" "$s1_tok" "$s2_tok" "$s3_tok" "$s4_tok" "$setup_code"; do
+    [ -n "$secret" ] && grep -qF -- "$secret" <<<"$reset_note" && reset_leak=1
+  done
+  if [ "$reset_leak" = 0 ]; then
+    echo "::notice title=forgotten-password reset on $(uname -m) (BOS-4985)::${reset_note}"
+  else
+    bad "BOS-5047: the reset notice held a password, session or setup code, so it was not printed"
   fi
 fi
 

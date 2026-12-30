@@ -11,6 +11,7 @@ import { lineEvent } from "./merge-line.js";
 import { overlappingFiles } from "./review-diff-page.js";
 import type { HoldWaitInput } from "./review-holds.js";
 import { checkWaitedForLock, checkQueueStuck } from "./check-slot-wait.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 export { checkWaitedForLock, checkQueueStuck, checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
@@ -302,7 +303,9 @@ export async function raiseCheckStuck(db: Db, t: { companyId: string; id: string
   }
   // One open merge card per ticket: this one replaces any older card (BOS-149).
   await clearMergeCards(db, t.id, { by: "system", note: `Replaced by a newer merge card: the check \`${command}\` ${reason}.`, at: new Date().toISOString() });
-  const tier = own?.tier ?? "ceo";
+  // BOS-5039: when "Cards and your answers" is "Straight to me", stuck check cards start with the owner directly.
+  const straight = !own?.tier && (await isStraightToOwner(db, t.companyId, "manager_cards"));
+  const tier = own?.tier ?? (straight ? "owner" : "ceo");
   // BOS-1873: a CEO card carries the CEO rung of the alert ladder, or the owner's queue shows it at once.
   const ladder = tier === "ceo" ? ceoFirstLadder(t.id, CEO_FIRST_MERGE_WHY) : null;
   const [row] = await db

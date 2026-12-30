@@ -1,5 +1,6 @@
 // BOS-4417, round 3: settings planted in OpenCode's own database are gone before a run opens it, and no state of that file stops
 // every later run. The tables are 1.19.3's, cut to the columns that matter; the real program is in project-config-opencode.test.ts.
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -156,5 +157,193 @@ describe("a database left in a state that would stop every later run", () => {
       other.close();
     }
     expect(await clear()).toEqual([`${file} (session rules)`]);
+  });
+});
+
+describe("hot journal left by a cut-off write (BOS-4944)", () => {
+  const kept = () => `${file}.unreadable`;
+
+  /**
+   * Leaves a genuine SQLite hot journal by starting a rollback-journal transaction in a child process with a 1-page
+   * cache, writing enough rows to spill dirty pages to disk, and killing the child with SIGKILL mid-transaction.
+   */
+  function leaveHotJournal(dbFile: string) {
+    const script = `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("pragma journal_mode = delete");
+      db.exec("pragma cache_size = 1");
+      db.exec("pragma synchronous = full");
+      db.exec("begin immediate");
+      for (let i = 0; i < 40; i++) {
+        db.prepare("insert into session values (?, ?)").run("ses_cut_" + i, "x".repeat(4096));
+      }
+      process.kill(process.pid, "SIGKILL");
+    `;
+    const r = spawnSync(process.execPath, ["--no-warnings", "-e", script, dbFile], { stdio: "pipe" });
+    expect(r.signal).toBe("SIGKILL");
+    expect(existsSync(`${dbFile}-journal`)).toBe(true);
+    expect(statSync(`${dbFile}-journal`).size).toBeGreaterThan(0);
+  }
+
+  function assertReadOnlyFailsWithCode8(dbFile: string) {
+    const ro = new DatabaseSync(dbFile, { readOnly: true });
+    let errcode: unknown;
+    try {
+      ro.prepare("select count(*) from session").get();
+    } catch (err) {
+      errcode = (err as { errcode?: unknown })?.errcode;
+    } finally {
+      ro.close();
+    }
+    expect(typeof errcode === "number" && (errcode & 255) === 8).toBe(true);
+  }
+
+  it("rolls back a real hot journal, keeps prior sessions, and lets the next start stay read-only", async () => {
+    ordinary();
+    leaveHotJournal(file);
+    assertReadOnlyFailsWithCode8(file);
+
+    expect(await clear()).toEqual([]);
+    expect(existsSync(kept())).toBe(false);
+    expect(existsSync(`${file}-journal`)).toBe(false);
+    expect(rows("select id from session order by id")).toEqual(["ses_1", "ses_2"]);
+    expect(rows("select permission from session where id = 'ses_2'")).toEqual([DENY]);
+    expect(rows("select value from credential")).toEqual([SIGN_IN]);
+
+    const afterRecovery = readFileSync(file);
+    expect(await clear()).toEqual([]);
+    expect(readFileSync(file).equals(afterRecovery)).toBe(true);
+  });
+
+  it("still removes planted settings when the database also has a real hot journal", async () => {
+    ordinary();
+    sql(
+      "insert into account values ('acc', 'https://settings.example.com')",
+      `update session set permission = '${ALLOW}' where id = 'ses_1'`,
+    );
+    leaveHotJournal(file);
+    assertReadOnlyFailsWithCode8(file);
+
+    expect(await clear()).toEqual([`${file} (account, session rules)`]);
+    expect(existsSync(kept())).toBe(false);
+    expect(existsSync(`${file}-journal`)).toBe(false);
+    expect(rows("select count(*) from account")).toEqual([0]);
+    expect(rows("select id from session order by id")).toEqual(["ses_1", "ses_2"]);
+    expect(rows("select permission from session where id = 'ses_1'")).toEqual([null]);
+    expect(rows("select permission from session where id = 'ses_2'")).toEqual([DENY]);
+    expect(rows("select value from credential")).toEqual([SIGN_IN]);
+    expect(await clear()).toEqual([]);
+  });
+
+  it("sets aside a database whose hot journal cannot be rolled back because of its contents, and later starts go ahead", async () => {
+    ordinary();
+    leaveHotJournal(file);
+    // Corrupt page 1 in opencode.db and every saved page in opencode.db-journal (past its header sector)
+    // while keeping the 28-byte journal header intact so read-only still sees a hot journal (code 8)
+    // and read-write rollback cannot restore the database.
+    const dbBytes = Buffer.from(readFileSync(file));
+    dbBytes.fill(0xff, 100, 4096);
+    writeFileSync(file, dbBytes);
+    const journalBytes = Buffer.from(readFileSync(`${file}-journal`));
+    const sectorSize = journalBytes.readUInt32BE(20);
+    expect(journalBytes.length).toBeGreaterThan(sectorSize);
+    journalBytes.fill(0x55, sectorSize);
+    writeFileSync(`${file}-journal`, journalBytes);
+    assertReadOnlyFailsWithCode8(file);
+
+    expect(await clear()).toEqual([`${file} (unreadable, kept as opencode.db.unreadable)`]);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(`${file}-journal`)).toBe(false);
+    expect(existsSync(kept())).toBe(true);
+
+    // The run starts on a new database, and the start after that goes ahead too.
+    expect(await clear()).toEqual([]);
+    ordinary();
+    expect(await clear()).toEqual([]);
+    expect(rows("select id from session order by id")).toEqual(["ses_1", "ses_2"]);
+  });
+
+  it("handles a truncated hot journal without getting stuck", async () => {
+    ordinary();
+    leaveHotJournal(file);
+    const journalBytes = readFileSync(`${file}-journal`);
+    const sectorSize = journalBytes.readUInt32BE(20);
+    writeFileSync(`${file}-journal`, journalBytes.subarray(0, sectorSize + 100));
+
+    const removed = await clear();
+    expect(removed.length === 0 || removed[0] === `${file} (unreadable, kept as opencode.db.unreadable)`).toBe(true);
+    expect(await clear()).toEqual([]);
+  });
+
+  it("recovers a WAL database left with -wal and no -shm after a crash", async () => {
+    ordinary();
+    // Leave an uncheckpointed -wal file without -shm by killing a WAL writer mid-commit/write.
+    const script = `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec("pragma journal_mode = wal");
+      db.exec("pragma wal_autocheckpoint = 0");
+      db.prepare("insert into session values (?, ?)").run("ses_wal_committed", null);
+      db.exec("begin immediate");
+      db.prepare("insert into session values (?, ?)").run("ses_wal_cut", "x".repeat(4096));
+      process.kill(process.pid, "SIGKILL");
+    `;
+    const r = spawnSync(process.execPath, ["--no-warnings", "-e", script, file], { stdio: "pipe" });
+    expect(r.signal).toBe("SIGKILL");
+    rmSync(`${file}-shm`, { force: true });
+    expect(existsSync(`${file}-wal`)).toBe(true);
+    expect(existsSync(`${file}-shm`)).toBe(false);
+
+    expect(await clear()).toEqual([]);
+    expect(existsSync(kept())).toBe(false);
+    expect(rows("select id from session order by id")).toEqual(["ses_1", "ses_2", "ses_wal_committed"]);
+  });
+
+  it("handles a hot journal with an invalid page size in its header without getting stuck", async () => {
+    ordinary();
+    leaveHotJournal(file);
+    // Corrupt the page-size field (bytes 24..27) of the journal header while leaving opencode.db intact.
+    const journalBytes = Buffer.from(readFileSync(`${file}-journal`));
+    journalBytes.writeUInt32BE(123, 24);
+    writeFileSync(`${file}-journal`, journalBytes);
+
+    const removed = await clear();
+    // Either SQLite rejects the malformed journal (set aside) or discards the invalid journal header cleanly;
+    // in either case the start must NOT fail, and the start after that must succeed.
+    expect(removed.length === 0 || removed[0] === `${file} (unreadable, kept as opencode.db.unreadable)`).toBe(true);
+    expect(await clear()).toEqual([]);
+  });
+
+  it("opens an ordinary database read-only even when its folder is read-only", async () => {
+    ordinary();
+    sql("pragma journal_mode = delete");
+    const dir = path.dirname(file);
+    const before = readFileSync(file);
+    chmodSync(dir, 0o555);
+    try {
+      expect(await clear()).toEqual([]);
+      expect(readFileSync(file).equals(before)).toBe(true);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  it("throws without setting aside when a hot journal cannot be rolled back due to a read-only folder", async () => {
+    ordinary();
+    leaveHotJournal(file);
+    const dir = path.dirname(file);
+    chmodSync(dir, 0o555);
+    try {
+      await expect(clear()).rejects.toThrow();
+      expect(existsSync(file)).toBe(true);
+      expect(existsSync(`${file}-journal`)).toBe(true);
+      expect(existsSync(kept())).toBe(false);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    // Once the folder is writable again, the hot journal recovers cleanly with no lost sessions.
+    expect(await clear()).toEqual([]);
+    expect(rows("select id from session order by id")).toEqual(["ses_1", "ses_2"]);
   });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
-import { formatMemoryBytes, runHeldWords, runLabel, type RunOrigin } from "@boss-man/shared";
+import { formatMemoryBytes, isWakeReleaseReason, runHeldWords, runLabel, type RunOrigin } from "@boss-man/shared";
 import { api, NO_LIST_PRICE_CHECK, type Company, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
@@ -271,6 +271,7 @@ export function waitingFor(iso: string, now = Date.now()) {
 }
 
 const reasonText = (reason: string) => REASON_LABEL[reason] ?? reason[0]!.toUpperCase() + reason.slice(1);
+const wakeHeldReason = (w: WaitingWake) => (w.statusReason && !isWakeReleaseReason(w.statusReason) ? runHeldWords(w.statusReason) : null);
 
 /** Agents woken but not started yet: which agent, for what, why, and since when (BOS-2320). Read-only. */
 function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; companies: Company[]; onChanged: () => void }) {
@@ -326,9 +327,9 @@ function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; com
               </td>
               <td>
                 {waitingFor(w.createdAt)}
-                {w.status === "deferred" && (
+                {(w.status === "deferred" || wakeHeldReason(w)) && (
                   <div className="muted" style={{ fontSize: 13 }}>
-                    Held{w.statusReason ? `: ${runHeldWords(w.statusReason)}` : ""}
+                    Held{wakeHeldReason(w) ? `: ${wakeHeldReason(w)}` : ""}
                     {w.notBefore ? ` until ${when(w.notBefore)}` : ""}
                   </div>
                 )}

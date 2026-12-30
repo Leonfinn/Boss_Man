@@ -18,6 +18,7 @@ import {
   evaluatePermission,
   ruleProblems,
   isBossmanCall,
+  normalizeCodexBossmanCall,
   safetyAlreadyWorking,
   readCriteria,
   criterionText,
@@ -142,6 +143,7 @@ import { activity, agents, budgetPolicies, companies, decisions, deploys, engage
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
 import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
+import { openChangeRequestsNote, openChangeRequestsOnLatestRound } from "./review-change-requests.js";
 import { MIGRATION_RENAMED_MARKER_KIND, consumeMigrationRenamedMarker } from "./overlap-return.js";
 import { CARD_ANSWER } from "./wake-reasons.js";
 import { openAlertsLine } from "./go-live-card.js";
@@ -157,6 +159,7 @@ import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { runCapabilities } from "./run-capabilities.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 /**
  * (BOS-2382) The Answered list's kind of card: a plan card is "plan" whatever its type; a merge review is "merge",
@@ -632,8 +635,9 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
     : "";
   await lineEvent(db, t, { event: "hold_started", hold: "card", note: `the merge didn't finish: ${why}`.slice(0, 200) });
   // BOS-1873: every merge card goes to the CEO first (the CEO retries gate faults), except the workflow-scope one: only the
-  // owner can change the git token.
-  const ladder = fix ? null : ceoFirstLadder(t.id, opts?.ceoFirst?.why ?? CEO_FIRST_MERGE_WHY);
+  // owner can change the git token. BOS-5039: when "Cards and your answers" is "Straight to me", it starts with the owner.
+  const straight = await isStraightToOwner(db, t.companyId, "manager_cards");
+  const ladder = fix || straight ? null : ceoFirstLadder(t.id, opts?.ceoFirst?.why ?? CEO_FIRST_MERGE_WHY);
   const rows = await db
     .insert(decisions)
     .values({
@@ -643,7 +647,7 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
       options: [CHECK_AGAIN, CHECK_SEND_BACK],
       recommendedOption: CHECK_AGAIN,
       // The CEO first, like a stuck check (BOS-1015): it can run the check again or send the work back; skipping the check stays the owner's.
-      tier: "ceo",
+      tier: straight ? "owner" : "ceo",
       dedupeKey: `merge-stuck:${t.id}`,
       // The one closer, on any tier: a retry card goes once its ticket finishes (DR-016, BOS-470).
       context: { type: "check_stuck", ticketId: t.id, command: "", output: why, clearWhen: [{ kind: "ticketDone", ticketId: t.id }], ...(ladder ? { ladder } : {}) },
@@ -1408,7 +1412,9 @@ async function latestMigrationRenamed(db: Db, ticketId: string): Promise<Array<{
  * decision's dependency row is already gone by then, so its question and answer come in as `answered`.
  * The question is cut, never the answer: the answer is what the agent has to act on (BOS-951).
  */
-export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }) {
+export type UnblockedHead = string | null | undefined | (() => Promise<string | null | undefined>);
+
+export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }, currentHead?: UnblockedHead) {
   const blockers = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
@@ -1416,7 +1422,7 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
     .where(eq(ticketDependencies.blockedTicketId, ticketId));
   // BOS-2291: a card the assignee did not raise is said so at the top, with who raised it and when they need to act.
-  const [own] = await db.select({ assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId));
+  const [own] = await db.select({ assignee: tickets.assigneeAgentId, noCode: tickets.noCode }).from(tickets).where(eq(tickets.id, ticketId));
   const raisers = [...blockers.flatMap((b) => (b.question ? [b.raisedBy ?? null] : [])), ...(answered ? [answered.raisedByAgentId ?? null] : [])];
   const others = [...new Set(raisers.filter((r) => r !== (own?.assignee ?? null) || r === null))];
   const names = others.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, others.filter((r): r is string => !!r))) : [];
@@ -1450,12 +1456,32 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   });
   if (answered) answers.push(answerLine(answered.raisedByAgentId ?? null, answered.question, answered.answer));
   const lines = [...answers, ...finished];
-  if (!lines.length) return undefined;
+  // BOS-4580: when a reviewer asked for changes and the request is still unanswered on the branch's current head, the wake
+  // opens with it, so a release note cannot send the author to the same head again without mentioning what the reviewer
+  // asked for. When the head cannot be read, say the request may still be open instead of claiming it is unanswered.
+  // The branch head is read only when there is an open request, so ordinary unblocked wakes do not wait for the runner.
+  const allOpenChanges = await openChangeRequestsOnLatestRound(db, ticketId).catch(() => []);
+  let head: string | null | undefined;
+  if (typeof currentHead === "string") head = currentHead;
+  else if (typeof currentHead === "function") head = allOpenChanges.length && !own?.noCode ? await currentHead().catch(() => null) : undefined;
+  else head = currentHead ?? undefined;
+  const openChanges = own?.noCode || typeof head !== "string" ? allOpenChanges : allOpenChanges.filter((r) => r.head === head);
+  const wantedHeads = [...new Set(openChanges.flatMap((r) => (r.head ? [r.head.slice(0, 8)] : [])))];
+  const requestLines = openChangeRequestsNote(openChanges);
+  const changeText = !openChanges.length
+    ? ""
+    : own?.noCode
+      ? `Before anything else, check the changes asked for in the last review:\n${requestLines}\nMake them, then move the ticket to review again. If nothing needs changing, say why in the summary.\n\n`
+      : typeof head === "string"
+        ? `Before anything else, deal with the changes asked for in review. They have not been answered yet:\n${requestLines}\nChange the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.\n\n`
+        : `Before anything else, check the changes asked for in the last review${wantedHeads.length === 1 ? ` (on commit ${wantedHeads[0]})` : wantedHeads.length ? ` (on commits ${wantedHeads.join(", ")})` : ""}. Boss Man could not read your branch, so it does not know whether you have already made them:\n${requestLines}\nIf you have committed them, carry on. If not, change the code and commit. If no code change is needed, move the ticket to review with noCodeChangeReason saying why.\n\n`;
+  if (!lines.length) return changeText ? changeText.trimEnd() : undefined;
   const foreign = blockers.some((b) => b.question && b.answer && byOther(b.raisedBy)) || (!!answered && byOther(answered.raisedByAgentId));
   const text = `${foreign ? "Not your card: you need to act on this answer only if it changes your work.\n" : ""}What you were waiting on:\n${lines.join("\n")}`;
   // A short note is sent whole. A long one keeps its first 800 characters, which now leaves room for the answer
   // because the question above is cut; the whole thing is on the ticket's conversation either way (BOS-951).
-  return text.length <= UNBLOCKED_TOTAL_MAX ? text : `${text.slice(0, UNBLOCKED_TOTAL_MAX)}\n\n${UNBLOCKED_POINTER}`;
+  const waiting = text.length <= UNBLOCKED_TOTAL_MAX ? text : `${text.slice(0, UNBLOCKED_TOTAL_MAX)}\n\n${UNBLOCKED_POINTER}`;
+  return changeText + waiting;
 }
 
 /**
@@ -1624,6 +1650,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let selfDeploy: SelfDeployHook | null = null;
   let deployWait: DeployWaitHook | null = null;
   let maintenance: MaintenanceHook | null = null;
+  let headOf: ((ticketId: string) => Promise<string | null>) | null = null;
+  const noteHead = async (ticketId: string): Promise<string | null | undefined> => (headOf ? await headOf(ticketId).catch(() => null) : undefined);
 
   // (BOS-996) The tally, kept for a few seconds per view so the badge, the page heading and the
   // dashboard share one walk of the ranked queue instead of one each. Cleared on every answer.
@@ -1685,7 +1713,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     // DR-061 Q2a: the same "held in Blocked" rule Blocked is accepted by (a date ahead, an open blocker, another open card, unreported after-merge checks, a go-live wait).
     if ((await blockedHolds(db, ticketId, { now: now() })).length) return null;
     const t = await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now(), stateNote: await releasedNote(db, ticketId, answered) });
-    if (wakeAssignee && t?.assigneeAgentId && wake) await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id) });
+    if (wakeAssignee && t?.assigneeAgentId && wake) await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id)) });
     return t ?? null;
   }
 
@@ -1776,11 +1804,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Tells the owner what happened to a lesson and why, in the activity feed (BOS-105). */
   async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string, company?: boolean, added = false) {
     const reason = note?.trim().replace(/\s+/g, " ").slice(0, 300);
-    // A company-wide lesson isn't in any project brief's Lessons section, and there's no screen to edit it yet:
-    // say only what is true (BOS-3462 review round 1). Only say a lesson now applies when it was actually added.
+    // A company-wide lesson isn't in any project brief's Lessons section: it is removed on the Decisions page's
+    // Company-wide lessons list (BOS-3517). Only say a lesson now applies when it was actually added.
     const undo = added
       ? company
-        ? "It applies to every project from now on; there is no screen to remove it yet."
+        ? "It applies to every project from now on. You can remove it on the Decisions page, under Company-wide lessons."
         : "You can edit the brief's Lessons section to undo this."
       : company
         ? "The company's company-wide lessons were not changed."
@@ -2455,6 +2483,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     return rows.find((r) => (r.context as { toolTitle?: string | null }).toolTitle === event.title)?.id ?? null;
   }
 
+  /**
+   * BOS-4924: normalise a Codex Boss Man MCP approval request into the standard `mcp__bossman__<tool>`
+   * shape before any judgement, logging, card or repeat check. The original `event` is never mutated,
+   * so stored runner events keep what Codex really sent.
+   */
+  async function judgeEvent(event: PermissionEvent, agentId: string | null): Promise<{ judged: PermissionEvent; info: PermissionInfo }> {
+    const [agent] = agentId ? await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, agentId)) : [];
+    const base: PermissionInfo = { title: event.title, kind: event.kind, rawInput: event.rawInput, agentId };
+    const info = normalizeCodexBossmanCall(base, agent?.agentKind);
+    const judged: PermissionEvent = info === base ? event : { ...event, title: info.title, kind: info.kind, rawInput: info.rawInput };
+    return { judged, info };
+  }
+
   return {
     async onPermissionRequest(runner: { id: string; companyId: string }, event: PermissionEvent) {
       // An agent asking to leave plan mode is presenting its plan for approval (R40).
@@ -2462,14 +2503,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const [r] = await db.select({ purpose: runs.purpose }).from(runs).where(eq(runs.id, event.runId));
         if (r?.purpose !== "chat") return planRequest(runner, event);
       }
-      const [run] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
-      const info: PermissionInfo = { title: event.title, kind: event.kind, rawInput: event.rawInput, agentId: run?.agentId ?? null };
+      const [run] = await db.select({ purpose: runs.purpose, agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
+      const { judged, info } = await judgeEvent(event, run?.agentId ?? null);
       // The owner chat may use Boss Man's own (board) tools and nothing else.
-      const [asking] = await db.select({ purpose: runs.purpose, agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, event.runId));
       // BOS-1300: an ordinary agent's owner chat has its working tools, so it goes through the company's rules like its ticket runs.
       // The CEO, Scrum Master and personal assistant chats stay board-only.
-      const [chatAgent] = asking?.purpose === "chat" && asking.agentId ? await db.select({ role: agents.role, duty: agents.duty }).from(agents).where(eq(agents.id, asking.agentId)) : [];
-      const boardOnlyChat = asking?.purpose === "chat" && (!chatAgent || runCapabilities(chatAgent, true).boardToolsOnly);
+      const [chatAgent] = run?.purpose === "chat" && run.agentId ? await db.select({ role: agents.role, duty: agents.duty }).from(agents).where(eq(agents.id, run.agentId)) : [];
+      const boardOnlyChat = run?.purpose === "chat" && (!chatAgent || runCapabilities(chatAgent, true).boardToolsOnly);
       const { outcome, rule, position } =
         boardOnlyChat
           ? isBossmanCall(info)
@@ -2478,10 +2518,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           : evaluatePermission(info, await rulesFor(runner.companyId), { autoTempCleanup: await autoCleanupOn(runner.companyId) });
       // tier is where a card ended up (the CEO's own requests, or a paused CEO, go to the owner); outcome is what the rule said.
       const record = (decisionId: string | null, tier: string = outcome, ruleName: string = rule) =>
-        permLog.decision({ companyId: runner.companyId, runId: event.runId, agentId: asking?.agentId ?? null, ticketId: asking?.ticketId ?? null, title: event.title, kind: event.kind, rule: ruleName, position, outcome, tier, decisionId });
+        permLog.decision({ companyId: runner.companyId, runId: event.runId, agentId: run?.agentId ?? null, ticketId: run?.ticketId ?? null, title: judged.title, kind: judged.kind, rule: ruleName, position, outcome, tier, decisionId });
       // OpenCode asks twice for one shell command that reaches outside the checkout: first for the folder, then for the command. If the owner or CEO has already allowed this tool call, the second ask is not a new question. The rules still apply first, so a denial stands.
-      if (outcome !== "allow" && outcome !== "deny" && event.toolCallId) {
-        const earlier = await allowedSameToolCall(event);
+      if (outcome !== "allow" && outcome !== "deny" && judged.toolCallId) {
+        const earlier = await allowedSameToolCall(judged);
         if (earlier && send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "allow" })) {
           record(null, "allow", `Same tool call as decision ${earlier}, already allowed`);
           return { outcome: "allow" as const, rule: `Same tool call as decision ${earlier}, already allowed`, decisionId: null };
@@ -2491,8 +2531,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // command (`G="git -C $R"; $G grep x`) is refused at once, with the rewrite, and raises no card: nobody approves these.
       // Anything else about the command (another risk, `read`, `$(...)`, a variable set twice) keeps its card.
       // BOS-4417: never swallow a Protected-file write; it must reach the company's CEO first.
-      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
-        const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && judged.kind === "execute") {
+        const shell = (judged.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? selfSetVariableRefusal(shell) : null;
         if (refusal) {
           // The text goes first, so the agent picks it up as its next turn, as with a plan that wasn't approved.
@@ -2507,8 +2547,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // one fixed hint and raises no card: the rule is to use the Write or Edit tool. Like the refusal above it only replaces a card.
       // A plain `echo >> f` is a built-in allow (no card), so the rule applies to an allow too: the agent is sent to its Write tool either way.
       // BOS-4417: redirects/edits targeting Protected permission, hook, git config or start-up files must reach the company's CEO first, never silently.
-      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
-        const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
+      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && judged.kind === "execute") {
+        const shell = (judged.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? shellFileWriteRefusal(shell) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2521,12 +2561,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // with one fixed hint telling the agent to write the script to $BOSSMAN_SCRATCH and run it by literal path, raising no card.
       // If the runner dropped off, fall through to the card path, where INLINE_CODE_RULE routes it to the company's CEO first.
       if (outcome !== "allow" && outcome !== "deny" && rule === INLINE_CODE_RULE) {
-        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const raw = judged.rawInput && typeof judged.rawInput === "object" ? (judged.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
           Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+            : commandOf(judged.rawInput) ?? (judged.kind === "execute" && judged.title ? judged.title : null);
         const refusal = rawCmd ? inlineCodeRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2541,12 +2581,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // or inline code held in a shell variable, or syntax it couldn't parse) is refused at once with how to retype it in full,
       // raising no card. Kept after PROTECTED_FILE_RULE and falls through to today's card if the runner is offline.
       if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE) {
-        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const raw = judged.rawInput && typeof judged.rawInput === "object" ? (judged.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
           Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
+            : commandOf(judged.rawInput) ?? (judged.kind === "execute" && judged.title ? judged.title : null);
         const refusal = rawCmd ? unreadableCommandRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
@@ -2564,10 +2604,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // a rule's denial or the private-network block, both of which the rules engine returns as deny above.
       // Two asks are the same only when the run, the tool title and the whole input match, so a fetch of a
       // home-network address can't reuse the Allow once given for a public one.
-      if (event.kind !== "switch_mode" && outcome !== "allow" && outcome !== "deny") {
-        const fingerprint = inputFingerprint(event.rawInput);
+      if (judged.kind !== "switch_mode" && outcome !== "allow" && outcome !== "deny") {
+        const fingerprint = inputFingerprint(judged.rawInput);
         // A repeat of a card still waiting rides on it: one card, and the answer settles both.
-        const waiting = await openSameAsk(event, fingerprint);
+        const waiting = await openSameAsk(judged, fingerprint);
         if (waiting) {
           const ctx = waiting.context as Extract<DecisionContext, { type: "permission" }>;
           const repeats = [...(ctx.repeats ?? []), { requestId: event.requestId, runnerId: runner.id, at: now().toISOString() }].slice(-20);
@@ -2578,7 +2618,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           record(waiting.id, "ceo", "A repeat of a card already waiting");
           return { outcome: "ceo" as const, rule: "A repeat of a card already waiting", decisionId: waiting.id };
         }
-        const decided = await repeatAnswer(event, fingerprint);
+        const decided = await repeatAnswer(judged, fingerprint);
         if (decided.allow && send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "allow" })) {
           await db.update(decisions).set({ context: mergeContext({ settledByRepeat: { sameAs: decided.allow, at: now().toISOString() } }) }).where(eq(decisions.id, decided.allow));
           record(null, "allow", `Same request as decision ${decided.allow}, already allowed`);
@@ -2591,9 +2631,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
-          const [who] = asking?.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, asking.agentId)) : [];
+          const [who] = run?.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId)) : [];
           const command = commandOf(info.rawInput) ?? "";
-          await recordActivity(db, { companyId: runner.companyId, agentId: asking?.agentId ?? null, ticketId: asking?.ticketId ?? null, kind: "temp_cleanup_allowed", summary: `Allowed a temp-file cleanup by ${who?.name ?? "an agent"} without asking (only entries directly in /tmp): ${command.slice(0, 300)}`, detail: { command: command.slice(0, 2000), rule }, at: now() });
+          await recordActivity(db, { companyId: runner.companyId, agentId: run?.agentId ?? null, ticketId: run?.ticketId ?? null, kind: "temp_cleanup_allowed", summary: `Allowed a temp-file cleanup by ${who?.name ?? "an agent"} without asking (only entries directly in /tmp): ${command.slice(0, 300)}`, detail: { command: command.slice(0, 2000), rule }, at: now() });
         }
         if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: outcome })) return { outcome, rule, decisionId: null };
         // The runner dropped off between sending the request and getting the verdict. The event
@@ -2604,7 +2644,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .values({
             companyId: runner.companyId,
             kind: "permission",
-            question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (event.rawInput as { command?: unknown } | null)?.command === "string" ? (event.rawInput as { command: string }).command : (event.title ?? "a tool")}`,
+            question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (judged.rawInput as { command?: unknown } | null)?.command === "string" ? (judged.rawInput as { command: string }).command : (judged.title ?? "a tool")}`,
             options: [ALLOW, DENY],
             recommendedOption: outcome === "allow" ? ALLOW : DENY,
             status: "answered",
@@ -2620,8 +2660,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       }
       const [agent] = run?.agentId ? await db.select({ name: agents.name, role: agents.role }).from(agents).where(eq(agents.id, run.agentId)) : [];
       const explain = explainPermission(info, agent?.name ?? "An agent");
-      // A CEO never approves its own request: those go to the owner.
-      let tier = outcome === "ceo" && agent?.role === "ceo" ? "owner" : outcome;
+      // A CEO never approves its own request: those go to the owner. BOS-5039: "Straight to me" skips the CEO step too.
+      const straightCards = outcome === "ceo" ? await isStraightToOwner(db, runner.companyId, "manager_cards") : false;
+      let tier = outcome === "ceo" && (agent?.role === "ceo" || straightCards) ? "owner" : outcome;
       // Any request the rules send to the CEO waits with the CEO on the alert ladder (BOS-119), so it
       // stays off the owner's queue and notifications and moves to the owner if the CEO doesn't settle
       // it in time or escalates it. Permission requests get a short handover: the runner denies at 10 minutes.
@@ -2636,7 +2677,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // command somewhere else (BOS-120 adversarial review).
       let workingCopy: WorkingCopy | undefined;
       if (tier === "ceo" && rule === WORKING_COPY_RULE) {
-        const raw = (event.rawInput ?? {}) as Record<string, unknown>;
+        const raw = (judged.rawInput ?? {}) as Record<string, unknown>;
         const files = Object.keys(raw).every((k) => SHELL_INPUT_KEYS.has(k)) ? (cleanupScope(typeof raw["command"] === "string" ? raw["command"] : "")?.workingCopy ?? []) : [];
         const [ws] = run?.ticketId && files.length
           ? await db.select({ payload: runnerEvents.payload }).from(runnerEvents).where(and(eq(runnerEvents.runnerId, runner.id), eq(runnerEvents.type, "run.workspace"), sql`(${runnerEvents.payload}->>'runId') = ${event.runId}`, sql`(${runnerEvents.payload}->>'ticketId') = ${run.ticketId}`)).orderBy(desc(runnerEvents.seq)).limit(1)
@@ -2658,7 +2699,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         } else tier = "owner";
       }
       // BOS-793: say in one line why the owner has it and not the CEO. Display only; routing is already decided.
-      const ownerReason = tier !== "owner" ? null : outcome === "ceo" ? (agent?.role === "ceo" ? "Sent to you, not the CEO, because it is the CEO's own request." : "Sent to you, not the CEO, because the CEO could not take it first (paused, or the delete has no checkout of its own).") : ownerWhy(commandOf(info.rawInput), rule);
+      const ownerReason = tier !== "owner" ? null : outcome === "ceo" ? (agent?.role === "ceo" ? "Sent to you, not the CEO, because it is the CEO's own request." : straightCards ? "Sent straight to you because “Cards and your answers” is set to “Straight to me”." : "Sent to you, not the CEO, because the CEO could not take it first (paused, or the delete has no checkout of its own).") : ownerWhy(commandOf(info.rawInput), rule);
       if (ownerReason) explain.ownerWhy = ownerReason;
       // Standing rules are the owner's call, never an agent's.
       const always = tier === "owner" ? alwaysChoices(info, explain) : [];
@@ -2680,7 +2721,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const actNeedsModel = judgeMode === "act" && tier === "ceo" && !!reading && reading.verdict === "allow" && !fenced;
       const askSecond = modelOn && (judgeMode !== "act" || actNeedsModel);
       const judge: JudgeNote | undefined = reading && judgeMode !== "off" ? { mode: judgeMode, verdict: reading.verdict, row: reading.row, reason: reading.reasonLabel, ...(askSecond ? { second: { state: "pending" as const } } : {}) } : undefined;
-      const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}), toolTitle: event.title, toolInput: inputFingerprint(event.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
+      const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(judged.toolCallId ? { toolCallId: judged.toolCallId } : {}), toolTitle: judged.title, toolInput: inputFingerprint(judged.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
       // workingCopy stays when it falls to the owner (CEO paused), so the card and the audit still say so.
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
       const [row] = await db
@@ -2797,10 +2838,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if ((input.ceoFirst || input.hostConfirm) && !input.plan) {
         const [me] = input.agentId ? await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))) : [];
         const [ceo] = await db.select({ id: agents.id, paused: agents.paused, companyPaused: companies.paused }).from(agents).innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.companyId, input.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+        const straight = await isStraightToOwner(db, input.companyId, "manager_cards");
         // BOS-4483: a non-CEO's new-host card waits with the CEO to confirm the host, whatever else it has; only the CEO reissues it to the owner.
         route = input.hostConfirm
           ? { tier: "ceo", why: `a new host Boss Man has no record for: ${input.hostConfirm.host}` }
-          : routeAgentCard({ ownerOnly: input.ownerOnly, ownerMustDo: input.ownerMustDo, steps: input.steps, setsUp: input.setsUp, criterionIndexes: input.criterionIndexes, raiserRole: me?.role ?? null, ceoAvailable: !!ceo && !ceo.paused && !ceo.companyPaused && !!wake, recordSays: input.recordSays });
+          : routeAgentCard({ ownerOnly: input.ownerOnly, ownerMustDo: input.ownerMustDo, steps: input.steps, setsUp: input.setsUp, criterionIndexes: input.criterionIndexes, raiserRole: me?.role ?? null, ceoAvailable: !!ceo && !ceo.paused && !ceo.companyPaused && !!wake, recordSays: input.recordSays, straightToOwner: straight });
         if (route.tier === "ceo") ceoRow = ceo;
       }
       if (input.plan && input.blocksTicketId && input.agentId) {
@@ -3011,24 +3053,24 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .limit(1);
         if (!ev) continue;
         const payload = ev.payload as PermissionEvent;
-        const fingerprint = inputFingerprint(payload.rawInput);
         // A repeat of the same request this run was already allowed (BOS-376): the old answer reaches the
         // runner again, and the ask gets no second card. Only when the rules would instead raise a card: a
         // replayed request the rules deny (a home-network fetch) must still be denied, never allowed by an
         // earlier Allow for a different request (security review).
         // The asking agent counts too: a rule limited to one agent must apply here as it did at the first ask (BOS-598).
         const [asker] = await db.select({ agentId: runs.agentId }).from(runs).where(eq(runs.id, p.runId));
-        const info: PermissionInfo = { title: payload.title, kind: payload.kind, rawInput: payload.rawInput, agentId: asker?.agentId ?? null };
+        const { judged, info } = await judgeEvent(payload, asker?.agentId ?? null);
+        const fingerprint = inputFingerprint(judged.rawInput);
         const { outcome } = evaluatePermission(info, await rulesFor(runner.companyId), { autoTempCleanup: await autoCleanupOn(runner.companyId) });
         const mayRepeat = outcome !== "allow" && outcome !== "deny";
-        const allowed = mayRepeat ? await allowedCommandOnRun(p.runId, payload, fingerprint) : null;
+        const allowed = mayRepeat ? await allowedCommandOnRun(p.runId, judged, fingerprint) : null;
         if (allowed && send(runner.id, { type: "permission.decide", runId: p.runId, requestId: p.requestId, verdict: "allow" })) {
           resent++;
           continue;
         }
         // A request that never got a row of its own because its first card is still open (BOS-376): it
         // rides on that card, so the runner waits for the same answer, not a new decision.
-        if (mayRepeat && (await openSameAsk(payload, fingerprint))) continue;
+        if (mayRepeat && (await openSameAsk(judged, fingerprint))) continue;
         const r = await this.onPermissionRequest(runner, payload);
         if (r && (r.outcome === "allow" || r.outcome === "deny")) resent++;
       }
@@ -3225,6 +3267,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     setWakeHook(hook: WakeHook) {
       wake = hook;
+    },
+
+    /** BOS-4580: reads a ticket's branch head so an unblocked wake only names a change request still on that head. */
+    setHeadHook(hook: (ticketId: string) => Promise<string | null>) {
+      headOf = hook;
     },
 
     setUnlinkedHook(hook: (ticketId: string) => Promise<unknown>) {
@@ -4256,7 +4303,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
         for (const t of releasedTickets) {
           if (t.assigneeAgentId && !(t.assigneeAgentId === d.raisedByAgentId && t.id === onTicketId)) {
-            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id) });
+            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id)) });
           }
         }
       }
@@ -4961,9 +5008,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // watching: no (a Watching ticket waits on what it watches, not on a card; only a ticket parked by hand until a date is named)
         if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
+      const straightManagerCards = await isStraightToOwner(db, d.companyId, "manager_cards");
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
       // An engagement step (BOS-3538) sends them to the CEO itself, with what the other company wrote.
-      if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && ctx.type !== "engagement_step" && answer !== TODO_FAILED) {
+      // BOS-5039: when "Cards and your answers" is "Straight to me", the CEO no longer follows up owner answers.
+      if (wake && !straightManagerCards && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && ctx.type !== "engagement_step" && answer !== TODO_FAILED) {
         try {
           const ownerNote = extra.note?.trim() || null;
           if (ownerNote || ownWords || answer === TODO_PARTLY) {
@@ -4983,7 +5032,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
       }
-      if (holdAction && holdSource && wake) {
+      if (holdAction && holdSource && wake && !straightManagerCards) {
         await notifyStaleHoldWording(db, {
           companyId: d.companyId,
           trigger: { action: holdAction, ticketId: holdSource.ticketId, cardTitle: d.question },
@@ -5072,11 +5121,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
             parkedWoken.add(`${assignedNow!.assignee}:${onTicket.id}`);
           }
-          try {
-            const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-            if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
-          } catch (err) {
-            log(`telling the CEO that the answer to ${id} went to the ticket's assignee failed: ${(err as Error).message}`);
+          if (!straightManagerCards) {
+            try {
+              const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+              if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
+            } catch (err) {
+              log(`telling the CEO that the answer to ${id} went to the ticket's assignee failed: ${(err as Error).message}`);
+            }
           }
         } else {
           await wake({ agentId: d.raisedByAgentId, reason: "decision answered", ticketId: onTicket?.id ?? null, note: answerNote });
@@ -5093,7 +5144,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       for (const t of unblocked) {
-        if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }) });
+        if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }, () => noteHead(t.id)) });
       }
       // BOS-3000: a plan card (ExitPlanMode) answered after its run ended reached nobody, and it is no "question" card, so
       // nothing above woke anyone. The ticket's assignee is woken on that ticket, as the owner-answer wake the question cards get.
@@ -5139,7 +5190,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "decision answered", ticketId: t.id, note: `Not your card${d.raisedByAgentId ? "" : " (Boss Man raised it)"}: it held this ticket in review, and you need to act only if the answer changes your work.\nThe card "${d.question}" on this ticket was answered: ${answer}. The ticket stays in review; its merge goes on now nothing holds it.` });
       }
       // BOS-1591 (R21): the owner's answer to a question may be what other parked tickets wait for in a note only. Tell the CEO once.
-      if (wake && ctx.type === "question" && !extra.settledBy && extra.by !== "ceo" && !(ctx as { plan?: boolean }).plan) {
+      if (wake && !straightManagerCards && ctx.type === "question" && !extra.settledBy && extra.by !== "ceo" && !(ctx as { plan?: boolean }).plan) {
         try {
           const waiting = await unlinkedWaiters(db, { companyId: d.companyId, question: d.question, releasedIds: freed.map((f) => f.ticketId) });
           const [ceo] = waiting.length ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))) : [];

@@ -46,7 +46,7 @@ const ALERTS: Pick<KindSwitch, "positions" | "default" | "store" | "live" | "noO
   ],
   default: "ceo_first",
   store: "row",
-  live: false,
+  live: true,
   noOff: "No off: these alerts always reach you and your phone. Only the CEO's first step can be turned down.",
 };
 
@@ -106,7 +106,7 @@ export const WORK_KIND_SWITCHES: Readonly<Record<WorkKind, KindSwitch>> = {
     ],
     default: "ceo_first",
     store: "row",
-    live: false,
+    live: true,
     noOff: "No off: a card meant for you is always raised. Only the CEO's first step can be turned down.",
   },
   workflow_report: {
@@ -225,6 +225,17 @@ export function savedPositionsOf(value: unknown): SavedPositions {
 export const positionOf = (kind: WorkKind, saved: SavedPositions): string | null => saved[kind] ?? WORK_KIND_SWITCHES[kind].default;
 
 /**
+ * BOS-5039: the warning shown beside "Straight to me", carrying how many cards the CEO handled in the last 14 days
+ * so the owner sees how many more cards they would get.
+ */
+export function straightWarning(ceoHandled14d: number): string {
+  const n = Math.max(0, Math.floor(ceoHandled14d));
+  if (n === 0) return "The CEO handled 0 cards in the last 14 days.";
+  if (n === 1) return "The CEO handled 1 card in the last 14 days. With “Straight to me”, it would come to you instead.";
+  return `The CEO handled ${n} cards in the last 14 days. With “Straight to me”, those would come to you instead.`;
+}
+
+/**
  * What happens instead of the wake:
  *   pass_on         the message is kept and read at the start of the agent's next run
  *   once_a_day      the wiki keeper's work is noted for the day's one run
@@ -248,7 +259,22 @@ export type StepDownFacts = {
 };
 
 /** Reasons that can be stepped down today. The gate reads the company's row only for these. */
-export const STEP_DOWN_REASONS: readonly string[] = ["message", "nudge", "wiki upkeep", "retro", "engagement", "idle engagements"];
+export const STEP_DOWN_REASONS: readonly string[] = [
+  "message",
+  "nudge",
+  "wiki upkeep",
+  "retro",
+  "engagement",
+  "idle engagements",
+  "update alert",
+  "failed update",
+  "host warning",
+  "runner update: can't tell",
+  "deploy left the server unchanged",
+  "live commit not placed",
+  "github security",
+  "github alerts unreadable",
+];
 
 /** Null: the wake goes ahead as it always has. Otherwise the one thing that happens instead. */
 export function stepDownFor(reason: string, facts: StepDownFacts, saved: SavedPositions): StepDown | null {
@@ -267,6 +293,10 @@ export function stepDownFor(reason: string, facts: StepDownFacts, saved: SavedPo
     case "engagements":
       // With no card to put in its place the wake goes ahead: a request is never dropped.
       return position === "straight" && facts.hasOwnerCard ? "owner_card" : null;
+    case "update_alerts":
+    case "security":
+      // Alerts that open a ticket still wake their agent; anything without a card to put in its place goes ahead so no alert is ever dropped.
+      return position === "straight" && !facts.onTicket && facts.hasOwnerCard ? "owner_card" : null;
     default:
       return null;
   }
