@@ -1137,7 +1137,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "notify_owner",
     {
       description:
-        "Tell the owner something they should know without needing to answer: note (the feed only), flag (a browser notification) or page (also their phone; for something urgent). For a question, use raise_decision instead. Pass the ticket it's about, if any, and link to what you made (a wiki page, say) so the owner sees the work itself. Each agent has an hourly cap, past which notifications become notes, and quiet hours lower the level. Phone pushes about a ticket with an open owner card or an active CI/merge pause are held; pass stillNeeded saying why to send a page anyway (for example a leak or an outage). In owner chat, open the first line with \"Security\" so a security emergency is never held.",
+        "Tell the owner something they should know without needing to answer: note (the feed only), flag (a browser notification) or page (also their phone; for something urgent). For a question, use raise_decision instead. Pass the ticket it's about, if any, and link to what you made (a wiki page, say) so the owner sees the work itself. Each agent has an hourly cap, past which notifications become notes, and quiet hours lower the level. Phone pushes about a ticket with an open owner card or an active CI/merge pause are held; pass stillNeeded saying why to send a page anyway (for example a leak or an outage). In owner chat, open the first line with \"Security:\" so a security emergency is never held and breaks through quiet hours.",
       inputSchema: {
         level: z.enum(["note", "flag", "page"]),
         title: z.string().min(1).max(200),

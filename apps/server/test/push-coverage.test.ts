@@ -18,7 +18,9 @@ import {
   isMergeOrCiSubject,
   isSecurityEmergencyText,
   isServerUnusableText,
+  matchesSecurityEmergencyPattern,
   opensWithSecurity,
+  opensWithSecurityAlert,
   PUSH_COVERAGE_BYPASSED_KIND,
   PUSH_HELD_KIND,
 } from "../src/services/push-coverage.js";
@@ -166,8 +168,24 @@ describe("push subject classifiers (BOS-4266)", () => {
     expect(opensWithSecurity("Security: unusual login on BOS-42")).toBe(true);
     expect(opensWithSecurity("**Security:** check BOS-42")).toBe(true);
     expect(opensWithSecurity("Boss Man: Security — rotate the key")).toBe(true);
+    expect(opensWithSecurity("Security review of BOS-42 passed")).toBe(true);
     expect(opensWithSecurity("BOS-42: security review is waiting on your card")).toBe(false);
     expect(opensWithSecurity("Merges are stuck (no security issue)")).toBe(false);
+
+    expect(opensWithSecurityAlert("Security: unusual login on BOS-42")).toBe(true);
+    expect(opensWithSecurityAlert("**Security:** check BOS-42")).toBe(true);
+    expect(opensWithSecurityAlert("**Security**: check BOS-42")).toBe(true);
+    expect(opensWithSecurityAlert("Boss Man: Security — rotate the key")).toBe(true);
+    expect(opensWithSecurityAlert("Security — unusual traffic")).toBe(true);
+    expect(opensWithSecurityAlert("Security! Check the server")).toBe(true);
+    expect(opensWithSecurityAlert("**Security!** Check the server")).toBe(true);
+    expect(opensWithSecurityAlert("Security - unusual traffic")).toBe(true);
+    expect(opensWithSecurityAlert("Security review of BOS-42 passed")).toBe(false);
+    expect(opensWithSecurityAlert("Security review of BOS-42 is waiting on your card")).toBe(false);
+    expect(opensWithSecurityAlert("Security-only tickets are paused")).toBe(false);
+    expect(opensWithSecurityAlert("BOS-42: security review is waiting on your card")).toBe(false);
+    expect(matchesSecurityEmergencyPattern("Security review of BOS-42 passed")).toBe(false);
+    expect(matchesSecurityEmergencyPattern("Someone got into the server")).toBe(true);
 
     expect(isSecurityEmergencyText("GitHub CI is paused: the second account's token was refused")).toBe(false);
     expect(isSecurityEmergencyText("Merges are stuck — GitHub CI is failing")).toBe(false);
@@ -177,6 +195,8 @@ describe("push subject classifiers (BOS-4266)", () => {
     expect(isSecurityEmergencyText(`${"key ".repeat(25_000)}done`)).toBe(false);
     expect(isSecurityEmergencyText(`${"someone ".repeat(15_000)}waiting`)).toBe(false);
     expect(opensWithSecurity(`${" ".repeat(100_000)}nothing`)).toBe(false);
+    expect(opensWithSecurityAlert(`${" ".repeat(100_000)}nothing`)).toBe(false);
+    expect(opensWithSecurityAlert(`Security${" ".repeat(100_000)}review`)).toBe(false);
   });
 
   it("recognises merges stuck/failing/CI-pause headlines and ignores good news or unrelated topics", () => {
@@ -910,5 +930,67 @@ describe("ntfy push coverage (BOS-4266)", () => {
     expect(c.pushed).toHaveLength(4);
 
     await workerClient.close();
+  });
+
+  it("holds routine chat messages opening with Security during quiet hours and batching, while Security: alerts and real emergencies go through", async () => {
+    const c = await setup();
+    const t = await c.createTicket("Audit check");
+    const ref = `BOS-${t.number}`;
+
+    // Open owner card covering the ticket: routine "Security ..." messages still skip coverage once quiet hours end.
+    await c.db.insert(decisions).values({
+      companyId: c.company.id,
+      kind: "question",
+      tier: "owner",
+      status: "open",
+      question: `Approve the audit scope for ${ref}?`,
+      options: ["Yes", "No"],
+      recommendedOption: "Yes",
+      context: { type: "question", ticketId: t.id },
+    });
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: { start: "00:00", end: "08:00", timeZone: "UTC" } });
+
+    // 1. During quiet hours, routine messages starting with "Security" are held and do not wake the owner.
+    const quietAt = utcTodayAt(3, 0);
+    c.setClock(quietAt);
+    await c.message({ text: `Security review of ${ref} passed`, createdAt: quietAt });
+    await c.message({ text: `Security review of ${ref} is waiting on your card`, createdAt: plusMinutes(quietAt, 1) });
+    await c.message({ text: "Security-only tickets are paused", createdAt: plusMinutes(quietAt, 2) });
+    c.setClock(plusMinutes(quietAt, 5));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 3, suppressed: 0 });
+    expect(c.pushed).toHaveLength(0);
+
+    // 2. Once quiet hours end, those messages are pushed (still never suppressed by coverage because opensWithSecurity stays true).
+    c.setClock(utcTodayAt(8, 1));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, held: 0, suppressed: 0 });
+    expect(c.pushed).toHaveLength(1);
+
+    // 3. Outside quiet hours, a routine "Security ..." message still waits for the 2-minute batch window.
+    const midday = utcTodayAt(12, 0);
+    c.setClock(midday);
+    await c.message({ text: `Security review of ${ref} passed`, createdAt: midday });
+    c.setClock(plusMinutes(midday, 1));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 1, suppressed: 0 });
+    expect(c.pushed).toHaveLength(1);
+    c.setClock(plusMinutes(midday, 3));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, held: 0, suppressed: 0 });
+    expect(c.pushed).toHaveLength(2);
+
+    // 4. During quiet hours, "Security:" / "Security —" / "Security!" alerts and real security emergencies break through immediately.
+    let nextQuiet = plusMinutes(utcTodayAt(3, 0), 24 * 60);
+    for (const urgentText of [
+      `Security: unusual login detected on ${ref}`,
+      `**Security** — check webhook traffic on ${ref}`,
+      `Boss Man: Security! Rotate the deploy key`,
+      "Someone got into the server",
+    ]) {
+      const before = c.pushed.length;
+      c.setClock(nextQuiet);
+      await c.message({ text: urgentText, createdAt: nextQuiet });
+      expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, held: 0, suppressed: 0 });
+      expect(c.pushed).toHaveLength(before + 1);
+      expect(c.pushed.at(-1)!.body.message).toBe(urgentText);
+      nextQuiet = plusMinutes(nextQuiet, 1);
+    }
   });
 });

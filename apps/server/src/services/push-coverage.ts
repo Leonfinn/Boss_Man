@@ -54,15 +54,33 @@ function headlineOf(text: string): string {
   return text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
 }
 
-/**
- * True when the first non-empty line opens with "Security" (allowing leading markdown/formatting and an optional
- * "Boss Man:" or "Urgent:" prefix, matching chat-push.ts's OPENS_URGENT). Linear-time on any input.
- */
-export function opensWithSecurity(text: string): boolean {
+/** Strips leading markdown/formatting and an optional "Boss Man:" or "Urgent:" prefix from the first non-empty line. Linear-time on any input. */
+function stripLeadPrefix(text: string): string {
   const head = headlineOf(text).replace(/^[\s*_#>-]+/, "");
   const afterBoss = head.replace(/^boss man:/i, "").replace(/^[\s*_]+/, "");
-  const afterUrgent = afterBoss.replace(/^urgent\b[\s:*_-]*/i, "");
-  return /^security(?![a-z0-9])/i.test(afterUrgent);
+  return afterBoss.replace(/^urgent\b[\s:*_-]*/i, "");
+}
+
+/**
+ * True when the first non-empty line opens with "Security" (allowing leading markdown/formatting and an optional
+ * "Boss Man:" or "Urgent:" prefix, matching chat-push.ts's OPENS_URGENT). Used to skip coverage holds. Linear-time on any input.
+ */
+export function opensWithSecurity(text: string): boolean {
+  return /^security(?![a-z0-9])/i.test(stripLeadPrefix(text));
+}
+
+/**
+ * True when the first non-empty line opens with a "Security:" / "Security —" / "Security!" alert prefix
+ * (allowing bold/markdown and an optional "Boss Man:" prefix), as opposed to routine prose starting with
+ * "Security" (e.g. "Security review of BOS-42 passed" or "Security-only tickets are paused"). Linear-time on any input.
+ */
+export function opensWithSecurityAlert(text: string): boolean {
+  const stripped = stripLeadPrefix(text);
+  if (!/^security/i.test(stripped)) return false;
+  const afterWord = stripped.slice("security".length).replace(/^[*_]+/, "");
+  const trimmed = afterWord.trimStart();
+  if (/^[:!—–]/.test(trimmed)) return true;
+  return trimmed.length < afterWord.length && /^--?(?:\s|$)/.test(trimmed);
 }
 
 const SECRET_NOUN =
@@ -88,9 +106,14 @@ const SECURITY_EMERGENCY_RE = [
   /\b(?:secret[- ]scanning\s+(?:alert|found)|break[- ]?in|intrusion|hacked|pwned|ransomware|malware|backdoor|rootkit|data\s+breach|security\s+(?:breach|incident|vulnerability|hole|emergency)|unauthori[sz]ed\s+(?:access|login|sign[- ]?in|request|user)|auth(?:entication)?\s+bypass|bypass(?:es|ed|ing)?\s+(?:auth(?:entication)?|login|password|permissions?)|(?:sign|log)\s+in\s+without\s+(?:a\s+)?password|remote\s+code\s+execution|\brce\b|sql\s+injection|privilege\s+escalation|account\s+takeover)\b/i,
 ];
 
+/** True when text matches a concrete security-emergency pattern (leaked secret, break-in, unauthorised access), without the broad "Security" opener. */
+export function matchesSecurityEmergencyPattern(text: string): boolean {
+  return SECURITY_EMERGENCY_RE.some((re) => re.test(text));
+}
+
 /** True when a push's text reports a security emergency (opens with "Security", leaked secret, or break-in), which is never held. */
 export function isSecurityEmergencyText(text: string): boolean {
-  return opensWithSecurity(text) || SECURITY_EMERGENCY_RE.some((re) => re.test(text));
+  return opensWithSecurity(text) || matchesSecurityEmergencyPattern(text);
 }
 
 /**

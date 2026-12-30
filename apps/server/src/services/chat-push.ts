@@ -8,7 +8,13 @@ import { inQuietHours, type QuietHours } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, ownerChatMessages } from "../db/schema.js";
 import type { NotifyInput, NotifySettings } from "./notifications.js";
-import { checkPushCoverage, opensWithSecurity, recordHeldPush } from "./push-coverage.js";
+import {
+  checkPushCoverage,
+  matchesSecurityEmergencyPattern,
+  opensWithSecurity,
+  opensWithSecurityAlert,
+  recordHeldPush,
+} from "./push-coverage.js";
 
 /** Several unprompted messages this close together become one push (the ticket's ~2 minutes). */
 export const CHAT_BATCH_MS = 2 * 60_000;
@@ -22,8 +28,13 @@ export const CHAT_PUSH_MAX_TRIES = 28;
 const DEFAULT_CHAT_QUIET = { start: "00:00", end: "08:00" };
 /** A message that opens with "Urgent" goes through quiet hours. A mention further in ("nothing urgent") does not. */
 const OPENS_URGENT = /^[\s*_#>-]*(?:boss man:)?[\s*_]*urgent\b/i;
-/** A message that opens with "Urgent" or "Security" breaks through quiet hours and batching; "Security" also skips coverage holds (BOS-4266). */
-const isPriorityChat = (text: string) => OPENS_URGENT.test(firstLine(text)) || opensWithSecurity(text);
+/**
+ * A message that opens with "Urgent", opens with a "Security:" / "Security —" / "Security!" alert, or matches a
+ * security-emergency pattern breaks through quiet hours and batching. Routine lines that merely start with "Security"
+ * (e.g. "Security review of BOS-42 passed") still skip coverage holds via opensWithSecurity without waking quiet hours (BOS-4266).
+ */
+const isPriorityChat = (text: string) =>
+  OPENS_URGENT.test(firstLine(text)) || opensWithSecurityAlert(text) || matchesSecurityEmergencyPattern(text);
 
 type ChatMessage = {
   id: string;
