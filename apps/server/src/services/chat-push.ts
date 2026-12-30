@@ -142,7 +142,7 @@ export function chatPushService(
             const uncovered: ChatMessage[] = [];
             const coveredIds: string[] = [];
             for (const msg of group) {
-              const match = await checkPushCoverage(db, { companyId: msg.companyId, text: msg.text, now: t }).catch((err) => {
+              const match = await checkPushCoverage(db, { companyId: msg.companyId, subject: firstLine(msg.text), text: msg.text, now: t }).catch((err) => {
                 deps.log?.(`chat push coverage check failed: ${(err as Error).message}`);
                 return null;
               });

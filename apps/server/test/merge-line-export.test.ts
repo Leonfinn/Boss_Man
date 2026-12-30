@@ -219,27 +219,39 @@ describe("merge_line_records", () => {
     await c.close();
   });
 
-  it('what: "held_pushes" exports held ntfy pushes for the caller\'s company only (BOS-4266)', async () => {
+  it('what: "held_pushes" exports held ntfy pushes for the caller\'s company only and redacts owner-chat titles for non-CEO callers (BOS-4266)', async () => {
+    const base = new Date(Math.floor(Date.now() / 60_000) * 60_000);
+    const since = new Date(base.getTime() - 60 * 60_000).toISOString();
+    const atNotify = base;
+    const atChat = new Date(base.getTime() + 2 * 60_000);
+    const atOther = new Date(base.getTime() + 5 * 60_000);
     const cardId = randomUUID();
     await recordHeldPush(ctx.db, {
       companyId: ctx.mine.company.id,
       source: "notify_owner",
       match: { coveringKind: "open_card", coveringCardId: cardId, coveringCardIds: [cardId], ticketIds: [ctx.mine.ticket.id], reason: `covered by card ${cardId}` },
       title: "BOS-1 waiting on owner",
-      now: new Date("2026-11-09T03:00:00Z"),
+      now: atNotify,
+    });
+    await recordHeldPush(ctx.db, {
+      companyId: ctx.mine.company.id,
+      source: "chat_push",
+      match: { coveringKind: "ci_pause", coveringCardId: null, coveringCardIds: [], ticketIds: [], reason: "covered by active GitHub CI pause" },
+      title: "Private CEO chat headline about merges",
+      now: atChat,
     });
     await recordHeldPush(ctx.db, {
       companyId: ctx.other.company.id,
       source: "chat_push",
       match: { coveringKind: "ci_pause", coveringCardId: null, coveringCardIds: [], ticketIds: [], reason: "covered by active GitHub CI pause" },
       title: "Other Co merges stuck",
-      now: new Date("2026-11-09T03:05:00Z"),
+      now: atOther,
     });
     const c = await asCeo(ctx.mine);
-    const out = JSON.parse(textOf(await call(c, { since: "2026-11-09T00:00:00Z", what: "held_pushes" }))) as { note: string; rows: Array<Record<string, unknown>> };
+    const out = JSON.parse(textOf(await call(c, { since, what: "held_pushes" }))) as { note: string; rows: Array<Record<string, unknown>> };
     expect(out.rows).toEqual([
       {
-        at: "2026-11-09T03:00:00.000Z",
+        at: atNotify.toISOString(),
         source: "notify_owner",
         covering_kind: "open_card",
         covering_card_id: cardId,
@@ -247,11 +259,35 @@ describe("merge_line_records", () => {
         ticket_id: ctx.mine.ticket.id,
         title: "BOS-1 waiting on owner",
       },
+      {
+        at: atChat.toISOString(),
+        source: "chat_push",
+        covering_kind: "ci_pause",
+        covering_card_id: null,
+        reason: "covered by active GitHub CI pause",
+        ticket_id: null,
+        title: "Private CEO chat headline about merges",
+      },
     ]);
-    const csvText = textOf(await call(c, { since: "2026-11-09T00:00:00Z", what: "held_pushes", format: "csv" }));
+    const csvText = textOf(await call(c, { since, what: "held_pushes", format: "csv" }));
     expect(csvText.split("\n")[0]).toBe("at,source,covering_kind,covering_card_id,reason,ticket_id,title");
     expect(csvText).not.toContain("Other Co");
     await c.close();
+
+    // Non-CEO callers in the same company see the held-push metadata, but never the owner-chat message headline.
+    const s = await ctx.app.inject({ method: "POST", url: "/api/login", payload: { username: "leon", password: "correct horse battery" } });
+    const cookie = `bm_session=${s.cookies.find((x) => x.name === "bm_session")!.value}`;
+    const worker = (await ctx.app.inject({ method: "POST", url: `/api/companies/${ctx.mine.company.id}/agents`, headers: { cookie }, payload: { name: "Worker" } })).json() as { id: string };
+    const wToken = await issueRunToken(ctx.db, { companyId: ctx.mine.company.id, agentId: worker.id, runId: randomUUID() });
+    const w = new Client({ name: "w", version: "0" });
+    await w.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${wToken}` } } }));
+    const wOut = JSON.parse(textOf(await call(w, { since, what: "held_pushes" }))) as { rows: Array<Record<string, unknown>> };
+    expect(wOut.rows).toEqual([
+      expect.objectContaining({ source: "notify_owner", title: "BOS-1 waiting on owner" }),
+      expect.objectContaining({ source: "chat_push", title: null }),
+    ]);
+    expect(JSON.stringify(wOut.rows)).not.toContain("Private CEO chat headline");
+    await w.close();
   });
 
   it("cardRow reads a card with a broken context as far as it can", () => {

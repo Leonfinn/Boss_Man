@@ -33,36 +33,76 @@ const UUID_EXACT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const TICKET_LINK_RE = /#\/tickets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 
 /**
- * Server-unusable emergencies that must never be held, even if the message names a ticket with an open owner card
- * or arrives while a GitHub CI pause or shared gate-fault card is active.
+ * Server-unusable and operational emergencies that must never be held, even if the message names a ticket with an open
+ * owner card or arrives while a GitHub CI pause or shared gate-fault card is active.
  */
 const SERVER_UNUSABLE_RE = [
-  /\b(?:server|boss\s*man|host|database|postgres(?:ql)?|db)\s+(?:is\s+)?(?:unusable|down|offline|unreachable|unresponsive|crashed|crashing|dead|locked\s+out|out\s+of\s+(?:disk|space|memory)|won['’]?t\s+start|cannot\s+start|can['’]?t\s+start)\b/i,
-  /\b(?:server[- ]unusable|boss\s*man\s+unusable|out\s+of\s+memory|oom(?:-?kill(?:ed)?)?|disk(?:\s+is)?\s+(?:full|100%|nearly\s+full)|no\s+space\s+left\s+on\s+device|cannot\s+(?:reach|connect\s+to)\s+(?:the\s+)?(?:server|boss\s*man|database|postgres)|(?:all\s+)?runners?\s+(?:is|are)\s+offline|deploy\s+not\s+healthy)\b/i,
+  /\b(?:server|boss\s*man|host|database|postgres(?:ql)?|db|runners?)\s+(?:(?:is|are|was|were|has\s+been|have\s+been|went|is\s+still|are\s+still)\s+)?(?:unusable|down|offline|unreachable|unresponsive|crashed|crashing|dead|locked\s+out|out\s+of\s+(?:disk(?:\s+space)?|space|memory)|won['’]?t\s+start|will\s+not\s+start|cannot\s+start|can['’]?t\s+start|failed\s+to\s+start|failing\s+to\s+start|refus(?:es|ed|ing)\s+to\s+start|connection\s+refused)\b/i,
+  /\b(?:server[- ]unusable|boss\s*man\s+unusable|out\s+of\s+(?:disk(?:\s+space)?|space|memory)|oom(?:-?kill(?:ed)?)?|disk(?:\s+space)?(?:\s+(?:is|at|reached|hit))?\s+(?:full|(?:9\d|100)%(?:\s+full)?|(?:nearly|almost)\s+full|exhausted)|no\s+space\s+left\s+on\s+device|(?:cannot|can['’]?t|unable\s+to|failed\s+to)\s+(?:reach|connect\s+to)\s+(?:the\s+)?(?:server|boss\s*man|database|postgres(?:ql)?|db)|connection\s+refused\s+(?:to|from|by)\s+(?:the\s+)?(?:server|boss\s*man|database|postgres(?:ql)?|db)|deploy\s+not\s+healthy|backups?\s+(?:have\s+|has\s+)?(?:failed|failing))\b/i,
 ];
 
-/** True when a push's text reports a server-unusable emergency, which is never held. */
+/** True when a push's text reports a server-unusable or critical operational emergency, which is never held. */
 export function isServerUnusableText(text: string): boolean {
   return SERVER_UNUSABLE_RE.some((re) => re.test(text));
 }
 
-/** Direct phrases whose subject is the GitHub CI pause, a refused second-account token, or a merge gate jam/fault. */
-const CI_OR_GATE_DIRECT_RE = [
-  /\bgithub\s+ci\s+(?:is\s+)?(?:paused|suspended|failing|failed|blocked|stuck|down|refused)\b/i,
-  /\b(?:ci\s+pause|git_ci_token|second[- ]account(?:['’]s)?\s+token|shared\s+(?:gate|check)[- ]?fault|merge\s+gate\s+(?:is\s+)?(?:failing|failed|stuck|blocked|broken|down)|merge\s+(?:jam|line\s+(?:is\s+)?(?:stuck|stalled|blocked|jammed)|queue\s+(?:is\s+)?(?:stuck|stalled|blocked|jammed|paused|not\s+moving)))\b/i,
-];
-
-const MERGE_SUBJECT_RE = /\b(?:merges?|merging|merge\s+(?:queue|line|checks?|gate|copies|copy|commits?)|landings?|pull\s+requests?)\b/i;
-const MERGE_PROBLEM_RE =
-  /\b(?:stuck|stall(?:ed|ing)?|fail(?:s|ed|ing|ure)?|held|hold(?:ing)?|paused?|block(?:ed|ing)?|jam(?:med|ming)?|not\s+(?:moving|landing|merging|finishing)|can(?:'t|’t|not)\s+(?:merge|land|finish|push)|couldn['’]?t\s+(?:merge|land|finish|push)|unable\s+to\s+(?:merge|land|finish|push)|won['’]?t\s+(?:merge|land|finish)|refused|suspended|revoked|github\s+ci|github\s+actions|ci\s+(?:is\s+)?(?:paused|failing|blocked|suspended))\b/i;
+const SECRET_NOUN =
+  "(?:secrets?|api\\s+keys?|deploy\\s+keys?|ssh\\s+keys?|signing\\s+keys?|private\\s+keys?|encryption\\s+keys?|access\\s+keys?|keys?|tokens?|passwords?|credentials?|passphrases?|git_(?:ci_)?token|[A-Z][A-Z0-9_]{2,}_(?:TOKEN|KEY|SECRET|PASSWORD|PASS|CREDENTIAL))";
 
 /**
- * True when a push's subject is merges stuck, failing, held or paused (or the GitHub CI pause / shared gate fault).
- * Good news ("BOS-42 merged", "Merges are moving again") and unrelated subjects return false.
+ * Security emergencies (leaked/exposed secrets, break-ins, unauthorised access) that must never be held, even when an
+ * unrelated owner card is open on the same ticket or the GitHub CI pause is active.
+ */
+const SECURITY_EMERGENCY_RE = [
+  new RegExp(
+    `\\b${SECRET_NOUN}\\b[^.!?\\n]{0,80}\\b(?:leaked|exposed|compromised|published|stolen|exfiltrated|pushed\\s+to\\s+(?:github|a\\s+public|public)|committed\\s+to\\s+(?:a\\s+public|public|the\\s+repo)|found\\s+in\\s+(?:a\\s+|the\\s+)?(?:pull\\s+request|pr|commit|public|repo|log))\\b`,
+    "i",
+  ),
+  new RegExp(
+    `\\b(?:leaked|exposed|compromised|published|stolen|exfiltrated)\\s+(?:a\\s+|an\\s+|the\\s+|live\\s+|prod(?:uction)?\\s+|our\\s+)?${SECRET_NOUN}\\b`,
+    "i",
+  ),
+  /\b(?:secret[- ]scanning\s+(?:alert|found)|break[- ]?in|intrusion|data\s+breach|security\s+(?:breach|incident|vulnerability|hole|emergency)|unauthori[sz]ed\s+(?:access|login|sign[- ]?in|request|user)|auth(?:entication)?\s+bypass|bypass(?:es|ed|ing)?\s+(?:auth(?:entication)?|login|password|permissions?)|(?:sign|log)\s+in\s+without\s+(?:a\s+)?password|someone\s+outside\s+(?:can|could|got|has|is)\s+(?:get(?:ting)?\s+in|sign\s+in|log\s+in|access|read|reach)|remote\s+code\s+execution|\brce\b|sql\s+injection|privilege\s+escalation|account\s+takeover)\b/i,
+];
+
+/** True when a push's text reports a security emergency (leaked secret or break-in), which is never held. */
+export function isSecurityEmergencyText(text: string): boolean {
+  return SECURITY_EMERGENCY_RE.some((re) => re.test(text));
+}
+
+/** First non-empty line of a message (for judging the headline subject without being tripped by body mentions). */
+function headlineOf(text: string): string {
+  return text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+}
+
+/**
+ * Directed headline patterns whose subject is merges stuck/failing/paused/held, the GitHub CI pause, or a shared gate
+ * fault. Requires the merge/CI noun to be the actual subject or object of the problem predicate, so unrelated notices
+ * mentioning a merge or token in passing (e.g. "Staging deploy failed after a merge", "Failed backup noticed while
+ * checking the merge queue", "Your Anthropic account is suspended ... 12 merges went in before that") return false.
+ */
+const MERGE_OR_CI_HEADLINE_RE = [
+  /\bgithub\s+(?:ci|actions)\s+(?:is\s+|was\s+|remains?\s+|still\s+)?(?:paused|suspended|failing|failed|blocked|stuck|down|refused|broken)\b/i,
+  /\b(?:github\s+)?ci\s+(?:is\s+|was\s+|remains?\s+|still\s+)?(?:paused|suspended|failing|failed|blocked|stuck|down|broken)\b/i,
+  /\b(?:github\s+)?ci\s+pause\b/i,
+  /\b(?:second[- ]account(?:['’]s)?\s+token|git_ci_token)\s+(?:is\s+|was\s+|remains?\s+)?(?:refused|paused|suspended|blocked|failing|failed)\b/i,
+  /\bshared\s+(?:gate|check)[- ]?fault\b/i,
+  /\bmerge\s+(?:jam|fail(?:ure|ures))\b/i,
+  /\b(?:merges?|merging|merge\s+(?:queue|line|checks?|gate|copies|copy|commits?)|landings?)\s+(?:(?:is|are|was|were|be|been|have\s+been|has\s+been|remain(?:s|ing)?|stay(?:s|ing)?|still|all|keep(?:s)?|currently|now)\s+){0,4}(?:stuck|stall(?:ed|ing)?|fail(?:s|ed|ing|ure)?|held|paused?|block(?:ed|ing)?|jam(?:med|ming)?|broken|down|halted|stopped|not\s+(?:moving|landing|merging|finishing|running|passing)|can(?:'t|’t|not)\s+(?:merge|land|finish|push|run|pass)|couldn['’]?t\s+(?:merge|land|finish|push)|unable\s+to\s+(?:merge|land|finish|push)|won['’]?t\s+(?:merge|land|finish|move|pass)|will\s+not\s+(?:merge|land|finish|move))\b/i,
+  /\b(?:can(?:'t|’t|not)|couldn['’]?t|unable\s+to|won['’]?t|will\s+not|fail(?:s|ed|ing)?\s+to|not\s+able\s+to)\s+(?:merge|land)\b/i,
+  /\b(?:stuck|stall(?:ed|ing)?|fail(?:ed|ing)|held|paused|blocked|jammed|broken)\s+(?:merges?|merge\s+(?:queue|line|checks?|gate)|landings?)\b/i,
+  /\b(?:blocking|holding\s+up|stalling|stopping|pausing|halting)\s+(?:all\s+|the\s+)?(?:merges?|merge\s+(?:queue|line|gate)|landings?)\b/i,
+];
+
+/**
+ * True when a push's headline (title for notify_owner, first non-empty line for chat) is about merges stuck, failing,
+ * held or paused (or the GitHub CI pause / shared gate fault). Good news ("BOS-42 merged", "Merges are moving again")
+ * and unrelated subjects return false.
  */
 export function isMergeOrCiSubject(text: string): boolean {
-  if (CI_OR_GATE_DIRECT_RE.some((re) => re.test(text))) return true;
-  return MERGE_SUBJECT_RE.test(text) && MERGE_PROBLEM_RE.test(text);
+  const headline = headlineOf(text);
+  if (!headline) return false;
+  return MERGE_OR_CI_HEADLINE_RE.some((re) => re.test(headline));
 }
 
 /** Extracts ticket UUIDs referenced by explicit ticketId, #/tickets/<uuid> links, or company ticket refs (e.g. BOS-42). */
@@ -170,6 +210,7 @@ export async function findKnownCauseHold(
   companyId: string,
   now: Date = new Date(),
 ): Promise<{ kind: "ci_pause" | "shared_gate_fault"; cardId: string | null; label: string } | null> {
+  const ownerOpen = openOwnerCardWhere(companyId);
   const pause = await activeCiPause(db, companyId, now);
   if (pause) {
     const [pauseCard] = await db
@@ -177,8 +218,7 @@ export async function findKnownCauseHold(
       .from(decisions)
       .where(
         and(
-          eq(decisions.companyId, companyId),
-          eq(decisions.status, "open"),
+          ownerOpen,
           or(
             eq(decisions.dedupeKey, ciPauseCardKey(companyId, pause.episodeAt)),
             like(decisions.dedupeKey, `owner-todo:ci-token-paused:${companyId}%`),
@@ -195,14 +235,13 @@ export async function findKnownCauseHold(
     .from(decisions)
     .where(
       and(
-        eq(decisions.companyId, companyId),
-        eq(decisions.status, "open"),
+        ownerOpen,
         isNull(decisions.raisedByAgentId),
         sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
         faultHasAnyKind(decisions.context, SHARED_GATE_FAULT_KINDS),
       ),
     )
-    .orderBy(sql`case when ${decisions.tier} = 'owner' then 0 else 1 end`, desc(decisions.createdAt))
+    .orderBy(desc(decisions.createdAt))
     .limit(1);
   if (faultCard) return { kind: "shared_gate_fault", cardId: faultCard.id, label: "shared gate-fault card" };
 
@@ -216,9 +255,9 @@ export async function findKnownCauseHold(
  */
 export async function checkPushCoverage(
   db: Db,
-  input: { companyId: string; text: string; ticketId?: string | null; link?: string | null; now?: Date },
+  input: { companyId: string; text: string; subject?: string | null; ticketId?: string | null; link?: string | null; now?: Date },
 ): Promise<PushCoverageMatch | null> {
-  if (isServerUnusableText(input.text)) return null;
+  if (isServerUnusableText(input.text) || isSecurityEmergencyText(input.text)) return null;
 
   const now = input.now ?? new Date();
   const ticketIds = await extractPushTicketIds(db, input.companyId, input);
@@ -234,7 +273,8 @@ export async function checkPushCoverage(
     }
   }
 
-  if (isMergeOrCiSubject(input.text)) {
+  const subjectLine = input.subject?.trim() || headlineOf(input.text);
+  if (isMergeOrCiSubject(subjectLine)) {
     const hold = await findKnownCauseHold(db, input.companyId, now);
     if (hold) {
       const reason = hold.cardId ? `covered by card ${hold.cardId} (${hold.label})` : `covered by active ${hold.label}`;

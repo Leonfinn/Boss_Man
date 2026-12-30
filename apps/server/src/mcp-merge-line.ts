@@ -16,7 +16,7 @@ import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Db } from "./db/client.js";
-import { activity, checkJobs, checkWorkers, decisions, expectations, githubCallCounts } from "./db/schema.js";
+import { activity, agents, checkJobs, checkWorkers, decisions, expectations, githubCallCounts } from "./db/schema.js";
 import { MERGE_LINE_KIND } from "./services/merge-line.js";
 import { CHECK_REUSED_KIND } from "./services/check-request.js";
 import { CI_TOKEN_FALLBACK_KIND } from "./services/ci-token-pause.js";
@@ -261,17 +261,22 @@ export function tokenFallbackRow(r: { at: Date; detail: Record<string, unknown> 
   return { at: r.at.toISOString(), call: str(d.what), status: typeof d.status === "number" && d.status > 0 ? d.status : null, words: said ? untrusted("GitHub", said) : null };
 }
 
-/** BOS-4266: one held ntfy push row. */
-export function heldPushRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }): Record<(typeof HELD_PUSH_COLUMNS)[number], string | null> {
+/** BOS-4266: one held ntfy push row. Owner-chat titles are kept for the CEO only so private chat lines don't leak to other agents. */
+export function heldPushRow(
+  r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null },
+  opts: { includeChatTitle?: boolean } = {},
+): Record<(typeof HELD_PUSH_COLUMNS)[number], string | null> {
   const d = r.detail ?? {};
+  const source = str(d.source);
+  const title = source === "chat_push" && !opts.includeChatTitle ? null : str(d.title);
   return {
     at: r.at.toISOString(),
-    source: str(d.source),
+    source,
     covering_kind: str(d.coveringKind),
     covering_card_id: str(d.coveringCardId),
     reason: str(d.reason),
     ticket_id: r.ticketId,
-    title: str(d.title),
+    title,
   };
 }
 
@@ -328,9 +333,11 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
         return text(JSON.stringify({ note, rows }));
       }
       if (what === "held_pushes") {
+        const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+        const includeChatTitle = me?.role === "ceo";
         const found = await activityRows(PUSH_HELD_KIND);
         const cut = found.length > max;
-        const rows = found.slice(0, max).map(heldPushRow);
+        const rows = found.slice(0, max).map((r) => heldPushRow(r, { includeChatTitle }));
         const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.at}.` : `${rows.length} rows.`;
         if (format === "csv") return text(csv(HELD_PUSH_COLUMNS, rows, note));
         return text(JSON.stringify({ note, rows }));

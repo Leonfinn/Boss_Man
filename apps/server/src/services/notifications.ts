@@ -358,6 +358,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         !input.decisionId && input.agentId && input.companyId
           ? await checkPushCoverage(db, {
               companyId: input.companyId,
+              subject: input.title,
               text: `${input.title}\n${input.body ?? ""}`,
               ticketId: input.ticketId,
               link: input.link,
