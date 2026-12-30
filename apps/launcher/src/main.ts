@@ -221,6 +221,15 @@ const heal = () =>
     (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "could not make runner again; will retry", error: String((err as Error)?.message ?? err) })),
   );
 setInterval(() => void heal(), 5_000).unref();
+// BOS-5077: a failed Claude Code install is tried again by itself after its gap, beside the running runner.
+setInterval(
+  () =>
+    void api.retryPackInstalls().then(
+      (tried) => tried && console.log(JSON.stringify({ at: new Date().toISOString(), msg: "retried the Claude Code pack install" })),
+      (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "Claude Code pack install retry failed; will try again", error: String((err as Error)?.message ?? err) })),
+    ),
+  5_000,
+).unref();
 // BOS-2926: once at start, then hourly, remove this stack's own unused anonymous volumes (see volume-sweep.ts for how ownership is proved).
 const sweepVolumes = async () => {
   try {
