@@ -75,8 +75,8 @@ const states: Array<{ name: string; v: Extract<ReleaseWatchView, { active: true 
 ];
 
 // The same markup SelfDeploy renders for an image install with no host deployer (System.tsx), so geometry matches the app.
-const pageHtml = (v: Extract<ReleaseWatchView, { active: true }>) =>
-  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="panel" id="deploy-h"><h3>Updates</h3>${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}<p class="muted" style="font-size:14px" data-testid="updates-image-line">${updatesImageLine(v)}</p><p style="font-size:14px">${renderToStaticMarkup(<GuideLink slug="how-updates-work">What happens in an update?</GuideLink>)}</p></section></main></body></html>`;
+const pageHtml = (v: Extract<ReleaseWatchView, { active: true }>, opts: { runnerUpdateInProgress?: boolean; outdatedRunners?: number } = {}) =>
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="panel" id="deploy-h"><h3>Updates</h3>${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}<p class="muted" style="font-size:14px" data-testid="updates-image-line">${updatesImageLine(v, opts)}</p>${!opts.runnerUpdateInProgress && (opts.outdatedRunners ?? 0) > 0 ? `<div style="margin:8px 0"><button type="button" class="btn" data-testid="image-update-runners">Update runners</button></div>` : ""}<p style="font-size:14px">${renderToStaticMarkup(<GuideLink slug="how-updates-work">What happens in an update?</GuideLink>)}</p></section></main></body></html>`;
 
 type Reading = { line: string | null; deployerWord: boolean; runnerScript: boolean; sideways: number; linkHref: string | null; text: string };
 
@@ -125,5 +125,25 @@ describe("Settings → Updates on an image install (BOS-2821, BOS-4811)", () => 
     const h = await page.evaluate(linkRow);
     expect(h).toBeGreaterThanOrEqual(44);
     await page.close();
+  });
+
+  it("never says 'nothing to do now' when runners are updating or still on an older version (BOS-5186)", async () => {
+    const v = view(false, null);
+    expect(updatesImageLine(v, { runnerUpdateInProgress: true, outdatedRunners: 1 })).toBe("You run 202611280514. Updating runners to the new version now.");
+    expect(updatesImageLine(v, { runnerUpdateInProgress: false, outdatedRunners: 1 })).toBe("You run 202611280514, but 1 runner is still on an older version.");
+    expect(updatesImageLine(v, { runnerUpdateInProgress: false, outdatedRunners: 2 })).toBe("You run 202611280514, but 2 runners are still on an older version.");
+    expect(updatesImageLine(v, { runnerUpdateInProgress: false, outdatedRunners: 0 })).toBe("You run 202611280514. New releases appear here; nothing to do now.");
+    if (!browser) return;
+    for (const width of [1667, 1550, 380]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      await page.setContent(pageHtml(v, { outdatedRunners: 1 }), { waitUntil: "load" });
+      const r = await page.evaluate(read);
+      expect(r.line).toBe("You run 202611280514, but 1 runner is still on an older version.");
+      expect(r.text).toContain("Update runners");
+      expect(r.deployerWord).toBe(false);
+      expect(r.sideways).toBeLessThanOrEqual(0);
+      if (scratch) await page.screenshot({ path: `${scratch}/bos5186-updates-outdated-${width}.png`, fullPage: true });
+      await page.close();
+    }
   });
 });

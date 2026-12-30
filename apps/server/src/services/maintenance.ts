@@ -56,6 +56,10 @@ const WRAP_UP_TEXTS = [WRAP_UP_ASKED, WRAP_UP_AUTO];
 export const AUTO_WRAP_OFF_KEY = "maintenance:auto_wrap_off";
 /** BOS-2786: how often a drain pass with no hold on reads the update chain for a runner update queued behind a trial. */
 export const AUTO_WRAP_EVERY_MS = 30_000;
+/** BOS-5186: the release version for which an image install already started an automatic runner swap, so a cancel or rollback does not loop. */
+export const MAINTENANCE_IMAGE_AUTO_KEY = "maintenance:image_auto_drain";
+/** BOS-5186: how often a drain pass with no hold on checks the launcher for outdated runners on an image install. */
+export const IMAGE_RUNNER_CHECK_EVERY_MS = 30_000;
 /** What a drain is for. "update": swap each runner not on the current image. "settings": recreate every runner once,
  * whatever its image, so new launcher settings (memory, check slots, CPU) reach it without cutting runs off (BOS-594).
  * "wrapup": the owner asked every agent to stop cleanly (BOS-929); nothing is swapped, so there is no runner to wait
@@ -405,6 +409,10 @@ export type MaintenanceDeps = {
   wake?: WatchNotify;
   /** The deployer folder; update-runner.sh drops inbox/drain.json there to ask for a drain. */
   dir?: string;
+  /** BOS-5186: on an image install, the server's running release version (BOSSMAN_VERSION); null/absent on a source install. */
+  imageInstallVersion?: () => string | null;
+  /** BOS-5186: how often to poll the launcher for outdated runners on an image install (default IMAGE_RUNNER_CHECK_EVERY_MS). */
+  imageCheckEveryMs?: number;
   drainMinutes?: number;
   /** A recreated runner that has not reconnected after this long is reported, and the hold lifts anyway. */
   reconnectMs?: number;
@@ -801,6 +809,33 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
 
   // lost on restart, harmless because it only spaces out autoWrap's chain reads (a restart reads at once).
   let autoCheckedAt = 0;
+  // lost on restart, harmless because it only spaces out image-install outdated-runner checks (a restart checks at once).
+  let imageCheckedAt = 0;
+  const imageCheckEveryMs = deps.imageCheckEveryMs ?? IMAGE_RUNNER_CHECK_EVERY_MS;
+  /**
+   * BOS-5186: on an image install, once the updater finishes its 15-minute watch and moves release-current.json to the new
+   * release, the launcher reports `current: false` for runners still on the previous image. Start a normal runner update
+   * drain once per server release so idle runners move straight away and busy runners move cleanly once their runs finish.
+   * Recorded in settings before starting so cancelling or rolling back never loops for the same release.
+   */
+  async function autoImageRunnerUpdate(): Promise<boolean> {
+    const version = deps.imageInstallVersion?.()?.trim() || null;
+    if (!version) return false;
+    const t = now().getTime();
+    if (t - imageCheckedAt < imageCheckEveryMs) return false;
+    imageCheckedAt = t;
+    const fleet = await deps.fleet().catch(() => null);
+    if (!fleet?.length) return false;
+    const outdated = fleet.filter((r) => r.current === false);
+    if (!outdated.length) return false;
+    const [seen] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_IMAGE_AUTO_KEY));
+    if ((seen?.value as { version?: string } | undefined)?.version === version) return false;
+    const value = { version, at: now().toISOString() };
+    await db.insert(settings).values({ key: MAINTENANCE_IMAGE_AUTO_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    deps.log?.(`drain: image install on ${version} found ${outdated.length} runner${outdated.length === 1 ? "" : "s"} on an older image (${outdated.map((r) => r.slug).join(", ")}); starting a runner update`);
+    await self.start({ kind: "update", why: `Boss Man updated to ${version}, so runners still on the previous image are moving to the new one.` });
+    return true;
+  }
   /**
    * BOS-2786: starts Boss Man's own wrap-up when a runner update is queued behind a trial (update-chain.ts autoWrapDue),
    * unless the owner cancelled it for that press. Only called with no hold on, so an owner's wrap-up, a build or a drain
@@ -1185,7 +1220,11 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         // BOS-2786: a runner update queued behind a trial gets Boss Man's own wrap-up, so the host is quiet when the trial
         // ends without the owner pressing anything. The same wrap-up as the owner's button: same hold, tie and ends.
         await autoWrap();
-        return;
+        // BOS-5186: on an image install, move runners still on the previous release's image once the launcher knows the new one.
+        if (!(await getHold(db)) && (await autoImageRunnerUpdate())) {
+          h = await getHold(db);
+        }
+        if (!h) return;
       }
       // BOS-1955: the early hold ends by itself when the build never reached a drain (the script was killed, a host reboot).
       if (h.kind === "building") {

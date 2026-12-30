@@ -883,6 +883,8 @@ export async function buildApp(opts: AppOptions) {
     // `sweeps` is built further down; this only runs when a hold lifts.
     afterHold: (since, toldRunIds) => sweeps.resumeAfterUpdate(since, toldRunIds),
     dir: opts.deployerDir,
+    // BOS-5186: on an image install, auto-drain runners left on an older image after an update moves release-current.json.
+    imageInstallVersion: () => (process.env.BOSSMAN_IMAGE_INSTALL === "1" ? process.env.BOSSMAN_VERSION?.trim() || null : null),
     drainMinutes: opts.drainMinutes,
     reconnectMs: opts.drainReconnectMs,
     settleWaitMs: opts.drainSettleMs,

@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { checkLimitReconciler } from "../src/services/check-limit.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
-import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
+import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_IMAGE_AUTO_KEY, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
 import { activeWaits, AUTO_WRAPUP_TELL_LEAD_MIN, WAIT_RULES } from "../src/services/update-waits.js";
@@ -2474,5 +2474,100 @@ describe("holdCapAt and drainGoAheadAt: the times a hold ends by itself", () => 
   it("drainGoAheadAt: 'Swap as soon as these finish' adds its own cap from when it was chosen", () => {
     const swap = new Date(Date.parse(drain) + 10 * MIN).toISOString();
     expect(drainGoAheadAt(hold({ swapWhenDone: true, swapWhenDoneAt: swap })).toISOString()).toBe(new Date(Date.parse(swap) + SWAP_WHEN_DONE_CAP_MINUTES * MIN).toISOString());
+  });
+});
+
+describe("image install automatic runner update (BOS-5186)", () => {
+  const prevInstall = process.env.BOSSMAN_IMAGE_INSTALL;
+  const prevVersion = process.env.BOSSMAN_VERSION;
+  afterEach(() => {
+    if (prevInstall === undefined) delete process.env.BOSSMAN_IMAGE_INSTALL;
+    else process.env.BOSSMAN_IMAGE_INSTALL = prevInstall;
+    if (prevVersion === undefined) delete process.env.BOSSMAN_VERSION;
+    else process.env.BOSSMAN_VERSION = prevVersion;
+  });
+
+  it("recreates an idle outdated runner by itself on an image install", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(false);
+
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+    // Runner is connected and current, so the hold lifts in the same pass.
+    expect(await getHold(c.db)).toBeNull();
+    const [marker] = await c.db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_IMAGE_AUTO_KEY));
+    expect(marker?.value).toMatchObject({ version: "0.1.0-beta.8" });
+  });
+
+  it("waits for a busy runner to finish its run before recreating it", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toMatchObject({ kind: "update" });
+    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
+
+    await c.finish(a);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+    expect(await getHold(c.db)).toBeNull();
+  });
+
+  it("does not loop after cancel for the same release, but triggers again on a newer release", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toMatchObject({ kind: "update" });
+    await c.maintenance.cancel();
+    expect(await getHold(c.db)).toBeNull();
+
+    // Even after the run finishes and time advances past the check interval, it does not auto-drain again for beta.8.
+    await c.finish(a);
+    c.advance(MIN);
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
+
+    // A newer server release triggers the automatic swap again.
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.9";
+    c.advance(MIN);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+  });
+
+  it("does nothing on a source install or when every runner is already current", async () => {
+    delete process.env.BOSSMAN_IMAGE_INSTALL;
+    delete process.env.BOSSMAN_VERSION;
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
+
+    // On an image install where every runner is already current, no hold starts and no marker is written.
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    c.fake.runnersBySlug.get("app-co")!.current = true;
+    c.advance(MIN);
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    const [marker] = await c.db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_IMAGE_AUTO_KEY));
+    expect(marker).toBeUndefined();
   });
 });
