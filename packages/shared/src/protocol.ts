@@ -51,17 +51,48 @@ export type GuardReport = z.infer<typeof GuardReport>;
  * Landlock (errno says why: ENOSYS not built or blocked, EOPNOTSUPP switched off at boot).
  * probe: a fenced write outside its folder was refused and one inside worked (null if not tried).
  */
-/** What the runner is running on (DR-049 point 1): an owner's choice to run without a safety feature is kept with this, and a different host or kernel asks again. */
+/** Stable 32-hex SHA-256 of Docker's persistent daemon ID (domain-separated in the launcher). */
+export const HOST_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+/** What the runner is running on (DR-049 point 1, BOS-5083): an owner's choice to run without a safety feature is pinned to this host, so routine updates on the same machine keep it while a different host asks again. */
 export const PlatformReport = z.object({
   kernel: z.string().max(100),
   dockerVersion: z.string().max(60),
   osType: z.string().max(40),
+  hostId: z.string().regex(HOST_ID_PATTERN).optional(),
 });
 export type PlatformReport = z.infer<typeof PlatformReport>;
 
 /** One comparable string for a platform; null while the runner hasn't reported one. */
 export function platformFingerprint(p: PlatformReport | null | undefined): string | null {
   return p ? `${p.kernel}|docker ${p.dockerVersion}|${p.osType}` : null;
+}
+
+/** Stable machine key (hashed Docker daemon ID + OS type), or null when hostId is absent/invalid or osType is empty. */
+export function hostKey(p: PlatformReport | null | undefined): string | null {
+  if (!p?.hostId || !HOST_ID_PATTERN.test(p.hostId)) return null;
+  const os = p.osType.trim();
+  return os ? `${p.hostId}|${os}` : null;
+}
+
+/**
+ * Whether a saved owner safety choice applies to the runner's current machine (BOS-5083).
+ * Empty pins never match. When both sides carry a valid hostKey, that comparison is final
+ * (never fall through to platformFingerprint). When hostKey is missing on either side, fall
+ * back fail-closed to exact platformFingerprint equality.
+ */
+export function sameMachine(
+  savedHostKey: string | null | undefined,
+  savedFingerprint: string | null | undefined,
+  currentPlatform: PlatformReport | null | undefined,
+): boolean {
+  const savedId = savedHostKey?.trim() || null;
+  const savedFp = savedFingerprint?.trim() || null;
+  const curId = hostKey(currentPlatform);
+  const curFp = platformFingerprint(currentPlatform);
+  if ((!savedId && !savedFp) || (!curId && !curFp)) return false;
+  if (savedId && curId) return savedId === curId;
+  return Boolean(savedFp && curFp && savedFp === curFp);
 }
 
 export const SandboxReport =z.object({
@@ -113,7 +144,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     costMicrosDelta: z.number().int().nonnegative(),
     model: z.string().nullable(),
   }),
-  z.object({ type: z.literal("run.quota"), fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() }),
+  z.object({ type: z.literal("run.quota"), runId: Uuid.optional(), fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() }),
   z.object({
     type: z.literal("run.ended"),
     runId: Uuid,
@@ -692,7 +723,9 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "branch-state" (BOS-3681): answers workspace.branchState (the branch head against the fetched default branch, without reopening or diffing a copy); without it the server reads "can't tell" (null). "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. "chatgpt-signin" (BOS-4885): signs in with ChatGPT and keeps the login on the runner. "verify-commit" (BOS-4700): runs workspace.verify in a fresh clone of its commit, fenced where it can; an older runner would run it unfenced in the ticket's own copy, so the server sends it none and says the runner needs updating. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit"] as const;
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit", "claude-pack-watch"] as const;
+/** BOS-5077 (review): the runner re-reads the Claude pack while running, so an install made after it started is used without a restart. */
+export const CLAUDE_PACK_WATCH_FEATURE = "claude-pack-watch";
 /** BOS-4885: the server sends ChatGPT sign-ins and checks only to a runner whose hello lists this. */
 export const CHATGPT_SIGNIN_FEATURE = "chatgpt-signin";
 /** BOS-4886: the server sends run.start's planAuth ("chatgpt") only to a runner whose hello lists this. */

@@ -1,0 +1,105 @@
+{
+  "/api/features/f1": {
+    "feature": {
+      "id": "f1",
+      "companyId": "c1",
+      "areaId": null,
+      "parentId": null,
+      "title": "Dark mode",
+      "description": "A dark theme for night reading, so the app is easy on the eyes after dark.",
+      "status": "in_progress",
+      "effort": 3,
+      "driverScores": {},
+      "milestoneId": null,
+      "objectiveId": null,
+      "horizon": "next",
+      "rank": null,
+      "portalVisible": false,
+      "keepOffPortal": false,
+      "publicSummary": null,
+      "publicTitle": null,
+      "showPublicly": false,
+      "createdAt": "2026-10-19T09:00:00Z",
+      "updatedAt": "2026-10-19T09:00:00Z",
+      "releasedAt": null,
+      "demand": 3,
+      "insightCount": 0,
+      "customerCount": 0,
+      "value": 2.4,
+      "demandPart": 0,
+      "priority": 2.4,
+      "lastMovedAt": null,
+      "tickets": {
+        "total": 1,
+        "done": 0,
+        "items": [
+          { "id": "t1", "title": "Made-up task", "state": "in_progress", "outcome": null, "assignee": null }
+        ]
+      }
+    },
+    "drivers": [],
+    "settings": { "demandWeight": 1 },
+    "maxDemand": 5,
+    "subfeatures": [],
+    "insights": [],
+    "tickets": [
+      { "id": "t1", "title": "Made-up task", "state": "in_progress", "outcome": null, "assignee": null }
+    ]
+  },
+  "/api/companies/c1/features": {
+    "settings": { "demandWeight": 1, "ceoTriage": false },
+    "drivers": [],
+    "maxDemand": 5,
+    "features": [
+      {
+        "id": "f1",
+        "companyId": "c1",
+        "areaId": null,
+        "parentId": null,
+        "title": "Dark mode",
+        "description": "A dark theme for night reading, so the app is easy on the eyes after dark.",
+        "status": "in_progress",
+        "effort": 3,
+        "driverScores": {},
+        "milestoneId": null,
+        "objectiveId": null,
+        "horizon": "next",
+        "rank": null,
+        "portalVisible": false,
+        "keepOffPortal": false,
+        "publicSummary": null,
+        "publicTitle": null,
+        "showPublicly": false,
+        "createdAt": "2026-10-19T09:00:00Z",
+        "updatedAt": "2026-10-19T09:00:00Z",
+        "releasedAt": null,
+        "demand": 3,
+        "insightCount": 0,
+        "customerCount": 0,
+        "value": 2.4,
+        "demandPart": 0,
+        "priority": 2.4,
+        "lastMovedAt": null,
+        "tickets": {
+          "total": 1,
+          "done": 0,
+          "items": [
+            { "id": "t1", "title": "Made-up task", "state": "in_progress", "outcome": null, "assignee": null }
+          ]
+        }
+      }
+    ]
+  },
+  "/api/companies/c1/feedback-settings": {
+    "demandWeight": 1,
+    "ceoTriage": false,
+    "portalEnabled": true,
+    "portalToken": null,
+    "portalTitle": null,
+    "portalIntro": null,
+    "hasLogo": false,
+    "drivers": [],
+    "areas": []
+  },
+  "/api/companies/c1/objectives": []
+}

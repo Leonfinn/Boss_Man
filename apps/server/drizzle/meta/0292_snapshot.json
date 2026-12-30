@@ -1,5 +1,5 @@
 {
-  "id": "5f479c3e-49bd-4d89-a5ff-5ff94c8aa675",
+  "id": "06f553f6-4497-4594-bbef-47919e51458e",
   "prevId": "b3d75108-4895-4f94-b1a2-42e6facfcd57",
   "version": "7",
   "dialect": "postgresql",
@@ -5096,6 +5096,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "status_set_at": {
+          "name": "status_set_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "live_baseline_at": {
           "name": "live_baseline_at",
           "type": "timestamp with time zone",
@@ -7344,216 +7350,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.model_prices": {
-      "name": "model_prices",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "provider": {
-          "name": "provider",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "model": {
-          "name": "model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "input_per_m": {
-          "name": "input_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "output_per_m": {
-          "name": "output_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cache_read_per_m": {
-          "name": "cache_read_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cache_write_per_m": {
-          "name": "cache_write_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "source_url": {
-          "name": "source_url",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "source_kind": {
-          "name": "source_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "fetched_at": {
-          "name": "fetched_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_checked_at": {
-          "name": "last_checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_input_per_m": {
-          "name": "held_input_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_output_per_m": {
-          "name": "held_output_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_cache_read_per_m": {
-          "name": "held_cache_read_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_cache_write_per_m": {
-          "name": "held_cache_write_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_source_url": {
-          "name": "held_source_url",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_at": {
-          "name": "held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_told_at": {
-          "name": "held_told_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rejected_input_per_m": {
-          "name": "rejected_input_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rejected_output_per_m": {
-          "name": "rejected_output_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "attempts": {
-          "name": "attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "next_try_at": {
-          "name": "next_try_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_error": {
-          "name": "last_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "model_prices_provider_model": {
-          "name": "model_prices_provider_model",
-          "columns": [
-            {
-              "expression": "provider",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "model",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "model_prices_status_next_try": {
-          "name": "model_prices_status_next_try",
-          "columns": [
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "next_try_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -13482,114 +13278,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.ticket_image_opens": {
-      "name": "ticket_image_opens",
-      "schema": "",
-      "columns": {
-        "image_id": {
-          "name": "image_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "agent_id": {
-          "name": "agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "opened_at": {
-          "name": "opened_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "ticket_image_opens_company_agent": {
-          "name": "ticket_image_opens_company_agent",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "ticket_image_opens_image_id_ticket_images_id_fk": {
-          "name": "ticket_image_opens_image_id_ticket_images_id_fk",
-          "tableFrom": "ticket_image_opens",
-          "tableTo": "ticket_images",
-          "columnsFrom": [
-            "image_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "ticket_image_opens_agent_id_agents_id_fk": {
-          "name": "ticket_image_opens_agent_id_agents_id_fk",
-          "tableFrom": "ticket_image_opens",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "ticket_image_opens_company_id_companies_id_fk": {
-          "name": "ticket_image_opens_company_id_companies_id_fk",
-          "tableFrom": "ticket_image_opens",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "ticket_image_opens_image_id_agent_id_pk": {
-          "name": "ticket_image_opens_image_id_agent_id_pk",
-          "columns": [
-            "image_id",
-            "agent_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.ticket_images": {
       "name": "ticket_images",
       "schema": "",
@@ -16844,6 +16532,114 @@
         }
       },
       "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.ticket_image_opens": {
+      "name": "ticket_image_opens",
+      "schema": "",
+      "columns": {
+        "image_id": {
+          "name": "image_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "opened_at": {
+          "name": "opened_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "ticket_image_opens_company_agent": {
+          "name": "ticket_image_opens_company_agent",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "ticket_image_opens_image_id_ticket_images_id_fk": {
+          "name": "ticket_image_opens_image_id_ticket_images_id_fk",
+          "tableFrom": "ticket_image_opens",
+          "tableTo": "ticket_images",
+          "columnsFrom": [
+            "image_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "ticket_image_opens_agent_id_agents_id_fk": {
+          "name": "ticket_image_opens_agent_id_agents_id_fk",
+          "tableFrom": "ticket_image_opens",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "ticket_image_opens_company_id_companies_id_fk": {
+          "name": "ticket_image_opens_company_id_companies_id_fk",
+          "tableFrom": "ticket_image_opens",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "ticket_image_opens_image_id_agent_id_pk": {
+          "name": "ticket_image_opens_image_id_agent_id_pk",
+          "columns": [
+            "image_id",
+            "agent_id"
+          ]
+        }
+      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

@@ -127,6 +127,25 @@ describe("the safety panels", () => {
     expect(await screen.findByText("Saved. Tasks can start.")).toBeTruthy();
   });
 
+  it("shows Soo's ask-again reason as plain text and shows alreadyWorking when the protection recovered (BOS-5083)", async () => {
+    stub(safety({ ...unchosen, askReason: "stopped_working" }, { ...unchosen, askReason: "different_machine" }));
+    render(<Runner company={company} />);
+    await panel("fence");
+    expect(text("fence")).toContain("The fence was working before and has stopped. This can happen after a system or Docker update, or when Boss Man moves to another machine.");
+    expect(text("guard")).toContain("Boss Man is asking again because it can't tell whether this is the machine you made your last choice on.");
+    cleanup();
+
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === "POST" && url.endsWith("/safety-choice")) return json({ ok: true, alreadyWorking: true });
+      if (url.endsWith("/api/companies/c1/runner")) return json({ ...base, safety: safety(unchosen, works) });
+      return json([]);
+    }));
+    render(<Runner company={company} />);
+    const fence = await panel("fence");
+    fireEvent.click(fence.getByText("Run agents without the fence", { selector: "button" }));
+    expect(await screen.findByText("Your choice wasn't saved, because the agent fence is now working on this machine. Boss Man uses it for new tasks.")).toBeTruthy();
+  });
+
   it("says after a choice that the other one still stops agents", async () => {
     stub(safety(unchosen, unchosen));
     render(<Runner company={company} />);
