@@ -277,6 +277,8 @@ export type AppOptions = {
   tickOnWake?: boolean;
   /** Hold every run until its runner's report proves the fence and the network guard (DR-049 point 1). main.ts sets it; most tests build without a runner report. */
   requireRunnerProof?: boolean;
+  /** BOS-5187: hold wakes for an agent with no account connected until an AI plan is connected. main.ts sets it; tests that build without an account still run. */
+  holdNoPlan?: boolean;
   /** Where runners put each ticket's workspace. */
   workspaceRoot?: string;
   /** Stale-blocker and stalled-run thresholds (R21, R32). */
@@ -836,6 +838,7 @@ export async function buildApp(opts: AppOptions) {
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     tickOnWake: opts.tickOnWake,
     requireRunnerProof: opts.requireRunnerProof,
+    holdNoPlan: opts.holdNoPlan,
     log: (m, companyId) => (companyId ? app.log.error({ companyId }, m) : app.log.error(m)),
     // Loop and runaway alerts go up the alert ladder (BOS-64): Scrum Master, CEO, then the owner.
     alert: (companyId, question, o) => alerts.raise({ companyId, question, ...o }),

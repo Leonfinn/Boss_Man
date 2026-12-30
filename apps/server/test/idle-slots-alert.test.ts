@@ -11,6 +11,7 @@ import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { busyAgentIds, setStartHoldCounts } from "../src/services/agent-wip.js";
 import { idleSlotsGoneReason, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "../src/services/stuck-ledger-detectors.js";
+import { NO_PLAN_REASON } from "../src/services/wake-reasons.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -101,6 +102,15 @@ describe("nothing is running alert", () => {
     const q = String(raised[0]!.evidence);
     for (const title of ["Ready one", "Ready two", "Crashed"]) expect(q).toContain(title);
     expect(q.match(/deferred until 17:00 UTC/g)).toHaveLength(3);
+  });
+
+  it("raises nothing while every waiting ticket's only wake waits for an AI account to be connected (BOS-5187)", async () => {
+    await addTicket("First task before a plan is connected");
+    await db.insert(wakes).values({ companyId, agentId: ivyId, reason: "assigned", status: "queued", statusReason: NO_PLAN_REASON });
+    const raised: Array<Record<string, unknown>> = [];
+    for (const m of [0, 15, 45, 90]) expect((await sweep(at(m), raised).run()).raised).toBe(0);
+    expect(raised).toHaveLength(0);
+    expect(await db.select().from(settings)).toHaveLength(0);
   });
 
   // BOS-3714 (criterion 3): 83 cards out of 83 on 2-5 Dec came from known causes, nearly every update's drain among them.

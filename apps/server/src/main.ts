@@ -73,6 +73,8 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
   leader,
   // DR-049 point 1: an agent run starts only when its runner has proven the fence and the network guard (or the owner chose otherwise).
   requireRunnerProof: true,
+  // BOS-5187: no wake starts a run for an agent with no account connected; it waits until an AI plan is connected.
+  holdNoPlan: true,
   logger: true,
   webDir: env.BOSSMAN_WEB_DIR,
   deployerDir: env.BOSSMAN_DEPLOYER_DIR,

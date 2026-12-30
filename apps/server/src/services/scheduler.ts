@@ -54,7 +54,8 @@ import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
-import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON } from "./wake-reasons.js";
+import { RUN_CREDENTIALS, workingAccount } from "./agent-account.js";
 import { holdAtStart, mergeHeldDrop, WAITING_TO_MERGE_DROP } from "./merge-held-wakes.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
@@ -455,6 +456,8 @@ export function schedulerService(
      * BOS-938). The server's main.ts turns this on; tests that connect a stand-in runner with no report leave it off.
      */
     requireRunnerProof?: boolean;
+    /** BOS-5187: hold wakes for an agent with no account connected until an AI plan is connected. main.ts turns it on; tests that build without an account leave it off. */
+    holdNoPlan?: boolean;
     /** Server errors; a company id files the line under that company's recent errors in server_status. */
     log?: (msg: string, companyId?: string) => void;
     /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */
@@ -2064,7 +2067,7 @@ export function schedulerService(
         .where(
           and(
             or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t)), sql`not ${quotaHeldSql()}`)),
-            sql`coalesce(${wakes.statusReason}, '') <> 'agent paused'`,
+            sql`coalesce(${wakes.statusReason}, '') not in ('agent paused', ${NO_PLAN_REASON})`,
             ne(wakes.reason, CHAT_REASON),
             notInArray(wakes.reason, [...REPLY_LANE_REASONS]),
           ),
@@ -3190,6 +3193,31 @@ export function schedulerService(
         const snap = await deps.packFault?.(r.companyId).catch(() => null);
         claudePackHeld.set(r.companyId, claudePackHoldReason(snap?.fault ?? null));
       }
+      // BOS-5187: hold wakes for any agent with no account connected at all (no "Paid from" source and no usable granted
+      // credential), whatever company it belongs to and however the company was created, so a fresh install starts no
+      // run (and none fails "Authentication required") until an AI plan is connected. An agent with a linked funding
+      // source is left to chooseFunding()'s own holds (Google/ChatGPT sign-in, quota, serving-source fallback), so these
+      // never shadow them. The wake stays queued and starts by itself next pass once a plan is saved.
+      const noAccountAgents = new Set<string>();
+      if (deps.holdNoPlan) {
+        const needCompanyIds = [...new Set([...passAgents.values()].filter((a) => !a.fundingSourceId).map((a) => a.companyId))];
+        if (needCompanyIds.length) {
+          const grantRows = await db
+            .select({ companyId: secretGrants.companyId, secretId: secretGrants.secretId, envName: secretGrants.envName })
+            .from(secretGrants)
+            .where(and(inArray(secretGrants.companyId, needCompanyIds), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)));
+          const grantsByCompany = new Map<string, { secretId: string; envName: string }[]>();
+          for (const g of grantRows) {
+            const list = grantsByCompany.get(g.companyId) ?? [];
+            list.push({ secretId: g.secretId, envName: g.envName });
+            grantsByCompany.set(g.companyId, list);
+          }
+          for (const a of passAgents.values()) {
+            if (a.fundingSourceId) continue;
+            if (!(await workingAccount(db, a.companyId, a, grantsByCompany.get(a.companyId) ?? [], { usable: [], runner: null })).ok) noAccountAgents.add(a.id);
+          }
+        }
+      }
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -3508,6 +3536,12 @@ export function schedulerService(
           await wait(fenceWhy);
           continue;
         }
+        // BOS-5187: hold every wake (alerts, chats and work) for an agent with no account connected, until an AI plan
+        // is connected; it then starts by itself. A wake with its own step model account is left to that path.
+        if (noAccountAgents.has(w.agentId) && !stepByWake.has(w.id)) {
+          await wait(NO_PLAN_REASON);
+          continue;
+        }
         // BOS-5077: Claude Code missing holds a Claude agent's work (it would fail at the runner) with a visible reason;
         // the wake stays queued and starts by itself as soon as the runner reports a ready pack. Codex and OpenCode
         // agents are untouched. Chat and reply lanes keep their own path and still say directly that Claude is missing.
@@ -3753,6 +3787,12 @@ export function schedulerService(
           else chosenStep = null;
         }
         if (canStart && agent && !chosenStep) {
+          // BOS-5187: a step-model wake whose step account is held falls back to the agent's own account, so apply the same
+          // no-account hold here instead of letting it start with no working account.
+          if (noAccountAgents.has(w.agentId)) {
+            await wait(NO_PLAN_REASON);
+            continue;
+          }
           const attempt = await chooseFunding(w, agent, agent.model ?? "", { kind: "own" }, holdApplies, !!urgentTicket?.urgent, ownerBypass, isChat);
           if (attempt.kind === "defer") {
             await defer(attempt.reason, attempt.notBefore);
