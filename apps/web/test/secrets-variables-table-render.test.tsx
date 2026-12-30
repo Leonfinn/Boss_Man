@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 // BOS-5171: Settings → Secrets variables table on a phone. Mounts the real Settings → Secrets page
-// (Vite + the real styles.css) with seeded grants covering every row state: every agent with
+// (Vite + the real styles.css) in Playwright's Chromium with seeded grants covering every row state: every agent with
 // "(limit to some)", only named agents, a deploy target, an end date and "No end date". At 390px
 // no word breaks in the middle (including "(limit to some)"), the page does not scroll sideways,
 // every control in a row can be reached and pressed, and at 1440px the table is unchanged.
