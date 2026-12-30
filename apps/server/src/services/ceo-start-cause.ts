@@ -44,43 +44,59 @@ export function ceoStartCauseService(
     /** Whether Boss Man's launcher runs this company's runner (the Start/Reconnect buttons exist only then). */
     launcherOn?: () => boolean;
     /** The launcher's view of the company's container: null means the launcher is off or knows no container for it. */
-    launcherStatus?: (companyId: string) => Promise<{ container?: { state?: string; status?: string } | null; error?: string } | null>;
+    launcherStatus?: (companyId: string) => Promise<{
+      container?: { state?: string; status?: string; guard?: string; guardReason?: string } | null;
+      error?: string;
+    } | null>;
     now?: () => Date;
   },
 ) {
   const now = deps.now ?? (() => new Date());
 
-  /** When the company's runner stopped: the latest connection's drop time, or its creation/last-seen time when none was kept. */
-  async function runnerOfflineSince(companyId: string): Promise<Date | null> {
-    const [runner] = await db.select({ id: runners.id, lastSeenAt: runners.lastSeenAt, createdAt: runners.createdAt }).from(runners).where(eq(runners.companyId, companyId));
-    if (!runner) {
-      const [company] = await db.select({ createdAt: companies.createdAt }).from(companies).where(eq(companies.id, companyId));
-      return company?.createdAt ?? null;
-    }
-    const [last] = await db
-      .select({ droppedAt: runnerConnections.droppedAt })
-      .from(runnerConnections)
-      .where(eq(runnerConnections.runnerId, runner.id))
-      .orderBy(desc(runnerConnections.connectedAt))
-      .limit(1);
-    if (last) return last.droppedAt ?? null;
-    return runner.lastSeenAt ?? runner.createdAt;
-  }
-
   async function runnerCause(companyId: string, who: string, companyName: string, holds: StartHold[]): Promise<CeoStartCause | null> {
     // A routine update or wrap-up swaps or pauses the runner itself; do not blame the owner during it.
     if (holds.some((h) => h.code === "update" || h.code === "wrapup")) return { code: "runner", retrying: true, question: "" };
-    // The Start/Reconnect runner buttons exist only with the launcher. A runner started by hand has no BOS-5088 row yet.
-    if (!(deps.launcherOn?.() ?? true) || !deps.launcherStatus) return null;
-    const status = await deps.launcherStatus(companyId).catch(() => null);
-    if (!status || status.error) return null;
-    // A runner the launcher saw connected by hand is not its container: Settings shows no Start/Reconnect button for it.
+    // The Start/Reconnect runner buttons exist only when the launcher runs the runner. Otherwise the owner started it by hand.
+    const launcherOn = deps.launcherOn?.() ?? true;
     const [hand] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, handRunKey(companyId)));
-    if (hand) return null;
+    const handRun = !launcherOn || !!hand;
+    let missing = true;
+    if (!handRun) {
+      if (!deps.launcherStatus) return null;
+      const status = await deps.launcherStatus(companyId).catch(() => null);
+      if (!status || status.error) return null;
+      // The network guard holds the runner paused on purpose; the runner-offline notice explains it, so no button advice here.
+      if (status.container?.guardReason) return null;
+      missing = status.container == null;
+    }
+    const [runner] = await db.select({ id: runners.id, lastSeenAt: runners.lastSeenAt, createdAt: runners.createdAt }).from(runners).where(eq(runners.companyId, companyId));
+    const connections = runner
+      ? await db
+          .select({ droppedAt: runnerConnections.droppedAt })
+          .from(runnerConnections)
+          .where(eq(runnerConnections.runnerId, runner.id))
+          .orderBy(desc(runnerConnections.connectedAt))
+      : [];
+    const everConnected = !!runner?.lastSeenAt || connections.length > 0;
+    // The owner pressed Stop: no container, Stop cleared lastSeenAt, but the earlier connection stays on record.
+    if (missing && runner && !runner.lastSeenAt && connections.length > 0) return null;
+    // A runner started by hand that never connected has no "start it again" step: setup already asks for a runner.
+    if (handRun && !everConnected) return null;
     // Only a runner that has been off longer than a routine restart or update takes gets the owner card.
-    const since = await runnerOfflineSince(companyId);
+    let since: Date | null;
+    if (!runner) {
+      const [company] = await db.select({ createdAt: companies.createdAt }).from(companies).where(eq(companies.id, companyId));
+      since = company?.createdAt ?? null;
+    } else if (connections.length > 0) {
+      since = connections[0]!.droppedAt ?? null;
+    } else {
+      since = runner.lastSeenAt ?? runner.createdAt;
+    }
     if (!since || now().getTime() - since.getTime() < DEPLOY_HEALTHY_MS) return { code: "runner", retrying: true, question: "" };
-    const missing = status.container == null;
+    if (handRun) {
+      const body = `Agents work inside the runner, and Boss Man can't reach it, so tasks at ${companyName} are waiting. This runner was started by hand, so Boss Man can't start it for you. On the machine it runs on, start it again the way you did the first time. If it is already running, restart it. If you have issued a new runner token since then, save the new token there first.`;
+      return { code: "runner", question: card(who, `${cap(who)} can't work: the runner isn't connected.`, body) };
+    }
     const heading = missing ? `${cap(who)} can't work: the runner is off.` : `${cap(who)} can't work: the runner isn't connected.`;
     const body = missing
       ? `Agents work inside the runner, and it isn't running, so tasks at ${companyName} are waiting. Go to Settings → Server and runner → Runner and press Start runner.`

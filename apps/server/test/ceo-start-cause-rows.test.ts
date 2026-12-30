@@ -27,7 +27,7 @@ async function setup() {
   let clock = new Date("2026-12-30T12:00:00Z");
   let holds: StartHold[] = [];
   let launcherOn = true;
-  let container: { state: string; status: string } | null = null;
+  let container: { state: string; status: string; guardReason?: string } | null = null;
   let launcherError: string | undefined;
   let runBlock: "usage" | "refused" | "google" | null = null;
   const service = ceoStartCauseService(db, {
@@ -42,7 +42,9 @@ async function setup() {
     now: () => clock,
   });
   const asleep = async (minutes: number) => {
-    await db.insert(runnerConnections).values({ runnerId: runner!.id, connectedAt: new Date(clock.getTime() - (minutes + 30) * 60_000), droppedAt: new Date(clock.getTime() - minutes * 60_000), endedHow: "dropped" });
+    const connectedAt = new Date(clock.getTime() - (minutes + 30) * 60_000);
+    await db.insert(runnerConnections).values({ runnerId: runner!.id, connectedAt, droppedAt: new Date(clock.getTime() - minutes * 60_000), endedHow: "dropped" });
+    await db.update(runners).set({ lastSeenAt: connectedAt }).where(eq(runners.id, runner!.id));
   };
   return {
     db,
@@ -53,7 +55,7 @@ async function setup() {
     service,
     asleep,
     setHolds: (v: StartHold[]) => (holds = v),
-    setLauncher: (v: { on?: boolean; container?: { state: string; status: string } | null; error?: string }) => {
+    setLauncher: (v: { on?: boolean; container?: { state: string; status: string; guardReason?: string } | null; error?: string }) => {
       launcherOn = v.on ?? true;
       if ("container" in v) container = v.container ?? null;
       launcherError = v.error;
@@ -144,15 +146,45 @@ describe("BOS-5164: Claude Code and runner rows on the CEO-cannot-work card", ()
     expect(await ctx.service.forCompany(ctx.company.id)).toBeNull();
   });
 
-  it("a runner started by hand (no launcher, or marked as hand-run) opens no launcher-button card", async () => {
+  it("a runner started by hand (no launcher, or marked as hand-run) opens Soo's hand-run card after the wait", async () => {
     ctx = await setup();
     await ctx.asleep(6);
     ctx.setHolds([{ code: "runner", companyName: "App Co" }]);
     ctx.setLauncher({ on: false });
-    expect(await ctx.service.forCompany(ctx.company.id)).toBeNull();
+    const expected =
+      "The CEO can't work: the runner isn't connected.\n\nAgents work inside the runner, and Boss Man can't reach it, so tasks at App Co are waiting. This runner was started by hand, so Boss Man can't start it for you. On the machine it runs on, start it again the way you did the first time. If it is already running, restart it. If you have issued a new runner token since then, save the new token there first.\n\nThis card closes by itself once the CEO can work again.";
+    expect((await ctx.service.forCompany(ctx.company.id))?.question).toBe(expected);
 
     ctx.setLauncher({ on: true, container: null });
     await ctx.db.insert(settings).values({ key: `runner-hand:${ctx.company.id}`, value: true });
+    expect((await ctx.service.forCompany(ctx.company.id))?.question).toBe(expected);
+  });
+
+  it("a runner started by hand that has never connected, or only just went off, opens no card", async () => {
+    ctx = await setup();
+    ctx.setHolds([{ code: "runner", companyName: "App Co" }]);
+    ctx.setLauncher({ on: false });
+    expect(await ctx.service.forCompany(ctx.company.id)).toBeNull();
+
+    await ctx.asleep(2);
+    expect(await ctx.service.forCompany(ctx.company.id)).toMatchObject({ code: "runner", retrying: true });
+  });
+
+  it("no runner card opens when the owner pressed Stop (no container, lastSeenAt cleared, an earlier connection)", async () => {
+    ctx = await setup();
+    await ctx.asleep(6);
+    ctx.setHolds([{ code: "runner", companyName: "App Co" }]);
+    ctx.setLauncher({ container: null });
+    expect((await ctx.service.forCompany(ctx.company.id))?.code).toBe("runner");
+    await ctx.db.update(runners).set({ lastSeenAt: null }).where(eq(runners.id, ctx.runner.id));
+    expect(await ctx.service.forCompany(ctx.company.id)).toBeNull();
+  });
+
+  it("no runner card opens while the network guard is holding the runner", async () => {
+    ctx = await setup();
+    await ctx.asleep(6);
+    ctx.setHolds([{ code: "runner", companyName: "App Co" }]);
+    ctx.setLauncher({ container: { state: "retrying", status: "Guard restarting", guardReason: "new outbound host" } });
     expect(await ctx.service.forCompany(ctx.company.id)).toBeNull();
   });
 
