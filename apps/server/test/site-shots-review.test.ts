@@ -350,8 +350,13 @@ describe("BOS-4147: reviewer must open all site screenshots before approving", (
 });
 
 describe("BOS-4147: pictures from before a send-back don't count for the next round", () => {
-  const move = async (c: Client, ticketId: string) =>
-    textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "review", summary: "Updated site hero. New words: none" } }));
+  const move = async (c: Client, ticketId: string, noCodeChangeReason?: string) =>
+    textOf(
+      await c.callTool({
+        name: "set_ticket_state",
+        arguments: { ticketId, state: "review", summary: "Updated site hero. New words: none", ...(noCodeChangeReason ? { noCodeChangeReason } : {}) },
+      }),
+    );
   const submit = async (c: Client, ticketId: string, verdict: "approved" | "changes_requested") =>
     textOf(await c.callTool({ name: "review", arguments: { action: "submit", ticketId, verdict, summary: "Checked the hero. New words: none" } }));
 
@@ -373,13 +378,21 @@ describe("BOS-4147: pictures from before a send-back don't count for the next ro
     expect(mine!.status).toBe("approved");
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
 
+    // BOS-4580: the head is the one changes were requested on, so the first move is refused for that.
     const refused = await move(devClient, t.id);
-    expect(refused).toContain("Chromium at laptop width; Chromium at phone width; WebKit at laptop width; WebKit at phone width");
-    expect(refused).toContain("last sent back for changes");
+    expect(refused).toContain("the code has not changed since a review asked for changes");
+    expect(refused).toContain("Infra review by Other Reviewer");
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+
+    // With the reason, the move reaches the picture check and is refused until fresh per-engine shots are attached.
+    const reason = "No code change is needed for the screenshot request.";
+    const refusedShots = await move(devClient, t.id, reason);
+    expect(refusedShots).toContain("Chromium at laptop width; Chromium at phone width; WebKit at laptop width; WebKit at phone width");
+    expect(refusedShots).toContain("last sent back for changes");
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
 
     const fresh = await ctx.attachFour(t.id);
-    await move(devClient, t.id);
+    await move(devClient, t.id, reason);
     expect((await stateOf(t.id)).systemState).toBe("review");
 
     // Round 1's opens don't carry over: the new pictures, and only those, must be opened.
