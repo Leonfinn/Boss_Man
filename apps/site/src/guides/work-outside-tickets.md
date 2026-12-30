@@ -18,7 +18,7 @@ Open **Settings → Work outside tickets** to see each kind, what it cost over t
 Each kind has its own choices:
 
 - **Talking.** Messages between agents with no task can wake the other agent at once, or wait until their next run. Your chat is always on.
-- **Cards and alerts.** For requests from other companies, cards meant for you, update and host alerts, and security alerts, you can let the CEO take the first step or send them straight to you. **Straight to me** shows how many cards the CEO handled in the last 14 days, so you can see what would come to you instead.
+- **Cards and alerts.** For cards meant for you, update and host alerts, security alerts, and (on a multi-company server) requests from other companies, you can let the CEO take the first step or send them straight to you. For cards and alerts, **Straight to me** shows how many cards the CEO handled in the last 14 days, so you can see what would come to you instead.
 - **Upkeep and reports.** Wiki upkeep can run after finished work, once a day, or be off. The workflow report can be up to once a day, weekly, or the scorecard only. The stuck-work watch can use a Scrum Master or run Boss Man's own fixed steps. A plan-at-risk alert can wake the CEO or just mark the milestone on the Roadmap.
 - **Boss Man's own model calls.** Search by meaning can be on or plain word search only. The second opinion on permission cards can be on or use Boss Man's rules only.
 
@@ -36,7 +36,7 @@ If you turn the agents' first steps down and you are away, work that would have 
 
 ## Changing a choice
 
-Choose a new position. Turning a kind up saves at once. Turning it down shows what you lose and what Boss Man still does before it changes; choose **Keep as it is** if you change your mind, or **Switch to** the new position to save it.
+Choose a new position. Turning a kind up saves at once. Turning it down shows what you lose and what Boss Man still does before it changes; choose **Keep as it is** if you change your mind, or **Switch to …** (**Turn off** when turning a kind off) to save it.
 
 A change is saved straight away and stays until you change it again. You can turn a kind back up whenever you like.
 

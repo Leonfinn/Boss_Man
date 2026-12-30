@@ -216,7 +216,7 @@ for (const [engine, browser] of [
         try {
           const alert = broken.getByRole("alert");
           await alert.waitFor({ state: "visible", timeout: 45_000 });
-          expect(await alert.innerText()).toBe("Couldn't load the figures for work outside tickets. They will show when the server answers; reload the page to try now.");
+          expect(await alert.innerText()).toBe("Couldn't load the switches and figures for work outside tickets. They will show when the server answers; reload the page to try now.");
           await checkNoOverflow(broken, `${engine} ${device.name} load error`);
           const shot = shotPath(`${engine}-${device.name}-load-error`);
           if (shot) await broken.screenshot({ path: shot, fullPage: false });

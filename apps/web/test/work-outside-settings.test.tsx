@@ -153,6 +153,30 @@ describe("Settings → Work outside tickets (BOS-5041)", () => {
     expect(screen.getByTestId("work-outside-figures-colleagues").textContent).toBe("Last 14 days: 4 runs · cost not known (no price for the model)");
   });
 
+  it("uses singular for one recorded run and localises counts", async () => {
+    const figures = spend({
+      outsideTickets: {
+        kinds: [
+          { kind: "wiki_upkeep", label: "Wiki upkeep", note: "", bossOwn: false, runs: 2, costMicros: 1_000_000, bySource: {}, reasons: [], changedNothing: 1, changedRecorded: 1, unpricedRuns: 1 },
+          { kind: "colleagues", label: "Messages between agents", note: "", bossOwn: false, runs: 1_234, costMicros: 0, bySource: {}, reasons: [], changedNothing: 1_000, changedRecorded: 2_000, unpricedRuns: 1_100 },
+        ],
+        notItemised: { runs: 0, costMicros: 0, bySource: {}, reasons: [] },
+        total: { runs: 0, costMicros: 0, bySource: {} },
+        calls: { total: 0, bySource: {} },
+        money: { total: 0, remainder: 0, overlap: 0, parts: [] },
+        count: { total: 0, remainder: 0, overlap: 0, parts: [] },
+      },
+    } as unknown as WorkKindSpend);
+    setup(baseKinds(), figures);
+    await screen.findByTestId("work-outside-row-wiki_upkeep");
+    expect(screen.getByTestId("work-outside-figures-wiki_upkeep").textContent).toBe(
+      "Last 14 days: 2 runs · $1.00 · 1 of 1 recorded run changed nothing · 1 without a known price",
+    );
+    expect(screen.getByTestId("work-outside-figures-colleagues").textContent).toBe(
+      "Last 14 days: 1,234 runs · $0.00 · 1,000 of 2,000 recorded runs changed nothing · 1,100 without a known price",
+    );
+  });
+
   it("saves a higher position at once and shows Saved beside the row", async () => {
     const before = baseKinds().map((k) => (k.kind === "colleagues" ? { ...k, position: "next_run" } : k));
     const after = before.map((k) => (k.kind === "colleagues" ? { ...k, position: "wake" } : k));
@@ -175,7 +199,7 @@ describe("Settings → Work outside tickets (BOS-5041)", () => {
     expect(dialog.textContent).toContain("Turn messages between agents down to “Pass on at their next run”?");
     expect(dialog.textContent).toContain("You lose:");
     expect(dialog.textContent).toContain("Boss Man still:");
-    expect(dialog.textContent).toContain("While you are away, what this used to handle waits for you. You can turn it back up here at any time.");
+    expect(dialog.textContent).toContain("You can turn this back up here at any time.");
     const keep = within(dialog).getByRole("button", { name: "Keep as it is" });
     await waitFor(() => expect(document.activeElement).toBe(keep));
     expect(within(dialog).getByRole("button", { name: "Switch to Pass on at their next run" })).toBeTruthy();
@@ -220,7 +244,7 @@ describe("Settings → Work outside tickets (BOS-5041)", () => {
       "/api/companies/c1/work-kinds?*": spend(),
     });
     render(<WorkOutsideTicketsSettings company={company} />);
-    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Couldn't load the figures for work outside tickets. They will show when the server answers; reload the page to try now.");
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Couldn't load the switches and figures for work outside tickets. They will show when the server answers; reload the page to try now.");
   });
 
   it("shows an existing switch set on its own page, and shows notes from the API", async () => {

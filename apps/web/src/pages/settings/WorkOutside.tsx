@@ -31,7 +31,7 @@ const GROUPS: ReadonlyArray<{ label: string; kinds: readonly WorkKind[] }> = [
   { label: "Boss Man's own model calls", kinds: ["meaning_search", "second_opinion"] },
 ];
 
-const LOAD_ERROR = "Couldn't load the figures for work outside tickets. They will show when the server answers; reload the page to try now.";
+const LOAD_ERROR = "Couldn't load the switches and figures for work outside tickets. They will show when the server answers; reload the page to try now.";
 
 const isPositionsReply = (x: unknown): x is PositionsReply => {
   const r = x as Partial<PositionsReply> | null;
@@ -58,8 +58,10 @@ const figuresFor = (kind: WorkKind, spend: WorkKindSpend | null): string => {
   const cost = unpricedAll ? "cost not known (no price for the model)" : usd(line?.costMicros ?? 0);
   let text = `Last 14 days: ${runs.toLocaleString()} ${unit}${runs === 1 ? "" : "s"} · ${cost}`;
   if (bossOwn) return `${text} · not an agent run`;
-  if (line && line.changedRecorded > 0) text += ` · ${line.changedNothing} of ${line.changedRecorded} recorded runs changed nothing`;
-  if (line && line.unpricedRuns > 0 && !unpricedAll) text += ` · ${line.unpricedRuns} without a known price`;
+  if (line && line.changedRecorded > 0) {
+    text += ` · ${line.changedNothing.toLocaleString()} of ${line.changedRecorded.toLocaleString()} recorded run${line.changedRecorded === 1 ? "" : "s"} changed nothing`;
+  }
+  if (line && line.unpricedRuns > 0 && !unpricedAll) text += ` · ${line.unpricedRuns.toLocaleString()} without a known price`;
   return text;
 };
 
@@ -215,7 +217,7 @@ function KindRow({
             <strong>Boss Man still:</strong> {pending.still}
           </p>
           {pending.id === "straight" && view.warning && <p className="work-outside-straight-warning">{view.warning}</p>}
-          <p className="muted">While you are away, what this used to handle waits for you. You can turn it back up here at any time.</p>
+          <p className="muted">You can turn this back up here at any time.</p>
           <div className="work-outside-warning-actions">
             <button
               type="button"
@@ -297,10 +299,10 @@ export function WorkOutsideTicketsSettings({ company }: { company: Company }) {
         <h2 id="work-outside-keep-h">Always kept, whatever you set here</h2>
         <ul>
           <li>Chat with you.</li>
-          <li>Every card meant for you (a failed update, a host warning, a security alert) is raised and pushed to your phone.</li>
+          <li>Every card meant for you (a failed update, a host warning, a security alert) is raised, and pushed to your phone as usual.</li>
           <li>No message between agents and none of your answers is dropped.</li>
         </ul>
-        <p className="muted">With the agents&apos; first steps turned down and you away, stuck work and cards wait until you are back.</p>
+        <p className="muted">If you turn the agents&apos; first steps down and you are away, stuck work and cards wait until you are back.</p>
       </section>
       {groups.map((g) => (
         <section key={g.label} className="work-outside-group" aria-labelledby={`work-outside-group-${g.label.replace(/\W+/g, "-").toLowerCase()}`}>
