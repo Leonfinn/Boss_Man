@@ -16,6 +16,7 @@ import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { checkQueue } from "./check-queue.js";
 import { dataHealthService, type BackupsReport, type DiskCardView, type DockerDf } from "./data-health.js";
+import { WORKSPACE_DISK_TICKET_LIMIT } from "./disk.js";
 import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
@@ -295,7 +296,8 @@ export type WorkspaceDiskTicket = { number: number | null; systemState: string; 
  * (runners.diskUsedBytes, diskCheckedAt, diskFolders: the very columns Settings → Runner "Workspaces" and the Server health card read).
  * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch + package store,
  * as the runner's hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
- * from an older runner). `scratch` is each ticket's kept-scratch size stored in runners.diskScratch (BOS-4051): its total, folder count and the folders
+ * from an older runner). `tickets` are the company's own ticket copy sizes from the same report, biggest first, capped at
+ * WORKSPACE_DISK_TICKET_LIMIT (total is how many the company had). `scratch` is each ticket's kept-scratch size stored in runners.diskScratch (BOS-4051): its total, folder count and the folders
  * over the per-ticket ceiling; reported false only when nothing has been stored (null), never for a stored empty list. `reported: false` when no report has arrived.
  * BOS-4993: it also splits the stored folders by the ticket's current state (done or cancelled, watching, other open, and ids that match no
  * ticket of this company), lists done or cancelled tickets finished over 7 hours before readAt whose folder is still there, and gives the largest
@@ -307,14 +309,17 @@ export function workspaceDiskView(
     diskCheckedAt: Date | null;
     diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null;
     diskScratch: { ticketId: string; bytes: number }[] | null;
+    diskTickets?: { total: number; tickets: { ticketId: string; bytes: number }[] } | null;
   } | undefined,
   at: Date,
-  opts: { prefix?: string | null; tickets?: Map<string, WorkspaceDiskTicket> } = {},
+  opts: { prefix?: string | null; tickets?: Map<string, WorkspaceDiskTicket>; ownTicketIds?: Set<string> } = {},
 ) {
   if (!runner || runner.diskUsedBytes == null || !runner.diskCheckedAt) {
     return { reported: false as const, note: runner ? "The runner has not sent a workspace disk report yet; one arrives after its hourly clean-up." : "This company has no runner." };
   }
   const f = runner.diskFolders;
+  const d = runner.diskTickets ?? null;
+  const listed = d ? d.tickets.filter((t) => !opts.ownTicketIds || opts.ownTicketIds.has(t.ticketId)) : [];
   const scratch = runner.diskScratch;
   const scratchTotalBytes = scratch?.reduce((sum, s) => sum + s.bytes, 0) ?? 0;
   const readAt = runner.diskCheckedAt;
@@ -347,12 +352,21 @@ export function workspaceDiskView(
     workspacesGb: gib(runner.diskUsedBytes),
     readAt: readAt.toISOString(),
     ageSeconds: Math.max(0, Math.round((at.getTime() - readAt.getTime()) / 1000)),
-    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. The stored per-ticket figure is kept scratch (see scratch); ticket working-copy sizes are counted only in workspacesGb and are not stored per ticket.",
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. Both per-ticket figures stored from the report are listed below: ticket working-copy sizes (see tickets) and kept scratch (see scratch, split by ticket state).",
     folders: f
       ? {
           note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not shown here.",
           volumeTotalBytes: f.totalBytes,
           list: f.folders.map((x) => ({ key: x.key, bytes: x.bytes, gb: gib(x.bytes), inDockerVolume: x.inDockerVolume, ...(x.insideKey ? { insideKey: x.insideKey } : {}) })),
+        }
+      : null,
+    tickets: d
+      ? {
+          note: `This company's ticket copies from the runner's last disk report, biggest first. At most ${WORKSPACE_DISK_TICKET_LIMIT} are listed; total is how many ticket copies the company had.`,
+          limit: WORKSPACE_DISK_TICKET_LIMIT,
+          total: d.total,
+          count: listed.length,
+          list: listed.map((t) => ({ ticketId: t.ticketId, bytes: t.bytes, gb: gib(t.bytes) })),
         }
       : null,
     scratch:
@@ -388,6 +402,12 @@ export function workspaceDiskView(
   };
 }
 
+async function ownTicketIdsFor(db: Db, companyId: string, ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const rows = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, companyId), inArray(tickets.id, ids)));
+  return new Set(rows.map((r) => r.id));
+}
+
 export function serverStatusService(db: Db, deps: ServerStatusDeps) {
   const now = deps.now ?? (() => new Date());
 
@@ -395,7 +415,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
     /** The whole read-only server status, filtered to one company wherever it could name another's work. */
     async status(companyId: string) {
       const at = now();
-      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders, diskScratch: runners.diskScratch }).from(runners).where(eq(runners.companyId, companyId));
+      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders, diskScratch: runners.diskScratch, diskTickets: runners.diskTickets }).from(runners).where(eq(runners.companyId, companyId));
       // BOS-4993: resolve stored kept-scratch ids only against this company's own tickets, so another company's tickets never appear.
       const scratchIds = [...new Set((runner?.diskScratch ?? []).map((s) => s.ticketId))];
       const [companyRow] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
@@ -569,8 +589,12 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
                 .catch(() => null),
             }
           : null,
-        // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
-        workspaceDisk: workspaceDiskView(runner, at, { prefix: companyRow?.prefix ?? null, tickets: scratchTickets }),
+        // BOS-4498, BOS-4561: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
+        workspaceDisk: workspaceDiskView(runner, at, {
+          prefix: companyRow?.prefix ?? null,
+          tickets: scratchTickets,
+          ownTicketIds: await ownTicketIdsFor(db, companyId, runner?.diskTickets?.tickets.map((t) => t.ticketId) ?? []),
+        }),
         // BOS-4721: the Server health disk card's last stored figures, from the same service and stored reports the card reads.
         diskCard: await dataHealthService(db, {
           now,

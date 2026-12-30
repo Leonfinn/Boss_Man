@@ -286,6 +286,8 @@ export const runners = pgTable("runners", {
    * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
    */
   diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
+  /** BOS-4561: this company's own ticket copy sizes from its runner's last disk report, biggest first and capped at WORKSPACE_DISK_TICKET_LIMIT, with the total count found; null until a report arrives. */
+  diskTickets: jsonb("disk_tickets").$type<{ total: number; tickets: { ticketId: string; bytes: number }[] }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */

@@ -244,6 +244,36 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(second.diskCheckedAt!.getTime()).toBeGreaterThan(first.diskCheckedAt!.getTime());
   });
 
+  // BOS-4561: the company's own ticket copy sizes are stored from the last report, biggest first, and never another company's.
+  it("stores the company's own ticket copy sizes from the runner's last report, biggest first", async () => {
+    const c = (ctx = await setup());
+    const small = await c.ticket("Small");
+    const big = await c.ticket("Big");
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const otherProject = (await c.req("POST", `/api/companies/${other.id}/projects`, { name: "Theirs" })).json() as { id: string };
+    const theirs = (await c.req("POST", `/api/projects/${otherProject.id}/tickets`, { title: "Theirs" })).json() as { id: string };
+    const gone = randomUUID();
+
+    await c.report([{ ticketId: small.id, bytes: 1000 }, { ticketId: theirs.id, bytes: 9 * GB }, { ticketId: big.id, bytes: 2 * GB }, { ticketId: gone, bytes: 50 }]);
+    expect((await c.db.select().from(runners))[0]!.diskTickets).toEqual({
+      total: 2,
+      tickets: [{ ticketId: big.id, bytes: 2 * GB }, { ticketId: small.id, bytes: 1000 }],
+    });
+  });
+
+  // BOS-4561: the stored list is capped at WORKSPACE_DISK_TICKET_LIMIT, keeping the biggest, and says how many the company had.
+  it("caps the stored ticket copy list at the stated limit, keeping the biggest and the total", async () => {
+    const c = (ctx = await setup());
+    const ids: string[] = [];
+    for (let i = 0; i < 52; i++) ids.push((await c.ticket(`Ticket ${i}`)).id);
+    await c.report(ids.map((ticketId, i) => ({ ticketId, bytes: i + 1 })));
+    const stored = (await c.db.select().from(runners))[0]!.diskTickets!;
+    expect(stored.total).toBe(52);
+    expect(stored.tickets).toHaveLength(50);
+    expect(stored.tickets[0]).toEqual({ ticketId: ids[51], bytes: 52 });
+    expect(stored.tickets[49]).toEqual({ ticketId: ids[2], bytes: 3 });
+  });
+
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {
     const c = (ctx = await setup());
     const big = await c.ticket("Video pipeline");

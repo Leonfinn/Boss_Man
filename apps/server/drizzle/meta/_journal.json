@@ -1926,6 +1926,13 @@
       "when": 1798563893401,
       "tag": "0293_safety_host_pinning",
       "breakpoints": true
+    },
+    {
+      "idx": 294,
+      "version": "7",
+      "when": 1798563893402,
+      "tag": "0294_steady_skreet",
+      "breakpoints": true
     }
   ]
 }
