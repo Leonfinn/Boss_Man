@@ -54,7 +54,7 @@ describe.skipIf(!browser)("setup before-you-go and checklist, in a browser", () 
     it(`fits at ${name} width, rows one under another, wizard button shown`, async () => {
       const page = await browser!.newPage({ viewport: { width, height: 900 } });
       const list = items.map((i) => `<li class="${i.done ? "done" : ""}"><span aria-hidden="true">${i.done ? "✓" : "○"}</span> ${i.label}</li>`).join("");
-      const html = `<!doctype html><html><head><style>${css}</style></head><body><main class="card">${renderToStaticMarkup(<BeforeStep items={items} onFix={() => {}} />)}</main><section class="card"><p class="setup-count">Setup: 2 of 4 done</p><ul class="checklist">${list}</ul></section><div class="set-head-wizard"><button class="btn">Run the setup wizard</button></div></body></html>`;
+      const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="card">${renderToStaticMarkup(<BeforeStep items={items} onFix={() => {}} />)}</main><section class="card"><p class="setup-count">Setup: 2 of 4 done</p><ul class="checklist">${list}</ul></section><div class="set-head-wizard"><button class="btn">Run the setup wizard</button></div></body></html>`;
       await page.setContent(html, { waitUntil: "load" });
       if (scratch) await page.screenshot({ path: `${scratch}/setup-before-${name}.png`, fullPage: true });
       const m = await page.evaluate(() => {

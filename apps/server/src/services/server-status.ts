@@ -253,7 +253,7 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
       noLandingSince: t.noLandingSince,
       thrashSince: t.thrashSince,
     })),
-    more: train.length ? undefined : "no project has a merge train on this server",
+    more: train.length ? undefined : "no project has a merge queue on this server",
   };
   const turns = (Array.isArray(s.landingTurns) ? s.landingTurns : []) as Array<{ project?: string; holder?: unknown; line?: Array<{ label?: string | null }> }>;
   const landingTurns = turns.map((t) => ({
@@ -271,7 +271,7 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     mergeLineBanner: s.mergeLineBanner ?? null,
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
-    landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
+    landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge queue runs)", read: 'server_status section="mergeTrain"' },
     // BOS-4139: small enough to carry whole (time, pass or fail, run link, failing steps), so the CEO sees it without a section.
     dailyInstall: s.dailyInstall ?? { note: "no daily install test run has been read yet that tested the website (it runs every day and after each release; Boss Man reads it with main's CI)" },
     faults: { open: faultCount, note: faultCount ? 'read each open fault with server_status section="faults"' : "no open faults" },

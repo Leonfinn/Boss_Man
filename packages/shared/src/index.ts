@@ -85,6 +85,7 @@ export * from "./acts-next.js";
 export * from "./settled-facts.js";
 export * from "./breakdown.js";
 export * from "./work-kinds.js";
+export * from "./work-kind-positions.js";
 export * from "./disk-breakdown.js";
 export * from "./totals-cards.js";
 export * from "./folder-ceilings.js";

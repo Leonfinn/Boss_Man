@@ -50,8 +50,8 @@ export type SettledFact = {
   ticketLint?: boolean;
   /** BOS-3695: single files the ruling names outside the `scan` folders, read as the reader sees them (e.g. README.md). */
   alsoScan?: string[];
-  /** Current text that matches a banned shape without its meaning: repo path, the text run, and why. */
-  allowed: Array<{ file: string; text: string; why: string }>;
+  /** Current text that matches a banned shape without its meaning: repo path (omit to allow the exact quoted literal in any code file), the text run, and why. */
+  allowed: Array<{ file?: string; text: string; why: string; exact?: boolean }>;
   /** An older guard that already scans for this ruling with its own allowed list; the generic scan skips this entry. */
   guardedBy?: string;
 };
@@ -177,6 +177,37 @@ export const SETTLED_FACTS: SettledFact[] = [
         file: "docs/28-browser-checks.md",
         text: 'the README once said "with sound" about a video that had no audio track (BOS-1569)',
         why: "this guide explains the ruling and quotes the old mistaken line as a cautionary example; it is not a claim about the video",
+      },
+    ],
+  },
+  {
+    id: "merge-queue-words",
+    fact: "Call the place approved work waits the merge queue and one merge that may run at once a merge slot; never the merge line, the merge train, a seat or a train seat.",
+    ownerWords: "It should say merge queue, British English remember - merge line makes no more sense than merge train",
+    ruledOn: "2026-12-10",
+    source: "owner, 10 Dec on BOS-4118; BOS-3642, BOS-3650 and BOS-3647 renamed merge train and train seat to merge line, which the owner also rejected",
+    banned: [
+      /\bmerge line\b/i,
+      /\bmerge trains?\b/i,
+      /\btrain seats?\b/i,
+      // Hyphenated prose ("merge-line scan", "merge-train seat"), never identifiers such as merge-line-stalled or merge-train.ts.
+      /(?<![-\w/])merge-line(?![-_/\w])(?!\.[a-z0-9])/i,
+      /(?<![-\w/])merge-train(?:s)?(?![-_/\w])(?!\.[a-z0-9])/i,
+    ],
+    bannedExample: { file: "apps/web/src/components/MergesStuckBanner.tsx", text: "The merge line has grown for an hour and new starts are not held." },
+    answeredBy: { file: "packages/shared/src/owner-figures.ts", name: "mergeQueueWords" },
+    scan: ["web", "server", "shared", "guides", "docs"],
+    cardLint: true,
+    allowed: [
+      {
+        text: "merge line stalled",
+        exact: true,
+        why: "BOS-4118: the wake reason key \"merge line stalled\" is a code identifier, out of scope for the wording change; only the exact quoted key is allowed anywhere in code, never a sentence that contains the phrase",
+      },
+      {
+        file: "apps/web/src/pages/settings/System.tsx",
+        text: "merge-train",
+        why: "BOS-4118: the checkbox's existing data-testid is a code identifier, not owner-facing text",
       },
     ],
   },

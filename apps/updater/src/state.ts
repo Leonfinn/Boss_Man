@@ -54,9 +54,11 @@ export type State = {
   reconcile: { at: string; notes: string[] } | null;
   /** BOS-2896: the pinned release the updater moved the server to by itself (once per release: a failure or a later rollback by the owner is not redone). */
   autoInstalled: string | null;
+  /** BOS-4810: true once an automatic switch-back has begun, so a restart finishes going back instead of resuming the rejected update. */
+  switchingBack: boolean;
 };
 
-export const emptyState = (now: string): State => ({ stage: "idle", version: null, serverDigest: null, startedAt: null, updatedAt: now, error: null, report: null, live: null, idle: null, soakUntil: null, backup: null, restore: false, currentVersion: null, nextUpdater: null, pending: null, runnerImage: "plain", addonsNote: null, commit: null, helpers: { release: null, status: "none", note: null }, reconcile: null, autoInstalled: null });
+export const emptyState = (now: string): State => ({ stage: "idle", version: null, serverDigest: null, startedAt: null, updatedAt: now, error: null, report: null, live: null, idle: null, soakUntil: null, backup: null, restore: false, currentVersion: null, nextUpdater: null, pending: null, runnerImage: "plain", addonsNote: null, commit: null, helpers: { release: null, status: "none", note: null }, reconcile: null, autoInstalled: null, switchingBack: false });
 
 export function stateStore(dir: string, now: () => string = () => new Date().toISOString()) {
   const file = path.join(dir, "state.json");
@@ -89,14 +91,14 @@ export function stateStore(dir: string, now: () => string = () => new Date().toI
     },
     begin(version: string, serverDigest: string): State {
       if (RUNNING_STAGES.includes(current.stage)) throw new UpdaterError("busy", "Another update is already running.");
-      return this.update({ stage: "verifying", version, serverDigest, startedAt: now(), error: null, report: null, idle: null, soakUntil: null, backup: null, restore: false, nextUpdater: null, pending: null, commit: null });
+      return this.update({ stage: "verifying", version, serverDigest, startedAt: now(), error: null, report: null, idle: null, soakUntil: null, backup: null, restore: false, nextUpdater: null, pending: null, commit: null, switchingBack: false });
     },
     fail(err: { code: string; message: string }): State {
-      return this.update({ stage: "failed", error: { code: err.code, message: err.message }, report: { level: "problem", text: err.message, at: now(), acknowledged: false } });
+      return this.update({ stage: "failed", error: { code: err.code, message: err.message }, report: { level: "problem", text: err.message, at: now(), acknowledged: false }, switchingBack: false });
     },
     /** Ends a move as done or rolled-back with the plain-words report the owner is shown. */
     finish(stage: "done" | "rolled-back", text: string, level: "info" | "problem" = stage === "done" ? "info" : "problem", extra: Partial<State> = {}): State {
-      return this.update({ ...extra, stage, error: null, report: { level, text, at: now(), acknowledged: false } });
+      return this.update({ ...extra, stage, error: null, switchingBack: false, report: { level, text, at: now(), acknowledged: false } });
     },
     acknowledge(): State {
       return this.update({ report: current.report ? { ...current.report, acknowledged: true } : null });

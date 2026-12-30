@@ -255,6 +255,27 @@ else
 fi
 
 # ==============================================================================
+# BOS-4814: Docker still restarts the copy the swap put in charge, and it leads again (BOS-4810)
+# ==============================================================================
+echo "--- BOS-4814: the promoted copy's process ends; Docker starts it again and it leads"
+restarts_before="$(docker inspect --format '{{.RestartCount}}' "$GREEN" 2>/dev/null)"
+docker exec "$GREEN" sh -c 'kill -TERM 1' >/dev/null || bad "4814: could not end the server process in $GREEN"
+deadline=$((SECONDS + 90))
+while :; do
+  restarts="$(docker inspect --format '{{.RestartCount}}' "$GREEN" 2>/dev/null)"
+  restarted="$(curl -fsS --max-time 5 "http://${BIND}:${PORT}/api/ready" 2>/dev/null)"
+  if [ "${restarts:-0}" -gt "${restarts_before:-0}" ] && jq -e '.ok == true and .role == "leader" and .colour == "green"' <<<"$restarted" >/dev/null 2>&1; then
+    ok "4814: Docker restarted $GREEN after its process ended, and it leads again"
+    break
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    bad "4814: $GREEN did not come back as leader (restarts ${restarts_before:-?} -> ${restarts:-?}, ready: ${restarted:-no answer})"
+    break
+  fi
+  sleep 1
+done
+
+# ==============================================================================
 # Part 3: BOS-1225 criterion 7 — real updater self-update against local registry
 # ==============================================================================
 echo "--- BOS-1225 criterion 7: updater self-update (failing updater rejected, then real v2 handover)"

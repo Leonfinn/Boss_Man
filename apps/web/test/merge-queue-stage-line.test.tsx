@@ -64,7 +64,7 @@ describe.skipIf(!browser)("stage line at phone width (BOS-1938)", () => {
   it("390 px: the line wraps onto more than one line and the page does not scroll sideways", async () => {
     const page = await browser!.newPage({ viewport: { width: 390, height: 844 }, isMobile: true });
     try {
-      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${css}</style></head><body><main class="main">${markup}</main></body></html>`, { waitUntil: "load" });
+      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${markup}</main></body></html>`, { waitUntil: "load" });
       const got = await page.evaluate(() => {
         const el = document.querySelector("[data-stage-line]") as HTMLElement;
         const lh = parseFloat(getComputedStyle(el).lineHeight) || 20;

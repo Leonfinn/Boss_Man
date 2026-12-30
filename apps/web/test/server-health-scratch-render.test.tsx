@@ -54,7 +54,7 @@ const scratch = [
   { ticketId: "b", title: "Long proof run", bytes: 7 * GB },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><ul data-testid="health-scratch-box">${renderToStaticMarkup(<BiggestScratch scratch={scratch} />)}</ul></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><ul data-testid="health-scratch-box">${renderToStaticMarkup(<BiggestScratch scratch={scratch} />)}</ul></main></body></html>`;
 
 /** What the owner sees: the line's text and whether it sits inside the list. */
 const read = () => {
