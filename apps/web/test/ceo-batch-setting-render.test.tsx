@@ -27,6 +27,7 @@ const api = {
   "/api/run-limits": { instance: 4, company: 2, background: 1, defaults: { instance: 4, company: 2, background: 1 }, ceoBatch: { minutes: 5, default: 5, max: 30 } },
   "/api/ceo-batch": { minutes: 5, default: 5, max: 30 },
   "/api/wip-limits": { agent: 2, company: null, defaultAgent: 2 },
+  "/api/work-in-hand-limits": { agent: 4, company: 40, kept: 3, defaults: { agent: 4, company: 40, kept: 3 } },
   "/api/host-facts": { hostName: null, reportedAt: null, ownerFacts: [], facts: {} },
 };
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { RUNNER_ADDONS, safetyPanel, safetySaved, type AddonReport, type SafetyFeature, type SafetyState } from "@boss-man/shared";
+import { RUNNER_ADDONS, claudePackFaultSentence, nextTryWords as nextTryWordsShared, safetyAlreadyWorking, safetyPanel, safetySaved, type AddonReport, type SafetyFeature, type SafetyState } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
@@ -13,12 +13,12 @@ import type { UpdateRow } from "./updates";
 const csvDay = () => new Date().toISOString().slice(0, 10);
 
 /** The runner's container when the launcher runs it (R55); null when the launcher is off. */
-type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string } } | null; error?: string } | null;
+type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string; kind?: string; attempt?: number; nextTryAt?: string; gaveUp?: boolean }; packInstalling?: boolean } | null; error?: string } | null;
 /** BOS-382: "updating" is a planned runner swap; Start, Restart and Stop wait until it is over. */
 type RunnerLiveState = "connected" | "updating" | "paused" | "failed" | "offline" | "none";
 type CompanyReport = { live: { ok: boolean; text: string; state?: RunnerLiveState }; last: UpdateRow | null };
 const liveTag = (l: CompanyReport["live"]) => (l.state === "updating" ? "tag amber" : l.ok ? undefined : "tag red");
-type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; connection?: ConnectionHistory; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; safety?: Safety; report?: CompanyReport | null }) & { launcher?: Launched };
+type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; connection?: ConnectionHistory; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; safety?: Safety; report?: CompanyReport | null }) & { launcher?: Launched; /** BOS-5077 (review): installed, but this runner image needs a restart before it uses the pack. */ packRestartNeeded?: boolean };
 
 /** BOS-1583: what the host knows of the add-on choice: the owner's saved ticks, and what the last build held (null = no file). */
 type AddonSelection = { enabled: boolean; saved: string[] | null; built: string[] | null; /** BOS-2935: an install from published images, where the choice is all or nothing and applies at the next installed release. */ imageInstall?: boolean };
@@ -216,16 +216,105 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
   );
 }
 
-/**
- * BOS-3777: Claude Code couldn't be installed when this runner was last made. The launcher says why in a few words; the line says
- * what it means (Claude agents only) and the one thing to press. Reconnect runner is the button that tries the install again:
- * Restart only restarts the container. The launcher drops the note as soon as an install works, so the line goes by itself.
- */
-export function ClaudeInstallLine({ reason }: { reason: string }) {
+/** BOS-5077: Soo's one-sentence reason per failed-install kind (shared with the start holds). */
+export function packReasonSentence(kind: string | undefined, reason: string): string {
+  return claudePackFaultSentence(kind, reason);
+}
+
+/** BOS-5077: "in 5 minutes", "in 1 minute" or "in less than a minute", as section H words it. */
+export function nextTryWords(nextTryAt: string | undefined, nowMs = Date.now()): string | null {
+  return nextTryAt ? nextTryWordsShared(nextTryAt, nowMs) : null;
+}
+
+/** BOS-5077: runs the installer beside the runner now (no restart), used by the Settings line's Try again button. */
+function RetryClaudeButton({ companyId, onDone }: { companyId: string; onDone?: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   return (
-    <p className="error" role="alert" data-testid="runner-pack-fault">
-      Claude Code isn't installed on this runner ({reason}). Claude agents can't run here until it is; Codex and OpenCode agents are not affected. Press Reconnect runner to try the install again. It needs this host to reach the internet.
-    </p>
+    <span className="claude-pack-retry">
+      <button
+        type="button"
+        className="btn primary"
+        data-testid="claude-pack-retry"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setNote(null);
+          setError(null);
+          void api<{ ok: boolean; restartNeeded?: boolean }>(`/api/companies/${companyId}/runner/pack/retry`, { method: "POST" })
+            .then((r) => {
+              if (!r.ok) setNote("That didn't work.");
+              else if (r.restartNeeded) setNote("Claude Code is installed. Now press Restart below. Waiting tasks then start by themselves.");
+              onDone?.();
+            })
+            .catch(() => setError("Boss Man couldn't start the install. Wait a minute, then try again."))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {busy ? "Trying…" : "Try again"}
+      </button>
+      {note && <span role="status" className="muted">{note}</span>}
+      {error && <span role="alert">{error}</span>}
+    </span>
+  );
+}
+
+/**
+ * BOS-3777: Claude Code couldn't be installed when this runner was last made. BOS-5077: the line uses Soo's section H
+ * words (the specific reason, when Boss Man tries again or has stopped, and who is affected), and Try again runs the
+ * installer beside the runner without recreating it.
+ */
+export function ClaudeInstallLine({
+  reason,
+  kind,
+  attempt,
+  nextTryAt,
+  gaveUp = false,
+  installing = false,
+  restartNeeded = false,
+  companyId,
+  onRetried,
+}: {
+  reason: string;
+  kind?: string;
+  attempt?: number;
+  nextTryAt?: string;
+  gaveUp?: boolean;
+  installing?: boolean;
+  restartNeeded?: boolean;
+  companyId?: string;
+  onRetried?: () => void;
+}) {
+  if (installing) {
+    return (
+      <div className="error" role="alert" data-testid="runner-pack-fault">
+        <span>Claude Code isn't installed on this runner yet. Boss Man is installing it now. This can take up to 15 minutes. Claude agents wait until then. Agents on other programs carry on.</span>
+      </div>
+    );
+  }
+  if (restartNeeded) {
+    return (
+      <div className="error" role="alert" data-testid="runner-pack-fault">
+        <span>Claude Code is installed. Now press Restart below. Waiting tasks then start by themselves.</span>
+      </div>
+    );
+  }
+  const why = packReasonSentence(kind, reason);
+  let how: string;
+  if (gaveUp) {
+    const tried = typeof attempt === "number" && attempt >= 2 ? `Boss Man tried ${attempt} times and has stopped. ` : "";
+    const update = kind === "installer" ? " If that fails too, look for a Boss Man update in Settings → Server and runner → Updates." : "";
+    how = `${tried}Press Try again.${update}`;
+  } else {
+    const next = nextTryWords(nextTryAt);
+    how = next ? `Boss Man tries again ${next}.` : "Press Try again.";
+  }
+  return (
+    <div className="error" role="alert" data-testid="runner-pack-fault">
+      <span>{["Claude Code isn't installed on this runner.", why, how, "Claude agents wait until it is installed. Agents on other programs carry on."].filter(Boolean).join(" ")}</span>
+      {companyId && <RetryClaudeButton companyId={companyId} onDone={onRetried} />}
+    </div>
   );
 }
 
@@ -254,9 +343,9 @@ export function SafetyCards({ company, safety, connected, onChanged }: { company
   if (!safety || !connected) return null;
   const choose = (feature: SafetyFeature, run: boolean) =>
     act.run(async () => {
-      await api(`/api/companies/${company.id}/safety-choice`, { method: "POST", body: { feature, run } });
+      const res = await api<{ ok: boolean; alreadyWorking?: boolean }>(`/api/companies/${company.id}/safety-choice`, { method: "POST", body: { feature, run } });
       onChanged();
-      return safetySaved(feature, run, safety);
+      return res.alreadyWorking ? safetyAlreadyWorking(feature) : safetySaved(feature, run, safety);
     });
   const panels = (["fence", "guard"] as const).flatMap((feature) => {
     const panel = safetyPanel(feature, { company: company.name, states: safety, chatgpt: safety.chatgpt, reason: safety.guard.reason });
@@ -393,7 +482,22 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
         </div>
         {/* The guard panel says this better, and offers the choice. */}
         {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && !(connected && s?.registered && s.safety && !s.safety.guard.proven) && <GuardWarning guard={c.guard} />}
-        {c?.packFault && <ClaudeInstallLine reason={c.packFault.reason} />}
+        {(c?.packFault || s?.packRestartNeeded) && (
+          <ClaudeInstallLine
+            reason={c?.packFault?.reason ?? ""}
+            kind={c?.packFault?.kind}
+            attempt={c?.packFault?.attempt}
+            nextTryAt={c?.packFault?.nextTryAt}
+            gaveUp={c?.packFault?.gaveUp}
+            installing={c?.packInstalling === true}
+            restartNeeded={c?.packFault ? false : s?.packRestartNeeded === true}
+            companyId={company.id}
+            onRetried={() => {
+              status.reload();
+              onChanged?.();
+            }}
+          />
+        )}
         <SafetyCards company={company} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
         {launched.error && (
           <p className="error" role="alert">

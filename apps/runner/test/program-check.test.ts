@@ -60,12 +60,18 @@ async function startWithLogin(bin: string, args: string[], env: NodeJS.ProcessEn
   });
   return c;
 }
-/** Waits, polled with a deadline, until pid has a child that has exec'd `comm` (a fork not yet exec'd still has its parent's name). */
-async function waitForChildNamed(pid: number, comm: string) {
+/**
+ * Waits, polled with a deadline, until pid has a child that has exec'd `comm` and whose environment can be read and holds
+ * `login` (a child still exec'ing briefly shows its new name with an empty environment).
+ */
+async function waitForReadableChildNamed(pid: number, comm: string, login: string) {
   for (const deadline = Date.now() + 10_000; Date.now() < deadline; await new Promise((r) => setTimeout(r, 50))) {
-    if (realProc.table().some((r) => r.ppid === pid && realProc.comm(r.pid) === comm)) return;
+    const child = realProc.table().find((r) => r.ppid === pid && realProc.comm(r.pid) === comm);
+    if (!child) continue;
+    const env = realProc.environ(child.pid);
+    if (env.state === "readable" && env.names.includes(login)) return;
   }
-  throw new Error(`no child of ${pid} named ${comm} within 10 s`);
+  throw new Error(`no readable child of ${pid} named ${comm} holding ${login} within 10 s`);
 }
 
 describe("the start-up check reads the running program's /proc, not a file mode", () => {
@@ -95,6 +101,7 @@ describe("the start-up check reads the running program's /proc, not a file mode"
     // Round 1 (Freddy and Rod): the old check could see the shell's fork before it exec'd the readable program, take it for
     // the protected program and pass (3 in 400). The program is now found by its name, which a fork does not have yet.
     const c = await startWithLogin(privateNode, ["-e", SPAWN_CHILDREN, sleepReadable]);
+    await waitForReadableChildNamed(c.pid!, "sleep-readable", "ANTHROPIC_API_KEY");
     const r = await checkRunPrograms({ adapterPid: c.pid!, program: "Claude Code", programNames: ["sleep-readable"], secretNames: ["ANTHROPIC_API_KEY"], waitMs: 10_000 });
     expect(r).toMatchObject({ ok: false, reason: expect.stringMatching(/agent program's process .* sleep-readable\) let the runner read its environment, which holds ANTHROPIC_API_KEY$/) });
     expect(JSON.stringify(r)).not.toContain(LOGIN.ANTHROPIC_API_KEY);
@@ -131,7 +138,7 @@ describe("the start-up check reads the running program's /proc, not a file mode"
 
   it("a readable process that isn't the program (a local tool server, a slow git) holding the login: the run goes on, and it is named for the log", async () => {
     const c = await startWithLogin(privateNode, ["-e", SPAWN_CHILDREN, sleepReadable, sleepXo]);
-    await waitForChildNamed(c.pid!, "sleep-readable");
+    await waitForReadableChildNamed(c.pid!, "sleep-readable", "ANTHROPIC_API_KEY");
     const r = await checkRunPrograms({ adapterPid: c.pid!, program: "Claude Code", programNames: ["sleep-xo"], secretNames: ["ANTHROPIC_API_KEY"], waitMs: 10_000 });
     expect(r).toMatchObject({ ok: true, readableWithLogin: [expect.stringMatching(/^\d+ sleep-readable: ANTHROPIC_API_KEY$/)] });
   });
