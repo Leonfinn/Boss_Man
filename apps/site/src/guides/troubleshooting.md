@@ -70,6 +70,34 @@ A new install needs a one-time setup code to create the owner account. To see th
 
 From: [Install Boss Man](/guides/install-boss-man).
 
+### I forgot my owner password.
+
+There is no reset email. You can set a new password from a terminal on the machine Boss Man runs on. Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked.
+
+The command shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+- **Image install (Linux or Proxmox):** run this on the machine, from any folder. On Proxmox, that means inside the VM. If you set your own `COMPOSE_PROJECT_NAME`, change `boss-man` to that name. Not yet confirmed on a real host:
+
+  ```sh Run on the machine Boss Man runs on
+  C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+  ```
+
+- **TrueNAS app:** open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run this. Not yet confirmed on a real TrueNAS machine:
+
+  ```sh Run in the TrueNAS shell
+  C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+  ```
+
+- **Build-from-source install:** run this in `$B/src`. Not yet confirmed on a real host:
+
+  ```sh Run in the boss-man source folder
+  S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+  ```
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You can update without signing in. Follow the steps under "Reset a forgotten owner password" in the guide for your machine: [Linux](/guides/install-on-linux#reset-a-forgotten-owner-password), [Proxmox](/guides/install-on-proxmox#reset-a-forgotten-owner-password), [TrueNAS](/guides/install-on-truenas#reset-a-forgotten-owner-password) or [build from source](/guides/install-boss-man#reset-a-forgotten-owner-password). On TrueNAS this means restoring a backup, so read the warning there first.
+
+From: [Install Boss Man](/guides/install-boss-man).
+
 ### I want to reach Boss Man from outside my home.
 
 Do not forward the web port on your router. Use the Tailscale add-on, which gives Boss Man an HTTPS address that only your own devices can reach.
@@ -267,7 +295,7 @@ From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
 ### The start command says the updater's name is already in use.
 
-On an image install, the start command stops with a message that contains `The container name "/boss-man-updater" is already in use`. Your data is not affected. It happens when the updater, the helper that installs new versions, has updated itself: 0.1.0-beta.7 and older releases have this fault.
+On an image install, the start command stops with a message that contains `The container name "/boss-man-updater" is already in use`. Your data is not affected. It happens when the updater, the helper that installs new versions, has updated itself: 0.1.0-beta.8 and older releases have this fault.
 
 1. Check that no update is running: **Settings → Server and runner → Updates** shows no steps and no 15-minute watch.
 2. Run `docker rm -f boss-man-updater`. On an older install the message may say `/updater` instead: then run `docker rm -f updater`. This removes only that helper, no data. If the message names any other container, do not remove it.

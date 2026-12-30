@@ -76,7 +76,13 @@ const read = () => {
   const table = document.querySelector("[data-testid='update-impact']") as HTMLElement | null;
   const box = table?.getBoundingClientRect();
   const rows = table ? [...table.querySelectorAll("tbody tr")] : [];
-  const heads = table ? [...table.querySelectorAll("thead th")].map((th) => th.textContent) : [];
+  const headCells = table ? [...table.querySelectorAll("thead th")] : [];
+  const heads = headCells.map((th) => th.textContent);
+  const headLines = headCells.map((th) => {
+    const range = document.createRange();
+    range.selectNodeContents(th);
+    return range.getClientRects().length;
+  });
   // Each date cell's text line boxes: one rect means the date stayed on a single line.
   const dateLines = rows
     .map((r) => r.querySelector("td"))
@@ -92,6 +98,7 @@ const read = () => {
   return {
     hasTable: !!table,
     heads,
+    headLines,
     dayRows: rows.length,
     firstRow: rows[0] ? [...rows[0].querySelectorAll("td")].map((td) => td.textContent) : [],
     lastRow: rows.at(-1) ? [...rows.at(-1)!.querySelectorAll("td")].map((td) => td.textContent) : [],
@@ -118,6 +125,9 @@ describe.skipIf(!browser)("updates and held starts table in a real browser (BOS-
         const after = await pg.evaluate(read);
         expect(after.hasTable).toBe(true);
         expect(after.heads).toEqual(["Day", "Server updates", "Runner updates", "Held starts", "Merges restarted"]);
+        // A header may wrap at a space on a phone, but "Day" stays on one line and no heading breaks into letter slivers.
+        expect(after.headLines[0]).toBe(1);
+        for (const lines of after.headLines) expect(lines).toBeLessThanOrEqual(2);
         expect(after.dayRows).toBe(14);
         // The last day is today with its held time and restarted merges.
         expect(after.lastRow.slice(1)).toEqual(["1", "1", "32m", "4"]);

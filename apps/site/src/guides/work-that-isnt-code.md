@@ -37,7 +37,7 @@ You can add a code project later. Once any project has a repository, the app sho
 Some parts of Boss Man are only for code. While none of your projects has a repository:
 
 - The menu has no **Merge queue**.
-- The Dashboard has no merge lines, such as "Nothing in the merge line" or "Merged: nothing".
+- The Dashboard has no merge rows, such as "Nothing in the merge queue" or "Merged: nothing".
 - On the board, the lane for approved work is called **Approved**, not "Approved, merging".
 - A task page has no **Files changed** row.
 - On your project's **Config** tab, the project reads "Documents and research · work is kept in the wiki and on each task".

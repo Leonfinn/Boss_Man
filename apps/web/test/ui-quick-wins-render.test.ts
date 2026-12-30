@@ -7,7 +7,7 @@ import { launch } from "./real-page";
 // button looks disabled. Skipped on a dev machine with no browser; fails at the merge gate (see below).
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${body}</body></html>`;
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${body}</body></html>`;
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;

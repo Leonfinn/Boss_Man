@@ -75,11 +75,12 @@ To change a job's schedule, open the task, set **Repeats** under **Regular job**
 
 ## How do you want to connect your first agent?
 
-Your agents need an account to run on, and that account is what you pay for their work. This step lists every way to connect, one row each: **Claude Pro or Max plan**, **Anthropic API key**, **ChatGPT plan** (planned, not available yet), **OpenAI API key**, **Ollama Cloud plan** (planned, not available yet), **Ollama Cloud API key**, **Synthetic**, **OpenRouter**, **Google AI plan** and **Other API provider**. Pick the one you already have, and it opens with its own short steps. To choose between a Claude plan and an API key, and for every step on a Mac or Windows, see [Connect a Claude account: plan or API key?](/guides/connect-a-claude-account)
+Your agents need an account to run on, and that account is what you pay for their work. This step lists every way to connect, one row each: **Claude Pro or Max plan**, **Anthropic API key**, **ChatGPT plan** (planned, not available yet), **OpenAI API key**, **Ollama Cloud plan**, **Ollama Cloud API key**, **Synthetic**, **OpenRouter**, **Google AI plan** and **Other API provider**. Pick the one you already have, and it opens with its own short steps. To choose between a Claude plan and an API key, and for every step on a Mac or Windows, see [Connect a Claude account: plan or API key?](/guides/connect-a-claude-account)
 
 - **Claude Pro or Max plan**: on your own computer, install Claude Code, then run `claude setup-token`. It prints a setup token. Paste it into **The setup token** and choose **Save and connect**.
 - **An API key** (Anthropic, OpenAI, Ollama Cloud, Synthetic or OpenRouter): make the key on the provider's website, as the row's steps say. Paste it into the box, for example **Anthropic key**, and choose **Save and connect**.
-- **ChatGPT plan** or **Ollama Cloud plan**: agents can't run on these yet, so you can't pick their rows. Use that provider's API key instead.
+- **ChatGPT plan**: agents can't run on this yet, so you can't pick its row. Use OpenAI's API key instead.
+- **Ollama Cloud plan**: make an Ollama API key on ollama.com, as the row's steps say, and paste it into **Ollama key**. Choose **Save and connect**. Your plan's included credit is used first. After that, Ollama uses any credit you have bought, which is real money.
 - **Other API provider** (Amazon Bedrock, Microsoft Foundry or an LLM gateway): these need more than one value, so the row sends you to **Settings → Secrets** instead.
 
 A saved key or token also pays for the CEO, so the **What pays for the CEO** step is done for you. The step then shows **Connected** and names the account your agents can run on. From 0.1.0-beta.8, the wizard also switches the CEO to an agent program that runs on that account. On an earlier version, if it is not a Claude account, change the CEO's agent to OpenCode or Codex on the **Agents** page.

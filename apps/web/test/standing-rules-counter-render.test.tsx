@@ -51,7 +51,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `standing-rules-counter-${name}.png`) : null);
 
 const page = (used: number) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section><textarea aria-label="Standing rules" rows="8" style="width:100%;box-sizing:border-box;font-family:inherit;font-size:14px"></textarea>${renderToStaticMarkup(<RulesCounter text={"x".repeat(used)} max={6000} />)}<div style="display:flex;gap:10px;align-items:center;margin-top:8px"><button class="btn">Save</button><button class="btn">Cancel</button></div></section></main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section><textarea aria-label="Standing rules" rows="8" style="width:100%;box-sizing:border-box;font-family:inherit;font-size:14px"></textarea>${renderToStaticMarkup(<RulesCounter text={"x".repeat(used)} max={6000} />)}<div style="display:flex;gap:10px;align-items:center;margin-top:8px"><button class="btn">Save</button><button class="btn">Cancel</button></div></section></main></body></html>`;
 
 const read = () => {
   const box = document.querySelector("textarea")!.getBoundingClientRect();

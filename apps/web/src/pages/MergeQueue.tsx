@@ -13,7 +13,7 @@ import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
 import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
 import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
-import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
+import { boardLane, figureText, lineEstimateText, stateWords, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
 import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTotalText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
@@ -35,9 +35,7 @@ type MergeQueueData = { companyId: string; slots: number; serverHost?: string | 
 /** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). `closes` is its own closing sentence. */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 /** BOS-3715: an open ticket three finished or more are waiting on, shown at the top of the Merge queue. */
-export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
-
-const BLOCKER_STATE: Record<string, string> = { backlog: "in Backlog", ready: "Ready to start", in_progress: "in progress", blocked: "Blocked", watching: "Watching", review: "in review", done: "Done" };
+export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; /** BOS-3711: the ticket's lane facts, so an owner-waiting crowded blocker reads "waiting for you" here too. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 function listWords(xs: string[]): string {
   if (xs.length <= 1) return xs[0] ?? "";
@@ -59,8 +57,8 @@ export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
             </div>
             <p className="mq-line">
               {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}
-              {BLOCKER_STATE[r.state] ?? r.state.replace(/_/g, " ")}
-              {r.assignee ? ` with ${r.assignee}` : ", with nobody assigned"}.
+              {boardLane({ systemState: r.state, reviewStage: r.reviewStage ?? null, waitingOnOwner: r.waitingOnOwner ?? null }).words || stateWords(r.state).toLowerCase()}.{" "}
+              {r.assignee ? `Assigned to ${r.assignee}.` : "Nobody is assigned."}
             </p>
           </article>
         ))}
@@ -122,7 +120,7 @@ function waited(minutes: number): string {
 
 /** BOS-1070: "Waiting for GitHub CI: images (arm64), check, 12 min so far." */
 export function ciWaitText(ci: { minutes: number; waiting: string[]; rides?: string; restarts?: CiRestart[]; seatMinutes?: number | null }): string {
-  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its place in the merge line)` : "";
+  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its place in the merge queue)` : "";
   // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
   if (ci.rides) return `Waiting for GitHub CI on ${ci.rides}'s run, which includes this change, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once that run passes.`;
   return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once CI passes.`;

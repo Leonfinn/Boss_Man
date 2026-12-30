@@ -136,7 +136,7 @@ const keyPrefix = (key: string | undefined) => (key ?? "").split(":")[0] ?? "";
  */
 const CEO_FAILURE_KINDS: ReadonlySet<AlertKind> = new Set(["could_not_start", "no_serving_source", "repeated_failure"]);
 
-type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<{ id: string; status: string; statusReason?: string | null }>;
+type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<{ id: string | null; status: string; statusReason?: string | null }>;
 
 /**
  * The condition for a raise that didn't give one, where its cause key says exactly what would
@@ -473,7 +473,7 @@ export function alertLadder(
         continue;
       }
       // DR-085: the wake that delivered a fault card, so the ledger can check it started (stuck-ledger.ts receipts).
-      if (fault) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung, at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      if (fault && w.id) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung, at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: h.agent.id, decisionId: d.id, reason, summary: `Alert handed to ${h.agent.name}: ${reason}` });
       return rung;
     }
@@ -543,7 +543,7 @@ export function alertLadder(
     const fault = isFaultLadder(ladder);
     const w = await deps.notify(ceo.id, fault ? { ticketId: null, reason: faultWakeReason(d.context), priority: 3, note: note("ceo", d, next, minutes) } : ceoWake(ladder, note("ceo", d, next, minutes)));
     // DR-085: the receipt for a fault card offered again; a held or dropped one is caught by the ledger's next pass.
-    if (fault) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung: "ceo", at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+    if (fault && w.id) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung: "ceo", at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
     await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo.id, decisionId: d.id, reason: "the CEO can take it again", summary: `Alert handed to ${ceo.name}: the CEO can take it again` });
     return w.status !== "dropped";
   }
@@ -813,7 +813,7 @@ export function alertLadder(
           note: `Boss Man dropped your last wake ("${ladder.rewake.reason}") because the chain of wake-ups looked like a loop. The Scrum Master checked it and is waking you again.\n${untrusted(`agent ${sm.name}`, `${sm.name} says: ${reason}`)}\nCarry on, and avoid waking colleagues back and forth: put what they need on the ticket.`,
         });
         if (w.status === "dropped") throw new WatchdogError(409, w.statusReason ?? "The wake was dropped.");
-        await deps.watchdog.log({ companyId, kind: "rewake", ticketId: ladder.rewake.ticketId, actorAgentId: sm.id, targetAgentId: ladder.rewake.agentId, reason, after: { wakeIds: [w.id], decisionId: d.id }, undoable: true, summary: `${sm.name} woke the agent again after checking the wake chain: ${reason}` });
+        await deps.watchdog.log({ companyId, kind: "rewake", ticketId: ladder.rewake.ticketId, actorAgentId: sm.id, targetAgentId: ladder.rewake.agentId, reason, after: { wakeIds: w.id ? [w.id] : [], decisionId: d.id }, undoable: true, summary: `${sm.name} woke the agent again after checking the wake chain: ${reason}` });
       }
       const answer = input.answer ?? d.recommendedOption;
       // Asking the agent to say why it is quiet is a nudge; it only makes sense if the run carries on.

@@ -37,7 +37,7 @@ The time limit counts from the moment the check starts, not while it waits in li
 
 1. An agent finishes a task and moves it to review. The board shows it as **Being checked** while its quick check waits or runs.
 2. **The quick check passes:** the reviews open. **It fails:** the task goes back to **In progress**, and its agent is woken with the failing step and the end of the log. The agent fixes it and hands it in again.
-3. Once the reviews approve the task, it joins the merge line, and Boss Man runs the merge check on the work as it will look once merged.
+3. Once the reviews approve the task, it joins the merge queue, and Boss Man runs the merge check on the work as it will look once merged.
 4. **The merge check passes:** Boss Man merges the work, or opens a pull request if your project is set to. **It fails:** the task goes back to its agent with the failing step, as in step 2.
 
 A pass is remembered. If the same code is checked again, Boss Man reuses the pass and runs nothing.
@@ -45,7 +45,7 @@ A pass is remembered. If the same code is checked again, Boss Man reuses the pas
 ### Where to see results
 
 - **On the task's page:** the **Checks** list shows every quick, full and merge check the task has had, newest first: **When**, **What**, **Result**, **How long**, **Where it ran** and **First failing line**. Look here first when a task keeps coming back.
-- **On the Merge queue page:** the **Quick checks** tab lists the checks running or waiting now. The line at the top says how many check slots are busy, for example "1 of 2 check slots busy, shared with merge checks". The **Merges** tab shows the merge line and its merge checks. See [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
+- **On the Merge queue page:** the **Quick checks** tab lists the checks running or waiting now. The line at the top says how many check slots are busy, for example "1 of 2 check slots busy, shared with merge checks". The **Merges** tab shows the merge queue and its merge checks. See [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
 - **In Settings → Server and runner → Limits and checks:** in the **Checks** section, **Check line, last 7 days** shows how long checks waited and ran. Each machine also has a line such as "7 days: 120 checks · 101 passed · 17 failed · 2 stuck · median 11 min".
 
 ## Setting up checks

@@ -9,7 +9,7 @@
 //
 // It runs on every sweep, so everything is read for all open cards together: the number of reads never grows with the cards.
 import { and, eq, sql } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { stateWords, stateWordsInSentence, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions } from "../db/schema.js";
 import { cardsHoldingLiveRun, ticketsOfCards } from "./card-validity.js";
@@ -27,7 +27,8 @@ function stage(state: string): "work" | "backlog" | "review" | "over" | null {
   return state === "done" || state === "watching" ? "over" : "work";
 }
 /** Worded from the state itself, and true whatever came before: a ticket out of Backlog may never have been started. */
-const nowWords = (state: string) => (state === "backlog" ? "was moved to Backlog" : state === "review" ? "is now in review" : state === "ready" ? "was moved to Ready" : "is now in progress");
+const nowWords = (state: string) =>
+  state === "backlog" || state === "ready" ? `was moved to ${stateWords(state)}` : `is now ${stateWordsInSentence(state)}`;
 
 /** How many of the agent's runs before a card are looked at for the one that raised it. A count, not a time: the owner can remove the run time limit, so a run may last any number of days. */
 const RUNS_BEFORE_CARD = 200;

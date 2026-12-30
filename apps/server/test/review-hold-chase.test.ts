@@ -128,7 +128,7 @@ describe("a ready hold wakes its holder once (BOS-2870 criterion 2)", () => {
     ctx.scheduler.notify = (async (agentId: string, input: Parameters<typeof orig>[1]) => {
       const r = await orig(agentId, input);
       if (!drop || input.reason !== "review hold ready") return r;
-      await ctx.db.update(wakes).set({ status: "dropped" }).where(eq(wakes.id, r.id));
+      await ctx.db.update(wakes).set({ status: "dropped" }).where(eq(wakes.id, r.id!));
       return { ...r, status: "dropped", outcome: "dropped" };
     }) as typeof ctx.scheduler.notify;
     expect((await ctx.sweeps.run()).holdWakes).toBe(0);

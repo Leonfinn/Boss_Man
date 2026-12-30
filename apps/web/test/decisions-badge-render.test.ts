@@ -9,7 +9,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
-const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${body}</body></html>`;
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${body}</body></html>`;
 
 // The menu markup the Sidebar renders for a Decisions badge with four cards to do, and a page heading
 // with eight to do and four waiting, as the Decisions page lays them out.

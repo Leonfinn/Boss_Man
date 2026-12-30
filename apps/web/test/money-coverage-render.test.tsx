@@ -61,18 +61,26 @@ const models: SpendModelRow[] = [
   { date: "", model: "claude-sonnet", micros: 4_500_000, planMicros: 0, payMicros: 4_500_000, runs: 2, inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div id="spend">${renderToStaticMarkup(<SpendTable data={data} by="agent" />)}</div><div id="models">${renderToStaticMarkup(<ModelTable models={models} modelCoverage={{ "ollama/hf:moonshotai/kimi-k2-thinking": unpriced }} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div id="spend">${renderToStaticMarkup(<SpendTable data={data} by="agent" />)}</div><div id="models">${renderToStaticMarkup(<ModelTable models={models} modelCoverage={{ "ollama/hf:moonshotai/kimi-k2-thinking": unpriced }} />)}</div></main></body></html>`;
 
 /** What the owner sees: the unpriced notes, and whether each table scrolls sideways or a cell runs past its box. */
 const read = () => {
   const tables = [...document.querySelectorAll<HTMLElement>(".table-wrap")];
   return {
+    innerWidth: window.innerWidth,
+    pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     notes: [...document.querySelectorAll<HTMLElement>('[data-testid="money-unpriced"]')].map((n) => n.innerText),
     tables: tables.map((t) => {
       const wrap = t.getBoundingClientRect();
       const cells = [...t.querySelectorAll<HTMLElement>("td, th")];
       const worstRight = Math.max(...cells.map((c) => c.getBoundingClientRect().right), wrap.right);
-      return { overflow: t.scrollWidth - t.clientWidth, outside: worstRight - wrap.right };
+      return {
+        overflow: t.scrollWidth - t.clientWidth,
+        outside: worstRight - wrap.right,
+        wrapLeft: wrap.left,
+        wrapRight: wrap.right,
+        cellsInScroll: cells.every((c) => c.getBoundingClientRect().right - wrap.left <= t.scrollWidth + 1),
+      };
     }),
   };
 };
@@ -90,11 +98,25 @@ describe.skipIf(!browser)("covered money figures in a real browser (BOS-3381)", 
       try {
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
+        // The phone meta really sets the layout width (not the 980px default), so the narrow case is exercised.
+        expect(got.innerWidth).toBe(d.viewport.width);
         // The note is on screen in words, not a bare $0.00.
         expect(got.notes.some((n) => n.includes("no price known: cost not counted"))).toBe(true);
         expect(got.notes.some((n) => n.includes("have no price: not counted"))).toBe(true);
-        // No cell runs past its table, and the wrapped table is not a sideways-scrolling box at any width.
-        for (const t of got.tables) expect(t.outside).toBeLessThanOrEqual(1);
+        for (const t of got.tables) {
+          if (d.viewport.width > 640) {
+            // On desktop each table fits its wrap: no cell runs past it and the wrap does not scroll sideways.
+            expect(t.outside).toBeLessThanOrEqual(1);
+            expect(t.overflow).toBeLessThanOrEqual(1);
+          } else {
+            // On a phone a wide table scrolls inside its .table-wrap: the wrap stays inside the page, every cell lies
+            // within the wrap's scrollable width, and the page itself never scrolls sideways.
+            expect(t.wrapLeft).toBeGreaterThanOrEqual(-0.5);
+            expect(t.wrapRight).toBeLessThanOrEqual(d.viewport.width + 0.5);
+            expect(t.cellsInScroll).toBe(true);
+          }
+        }
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
         const path = await shotPath(d.name);
         if (path) await page.screenshot({ path, fullPage: true });
       } finally {

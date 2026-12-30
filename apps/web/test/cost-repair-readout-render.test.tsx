@@ -73,7 +73,7 @@ const readout = {
 };
 
 // The panel inside the same card shape the project page uses (a padded column), so the measurements match the page.
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div id="card" style="max-width: 720px; padding: 10px 0; border-top: 1px solid var(--line)"><section aria-labelledby="cost-repair-p1" style="display:grid;gap:8px;padding-top:12px"><h3 id="cost-repair-p1">Cost correction</h3>${renderToStaticMarkup(<CostRepairPanel r={readout} />)}</section></div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div id="card" style="max-width: 720px; padding: 10px 0; border-top: 1px solid var(--line)"><section aria-labelledby="cost-repair-p1" style="display:grid;gap:8px;padding-top:12px"><h3 id="cost-repair-p1">Cost correction</h3>${renderToStaticMarkup(<CostRepairPanel r={readout} />)}</section></div></main></body></html>`;
 
 const read = () => {
   const card = document.getElementById("card") as HTMLElement;

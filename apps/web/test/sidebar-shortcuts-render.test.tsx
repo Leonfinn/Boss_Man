@@ -54,7 +54,7 @@ const markup = (collapsed: boolean) =>
   renderToStaticMarkup(
     <Sidebar active="dashboard" companies={[company]} current={company} decisions={[]} unread={0} feedback={0} mergeWaiting={0} mergeStuck={0} collapsed={collapsed} narrow={false} onToggleCollapsed={noop} onPickCompany={noop} onCreateCompany={async () => {}} onLogout={noop} />,
   );
-const page = (collapsed: boolean) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app${collapsed ? " side-collapsed" : ""}">${markup(collapsed)}</div></body></html>`;
+const page = (collapsed: boolean) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app${collapsed ? " side-collapsed" : ""}">${markup(collapsed)}</div></body></html>`;
 
 const measure = () => {
   const r = (el: Element | null) => {

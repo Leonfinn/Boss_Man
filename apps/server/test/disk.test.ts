@@ -141,6 +141,64 @@ describe("workspace clean-up and disk caps (R54)", () => {
     ]);
   });
 
+  // BOS-5007: a finished ticket holds nothing past the quiet spell, merged or not. An unfinished one, or one with a run, is left.
+  it("frees a finished, unmerged, quiet ticket's copy, and never an unfinished ticket's or one with a run going", async () => {
+    const c = (ctx = await setup());
+    const start = new Date("2026-10-16T09:00:00Z");
+    const set = async (title: string, systemState: "backlog" | "in_progress" | "blocked" | "review" | "watching" | "done", lastActivityAt = start) => {
+      const t = await c.ticket(title);
+      await c.db.update(tickets).set({ systemState, lastActivityAt }).where(eq(tickets.id, t.id));
+      return t.id;
+    };
+    const finished = await set("Finished, never merged", "done");
+    const running = await set("Finished, run going", "done");
+    const recent = await set("Just finished", "done", new Date("2026-10-16T15:00:00Z"));
+    const unfinished = [await set("Waiting", "backlog"), await set("Being built", "in_progress"), await set("Stuck", "blocked"), await set("Being reviewed", "review"), await set("Watched, not merged", "watching")];
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: running, startedAt: start });
+
+    c.advance(7 * 3_600_000);
+    await c.reportNew([finished, running, recent, ...unfinished].map((ticketId) => ({ ticketId, bytes: 1000 })));
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: finished }]);
+  });
+
+  // BOS-5007: a no-code ticket's folder is marked to last a week; finishing the ticket now ends that.
+  it("removes a finished no-code ticket's kept folder, keeping an open one's, a running one's and an agent's", async () => {
+    const c = (ctx = await setup());
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-disk-runner-")));
+    const start = new Date("2026-10-16T09:00:00Z");
+    const [done, open, running] = [await c.ticket("Done"), await c.ticket("Still open"), await c.ticket("Done, run going")];
+    for (const t of [done, running]) await c.db.update(tickets).set({ systemState: "done", lastActivityAt: start }).where(eq(tickets.id, t.id));
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: running.id, startedAt: start });
+    const agent = randomUUID();
+    const all = [done.id, open.id, running.id, agent];
+    for (const id of all) writeFileSync(path.join(ws.openNoCheckoutScratch(id), "proof.log"), "kept\n");
+    const kept = () => all.map((id) => existsSync(ws.scratchDir(id)));
+    // One hourly pass on a folder 6 quiet hours old: the runner cleans up, the server answers its report, the runner obeys.
+    const pass = async () => {
+      c.sent.length = 0;
+      await c.hourly(await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000));
+      for (const cmd of c.sent) if (cmd.type === "workspace.release") await ws.release(cmd, { keepScratch: cmd.keepScratch });
+      return c.sent.map((cmd) => (cmd.type === "workspace.release" ? cmd.ticketId : cmd.type));
+    };
+
+    // Finished less than 6 hours ago by the server's clock: nothing yet.
+    expect(await pass()).toEqual([]);
+    c.advance(7 * 3_600_000);
+    expect(await pass()).toEqual([done.id]);
+    expect((await ws.housekeeping()).releaseFailures).toEqual([]);
+    expect(await pass()).toEqual([]);
+    expect(kept()).toEqual([false, true, true, true]);
+  });
+
+  it("leaves a finished no-code ticket's folder to the week rule when releaseMerged is off", async () => {
+    const c = (ctx = await setup({ releaseMerged: false }));
+    const done = await c.ticket("Done");
+    await c.db.update(tickets).set({ systemState: "done", lastActivityAt: new Date("2026-10-16T09:00:00Z") }).where(eq(tickets.id, done.id));
+    c.advance(7 * 3_600_000);
+    await c.hourly({ usedBytes: 0, tickets: [], repos: [], removed: [], scratch: [{ ticketId: done.id, bytes: 1000, noCheckout: true }] });
+    expect(c.sent).toEqual([]);
+  });
+
   // BOS-4774: markers already written, acted on by the runner's real release and clean-up.
   it("drops a done ticket's keep marker so its folder goes after 6 quiet hours, keeping watching and open tickets' folders", async () => {
     const c = (ctx = await setup());
@@ -244,6 +302,36 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(second.diskCheckedAt!.getTime()).toBeGreaterThan(first.diskCheckedAt!.getTime());
   });
 
+  // BOS-4561: the company's own ticket copy sizes are stored from the last report, biggest first, and never another company's.
+  it("stores the company's own ticket copy sizes from the runner's last report, biggest first", async () => {
+    const c = (ctx = await setup());
+    const small = await c.ticket("Small");
+    const big = await c.ticket("Big");
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const otherProject = (await c.req("POST", `/api/companies/${other.id}/projects`, { name: "Theirs" })).json() as { id: string };
+    const theirs = (await c.req("POST", `/api/projects/${otherProject.id}/tickets`, { title: "Theirs" })).json() as { id: string };
+    const gone = randomUUID();
+
+    await c.report([{ ticketId: small.id, bytes: 1000 }, { ticketId: theirs.id, bytes: 9 * GB }, { ticketId: big.id, bytes: 2 * GB }, { ticketId: gone, bytes: 50 }]);
+    expect((await c.db.select().from(runners))[0]!.diskTickets).toEqual({
+      total: 2,
+      tickets: [{ ticketId: big.id, bytes: 2 * GB }, { ticketId: small.id, bytes: 1000 }],
+    });
+  });
+
+  // BOS-4561: the stored list is capped at WORKSPACE_DISK_TICKET_LIMIT, keeping the biggest, and says how many the company had.
+  it("caps the stored ticket copy list at the stated limit, keeping the biggest and the total", async () => {
+    const c = (ctx = await setup());
+    const ids: string[] = [];
+    for (let i = 0; i < 52; i++) ids.push((await c.ticket(`Ticket ${i}`)).id);
+    await c.report(ids.map((ticketId, i) => ({ ticketId, bytes: i + 1 })));
+    const stored = (await c.db.select().from(runners))[0]!.diskTickets!;
+    expect(stored.total).toBe(52);
+    expect(stored.tickets).toHaveLength(50);
+    expect(stored.tickets[0]).toEqual({ ticketId: ids[51], bytes: 52 });
+    expect(stored.tickets[49]).toEqual({ ticketId: ids[2], bytes: 3 });
+  });
+
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {
     const c = (ctx = await setup());
     const big = await c.ticket("Video pipeline");
@@ -253,7 +341,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const alerts = await c.db.select().from(decisions).where(eq(decisions.kind, "question"));
     expect(alerts).toHaveLength(1);
     expect(alerts[0]!.question).toBe(
-      `App Co's workspaces use 10.5 GB, over its 10.0 GB disk cap. The biggest ticket workspaces are "Video pipeline" (9.0 GB), "Typo fix" (0.5 GB). This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current 10.0 GB; it takes effect at the next hourly clean-up. Otherwise, finish or cancel tickets; the working files of tickets done more than 7 days ago, and of tickets whose work has merged and gone quiet, are removed automatically.`,
+      `App Co's workspaces use 10.5 GB, over its 10.0 GB disk cap. The biggest ticket workspaces are "Video pipeline" (9.0 GB), "Typo fix" (0.5 GB). This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current 10.0 GB; it takes effect at the next hourly clean-up. Otherwise, finish or cancel tickets: their working files are then cleared automatically, usually within a day and sometimes after about a week.`,
     );
 
     c.advance(DAY);
@@ -406,6 +494,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(cards[0]!.question).toContain("take 30.0 GB, and should stay under 30.0 GB");
     expect(cards[0]!.question).toContain('"OpenCode soak" (23.0 GB) and "Long proof run" (7.0 GB)');
     expect(cards[0]!.question).not.toContain("Small job");
+    expect(cards[0]!.question).toContain("A finished or cancelled ticket's files are cleared automatically, usually within a day, and any ticket's kept files are cleared after a week without a change. To free space sooner, finish or cancel tickets.");
     // Once a day at most.
     await c.report([{ ticketId: soak.id, bytes: 100 }], 0, { freeBytes: 0, totalBytes: 0 }, undefined, undefined, undefined, scratch);
     expect(await scratchCards()).toHaveLength(1);

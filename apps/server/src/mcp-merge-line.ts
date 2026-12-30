@@ -1,4 +1,4 @@
-// A read-only export of the merge line's timeline rows (BOS-1210), so an analyst can measure jams (BOS-801)
+// A read-only export of the merge queue's timeline rows (BOS-1210), so an analyst can measure jams (BOS-801)
 // from a run. Reads only activity rows of kind "merge_line" in the caller's own company and returns six
 // fields of each row's detail; nothing else of the row (summary, agent, other detail keys) leaves the server.
 //
@@ -16,10 +16,11 @@ import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Db } from "./db/client.js";
-import { activity, checkJobs, checkWorkers, decisions, expectations, githubCallCounts } from "./db/schema.js";
+import { activity, agents, checkJobs, checkWorkers, decisions, expectations, githubCallCounts } from "./db/schema.js";
 import { MERGE_LINE_KIND } from "./services/merge-line.js";
 import { CHECK_REUSED_KIND } from "./services/check-request.js";
 import { CI_TOKEN_FALLBACK_KIND } from "./services/ci-token-pause.js";
+import { PUSH_HELD_KIND } from "./services/push-coverage.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 
 export const MERGE_LINE_EXPORT_DEFAULT = 5000;
@@ -68,6 +69,9 @@ export const GITHUB_CALL_COLUMNS = ["hour", "project_id", "token_name", "kind", 
 
 /** BOS-4598: what "token_fallbacks" exports; status is empty when GitHub gave none, words are GitHub's own (cut to 200). */
 export const TOKEN_FALLBACK_COLUMNS = ["at", "call", "status", "words"] as const;
+
+/** BOS-4266: what "held_pushes" exports: each ntfy push held because an open owner card or known-cause hold already covered its subject. */
+export const HELD_PUSH_COLUMNS = ["at", "source", "covering_kind", "covering_card_id", "reason", "ticket_id", "title"] as const;
 
 type Cell = string | number | boolean | null;
 type Row = Record<(typeof MERGE_LINE_COLUMNS)[number], Cell>;
@@ -257,6 +261,25 @@ export function tokenFallbackRow(r: { at: Date; detail: Record<string, unknown> 
   return { at: r.at.toISOString(), call: str(d.what), status: typeof d.status === "number" && d.status > 0 ? d.status : null, words: said ? untrusted("GitHub", said) : null };
 }
 
+/** BOS-4266: one held ntfy push row. Owner-chat titles are kept for the CEO only so private chat lines don't leak to other agents. */
+export function heldPushRow(
+  r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null },
+  opts: { includeChatTitle?: boolean } = {},
+): Record<(typeof HELD_PUSH_COLUMNS)[number], string | null> {
+  const d = r.detail ?? {};
+  const source = str(d.source);
+  const title = source === "chat_push" && !opts.includeChatTitle ? null : str(d.title);
+  return {
+    at: r.at.toISOString(),
+    source,
+    covering_kind: str(d.coveringKind),
+    covering_card_id: str(d.coveringCardId),
+    reason: str(d.reason),
+    ticket_id: r.ticketId,
+    title,
+  };
+}
+
 /** A CSV cell, quoted when needed; a leading = + - @ is prefixed so a spreadsheet never reads it as a formula. */
 const cell = (v: Cell) => {
   if (v === null) return "";
@@ -273,18 +296,19 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
     "merge_line_records",
     {
       description:
-        `Read-only export of your company's merge-line timeline (the rows BOS-769 records: approved, check queued/started/ended, hold started/ended, merged, and each server takeover: event "takeover" with the cause in by and the live commit in commit), oldest first. Returns ticket_id, at, event, hold, why, heldMs, check, passed, by, commit, with, files, note, action, rebuilds and reason for each row, and nothing else (why: a hold_started row's reason when hold is "train": slots_full, check_slots_full, update_hold, interrupted, queue_off, held_alone, behind_held_alone, or "other: text"; with and files: a train_clash row's clashing ticket ids and files, for a ticket held to land alone or sent back for a clash with main; note: a hold_started row's note, which for hold "turn" names the ticket that HAS the landing turn: the row's own ticket is only waiting behind it; action: a landing_turn row's taken, queued, ended or expired; rebuilds and reason: why a merge was rebuilt after main moved, or why an attempt failed; ci_wait_started and ci_wait_ended: a landing's wait for GitHub CI on its merge copy, with commit, and reason on the end row saying how it ended; ci_covered: a merge-train ticket that landed on the GitHub pass of the ticket in by, behind it, on that ticket's commit). since is an ISO date or time (e.g. 2026-11-08T21:22:00Z); optional until (exclusive), format json (default) or csv, and limit (default ${MERGE_LINE_EXPORT_DEFAULT}, at most ${MERGE_LINE_EXPORT_MAX}). If the answer was cut at the limit it says so; ask again with since set to the last row's at to carry on (rows at that exact moment repeat, so drop them). ` +
+        `Read-only export of your company's merge queue timeline (the rows BOS-769 records: approved, check queued/started/ended, hold started/ended, merged, and each server takeover: event "takeover" with the cause in by and the live commit in commit), oldest first. Returns ticket_id, at, event, hold, why, heldMs, check, passed, by, commit, with, files, note, action, rebuilds and reason for each row, and nothing else (why: a hold_started row's reason when hold is "train": slots_full, check_slots_full, update_hold, interrupted, queue_off, held_alone, behind_held_alone, or "other: text"; with and files: a train_clash row's clashing ticket ids and files, for a ticket held to land alone or sent back for a clash with main; note: a hold_started row's note, which for hold "turn" names the ticket that HAS the landing turn: the row's own ticket is only waiting behind it; action: a landing_turn row's taken, queued, ended or expired; rebuilds and reason: why a merge was rebuilt after main moved, or why an attempt failed; ci_wait_started and ci_wait_ended: a landing's wait for GitHub CI on its merge copy, with commit, and reason on the end row saying how it ended; ci_covered: a ticket in the merge queue that landed on the GitHub pass of the ticket in by, behind it, on that ticket's commit). since is an ISO date or time (e.g. 2026-11-08T21:22:00Z); optional until (exclusive), format json (default) or csv, and limit (default ${MERGE_LINE_EXPORT_DEFAULT}, at most ${MERGE_LINE_EXPORT_MAX}). If the answer was cut at the limit it says so; ask again with since set to the last row's at to carry on (rows at that exact moment repeat, so drop them). ` +
         `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, tree (the git tree hash it checked, BOS-3750), queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). A pass is reused only for the same tree, scope and command, so two jobs on one tree were the same code. Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish (its tree is empty). Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one), steps ("name=seconds" pairs in order, kept 14 days; a test step of a check run since BOS-4296 adds "/files=N", the test files it ran, and a related-test step skipped as too broad is "related_tests_(apps/server)=0/files=0/skipped") and squeeze ("file=result" pairs in order: pass, failed, no_answer or error, kept 14 days; BOS-4026), for passed and failed jobs alike. Carry on from the last row's queued. ` +
         `what: "cards" exports the merge and check cards instead, by raise time: card_id, ticket_id, card ("merge" or "check"), raised, first_rung and rung (the alert ladder's first and current rung: scrum_master, ceo or owner; a card that went straight to the owner, by design or from before the CEO-first routing, says owner for both), to_owner (when it reached the owner's queue, empty if never), outcome (open, answered, withdrawn), answer, answered_by ("owner", the settling agent's name, or "withdrawn"), closed and minutes (raised to closed). Carry on from the last row's raised. ` +
         `what: "supply_cards" (BOS-3957) exports the "Ready work running low" cards instead, by when the gap was first seen: card_id, company_id, raised, closed (when the gap was over), card_closed (when the card was answered or withdrawn, if either), outcome, demand_count, supply, in_review (tickets in Review at the time) and builders: each idle builder as "name = idleSince (own N in Review)", idleSince being their real wait start (their last run end), so idle time and own-work-in-Review are readable per builder. Carry on from the last row's raised. ` +
         `what: "github_calls" (BOS-4245) exports the server's hourly GitHub call counts (kept 90 days), oldest hour first: hour, project_id, token_name (secret name only, never a value), kind (push, branch_delete, rerun, cancel, read), result (ok, refused, rate_limited) and count. Carry on from the last row's hour. ` +
-        `what: "token_fallbacks" (BOS-4598) exports each time the second account's token (GIT_CI_TOKEN) failed and Boss Man tried GIT_TOKEN instead, without reading it as a suspension (one row per distinct wording in 6 hours): at, call, status (empty when GitHub gave none) and words (GitHub's own, up to 200 characters, marked untrusted). Carry on from the last row's at.`,
+        `what: "token_fallbacks" (BOS-4598) exports each time the second account's token (GIT_CI_TOKEN) failed and Boss Man tried GIT_TOKEN instead, without reading it as a suspension (one row per distinct wording in 6 hours): at, call, status (empty when GitHub gave none) and words (GitHub's own, up to 200 characters, marked untrusted). Carry on from the last row's at. ` +
+        `what: "held_pushes" (BOS-4266) exports each ntfy push held because an open owner card on the same ticket or an active known-cause hold (GitHub CI pause or shared gate-fault card) already covered its subject: at, source (notify_owner or chat_push), covering_kind (open_card, ci_pause or shared_gate_fault), covering_card_id, reason, ticket_id and title. Carry on from the last row's at.`,
       inputSchema: {
         since: z.string().min(8).max(40),
         until: z.string().min(8).max(40).optional(),
         format: z.enum(["json", "csv"]).optional(),
         limit: z.number().int().min(1).max(MERGE_LINE_EXPORT_MAX).optional(),
-        what: z.enum(["merge_line", "check_jobs", "cards", "supply_cards", "github_calls", "token_fallbacks"]).optional(),
+        what: z.enum(["merge_line", "check_jobs", "cards", "supply_cards", "github_calls", "token_fallbacks", "held_pushes"]).optional(),
       },
     },
     async ({ since, until, format, limit, what }) => {
@@ -306,6 +330,16 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
         const rows = found.slice(0, max).map(tokenFallbackRow);
         const note = `${cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.at}.` : `${rows.length} rows.`} ${UNTRUSTED_NOTE}`;
         if (format === "csv") return text(csv(TOKEN_FALLBACK_COLUMNS, rows, note));
+        return text(JSON.stringify({ note, rows }));
+      }
+      if (what === "held_pushes") {
+        const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+        const includeChatTitle = me?.role === "ceo";
+        const found = await activityRows(PUSH_HELD_KIND);
+        const cut = found.length > max;
+        const rows = found.slice(0, max).map((r) => heldPushRow(r, { includeChatTitle }));
+        const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.at}.` : `${rows.length} rows.`;
+        if (format === "csv") return text(csv(HELD_PUSH_COLUMNS, rows, note));
         return text(JSON.stringify({ note, rows }));
       }
       if (what === "cards") {

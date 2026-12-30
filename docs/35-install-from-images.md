@@ -234,11 +234,36 @@ Run these in the folder with the two files.
 
 Company data (workspaces, agent sessions) lives in Docker volumes created by Boss Man's launcher, not in a folder you choose. List them with `docker volume ls`.
 
+### Reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open a terminal on the machine Boss Man runs on and run this command. If you set your own `COMPOSE_PROJECT_NAME`, change `boss-man` to that name.
+
+```
+C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real host (28 Dec 2026); covered by unit/integration tests, clean-shell command tests, and the real-Docker install and post-update swap checks in `scripts/install-images.test.sh`.
+
+On TrueNAS SCALE, use the `ix-boss-man` command under [TrueNAS: reset a forgotten owner password](#truenas-reset-a-forgotten-owner-password).
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. Update first, from the same terminal. You don't need to sign in.
+
+1. Look in `CHANGELOG.md` for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. Open [Updating when the Install button fails](../apps/site/src/guides/updates-and-backups.md#updating-when-the-install-button-fails). Use it even if you never pressed **Install**. If you installed before `0.1.0-beta.5`, follow [Install a release by hand](../apps/site/src/guides/install-a-release-by-hand.md) instead, then go to step 5 here.
+3. Under "Before you start", skip steps 1 and 2, because they need you to be signed in. Do step 3: copy your keys and backups off the machine. Any work agents are doing stops during the update.
+4. Paste the block from that page in the folder with `images.env`.
+5. Wait about 15 to 20 minutes, then run `docker logs --tail 20 boss-man-updater`. If you set your own project name, use it in place of `boss-man`.
+6. When a line says `The server was moved to the release`, run the reset command again. If a line says `did not finish`, the update failed and your old version is still running: see [If an update fails](../apps/site/src/guides/how-updates-work.md#if-an-update-fails).
+
 ### Updating to a new release
 
 Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Runners that are working are not touched; each one moves to the new runner and guard when it next restarts, and until then keeps the guard it has, so nothing opens up. Your data and keys stay, because they are in volumes.
 
-You do not run `docker compose pull` or `up -d` for a release any more. You can run the start command again after an update, for example when you change a setting. Do not run it while an update or its 15-minute watch is running. Compose then makes the updater again from your `images.env`, which can name an older updater. That updater moves itself forward to the release you last finished installing. It needs to reach GitHub for that, and tries again every 5 minutes. If your updater came from 0.1.0-beta.7 or an older release and has updated itself, the command stops with a name clash instead: see [Troubleshooting](../apps/site/src/guides/troubleshooting.md). Do not put an older `images.env` back over a running install. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
+You do not run `docker compose pull` or `up -d` for a release any more. You can run the start command again after an update, for example when you change a setting. Do not run it while an update or its 15-minute watch is running. Compose then makes the updater again from your `images.env`, which can name an older updater. That updater moves itself forward to the release you last finished installing. It needs to reach GitHub for that, and tries again every 5 minutes. If your updater came from 0.1.0-beta.8 or an older release and has updated itself, the command stops with a name clash instead: see [Troubleshooting](../apps/site/src/guides/troubleshooting.md). Do not put an older `images.env` back over a running install. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
 
 **Going back after an update.** For 15 minutes after the switch, the updater watches the new version. If it stops answering for about a minute, the updater switches back to the previous version by itself. After those 15 minutes there is no switch back in the app: the previous version stays on the machine, stopped, until the next update removes it.
 
@@ -337,7 +362,7 @@ Nobody should have to repeat the step: an updater with the fix gives the next on
    docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
    ```
 
-Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is needed for 0.1.0-beta.7 and older releases: their updater keeps its name after it has replaced itself, and compose then refuses to start another (BOS-4820).
+Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is needed for 0.1.0-beta.8 and older releases: their updater keeps its name after it has replaced itself, and compose then refuses to start another (BOS-4820).
 
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 
@@ -635,6 +660,30 @@ docker start ix-boss-man-backup-1
 ```
 
 Not yet confirmed on a real TrueNAS machine (22 Dec 2026). The install test that runs after each release (`scripts/truenas-file-live.sh`) is written to run these commands as printed here, on a plain Docker host.
+
+#### TrueNAS: reset a forgotten owner password
+
+There is no reset email. If you forget the owner password, open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run:
+
+```
+C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+```
+
+It shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+**Success:** the last line says "Open Boss Man in your browser and sign in with your new password."
+
+Your companies, work, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked. The command also works after updates. Not yet confirmed on a real TrueNAS machine (28 Dec 2026).
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You then need to install a newer release and restore your backup onto it.
+
+**This takes you back to your newest daily backup.** Anything done in Boss Man after that backup is lost, and so are files in agents' working folders that were never merged.
+
+1. Look in `CHANGELOG.md` for the first release that has the password reset. If no release has it yet, wait for the next one.
+2. [Copy the keys and the daily backups off this machine](#truenas-copy-the-keys-and-database-backups-off). Check that both copies are on another machine or disk before you go on.
+3. If you are using the same machine, [remove Boss Man completely](#truenas-remove-boss-man-completely). This deletes everything you did not copy.
+4. Install the newer release and [restore onto it](#truenas-restore-onto-a-fresh-install).
+5. Run the reset command again.
 
 #### TrueNAS: remove Boss Man completely
 
