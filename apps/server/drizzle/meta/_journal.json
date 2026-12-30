@@ -1926,13 +1926,6 @@
       "when": 1798563893401,
       "tag": "0293_safety_host_pinning",
       "breakpoints": true
-    },
-    {
-      "idx": 294,
-      "version": "7",
-      "when": 1798604848329,
-      "tag": "0294_decisions_shared_gate_fault",
-      "breakpoints": true
     }
   ]
 }
