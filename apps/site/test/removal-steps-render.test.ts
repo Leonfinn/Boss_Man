@@ -102,10 +102,12 @@ describeInBrowsers("Linux and Proxmox install removal steps render as one number
                 const r = code.getBoundingClientRect();
                 return { left: r.left, right: r.right, width: r.width, height: r.height };
               });
+              const codeTexts = codes.map((code) => (code.querySelector("pre")?.textContent ?? code.textContent ?? "").trim());
               return {
                 lists: lists.length,
                 steps: steps.length,
                 stepsText: steps.map((li) => (li.textContent ?? "").slice(0, 80)),
+                codeTexts,
                 codes: codes.length,
                 outsideCodes,
                 codePerStep,
@@ -123,6 +125,15 @@ describeInBrowsers("Linux and Proxmox install removal steps render as one number
             expect(result!.codes, `${target}: expected 15 code blocks inside the list`).toBe(15);
             expect(result!.outsideCodes, `${target}: code blocks must not sit outside the list`).toBe(0);
             expect(result!.codePerStep, `${target}: code blocks per step`).toEqual(expectedCodes);
+            // BOS-4502: the project-label container removal, network removal and two checks from docs/35 are drawn on the page.
+            for (const command of [
+              "docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f -v",
+              "docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm",
+              "docker ps -a --format '{{.Names}}' --filter label=com.docker.compose.project=boss-man",
+              "docker network ls -q --filter label=com.docker.compose.project=boss-man",
+            ]) {
+              expect(result!.codeTexts, `${target}: missing removal command ${command}`).toContain(command);
+            }
             for (const [i, badge] of result!.badgesDrawn.entries()) {
               expect(badge.display, `${target}: step ${i + 1} number badge is not drawn`).not.toBe("none");
               expect(badge.width, `${target}: step ${i + 1} number badge has no width`).toBeGreaterThan(0);
