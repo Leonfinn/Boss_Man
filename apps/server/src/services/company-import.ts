@@ -11,6 +11,7 @@ import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, settings, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { NEW_COMPANY_TOKEN_CHECKS, tokenChecksKey } from "./setup.js";
 import { EXPORT_FORMAT } from "./company-export.js";
+import { initialiseImportedMilestones } from "./milestone-history.js";
 import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
 import { COMPANY_LESSONS_SLUG, MAX_BODY, LESSON_MAX, LESSONS_CAP, companyLessonsWriteProblem, normalizeLesson, slugify } from "./wiki.js";
@@ -877,6 +878,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       ticketId.set(t.ref, row!.id);
       if (parkWhy) parkedRows.push({ id: row!.id, title: t.title, ref: UUID.test(t.ref) ? null : t.ref });
     }
+    await initialiseImportedMilestones(tx, [...milestoneId.values()]);
     for (const t of pkg.tickets) {
       const id = ticketId.get(t.ref)!;
       if (t.parent && ticketId.has(t.parent)) await tx.update(tickets).set({ parentTicketId: ticketId.get(t.parent)! }).where(eq(tickets.id, id));

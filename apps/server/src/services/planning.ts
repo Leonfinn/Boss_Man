@@ -343,11 +343,12 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
           if (!ok.some(Boolean)) throw new WorkError(422, "A plan is shown under the reason while the milestone is At risk or Late, and this one isn't. Record it once it is.");
         }
         const at = new Date();
-        const [u] = await tx.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
+        // Recover any older reviews under the original title before a simultaneous rename.
         // Every later date change records the old and new date, who, when and why, and its scope that day.
         if (patch.targetDate !== undefined && patch.targetDate !== m.targetDate) {
           await recordMilestoneDateChange(tx, { milestoneId: id, oldDate: m.targetDate, newDate: patch.targetDate, at, actor: meta?.by ?? { kind: "owner" }, reason: meta?.reason ?? null });
         }
+        const [u] = await tx.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
         return u!;
       });
     },
