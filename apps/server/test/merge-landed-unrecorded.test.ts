@@ -38,7 +38,7 @@ async function setup(features: string[] = ["carried-check"]) {
     const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
     const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
     const sent: RunnerCommand[] = [];
-    const state = { diff: LANDED as object, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } } as object, diffDelayMs: 0, landedFail: false };
+    const state: { diff: object; landed: object | ((ticketId: string) => object); diffDelayMs: number; landedFail: boolean } = { diff: LANDED, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } }, diffDelayMs: 0, landedFail: false };
     built.runners.connect(reg.runnerId, (c) => {
       sent.push(c);
       const requestId = (c as { requestId: string }).requestId;
@@ -49,7 +49,7 @@ async function setup(features: string[] = ["carried-check"]) {
       }
       if (c.type === "workspace.landed") {
         if (state.landedFail) queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: "runner timed out" }));
-        else ok(state.landed);
+        else ok(typeof state.landed === "function" ? state.landed(c.ticketId) : state.landed);
       }
       if (c.type === "workspace.carried") ok({ carried: [] });
       if (c.type === "workspace.migrations") ok({ needed: false, reason: "none" });
@@ -171,6 +171,24 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     expect(pass.failedSteps).not.toContain("landed unrecorded");
     expect(c.asked("workspace.landed")).toBe(1);
     for (const t of tickets) expect((await c.row(t.id)).mergeCommit).toBeNull();
+  });
+
+  // BOS-5053 review: a ticket-local failure (missing branch/copy, comparison error) skips only that ticket, not its project.
+  it("a ticket-local lookup failure on an older ticket does not starve a newer landed ticket in the same project", async () => {
+    const c = await setup(["landed-check"]);
+    const older = await c.approved("blocked");
+    const newer = await c.approved("in_progress");
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(tickets.id, older.id));
+    await c.db.update(tickets).set({ createdAt: new Date() }).where(eq(tickets.id, newer.id));
+    c.state.landed = (ticketId: string) =>
+      ticketId === older.id
+        ? { head: "", inDefaultBranch: false, staleBase: "reading the branch head: That ticket has no workspace or branch on this runner.", staleScope: "ticket" }
+        : { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } };
+    const pass = await c.built.sweeps.run();
+    expect(pass.failedSteps).not.toContain("landed unrecorded");
+    expect((await c.row(older.id)).mergeCommit).toBeNull();
+    expect((await c.row(newer.id)).mergeCommit).toBe(MERGE);
+    expect(c.asked("workspace.landed")).toBe(2);
   });
 
   // BOS-5053 review: a failing runner in one company must not stop other companies' landed lookups in the same pass.

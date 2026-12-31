@@ -110,6 +110,17 @@ describe("workspace.landed (BOS-5053)", () => {
     const out = await ws.landed({ projectId: project, ticketId: A }, "no-such-branch");
     expect(out.inDefaultBranch).toBe(false);
     expect(out.staleBase).toMatch(/no-such-branch|fetching origin/);
+    expect(out.staleScope).toBe("project");
+  });
+
+  // BOS-5053 review: a ticket with no branch/copy on the runner is ticket-local, not a project-wide stale base.
+  it("tags a missing branch or workspace as a ticket-local failure", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const out = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(out.inDefaultBranch).toBe(false);
+    expect(out.staleBase).toMatch(/reading the branch head/);
+    expect(out.staleScope).toBe("ticket");
   });
 
   // BOS-5053 review: a failed fetch is cached briefly, so the next ticket in the pass doesn't take the repo lock again.
@@ -130,6 +141,7 @@ describe("workspace.landed (BOS-5053)", () => {
     for (const out of [first, second]) {
       expect(out.inDefaultBranch).toBe(false);
       expect(out.staleBase).toMatch(/fetching origin/);
+      expect(out.staleScope).toBe("project");
     }
     expect(fetches).toHaveBeenCalledTimes(1);
   });
@@ -164,5 +176,6 @@ describe("workspace.landed (BOS-5053)", () => {
     const out = await ws.landed({ projectId: project, ticketId: A }, "main");
     expect(out.inDefaultBranch).toBe(false);
     expect(out.staleBase).toMatch(/merge-base failed \(exit 128\)/);
+    expect(out.staleScope).toBe("ticket");
   });
 });

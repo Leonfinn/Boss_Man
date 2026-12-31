@@ -1322,46 +1322,76 @@ export class Workspaces {
    * rebuilds a released copy or waits on a full diff; a recent successful fetch of the repo (from any operation) is
    * reused, and a failed fetch is cached briefly so a stalled remote isn't retried for every ticket. The fetch runs
    * under the repo lock with a short timeout; the comparison and landedOn run outside it. A failure comes back as
-   * staleBase, never as "not landed".
+   * staleBase, never as "not landed". `staleScope` separates project-wide fetch/base failures from ticket-local head or
+   * comparison failures, so one old ticket with no branch on this runner cannot skip the rest of the project.
    */
   async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
     const repo = this.repoDir(spec.projectId);
-    let step = "reading the branch head";
+    const stale = (scope: "project" | "ticket", step: string, err: unknown): WorkspaceLanded => ({
+      head: "",
+      inDefaultBranch: false,
+      staleBase: `${step}: ${firstLine(err)}`.slice(0, 300),
+      staleScope: scope,
+    });
+    let head = "";
+    const stepHead = "reading the branch head";
     try {
-      const head = await this.head(spec);
-      const dir = this.ticketDir(spec.ticketId);
-      const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
-      step = "fetching origin";
-      const now = Date.now();
-      const failed = this.landedFetchFailed.get(repo);
-      if (failed && now - failed.at <= LANDED_FETCH_FRESH_MS) {
-        return { head, inDefaultBranch: false, staleBase: `${step}: ${failed.reason}`.slice(0, 300) };
-      }
-      let tip: string;
-      if (now - (this.lastFetchOkAt.get(repo) ?? 0) <= LANDED_FETCH_FRESH_MS) {
+      head = await this.head(spec);
+    } catch (err) {
+      return stale("ticket", stepHead, err);
+    }
+    const dir = this.ticketDir(spec.ticketId);
+    const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+    const stepFetch = "fetching origin";
+    const now = Date.now();
+    const failed = this.landedFetchFailed.get(repo);
+    if (failed && now - failed.at <= LANDED_FETCH_FRESH_MS) return stale("project", stepFetch, failed.reason);
+    let tip: string;
+    if (now - (this.lastFetchOkAt.get(repo) ?? 0) <= LANDED_FETCH_FRESH_MS) {
+      try {
         tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
-      } else {
+      } catch (err) {
+        return stale("project", stepFetch, err);
+      }
+    } else {
+      try {
         tip = await this.withRepoLock(spec.projectId, async () => {
-          const attemptAt = Date.now();
-          try {
-            await this.fetchOrigin(repo, gitAuthEnv(secrets), Math.min(this.fetchTimeoutMs, LANDED_FETCH_TIMEOUT_MS));
-          } catch (err) {
-            this.landedFetchFailed.set(repo, { at: attemptAt, reason: firstLine(err) });
-            throw err;
+          // Re-check under the lock: a merge or run start may have just fetched this repo while we waited.
+          const at = Date.now();
+          const cachedFail = this.landedFetchFailed.get(repo);
+          if (cachedFail && at - cachedFail.at <= LANDED_FETCH_FRESH_MS) throw new Error(cachedFail.reason);
+          const cachedOk = this.lastFetchOkAt.get(repo);
+          if (!(cachedOk !== undefined && at - cachedOk <= LANDED_FETCH_FRESH_MS)) {
+            const attemptAt = Date.now();
+            try {
+              await this.fetchOrigin(repo, gitAuthEnv(secrets), Math.min(this.fetchTimeoutMs, LANDED_FETCH_TIMEOUT_MS));
+            } catch (err) {
+              this.landedFetchFailed.set(repo, { at: attemptAt, reason: firstLine(err) });
+              throw err;
+            }
           }
           return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
         });
+      } catch (err) {
+        return stale("project", stepFetch, err);
       }
-      step = `comparing head with origin/${baseRef}`;
+    }
+    const stepCompare = `comparing head with origin/${baseRef}`;
+    try {
       const ancestor = await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts);
       if (ancestor.code === 1) return { head, inDefaultBranch: false };
       if (ancestor.code !== 0) {
-        return { head, inDefaultBranch: false, staleBase: `${step}: git merge-base failed (exit ${ancestor.code}): ${firstLine(ancestor.stderr)}`.slice(0, 300) };
+        return {
+          head,
+          inDefaultBranch: false,
+          staleBase: `${stepCompare}: git merge-base failed (exit ${ancestor.code}): ${firstLine(ancestor.stderr)}`.slice(0, 300),
+          staleScope: "ticket",
+        };
       }
       const mergedInto = await this.landedOn(repo, dir, head, tip);
       return { head, inDefaultBranch: true, ...(mergedInto ? { mergedInto } : {}) };
     } catch (err) {
-      return { head: "", inDefaultBranch: false, staleBase: `${step}: ${firstLine(err)}`.slice(0, 300) };
+      return { head, inDefaultBranch: false, staleBase: `${stepCompare}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
     }
   }
 

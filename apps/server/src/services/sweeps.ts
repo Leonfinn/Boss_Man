@@ -1506,8 +1506,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (check) {
           if (check.staleBase) {
             logFailure(id, check.staleBase);
-            // A stalled or failing fetch is the project's: skip its remaining tickets this pass.
-            staleProjects.add(projectId);
+            // A stalled or failing fetch/base ref is the project's: skip its remaining tickets this pass.
+            // A ticket-local failure (missing branch/copy, merge-base error) skips only this ticket.
+            if (check.staleScope !== "ticket") staleProjects.add(projectId);
             continue;
           }
           if (!check.inDefaultBranch) {
