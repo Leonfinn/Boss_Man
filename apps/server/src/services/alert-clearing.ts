@@ -149,6 +149,8 @@ export type ClearWhen =
   /** DR-085 (BOS-3247), the merge and check line's faults (stuck-line-rules.ts lineClearReason): */
   /** no check has failed with that key for 30 minutes (shared-check-failure). */
   | { kind: "checkFailureQuiet"; companyId: string; key: string }
+  /** BOS-4262: a push of the refused kind (`push`; anything landing when null) went through after the card was raised (shared-gate-fault). */
+  | { kind: "gateFaultCleared"; companyId: string; projectId: string; key: string; push: string | null }
   /** the stall (empty seat or thrash) no longer stands on that project's merge train (merge-line-stalled). */
   | { kind: "mergeStallGone"; projectId: string; cause: string }
   /** the queued check that sat behind a free slot is running or finished (idle-check-slot). */
@@ -333,6 +335,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "checkFailureQuiet":
         if (typeof c.companyId === "string" && typeof c.key === "string") out.push({ kind: "checkFailureQuiet", companyId: c.companyId, key: c.key });
         break;
+      case "gateFaultCleared":
+        if (typeof c.companyId === "string" && typeof c.projectId === "string" && typeof c.key === "string") out.push({ kind: "gateFaultCleared", companyId: c.companyId, projectId: c.projectId, key: c.key, push: typeof c.push === "string" ? c.push : null });
+        break;
       case "mergeStallGone":
         if (typeof c.projectId === "string" && typeof c.cause === "string") out.push({ kind: "mergeStallGone", projectId: c.projectId, cause: c.cause });
         break;
@@ -434,7 +439,7 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
   "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
-  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
+  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "gateFaultCleared", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
   "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "reservedMemoryOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
@@ -641,12 +646,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "updateWaitGone":
         return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
       case "checkFailureQuiet":
+      case "gateFaultCleared":
       case "mergeStallGone":
       case "checkJobTaken":
       case "mainGreen":
       case "queueGrowthOver":
       case "quickChecksWithinCeiling":
-        return lineClearReason(db, c, now(), deps);
+        return lineClearReason(db, c, now(), { ...deps, cardCreatedAt: card.createdAt });
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";

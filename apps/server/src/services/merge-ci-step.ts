@@ -28,6 +28,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { ciFailureKey } from "./check-failure-key.js";
+import { gatePushSucceeded, standingProjectGateFault } from "./gate-fault-hold.js";
 import { ciSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 
@@ -48,7 +49,7 @@ export const CI_GAVE_UP_KIND = "ci_gave_up";
 export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
-  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, holdForWaits, holdForSharedFailure } = ctx;
+  const { db, deps, now, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, runnerBack, ask, sendBack, keepBounce, whileActive, readDiff, changed, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the project's GitHub CI setting on "Every merge", a GitHub project's merge also waits for GitHub CI on the
   // exact merge commit. The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only
@@ -162,6 +163,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
         // BOS-4241: pushes go through the one hourly GitHub write limiter; over the cap they wait and report "waiting for GitHub budget, next slot at HH:MM UTC".
         publish: async (commit) => {
+          const openFault = await standingProjectGateFault(db, t.companyId, t.projectId);
+          if (openFault && openFault.id !== opts?.gateFaultProbe) await refuseIfHeld(ticketId);
           const scanList = await scanListWarning.forScan();
           const ciTokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
           const repoName = target.cfg.kind === "github" ? `${target.cfg.owner}/${target.cfg.repo}` : null;
@@ -200,6 +203,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             );
             if (res.status === "published" && res.hasWorkflows) {
               await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: "ok" })).catch(() => undefined);
+              // BOS-4262: only a publish that really pushed proves anything, and only about the CI branch.
+              const cleared = await gatePushSucceeded(db, { companyId: t.companyId, projectId: t.projectId, ticketId, push: "ci", now: now?.() ?? new Date() }).catch(() => 0);
+              if (cleared > 0) void this.releaseHolds().catch(() => undefined);
             }
             return res;
           } catch (err) {
@@ -583,7 +589,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     // A copy that handed over leaves the job to the server now in charge, which adopts it.
     if (!deps.cancelCheck || (deps.isLeader && !deps.isLeader())) return;
     try {
-      if ((await inReview()) && (await mergeHolds(db, ticketId)).length === 0) return;
+      const holdBypass = opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined;
+      if ((await inReview()) && (await mergeHolds(db, ticketId, holdBypass)).length === 0) return;
       const live = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
       for (const j of live) await deps.cancelCheck(j.id, "GitHub CI ended the merge attempt and the ticket left the merge queue, so its merge check was stopped.").catch(() => undefined);
     } catch {
