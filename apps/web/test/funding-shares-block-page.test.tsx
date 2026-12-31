@@ -263,10 +263,13 @@ describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677,
       await panel.waitFor({ timeout: 15_000 }).catch(async (e: Error) => {
         throw new Error(`${e.message}; at ${page.url()}; body=${(await page.innerText("main")).slice(0, 400)}; errors=${errors.join("; ")}`);
       });
-      expect(await panel.locator("#funding-x1").innerText()).toBe("Claude Max");
+      // The panel can open before either the company's accounts or Ada's history arrives.
+      await expect.poll(() => panel.locator("#funding-x1").innerText(), { timeout: 15_000 }).toBe("Claude Max");
       await panel.getByRole("button", { name: "Save", exact: true }).waitFor();
       expect(await panel.getByRole("button", { name: "Save", exact: true }).isEnabled()).toBe(true);
-      const [off, on] = await panel.locator("ol.history > li").allInnerTexts();
+      const history = panel.locator("ol.history > li");
+      await history.nth(1).waitFor({ timeout: 15_000 });
+      const [off, on] = await history.allInnerTexts();
       expect(on).toContain("Paid from by Boss Man");
       expect(on).toContain("none → Claude Max");
       expect(on).toContain("This agent's work already ran on this plan's login, so Boss Man chose the plan for it. Shares now count and hold its work.");
