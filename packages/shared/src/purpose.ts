@@ -3,6 +3,8 @@
 // and is kept as the owner left it. A company with no purpose keeps every toggle at today's behaviour, so an
 // existing company reads "not set" and nothing changes for it.
 
+import { REVIEWS_FIRST } from "./agent-templates.js";
+
 export const PURPOSE_IDS = ["code", "documents", "homelab", "media"] as const;
 /** "not set" is an existing company; it is never stored as a preset and every toggle then keeps today's behaviour. */
 export type Purpose = (typeof PURPOSE_IDS)[number];
@@ -283,6 +285,9 @@ export function starterRolesFor(purpose: Purpose): StarterRole[] {
   const extraWithReader = purpose === "code" ? extra.map((r) => (r.id === "senior-developer" ? { ...r, secondReader: true, why: `${r.why} Also reads medium-risk work so it no longer waits for the CEO.` } : r)) : extra;
   // For purposes other than Code the plain second reader carries the purpose's own review wording (BOS-3261), so it
   // reads documents, operations changes or media work as that purpose asks, not as a code review.
-  const baseWithInstructions = base.map((r) => (r.id === "second-reader" ? { ...r, instructions: `You are the second reader for this company. You review medium-risk work so it no longer waits for the CEO. Look at ${REVIEW_WORDING[purpose].focus}.` } : r));
+  const baseWithInstructions = base.map((r) => (r.id === "second-reader" ? { ...r, instructions: `You are the second reader for this company. You review medium-risk work so it no longer waits for the CEO. Look at ${REVIEW_WORDING[purpose].focus}.\n${REVIEWS_FIRST}` } : r));
   return [...baseWithInstructions, ...extraWithReader];
 }
+
+/** BOS-5127 (N2): purposes whose new companies give the CEO the "copy and documents go to the Writer" line when a Writer is hired. */
+export const purposeGetsWriterCeoLine = (purpose: string | null | undefined): boolean => purpose === "documents" || purpose === "media";

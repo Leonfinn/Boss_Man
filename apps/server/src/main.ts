@@ -62,7 +62,7 @@ const leader = createLeader({
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const setupCode = await resolveInitialSetupCode({ db, master, env });
 
-const { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, skillsAttention, skills: skillsSvc, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   setupCode,
@@ -130,6 +130,9 @@ const bg = createBackground(
     { name: "notification sync", everyMs: Number(env.BOSSMAN_NOTIFY_MS ?? 5000), run: () => notes.syncDecisions() },
     // BOS-3866: unprompted owner-chat messages reach the phone, batched after ~2 minutes and held in quiet hours.
     { name: "chat pushes", everyMs: Number(env.BOSSMAN_CHAT_PUSH_MS ?? 10_000), run: () => chatPush.sweep() },
+    // BOS-3614: check linked skills' sources without the owner opening the Skills page, so a newer version or
+    // failed fetch reaches the CEO. The 6-hour cache keeps GitHub calls rare; nothing is written when nothing changed.
+    { name: "skill upstream check", everyMs: Number(env.BOSSMAN_SKILL_UPSTREAM_MS ?? 60 * 60_000), firstAfterMs: Number(env.BOSSMAN_SKILL_UPSTREAM_FIRST_MS ?? 5 * 60_000), run: async () => { const r = await skillsSvc.upstreamAll(); if (r.failed) app.log.warn(`skills upstream check: ${r.failed} of ${r.companies} companies failed`); } },
     // After a server takes charge: restart approved, unmerged merges (DR-026). Gives up after 30 minutes; the 66-minute merge sweep is the net after that. // leader-only
     { name: "resume merges", everyMs: Number(env.BOSSMAN_RESUME_MERGES_MS ?? 10_000), run: async () => {
       if (!resumeMergesSince) return;
@@ -296,6 +299,12 @@ leader.onPromote(async () => {
   void repriceRunsOnSourceChange(db)
     .then(({ runs: priced }) => priced.length && app.log.info(`source-change reprice (BOS-3970): costed ${priced.length} previously-unpriced run${priced.length === 1 ? "" : "s"}.`))
     .catch((err) => app.log.warn({ err }, "source-change reprice failed"));
+  // BOS-3614: once after this ships, scan every company's library so skills already needing attention (for example
+  // body-less rows) get their CEO ticket too. Guarded by a setting, so it runs once; a failure leaves the guard unset.
+  void skillsAttention
+    .scanOnce()
+    .then((r) => !r.skipped && app.log.info(`skills needs-attention scan (BOS-3614): ${r.companies} compan${r.companies === 1 ? "y" : "ies"} scanned${r.failed ? `, ${r.failed} failed` : ""}.`))
+    .catch((err) => app.log.warn({ err }, "skills needs-attention scan failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
