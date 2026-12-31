@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { issueRunToken } from "../src/mcp.js";
-import { decisions, milestones, ticketDependencies, tickets as ticketsTable } from "../src/db/schema.js";
+import { decisions, milestones, milestoneScopes, ticketDependencies, tickets as ticketsTable } from "../src/db/schema.js";
+import { milestoneDateService } from "../src/services/milestone-date.js";
 import { backfillMilestoneHistory } from "../src/services/milestone-history.js";
 import { eq } from "drizzle-orm";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
@@ -75,6 +76,46 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     expect(cleared.isError).not.toBe(true);
     expect((await readMilestone()).ceoPlan).toBeNull();
     await c.close();
+  });
+
+  it.each(["PATCH", "approval"])("keeps both changes when replacing a cleared legacy target via %s", async (via) => {
+    const oldDate = daysFromToday(10);
+    const targetDate = daysFromToday(20);
+    const [ms] = await ctx.db.insert(milestones).values({ objectiveId: ctx.objective.id, title: "Earlier launch", targetDate: oldDate }).returning();
+    const id = ms!.id;
+    await backfillMilestoneHistory(ctx.db);
+    const edit = (date: string | null, reason: string) => ctx.req("PATCH", `/api/milestones/${id}`, { targetDate: date, reason });
+    expect((await edit(null, "Supplier delayed")).statusCode).toBe(200);
+    const reason = "Supplier confirmed delivery";
+    if (via === "PATCH") {
+      expect((await edit(targetDate, reason)).statusCode).toBe(200);
+    } else {
+      const svc = milestoneDateService(ctx.db, { wake: async () => undefined, now: () => new Date() });
+      const result = await svc.answered({ type: "milestone_date", milestoneId: id, milestoneTitle: ms!.title,
+        oldTargetDate: null, targetDate, reason }, ctx.company.id, "Approve", { raisedByAgentId: null, question: "Set date?" });
+      expect(result.applied).toBe(true);
+    }
+    await backfillMilestoneHistory(ctx.db);
+    const c = await agent();
+    try {
+      const list = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } })));
+      const page = (await ctx.req("GET", "/api/roadmap")).json()[0].objectives;
+      for (const objectives of [list, page]) {
+        const row = objectives[0].milestones.find((m: { id: string }) => m.id === id);
+        expect(row.history).toMatchObject({
+          dateSetAt: null, firstTargetDate: null,
+          dateChanges: [
+            { oldDate, newDate: null, who: "the owner", reason: "Supplier delayed", estimated: false },
+            { oldDate: null, newDate: targetDate, who: "the owner", reason, estimated: false },
+          ],
+          scope: { kind: "date_change", estimated: false },
+        });
+      }
+      const scopes = await ctx.db.select().from(milestoneScopes).where(eq(milestoneScopes.milestoneId, id));
+      expect(scopes.map(s => s.kind)).toEqual(["date_change", "date_change"]);
+    } finally {
+      await c.close();
+    }
   });
 
   it.each(["before", "after"])("lists confirmed additions %s recovery until departure or a date reset", async (when) => {

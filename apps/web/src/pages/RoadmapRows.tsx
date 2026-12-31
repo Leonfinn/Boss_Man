@@ -252,14 +252,20 @@ export function addedSinceText(m: RoadmapMilestone, open = false): string | null
   const h = m.history;
   const since = h ? addedSincePhrase(h) : null;
   if (!h?.addedSince || !since) return null;
-  const warning = h.addedSince.partial ? "Records are incomplete. " : "";
-  if (h.addedSince.count === 0) return `No tickets added ${since}`;
-  const tickets = countOf(h.addedSince.count, "ticket", "tickets");
-  const points = h.addedSince.points > 0 ? ` (${countOf(h.addedSince.points, "point", "points")})` : "";
+  const { partial, count, points, tickets } = h.addedSince;
+  if (count === 0) return partial ? null : `No tickets added ${since}`;
+  const mixed = partial && tickets.some(t => !t.points);
+  const total = mixed ? countOf(points, "known point", "known points") : countOf(points, "point", "points");
+  const added = `${countOf(count, "ticket", "tickets")}${points > 0 ? ` (${total})` : ""} added ${since}`;
+  const summary = partial
+    ? `Boss Man has no record of the starting ticket list. ${added} ${count === 1 ? "is" : "are"} still in this milestone`
+    : added;
   // A backfilled milestone can have many added tickets; point to the expanded list rather than repeat it in the row.
-  if (h.addedSince.count > ADDED_TICKETS_SHOWN) return `${warning}${tickets}${points} added ${since}${open ? "." : ". Open this milestone to see the list."}`;
-  const list = h.addedSince.tickets.map(ticketWithPoints).join(", ");
-  return `${warning}${tickets}${points} added ${since}: ${list}`;
+  if (count > ADDED_TICKETS_SHOWN) {
+    const hint = partial ? " Open it to see the list." : " Open this milestone to see the list.";
+    return `${summary}.${open ? "" : hint}`;
+  }
+  return `${summary}: ${tickets.map(ticketWithPoints).join(", ")}`;
 }
 
 /** BOS-4925: the full added list on expansion when the summary could not show it, so every added ticket and its points can be read once. */

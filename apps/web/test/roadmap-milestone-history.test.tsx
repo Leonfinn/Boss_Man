@@ -67,11 +67,23 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     const joined = { ...unknown, addedSince: { partial: true as const, count: 8, points: 8, tickets } };
     stub([ms("m1", "Launch", "on_track", { history: joined })]);
     render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
-    expect((await screen.findByTestId("rm-added")).textContent).toBe("Records are incomplete. 8 tickets (8 points) added since tracking began. Open this milestone to see the list.");
+    const summary = "Boss Man has no record of the starting ticket list. 8 tickets (8 points) added since tracking began are still in this milestone.";
+    expect((await screen.findByTestId("rm-added")).textContent).toBe(summary + " Open it to see the list.");
     const row = screen.getByText("Launch").closest("li")!;
     fireEvent.click(within(row).getByRole("button", { expanded: false }));
     expect(within(row).getByTestId("rm-history").textContent).toContain("When its first target date was set is not recorded.");
     expect(within(row).getByTestId("rm-added-all").querySelectorAll("li")).toHaveLength(8);
+    expect(within(row).getByTestId("rm-added").textContent).toBe(summary);
+    const partial = (...sizes: number[]) => addedLine({ ...unknown, addedSince: {
+      partial: true, count: sizes.length, points: sizes.reduce((sum, n) => sum + n, 0),
+      tickets: sizes.map((points, i) => ({ ...tickets[i]!, points })),
+    } });
+    const prefix = "Boss Man has no record of the starting ticket list. ";
+    expect(partial(3, 1)).toBe(prefix + "2 tickets (4 points) added since tracking began are still in this milestone: BOS-1 (3 points), BOS-2 (1 point)");
+    expect(partial(1)).toBe(prefix + "1 ticket (1 point) added since tracking began is still in this milestone: BOS-1 (1 point)");
+    expect(partial(0)).toBe(prefix + "1 ticket added since tracking began is still in this milestone: BOS-1 (no size)");
+    expect(partial(3, 0)).toBe(prefix + "2 tickets (3 known points) added since tracking began are still in this milestone: BOS-1 (3 points), BOS-2 (no size)");
+    expect(partial()).toBeNull();
     expect(addedLine({ ...unknown, addedSince: null })).toBeNull();
     expect(addedLine({ ...unknown, scope: { kind: "date_change", at: stamp(-1), ticketCount: 8, points: 8, estimated: false },
       addedSince: { count: 0, points: 0, tickets: [] } })).toBe(`No tickets added since its date last changed on ${s(day(-1))}`);

@@ -149,7 +149,7 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
           "BOS-108 (2 points)",
         ]);
         expect(got.added).toContainEqual(expect.stringContaining("No tickets added"));
-        expect(got.added).toContain("Records are incomplete. 1 ticket (3 points) added since tracking began: BOS-109 (3 points)");
+        expect(got.added).toContain("Boss Man has no record of the starting ticket list. 1 ticket (3 points) added since tracking began is still in this milestone: BOS-109 (3 points)");
         expect(got.hist.join(" ")).toContain("First target date");
         expect(got.hist.join(" ")).toContain("date moved from");
         expect(got.hist.join(" ")).toContain("when its date last changed");

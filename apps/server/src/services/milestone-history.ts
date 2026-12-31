@@ -246,7 +246,11 @@ export async function recordMilestoneDateChange(
   // before a live event can cause the background pass to skip this milestone.
   const [guard] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, MILESTONE_HISTORY_BACKFILL_DONE));
   if (!guard) await recoverMilestones(db, { ids: [input.milestoneId], oldDate: input.oldDate });
-  const [prior] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, input.milestoneId), eq(milestoneHistory.kind, "date_set"))).limit(1);
+  // Clearing a legacy target proves it had a date even if its first setting is unknown.
+  const [prior] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(
+    eq(milestoneHistory.milestoneId, input.milestoneId),
+    inArray(milestoneHistory.kind, ["date_set", "date_change"]),
+  )).limit(1);
   const kind = !prior && input.oldDate === null && input.newDate !== null ? "date_set" : "date_change";
   const estimated = input.estimated ?? false;
   await db.insert(milestoneHistory).values({
