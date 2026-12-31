@@ -27,6 +27,7 @@ import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 import { loadsProjectInstructions, wakeProfile } from "../mcp-audience.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
@@ -1252,10 +1253,7 @@ export function schedulerService(
           if (profile.commitsWork) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
         } else lines.push("", NO_REPO_RESULT_LINE);
         if ((agent.role === "ceo" || agent.role === "manager") && t.t.assigneeAgentId === agent.id) {
-          const team = await db
-            .select({ name: agents.name, role: agents.role, title: agents.title })
-            .from(agents)
-            .where(and(eq(agents.companyId, agent.companyId), isNull(agents.retiredAt), eq(agents.paused, false), ne(agents.id, agent.id), sql`${agents.duty} is distinct from 'assistant'`));
+          const team = (await currentAgents(db, agent.companyId)).filter((a) => !a.paused && a.id !== agent.id && a.duty !== "assistant").map((a) => ({ name: a.name, role: a.role, title: a.title }));
           lines.push(
             "",
             `You run the company. If a worker on your team can do this ticket, hand it to them with assign_ticket (ticketId, agent name, a note saying why), or split it into tickets for them with create_ticket and assignee. Give each a size (1, 2, 3, 5 or 8) by comparison with the reference tickets sizing_guide shows. Only do the work yourself when nobody on the team can. New functionality is a feature: reuse a matching one (feedback features) or create_feature (with the objectiveId it serves, if any), and give every ticket for it that featureId; bug fixes and chores are plain tasks.${t.t.featureId && /^plan:/i.test(t.t.title) ? " This is a feature's plan ticket, so keep it: create the build task (create_ticket with feature and assignee) and a QA task that waitsOn the build, assigned to your QA agent or else a reviewer, then move this plan ticket to review so the owner can approve it closed. Never hand the plan ticket itself to a worker." : ""}${team.length ? ` Your team: ${team.map((m) => `${m.name} (${m.title ?? m.role})`).join(", ")}.` : " You have no one else on the team yet."}`,
@@ -2753,7 +2751,7 @@ export function schedulerService(
     async nudge(input: { runId: string; fromAgentId: string; to: string; ticketId?: string | null; why: string }): Promise<{ ok: true; delivered: string; wakeId: string | null } | { ok: false; error: string }> {
       const [from] = await db.select().from(agents).where(eq(agents.id, input.fromAgentId));
       if (!from) return { ok: false, error: "No such agent." };
-      const team = await db.select().from(agents).where(and(eq(agents.companyId, from.companyId), isNull(agents.retiredAt)));
+      const team = await currentAgents(db, from.companyId);
       const said = input.to.trim().toLowerCase();
       // "Radagast" finds "Radagast - Tester": the part before " - " counts when only one agent has it.
       const short = team.filter((a) => a.name.split(" - ")[0]!.trim().toLowerCase() === said);

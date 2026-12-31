@@ -6,7 +6,7 @@ import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { HARNESS_LOGINS, sourceServesModel } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agentChanges, agents, companies, fundingShares, fundingSources, runs, secretGrantAgents, secretGrants } from "../db/schema.js";
-import { currentAgents } from "./agents.js";
+import { notRetired } from "./agents.js";
 import { usableFundingSources } from "./company-funding.js";
 import { sharesHoldOn } from "./share-holds.js";
 
@@ -33,7 +33,7 @@ export interface OutsideCompany {
   agents: Array<{ id: string; name: string }>;
 }
 
-const withNoAccount = () => and(currentAgents(), eq(agents.agentKind, HARNESS), isNull(agents.fundingSourceId));
+const withNoAccount = () => and(notRetired(), eq(agents.agentKind, HARNESS), isNull(agents.fundingSourceId));
 
 /** The newest entry in an agent's history about its account: the owner's own ("funding") or Boss Man's (FUNDING_LINKED). */
 async function lastAccountChange(db: Db, agentId: string) {

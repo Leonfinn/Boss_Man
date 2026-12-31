@@ -1,9 +1,10 @@
 // Review routing: which policy applies to a ticket, and who it names once paused, retired, missing or
 // conflicted agents are accounted for. The CEO is always the fallback.
-import { and, asc, count, desc, eq, inArray, isNotNull, isNull, max, ne, or } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, isNull, max, ne, or } from "drizzle-orm";
 import { MARKED, policyAgentIds, REVIEW_KINDS, ReviewPolicySchema, RISK_TIERS, ruleFor, SENIOR_DEV, SENIOR_DEV_TEMPLATE, type ReviewerRefValue, type ReviewKind, type ReviewPolicy, type ReviewSlot, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, projects, reviewRequests, runs, tickets } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 
 type Who = { id: string; name: string };
 export type Resolved = { agent: Who | null; /** Why the CEO stands in, for the ticket's activity; null when no stand-in was needed. */ note: string | null };
@@ -22,7 +23,7 @@ export async function checkPolicy(db: Db, companyId: string, body: unknown): Pro
   if (!parsed.success) return parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
   const named = policyAgentIds(parsed.data);
   if (named.length) {
-    const ok = new Set((await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), inArray(agents.id, named)))).map((a) => a.id));
+    const ok = new Set((await currentAgents(db, companyId)).map((a) => a.id));
     const bad = named.find((a) => !ok.has(a));
     if (bad) return `Agent ${bad} isn't an active agent of this company.`;
   }
@@ -37,28 +38,28 @@ export async function resolveActor(db: Db, companyId: string, ref: string, autho
   const r = await pick(db, companyId, ref, author);
   if (!author || r.agent?.id !== author) return r;
   // The CEO did the work, and every route ended back at the CEO: a senior developer reviews it, else nobody can and the owner does.
-  const [senior] = await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.template, SENIOR_DEV_TEMPLATE), eq(agents.paused, false), isNull(agents.retiredAt)))
-    .orderBy(asc(agents.createdAt))
-    .limit(1);
-  return senior ? { agent: senior, note: `The CEO did this work, so ${senior.name} reviews it` } : { agent: null, note: "The CEO did this work and no other agent can review it, so it waits for the owner" };
+  const senior = (await currentAgents(db, companyId))
+    .filter((a) => a.template === SENIOR_DEV_TEMPLATE && !a.paused)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
+  return senior ? { agent: { id: senior.id, name: senior.name }, note: `The CEO did this work, so ${senior.name} reviews it` } : { agent: null, note: "The CEO did this work and no other agent can review it, so it waits for the owner" };
 }
 
 async function pick(db: Db, companyId: string, ref: string, author: string | null): Promise<Resolved> {
-  const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
-  const fallback = (name: string | null): Resolved => ({ agent: ceo ?? null, note: name ? `${name} is unavailable, so the CEO reviews it` : null });
-  if (ref === "ceo") return { agent: ceo ?? null, note: null };
-  const pool = await db
-    .select({ id: agents.id, name: agents.name, paused: agents.paused, retired: agents.retiredAt })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), ref === SENIOR_DEV ? eq(agents.template, SENIOR_DEV_TEMPLATE) : eq(agents.id, ref), ...(ref === SENIOR_DEV ? [isNull(agents.retiredAt)] : [])))
-    .orderBy(asc(agents.createdAt));
-  const ok = pool.find((a) => !a.paused && !a.retired && a.id !== author);
-  if (ok) return { agent: { id: ok.id, name: ok.name }, note: null };
-  // No senior developer hired at all is the default's normal case, not an outage.
-  return fallback(pool[0]?.name ?? (ref === SENIOR_DEV ? null : "The chosen agent"));
+  const current = await currentAgents(db, companyId);
+  const ceo = current.find((a) => a.role === "ceo");
+  const fallback = (name: string | null): Resolved => ({ agent: ceo ? { id: ceo.id, name: ceo.name } : null, note: name ? `${name} is unavailable, so the CEO reviews it` : null });
+  if (ref === "ceo") return { agent: ceo ? { id: ceo.id, name: ceo.name } : null, note: null };
+  if (ref === SENIOR_DEV) {
+    const pool = current.filter((a) => a.template === SENIOR_DEV_TEMPLATE).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    const ok = pool.find((a) => !a.paused && a.id !== author);
+    if (ok) return { agent: { id: ok.id, name: ok.name }, note: null };
+    // No senior developer hired at all is the default's normal case, not an outage.
+    return fallback(pool[0]?.name ?? null);
+  }
+  // A named agent id is looked up even when retired or paused, so the stand-in note can say who was unavailable.
+  const [a] = await db.select({ id: agents.id, name: agents.name, paused: agents.paused, retired: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, ref)));
+  if (a && !a.paused && !a.retired && a.id !== author) return { agent: { id: a.id, name: a.name }, note: null };
+  return fallback(a?.name ?? "The chosen agent");
 }
 
 /** Who the ticket's code review goes to under its policy. */
@@ -77,11 +78,7 @@ export type ReviewTicket = { id: string; companyId: string; assigneeAgentId: str
 export async function resolveKindReviewer(db: Db, t: ReviewTicket, kind: ReviewSlot, ref: ReviewerRefValue): Promise<Resolved> {
   if (Array.isArray(ref)) return pickFromList(db, t, kind, ref);
   if (ref !== MARKED) return resolveActor(db, t.companyId, ref, t.assigneeAgentId);
-  const pool = await db
-    .select({ id: agents.id, name: agents.name, paused: agents.paused })
-    .from(agents)
-    .where(and(eq(agents.companyId, t.companyId), eq(agents.reviewKind, kind), isNull(agents.retiredAt)))
-    .orderBy(asc(agents.createdAt));
+  const pool = (await currentAgents(db, t.companyId)).filter((a) => a.reviewKind === kind).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
   const ok = pool.find((a) => !a.paused && a.id !== t.assigneeAgentId);
   if (ok) return { agent: { id: ok.id, name: ok.name }, note: null };
   const { agent } = await resolveActor(db, t.companyId, "ceo", t.assigneeAgentId);
@@ -170,11 +167,9 @@ export async function pickFromList(db: Db, t: ReviewTicket, kind: ReviewSlot, id
 export async function otherReviewers(db: Db, t: ReviewTicket, kind: ReviewSlot, ref: ReviewerRefValue, exclude: string[]): Promise<Who[]> {
   if (Array.isArray(ref)) return byLoad(db, (await eligibleOf(db, t, ref, exclude)).ok);
   if (ref !== SENIOR_DEV && ref !== MARKED) return [];
-  const pool = await db
-    .select({ id: agents.id, name: agents.name, paused: agents.paused })
-    .from(agents)
-    .where(and(eq(agents.companyId, t.companyId), isNull(agents.retiredAt), ref === SENIOR_DEV ? eq(agents.template, SENIOR_DEV_TEMPLATE) : eq(agents.reviewKind, kind)))
-    .orderBy(asc(agents.createdAt));
+  const pool = (await currentAgents(db, t.companyId))
+    .filter((a) => (ref === SENIOR_DEV ? a.template === SENIOR_DEV_TEMPLATE : a.reviewKind === kind))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
   return pool.filter((a) => !a.paused && a.id !== t.assigneeAgentId && !exclude.includes(a.id)).map(({ id, name }) => ({ id, name }));
 }
 
@@ -192,15 +187,20 @@ export async function securityReviewers(db: Db, companyId: string): Promise<Arra
   const marked = refs.includes(MARKED);
   const senior = refs.includes(SENIOR_DEV);
   if (!ids.length && !marked && !senior) return [];
-  const named = or(...(ids.length ? [inArray(agents.id, ids)] : []), ...(marked ? [eq(agents.reviewKind, "security")] : []), ...(senior ? [eq(agents.template, SENIOR_DEV_TEMPLATE)] : []));
   // Never the CEO, even if a policy names it by id: the CEO proposes skills, so it must not judge them.
-  return db.select({ id: agents.id, name: agents.name, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), ne(agents.role, "ceo"), named)).orderBy(asc(agents.createdAt));
+  const idSet = new Set(ids);
+  return (await currentAgents(db, companyId))
+    .filter((a) => a.role !== "ceo" && (idSet.has(a.id) || (marked && a.reviewKind === "security") || (senior && a.template === SENIOR_DEV_TEMPLATE)))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+    .map((a) => ({ id: a.id, name: a.name, paused: a.paused }));
 }
 
 /** The legacy agent-page marks, by kind (oldest first, retired agents left out), for normaliseMarked. */
 export async function legacyMarks(db: Db, companyId: string): Promise<Partial<Record<ReviewKind, string[]>>> {
-  const rows = await db.select({ id: agents.id, kind: agents.reviewKind }).from(agents).where(and(eq(agents.companyId, companyId), isNotNull(agents.reviewKind), isNull(agents.retiredAt))).orderBy(asc(agents.createdAt), asc(agents.id));
+  const rows = (await currentAgents(db, companyId))
+    .filter((a) => a.reviewKind !== null)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
   const out: Partial<Record<ReviewKind, string[]>> = {};
-  for (const r of rows) if ((REVIEW_KINDS as readonly string[]).includes(r.kind!)) (out[r.kind as ReviewKind] ??= []).push(r.id);
+  for (const r of rows) if ((REVIEW_KINDS as readonly string[]).includes(r.reviewKind!)) (out[r.reviewKind as ReviewKind] ??= []).push(r.id);
   return out;
 }

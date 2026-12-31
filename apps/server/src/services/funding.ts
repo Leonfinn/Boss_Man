@@ -48,6 +48,7 @@ import { shareStandings } from "./share-holds.js";
 import { agentsOutsideShares } from "./unshared-agents.js";
 import { majorAt, opencodeStoreTransitions, opencodeTransitions, storeCountedAt, type OpencodeStoreTransition, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
+import { currentAgents } from "./agents.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingReadbacks, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
@@ -1077,7 +1078,15 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     // The stored time is the next regeneration for weekly credits (it names the week), the renewal otherwise.
     const period = providerQuotaPeriod(view.history[0]?.renewsAt ?? view.renewsAt, weekly);
     const percent = (view.used / view.limit) * 100;
-    const paid = await db.select({ name: agents.name, company: companies.name }).from(agents).innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.fundingSourceId, source.id), sql`${agents.retiredAt} is null`)).orderBy(agents.name);
+    const paid = (
+      await Promise.all(
+        (await db.select({ id: companies.id, name: companies.name }).from(companies)).map(async (c) =>
+          (await currentAgents(db, c.id)).filter((a) => a.fundingSourceId === source.id).map((a) => ({ name: a.name, company: c.name })),
+        ),
+      )
+    )
+      .flat()
+      .sort((a, b) => a.name.localeCompare(b.name));
     const when = (iso: string | null) =>
       iso
         ? `${formatDate("en-GB", new Date(iso), { weekday: "short", day: "numeric", month: "short", timeZone })} at ${formatDate("en-GB", new Date(iso), { hour: "2-digit", minute: "2-digit", timeZone })}`
@@ -1518,12 +1527,15 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
         /** BOS-3590: agents currently set to be paid from this account, by name with a link, before any run has been charged. */
-        assignedAgents: await db
-          .select({ id: agents.id, name: agents.name, companyId: agents.companyId, companyName: companies.name })
-          .from(agents)
-          .innerJoin(companies, eq(companies.id, agents.companyId))
-          .where(and(eq(agents.fundingSourceId, id), isNull(agents.retiredAt)))
-          .orderBy(agents.name),
+        assignedAgents: (
+          await Promise.all(
+            (await db.select({ id: companies.id, name: companies.name }).from(companies)).map(async (c) =>
+              (await currentAgents(db, c.id)).filter((a) => a.fundingSourceId === id).map((a) => ({ id: a.id, name: a.name, companyId: c.id, companyName: c.name })),
+            ),
+          )
+        )
+          .flat()
+          .sort((a, b) => a.name.localeCompare(b.name)),
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
         notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),
@@ -2076,12 +2088,15 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const out = [];
       for (const source of sources) {
         const reading = await providerQuota(source);
-        const paid = await db
-          .select({ name: agents.name, company: companies.name, companyId: agents.companyId, model: agents.model })
-          .from(agents)
-          .innerJoin(companies, eq(companies.id, agents.companyId))
-          .where(and(eq(agents.fundingSourceId, source.id), sql`${agents.retiredAt} is null`))
-          .orderBy(agents.name);
+        const paid = (
+          await Promise.all(
+            (await db.select({ id: companies.id, name: companies.name }).from(companies)).map(async (c) =>
+              (await currentAgents(db, c.id)).filter((a) => a.fundingSourceId === source.id).map((a) => ({ name: a.name, company: c.name, companyId: c.id, model: a.model })),
+            ),
+          )
+        )
+          .flat()
+          .sort((a, b) => a.name.localeCompare(b.name));
         const mine = paid.filter((a) => a.companyId === companyId);
         out.push({
           fundingSourceId: source.id,
