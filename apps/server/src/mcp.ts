@@ -1530,10 +1530,11 @@ function registerViewImage(server: McpServer, images: Services["images"], scope:
 function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team, launcher }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents" | "launcher">, scope: Scope, wake?: McpHooks["wake"]) {
   server.registerTool(
     "network_guard_addresses",
-    { description: "Read the host and port entries your company's network guard is given: the server-wide line, company extras, tool servers and git hosts. Read-only; available to every agent.", inputSchema: {} },
+    { description: "See the hosts and ports listed in the network guard settings for your company, including server-wide entries, company extras and automatic entries such as tool servers and Git hosts.", inputSchema: {} },
     async () => {
       const [global, company] = await Promise.all([launcher.netguardConfig(), launcher.guardAddresses(scope.companyId)]);
-      return text(JSON.stringify({ serverWide: global?.allow ?? null, company, rule: `Any other private address is refused at once by the network guard. ${GUARD_REFUSAL_RULE.slice(2)}` }));
+      const serverWide = global?.allow ?? null;
+      return text(JSON.stringify({ serverWide, serverWideNote: serverWide === null ? "The server-wide list is unavailable." : serverWide.length === 0 ? "No server-wide entries are configured." : null, company, extrasNote: company.extras.length === 0 ? "No extra addresses are configured for your company." : null, rule: GUARD_REFUSAL_RULE.slice(2) }));
     },
   );
   server.registerTool(

@@ -39,6 +39,7 @@ type Call = { method: string; path: string; body: { allow?: string[]; private?: 
 function fakeLauncher() {
   const calls: Call[] = [];
   let guardAllow: string[] = [];
+  let guardAvailable = true;
   let down = false;
   /** When set, the next allow-list send is "slow on the wire": it reaches the launcher (is recorded) only when this opens. */
   let gate: Promise<void> | undefined;
@@ -55,7 +56,7 @@ function fakeLauncher() {
     calls.push({ method, path: url.pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     if (down) throw new Error("connect ECONNREFUSED");
     const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
-    if (method === "GET" && url.pathname === "/netguard") return json(200, { mode: "auto", allow: guardAllow });
+    if (method === "GET" && url.pathname === "/netguard") return guardAvailable ? json(200, { mode: "auto", allow: guardAllow }) : json(503, { error: "unavailable" });
     if (method === "GET" && url.pathname === "/runners") return json(200, []);
     if (method === "PUT") return json(200, { slug: url.pathname.split("/")[2], id: "abc" });
     return json(404, { error: "unknown" });
@@ -67,7 +68,7 @@ function fakeLauncher() {
     const started = new Promise<void>((r) => (sawGated = r));
     return { started, release: open };
   };
-  return { fetch, calls, setDown: (v: boolean) => (down = v), setGuardAllow: (v: string[]) => (guardAllow = v), holdNextAllow };
+  return { fetch, calls, setDown: (v: boolean) => (down = v), setGuardAllow: (v: string[]) => (guardAllow = v), setGuardAvailable: (v: boolean) => (guardAvailable = v), holdNextAllow };
 }
 
 /** A made-up DNS: names not in the table do not exist. */
@@ -117,14 +118,14 @@ describe("extra addresses for a company (BOS-3267)", { timeout: 30_000 }, () => 
     await c.app.listen({ host: "127.0.0.1", port: 0 });
     const base = `http://127.0.0.1:${(c.app.server.address() as { port: number }).port}/mcp`;
     const read = async (companyId: string) => {
-      const [worker] = await c.db.insert(agents).values({ companyId, name: `Worker ${companyId}`, role: "worker", agentKind: "claude" } as never).returning();
+      const [worker] = await c.db.insert(agents).values({ companyId, name: `Worker ${randomUUID()}`, role: "worker", agentKind: "claude" } as never).returning();
       const token = await issueRunToken(c.db, { companyId, agentId: worker!.id, runId: randomUUID() });
       const client = new Client({ name: "test", version: "0" });
       await client.connect(new StreamableHTTPClientTransport(new URL(base), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
       try {
         const result = await client.callTool({ name: "network_guard_addresses", arguments: {} }) as { isError?: boolean; content: Array<{ text: string }> };
         expect(result.isError).not.toBe(true);
-        return JSON.parse(result.content[0]!.text) as { serverWide: string[]; company: { allow: string[]; private: string[]; automatic: string[]; extras: string[] }; rule: string };
+        return JSON.parse(result.content[0]!.text) as { serverWide: string[] | null; serverWideNote: string | null; company: { allow: string[]; private: string[]; automatic: string[]; extras: string[] }; extrasNote: string | null; rule: string };
       } finally { await client.close(); }
     };
     const a = await read(c.homelab);
@@ -133,8 +134,16 @@ describe("extra addresses for a company (BOS-3267)", { timeout: 30_000 }, () => 
     expect(a.company).toEqual({ ...allowPuts(c, "home-lab-co").at(-1)!.body, automatic: ["tools.example.lan:8443", "git.example.lan:443"], extras: ["192.168.1.50:8443"] });
     expect(b.company).toEqual({ ...allowPuts(c, "other-co").at(-1)!.body, automatic: [], extras: [] });
     expect(b.serverWide).toEqual(a.serverWide);
-    expect(a.rule).toContain(GUARD_REFUSAL_RULE.slice(2));
-    expect(a.rule).toContain("Any other private address is refused at once");
+    expect(a.rule).toBe(GUARD_REFUSAL_RULE.slice(2));
+    expect(a.rule).toContain("immediately refuses private connections outside its allowed addresses");
+    expect(a.serverWideNote).toBeNull();
+    expect(b.extrasNote).toBe("No extra addresses are configured for your company.");
+    c.fake.setGuardAllow([]);
+    expect((await read(c.other)).serverWideNote).toBe("No server-wide entries are configured.");
+    c.fake.setGuardAvailable(false);
+    const missing = await read(c.other);
+    expect(missing.serverWide).toBeNull();
+    expect(missing.serverWideNote).toBe("The server-wide list is unavailable.");
     expect(JSON.stringify(a)).not.toContain("/mcp?key=");
     expect(JSON.stringify(b)).not.toContain("192.168.1.50");
   });
